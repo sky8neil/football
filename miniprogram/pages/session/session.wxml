@@ -7,10 +7,11 @@
     <view class="title">先给自己取个名字</view>
     <view class="subtitle">首页会用它问候你，也会出现在排行榜和群榜上。</view>
 
-    <view class="card">
+    <form class="card" bindsubmit="onSubmit">
       <view class="field {{overflow ? 'is-over' : ''}}">
         <input
           class="nickname-input"
+          name="nickname"
           type="nickname"
           value="{{nickname}}"
           maxlength="32"
@@ -42,11 +43,11 @@
       <button
         class="cta"
         hover-class="cta-hover"
+        form-type="submit"
         loading="{{loading}}"
         disabled="{{loading}}"
-        bindtap="onSubmit"
       >{{loading ? "正在进入…" : "开始预测"}}</button>
-    </view>
+    </form>
 
     <button wx:if="{{canRetry}}" class="ghost" bindtap="onRetry" disabled="{{loading}}">重试</button>
     <button wx:if="{{canSkip}}" class="ghost" bindtap="onSkip">先随便逛逛</button>

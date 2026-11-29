@@ -174,12 +174,12 @@ describe("league status and personal summary", () => {
     expect(wx.stopPullDownRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("selects a live default league without probing each league's matches", async () => {
+  it("defaults to Premier League without probing each league's matches", async () => {
     const { page, requests } = createPage({ statuses: [status("la_liga", "in_season", { has_live_match: true }), status("chinese_super_league", "between_seasons")] });
     await page.loadFirstPage(true);
-    expect(page.data.selectedLeague).toBe("la_liga");
+    expect(page.data.selectedLeague).toBe("premier_league");
     expect(requests.listMatches).toHaveBeenCalledTimes(1);
-    expect(requests.listMatches.mock.calls[0][0].league_id).toBe("la_liga");
+    expect(requests.listMatches.mock.calls[0][0].league_id).toBe("premier_league");
   });
 
   it("reloads on re-entry even if the initial status request is still pending", async () => {
@@ -193,7 +193,7 @@ describe("league status and personal summary", () => {
     expect(getLeagueStatus).toHaveBeenCalledTimes(2);
     pending.resolve(response({ items: [status("chinese_super_league", "completed")] }));
     await vi.waitFor(() => expect(page.data.state).toBe("no-match"));
-    expect(page.data.selectedLeague).toBe("chinese_super_league");
+    expect(page.data.selectedLeague).toBe("premier_league");
     expect(page.data.leagueStatusById.chinese_super_league.phase).toBe("in_season");
   });
 
@@ -271,7 +271,7 @@ describe("league status and personal summary", () => {
     expect(navigateTo).toHaveBeenCalledWith({ url: "/pages/session/session" });
   });
 
-  it("[A-S7-11] keeps needsDefaultLeague enabled when initial getLeagueStatus fails and applies default league on retry", async () => {
+  it("[A-S7-11] keeps needsDefaultLeague enabled when initial getLeagueStatus fails and applies Premier League default on retry", async () => {
     const getLeagueStatus = vi.fn()
       .mockResolvedValueOnce({ statusCode: 503 })
       .mockResolvedValueOnce(response({ items: [status("la_liga", "in_season", { has_live_match: true }), status("premier_league", "completed")] }));
@@ -282,6 +282,6 @@ describe("league status and personal summary", () => {
 
     await page.onRetry();
     expect(page.needsDefaultLeague).toBe(false);
-    expect(page.data.selectedLeague).toBe("la_liga");
+    expect(page.data.selectedLeague).toBe("premier_league");
   });
 });

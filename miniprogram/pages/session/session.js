@@ -186,9 +186,18 @@ Page({
     this.updateNickname("");
   },
 
-  onSubmit() {
+  onSubmit(event) {
     if (this.data.loading) return;
-    const nickname = String(this.data.nickname || "").trim();
+    // 微信 <input type="nickname"> 点选微信昵称后直接提交时，bindinput 可能不触发，
+    // 需优先从 <form bindsubmit> 的 event.detail.value.nickname 读取最新值。
+    const formValue = event && event.detail && event.detail.value;
+    const rawNickname = formValue && typeof formValue === "object" && typeof formValue.nickname === "string"
+      ? formValue.nickname
+      : (typeof formValue === "string" ? formValue : this.data.nickname);
+    if (typeof rawNickname === "string" && rawNickname !== this.data.nickname) {
+      this.updateNickname(rawNickname);
+    }
+    const nickname = String(rawNickname || "").trim();
     if (nickname.length === 0) {
       this.setData({ errorMessage: "先填个昵称，球友们才好认出你" });
       return;

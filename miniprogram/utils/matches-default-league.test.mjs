@@ -8,22 +8,22 @@ runInNewContext(readFileSync(source, "utf8"), { module: moduleShim, exports: mod
 const { resolveDefaultLeagueFromStatus } = moduleShim.exports;
 
 describe("default match league", () => {
-  it("prefers a live league over the earliest next kickoff", () => {
+  it("always defaults to the Premier League even when another league is live", () => {
     const items = [
       { league_id: "la_liga", phase: "in_season", next_kickoff_at: "2026-08-12T00:00:00Z" },
       { league_id: "serie_a", phase: "break", next_kickoff_at: "2026-08-11T00:00:00Z" },
       { league_id: "bundesliga", phase: "in_season", has_live_match: true },
     ];
-    expect(resolveDefaultLeagueFromStatus(items).leagueId).toBe("bundesliga");
+    expect(resolveDefaultLeagueFromStatus(items).leagueId).toBe("premier_league");
   });
 
-  it("uses the earliest next kickoff when no league is live", () => {
+  it("always defaults to the Premier League regardless of earliest next kickoff", () => {
     const items = [
       { league_id: "la_liga", phase: "in_season", next_kickoff_at: "2026-08-12T00:00:00Z" },
       { league_id: "serie_a", phase: "break", next_kickoff_at: "2026-08-11T00:00:00Z" },
       { league_id: "bundesliga", phase: "in_season", has_live_match: false },
     ];
-    expect(resolveDefaultLeagueFromStatus(items).leagueId).toBe("serie_a");
+    expect(resolveDefaultLeagueFromStatus(items).leagueId).toBe("premier_league");
   });
 
   it("collects active leagues from in-season and break phases only", () => {
@@ -48,7 +48,7 @@ describe("default match league", () => {
     expect(resolveDefaultLeagueFromStatus(undefined).leagueId).toBe("premier_league");
   });
 
-  it("[A-S7-11] ignores live or next_kickoff_at from non-active phases and falls back to activeLeagueIds[0]", () => {
+  it("[A-S7-11] keeps Premier League default while collecting active leagues from in_season/break only", () => {
     const withOffseasonLiveAndKickoff = [
       { league_id: "premier_league", phase: "completed", has_live_match: true, next_kickoff_at: "2026-08-01T00:00:00Z" },
       { league_id: "serie_a", phase: "between_seasons", next_kickoff_at: "2026-08-02T00:00:00Z" },
@@ -56,7 +56,7 @@ describe("default match league", () => {
       { league_id: "bundesliga", phase: "in_season" },
     ];
     expect(resolveDefaultLeagueFromStatus(withOffseasonLiveAndKickoff)).toEqual({
-      leagueId: "chinese_super_league",
+      leagueId: "premier_league",
       activeLeagueIds: ["chinese_super_league", "bundesliga"],
     });
 
@@ -64,6 +64,6 @@ describe("default match league", () => {
       { league_id: "premier_league", phase: "completed", next_kickoff_at: "2026-08-01T00:00:00Z" },
       { league_id: "la_liga", phase: "in_season", next_kickoff_at: "2026-08-10T00:00:00Z" },
     ];
-    expect(resolveDefaultLeagueFromStatus(withLaterActiveKickoff).leagueId).toBe("la_liga");
+    expect(resolveDefaultLeagueFromStatus(withLaterActiveKickoff).leagueId).toBe("premier_league");
   });
 });
