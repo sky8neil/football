@@ -103,7 +103,7 @@ function presentMatchItem(item, leagueId) {
   let rowClass = "";
 
   if (canFollow) {
-    statusText = "未开赛 · 可跟单";
+    statusText = "未开赛 · 可预测";
     statusClass = "open";
     headChipText = "未开赛";
     headChipClass = "chip-brand";
@@ -197,7 +197,7 @@ function presentMatchItem(item, leagueId) {
     rowClass,
     pointsText,
     canFollow,
-    followText: "跟一单 →",
+    followText: "跟",
     detailText: "查看详情",
   };
 }

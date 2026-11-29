@@ -39,7 +39,8 @@
 2. **初始化生产库、管理员与上线前自检**：
    - [x] `npm run vps:preflight`（校验 prod 必填项与安全约束）
    - [x] `npm run vps:db -- --apply --allow-prod`（创建 `football_prod` 表结构，32 张表零漂移）
-   - [ ] `npm run vps:admin -- --apply --openid <管理员真实微信openid>`（授予 `/admin/` 管理员权限，待提供真实微信 openid 或体验版首次登录后执行）
+   - [x] 导入规范球队与多源映射（112 支球队规范 `team_id` + 全部 `name_zh` 中文名 + 224 条 `team_src_map` 映射，确保与 `miniprogram/utils/team-registry.js` 对齐后再拉取赛程）
+   - [x] `npm run vps:admin -- --apply --openid <管理员真实微信openid>`（已完成 `football_prod` 管理员授权，状态 `active`）
    - [x] `npm run jobs:tick -- --dry-run`（确认定时任务无 `SPEC_GAP` 报错，`fifteen_items_complete: true`）
 3. **补齐并启用 3 个 systemd 单元 + Caddy 反代**：
    - [x] API 网关服务（`football-gateway.service` 已以 `prod` 重启，`127.0.0.1:8787/health` 返回 `{"ok":true}`）

@@ -48,7 +48,7 @@
         </view>
       </view>
 
-      <!-- 分享卡跟单预填提示条 -->
+      <!-- 分享卡预填提示条 -->
       <view wx:if="{{canSubmit && prefillBannerText}}" class="prefill-banner">
         <text class="prefill-icon">✨</text>
         <text class="prefill-text">{{prefillBannerText}}</text>
