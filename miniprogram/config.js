@@ -7,6 +7,6 @@ module.exports = {
   cloudFunctionName: "api",
   rankingThinBoardThreshold: 20,
   rankingWeekWindow: 4,
-  // Keep aligned with src/domain/config.ts; replace before launch, then append only.
-  rankingFirstPeriodKey: "2026-W31",
+  // Keep aligned with src/domain/config.ts; launch week 2026-11-30 (Mon), append only after launch.
+  rankingFirstPeriodKey: "2026-W49",
 };

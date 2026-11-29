@@ -123,27 +123,27 @@ describe("ranking week options from first_period_key", () => {
   it("falls back to rankingFirstPeriodKey when the old payload omits first_period_key", () => {
     const page = loadPage();
     page.applyListResult(weekResult({
-      current_period_key: "2026-W32",
-      period_key: "2026-W32",
+      current_period_key: "2026-W50",
+      period_key: "2026-W50",
     }), true);
-    expect(page.data.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
+    expect(page.data.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
   });
 
   it("falls back when first_period_key is null or empty", () => {
     const missing = loadPage();
     missing.applyListResult(weekResult({
-      current_period_key: "2026-W32",
-      period_key: "2026-W32",
+      current_period_key: "2026-W50",
+      period_key: "2026-W50",
       first_period_key: null,
     }), true);
     const empty = loadPage();
     empty.applyListResult(weekResult({
-      current_period_key: "2026-W32",
-      period_key: "2026-W32",
+      current_period_key: "2026-W50",
+      period_key: "2026-W50",
       first_period_key: "",
     }), true);
-    expect(missing.data.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
-    expect(empty.data.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
+    expect(missing.data.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
+    expect(empty.data.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
   });
 
   it("keeps ISO weeks across a year boundary from the payload first_period_key", () => {

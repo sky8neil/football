@@ -19,7 +19,7 @@ import {
 
 describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
   it("删除月榜门槛与旧周榜 3 场门槛；新周榜门槛为 1", () => {
-    expect(RANKING_FIRST_PERIOD_KEY).toBe("2026-W31");
+    expect(RANKING_FIRST_PERIOD_KEY).toBe("2026-W49");
     expect("GLOBAL_MONTH_MIN_PREDICTIONS" in FIXED_CONFIG_V1).toBe(false);
     expect("GLOBAL_WEEK_MIN_PREDICTIONS" in FIXED_CONFIG_V1).toBe(false);
     expect(FIXED_CONFIG_V1.WEEK_BOARD_MIN_VALID).toBe(1);

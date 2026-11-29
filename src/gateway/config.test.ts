@@ -63,7 +63,7 @@ describe("loadGatewayRuntimeConfig", () => {
       vps_auth: null,
       deploy_target: "vps",
       level_first_eval_as_of: null,
-      ranking_first_period_key: "2026-W31",
+      ranking_first_period_key: "2026-W49",
     });
     expect(config.public_source).toBe("local_v0");
   });
@@ -271,7 +271,7 @@ describe("loadGatewayRuntimeConfig", () => {
       FOOTBALL_MATCH_CURSOR_SECRET: "test-match-cursor-secret",
       FOOTBALL_REPOSITORY_BACKEND: "memory",
     });
-    expect(devUnset.ranking_first_period_key).toBe("2026-W31");
+    expect(devUnset.ranking_first_period_key).toBe("2026-W49");
 
     expect(() =>
       loadGatewayRuntimeConfig({

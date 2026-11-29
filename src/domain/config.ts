@@ -7,10 +7,10 @@
 import { ScoringRuleVersion, UnlockConfigVersion } from "./enums.js";
 
 /**
- * 开发占位周，取当前仓库最早的排行榜开发样例周。
- * 上线前必须改为真实上线周；上线后只追加，不回改。
+ * 正式上线首周（2026-11-30 周一所在 ISO 周）。
+ * 上线后只追加，不回改。
  */
-export const RANKING_FIRST_PERIOD_KEY = "2026-W31";
+export const RANKING_FIRST_PERIOD_KEY = "2026-W49";
 export const SUMMARY_UPCOMING_WINDOW_DAYS = 14;
 
 export const FIXED_CONFIG_V1 = {

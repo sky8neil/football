@@ -224,7 +224,7 @@ describe("RankingQueryService v2", () => {
     await repo.users.insert(user);
     await repo.rankings.insert(makeRanking(user.user_id, 1));
 
-    const result = await new RankingQueryService(repo, SECRET).list(query({ authenticated_user_id: user.user_id }));
+    const result = await new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" }).list(query({ authenticated_user_id: user.user_id }));
 
     expect(result.items[0]).toMatchObject({ rank: 1, user_id: user.user_id, period_score: 99, valid_predictions: 5, exact_hits: 1 });
     expect(result.items[0]).not.toHaveProperty("wdl_accuracy_percent");
@@ -250,7 +250,7 @@ describe("RankingQueryService v2", () => {
       await repo.users.insert(user);
       await repo.rankings.insert(makeRanking(user.user_id, rank));
     }
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
 
     const atTwentyOne = await service.list(query({ authenticated_user_id: id(21) }));
     expect(atTwentyOne.me).toEqual({
@@ -281,7 +281,7 @@ describe("RankingQueryService v2", () => {
     await repo.users.insert(user);
     await repo.users.insert(lowStrengthUser);
 
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
     expect(await service.list(query())).not.toHaveProperty("me");
     expect((await service.list(query({ authenticated_user_id: user.user_id }))).me).toEqual({
       status: "not_participated",
@@ -599,7 +599,7 @@ describe("RankingQueryService v2", () => {
     await repo.rankings.insert(makeRanking(id(1), 2));
     await repo.rankings.insert(makeRanking(id(2), 1, { period_key: "2026-W31", is_final: false }));
     await repo.rankings.insert(makeRanking(id(1), 2, { period_key: "2026-W31", is_final: false }));
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
 
     const current = await service.list(query());
     expect(current.items.map((item) => [item.user_id, item.rank])).toEqual([[id(1), 1]]);
@@ -619,7 +619,7 @@ describe("RankingQueryService v2", () => {
     }));
     await repo.rankings.insert(makeRanking(id(2), 2, { period_key: "2026-W31", is_final: false }));
     await repo.rankings.insert(makeRanking(id(1), 1, { period_key: "2026-W31", is_final: false }));
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
 
     const history = await service.list(query({ period_key: "2026-W31" }));
     expect(history.items.map((item) => [item.user_id, item.rank])).toEqual([[id(1), 1]]);
@@ -637,7 +637,7 @@ describe("RankingQueryService v2", () => {
     await repo.groupMembers.insert(makeMember(id(1)));
     await repo.groupMembers.insert(makeMember(id(2), GroupMemberStatus.Left));
     await repo.groupMembers.insert(makeMember(id(3)));
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
     const input = query({ scope: RankingScope.Group, group_id: group.group_id, authenticated_user_id: id(1) });
 
     const beforeLeave = await service.list(input);
@@ -658,7 +658,7 @@ describe("RankingQueryService v2", () => {
     await repo.rankings.insert(makeRanking(id(1), 1));
     await repo.groupMembers.insert(makeMember(id(1)));
     const groupsService = new GroupsService(repo, { cursorSecret: SECRET });
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
     const input = query({ scope: RankingScope.Group, group_id: group.group_id, authenticated_user_id: id(1) });
 
     expect((await service.list(input)).items).toHaveLength(1);
@@ -705,7 +705,7 @@ describe("RankingQueryService v2", () => {
       await repo.users.insert(makeUser(id(rank)));
       await repo.rankings.insert(makeRanking(id(rank), rank));
     }
-    const service = new RankingQueryService(repo, SECRET);
+    const service = new RankingQueryService(repo, SECRET, { firstPeriodKey: "2026-W31" });
     const firstPage = await service.list(query({ period_key: null }));
     const secondPage = await service.list(query({
       period_key: null,

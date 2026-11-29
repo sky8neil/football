@@ -31,8 +31,8 @@ describe("rankings view model", () => {
       hasGroups: true,
       payload: {
         board: "week",
-        current_period_key: "2026-W32",
-        period_key: "2026-W32",
+        current_period_key: "2026-W50",
+        period_key: "2026-W50",
         updated_at: "2026-08-09T11:45:00.000Z",
         available_boards: ["week", "career", "strength"],
         entry_count: 20,
@@ -51,7 +51,7 @@ describe("rankings view model", () => {
       showGroupLocked: false,
       showRecap: false,
     });
-    expect(result.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
+    expect(result.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
   });
 
   it.each([1, 2, 3, 19, 20])("uses the correct people tier for %i entries", (entryCount) => {
@@ -74,11 +74,11 @@ describe("rankings view model", () => {
       scope: "global",
       guest: true,
       serverNow: "2026-08-09T12:00:00.000Z",
-      payload: { current_period_key: "2026-W32", entry_count: 0, available_boards: ["week"] },
+      payload: { current_period_key: "2026-W50", entry_count: 0, available_boards: ["week"] },
     });
     expect(result).toMatchObject({ guestPlaceholder: true, emptyKind: "week_global", showPodium: false });
     expect(result.emptyText).toContain("第一场预测结算后");
-    expect(result.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
+    expect(result.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
   });
 
   it("shows the first-season, season-start, provisional, and recap states", () => {
@@ -147,7 +147,7 @@ describe("rankings view model", () => {
     const missing = model.buildRankingViewModel({
       board: "week",
       payload: {
-        current_period_key: "2026-W32",
+        current_period_key: "2026-W50",
         entry_count: 1,
         available_boards: ["week"],
       },
@@ -155,14 +155,14 @@ describe("rankings view model", () => {
     const empty = model.buildRankingViewModel({
       board: "week",
       payload: {
-        current_period_key: "2026-W32",
+        current_period_key: "2026-W50",
         first_period_key: "",
         entry_count: 1,
         available_boards: ["week"],
       },
     });
-    expect(missing.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
-    expect(empty.weekOptions.map((item) => item.key)).toEqual(["2026-W32", "2026-W31"]);
+    expect(missing.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
+    expect(empty.weekOptions.map((item) => item.key)).toEqual(["2026-W50", "2026-W49"]);
   });
 
   it("builds week options across a year boundary from payload.first_period_key", () => {
