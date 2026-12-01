@@ -62,6 +62,7 @@ export interface LeagueSeason extends BaseDoc {
   reopen_count: number;
   ended_at: Date | null;
   manual_override: LeagueSeasonOverride | null;
+  champion_team_name?: string | null;
   created_at: Date;
   updated_at: Date;
 }

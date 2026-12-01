@@ -16,6 +16,7 @@ export interface LeaguePhaseResult {
   has_live_match: boolean;
   next_kickoff_at: Date | null;
   next_season_kickoff_at: Date | null;
+  champion_team_name: string | null;
 }
 
 export function evaluateLeaguePhase(input: LeaguePhaseInput): LeaguePhaseResult {
@@ -39,7 +40,7 @@ export function evaluateLeaguePhase(input: LeaguePhaseInput): LeaguePhaseResult 
   })();
   const active = seasons[activeIndex];
   if (active === undefined) {
-    return { phase: "break", active_season_id: null, has_live_match: false, next_kickoff_at: null, next_season_kickoff_at: null };
+    return { phase: "break", active_season_id: null, has_live_match: false, next_kickoff_at: null, next_season_kickoff_at: null, champion_team_name: null };
   }
   const activeMatches = seasonMatches(active);
   const nextSeason = seasons[activeIndex + 1];
@@ -58,6 +59,7 @@ export function evaluateLeaguePhase(input: LeaguePhaseInput): LeaguePhaseResult 
   return {
     phase, active_season_id: active.season_id, has_live_match: hasLiveMatch,
     next_kickoff_at: nextKickoffAt, next_season_kickoff_at: nextKickoff(nextMatches),
+    champion_team_name: active.completion_status === "completed" ? (active.champion_team_name ?? null) : null,
   };
 }
 

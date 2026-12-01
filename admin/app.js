@@ -5,6 +5,7 @@ import {
   LEAGUES,
   PROVIDERS,
   createCursorPager,
+  describeAnomalyType,
   formatApiError,
   formatIsoDate,
   formatJsonCompact,
@@ -21,6 +22,7 @@ let currentTab = "anomalies";
 let cachedTeams = [];
 let anomaliesRequestSerial = 0;
 let teamsRequestSerial = 0;
+let seasonsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
 let loadedMatchId = null;
@@ -88,12 +90,14 @@ const api = createAdminApiClient({
 });
 
 function populateStaticSelects() {
-  const leagueSelect = el("teams-league-filter");
-  for (const league of LEAGUES) {
-    const opt = document.createElement("option");
-    opt.value = league.id;
-    opt.textContent = league.label;
-    leagueSelect.appendChild(opt);
+  for (const selectId of ["teams-league-filter", "seasons-league-filter"]) {
+    const leagueSelect = el(selectId);
+    for (const league of LEAGUES) {
+      const opt = document.createElement("option");
+      opt.value = league.id;
+      opt.textContent = league.label;
+      leagueSelect.appendChild(opt);
+    }
   }
 
   const providerSelect = el("team-map-provider");
@@ -131,6 +135,7 @@ function switchTab(tab) {
   });
   if (tab === "anomalies") void loadAnomalies();
   if (tab === "teams") void loadTeams();
+  if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
 }
 
@@ -178,22 +183,42 @@ async function loadAnomalies(transition = null) {
 
     for (const item of items) {
       const tr = document.createElement("tr");
+      const desc = describeAnomalyType(item.type);
 
       const statusTd = document.createElement("td");
       statusTd.appendChild(
-        makeBadge(item.status, item.status === "open" ? "badge-open" : "badge-resolved"),
+        makeBadge(
+          item.status === "open" ? "待处理" : "已解决",
+          item.status === "open" ? "badge-open" : "badge-resolved",
+        ),
       );
+      statusTd.appendChild(document.createTextNode(" "));
       if (item.blocking) {
-        statusTd.appendChild(document.createTextNode(" "));
-        statusTd.appendChild(makeBadge("blocking", "badge-blocking"));
+        statusTd.appendChild(makeBadge("阻塞结算", "badge-blocking"));
+      } else {
+        statusTd.appendChild(makeBadge("仅提醒", "badge-resolved"));
       }
       tr.appendChild(statusTd);
 
-      tr.appendChild(makeCell(item.type, "mono"));
+      const typeTd = document.createElement("td");
+      const titleDiv = document.createElement("div");
+      titleDiv.style.fontWeight = "600";
+      titleDiv.textContent = desc.title;
+      const hintDiv = document.createElement("div");
+      hintDiv.style.fontSize = "12px";
+      hintDiv.style.color = "#5c6878";
+      hintDiv.textContent = desc.hint;
+      const codeDiv = document.createElement("div");
+      codeDiv.className = "mono";
+      codeDiv.style.fontSize = "11px";
+      codeDiv.style.color = "#8c96a4";
+      codeDiv.textContent = item.type;
+      typeTd.append(titleDiv, hintDiv, codeDiv);
+      tr.appendChild(typeTd);
 
       const idsTd = document.createElement("td");
       idsTd.className = "mono";
-      idsTd.textContent = `match: ${item.match_id}\nanomaly: ${item.anomaly_id}`;
+      idsTd.textContent = `对象: ${item.match_id}\n异常: ${item.anomaly_id}`;
       idsTd.style.whiteSpace = "pre-line";
       tr.appendChild(idsTd);
 
@@ -211,24 +236,36 @@ async function loadAnomalies(transition = null) {
         resolveBtn.textContent = "手动解除";
         resolveBtn.addEventListener("click", () => {
           el("resolve-anomaly-id").value = item.anomaly_id;
-          el("resolve-anomaly-meta").value = `${item.type} / ${item.match_id}`;
+          el("resolve-anomaly-meta").value = `${desc.title} (${item.type}) / ${item.match_id}`;
           el("resolve-anomaly-reason").value = "";
           setVisible(el("resolve-anomaly-card"), true);
         });
         actions.appendChild(resolveBtn);
       }
-      const fixBtn = document.createElement("button");
-      fixBtn.type = "button";
-      fixBtn.className = "btn btn-secondary btn-sm";
-      fixBtn.textContent = "去修正赛果";
-      fixBtn.addEventListener("click", () => {
-        el("rc-match-id").value = item.match_id;
-        el("retry-match-id").value = item.match_id;
-        invalidateLoadedMatch();
-        resetMatchPreview();
-        switchTab("settlement");
-      });
-      actions.appendChild(fixBtn);
+      if (item.type === "PROVIDER_DATA_INVALID") {
+        const teamBtn = document.createElement("button");
+        teamBtn.type = "button";
+        teamBtn.className = "btn btn-secondary btn-sm";
+        teamBtn.textContent = "去查球队资料";
+        teamBtn.addEventListener("click", () => {
+          el("teams-missing-only").checked = true;
+          switchTab("teams");
+        });
+        actions.appendChild(teamBtn);
+      } else {
+        const fixBtn = document.createElement("button");
+        fixBtn.type = "button";
+        fixBtn.className = "btn btn-secondary btn-sm";
+        fixBtn.textContent = "去修正赛果";
+        fixBtn.addEventListener("click", () => {
+          el("rc-match-id").value = item.match_id;
+          el("retry-match-id").value = item.match_id;
+          invalidateLoadedMatch();
+          resetMatchPreview();
+          switchTab("settlement");
+        });
+        actions.appendChild(fixBtn);
+      }
       actionTd.appendChild(actions);
       tr.appendChild(actionTd);
 
@@ -309,6 +346,74 @@ async function loadTeams() {
     }
   } catch (err) {
     if (requestSerial !== teamsRequestSerial) return;
+    showToast(formatApiError(err), "error");
+  }
+}
+
+async function loadLeagueSeasons() {
+  const requestSerial = ++seasonsRequestSerial;
+  try {
+    const data = await api.listLeagueSeasons({
+      league_id: el("seasons-league-filter").value,
+    });
+    if (requestSerial !== seasonsRequestSerial) return;
+    const items = Array.isArray(data?.items) ? data.items : [];
+
+    const tbody = el("seasons-tbody");
+    tbody.textContent = "";
+
+    if (items.length === 0) {
+      const tr = document.createElement("tr");
+      const td = makeCell("暂无赛季记录");
+      td.colSpan = 7;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const item of items) {
+      const tr = document.createElement("tr");
+      tr.appendChild(makeCell(`${item.league_name} (${item.league_id})`));
+      tr.appendChild(makeCell(item.season_id, "mono"));
+      tr.appendChild(makeCell(item.schedule_status, "mono"));
+
+      const statusTd = document.createElement("td");
+      statusTd.appendChild(
+        makeBadge(
+          item.completion_status,
+          item.completion_status === "completed" ? "badge-resolved" : "badge-open",
+        ),
+      );
+      if (item.manual_override) {
+        statusTd.appendChild(document.createTextNode(" "));
+        statusTd.appendChild(makeBadge("人工收官", "badge-blocking"));
+      }
+      tr.appendChild(statusTd);
+
+      tr.appendChild(makeCell(item.champion_team_name ?? "—"));
+      tr.appendChild(makeCell(item.updated_at ? formatIsoDate(item.updated_at) : "未入库"));
+
+      const opTd = document.createElement("td");
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-secondary btn-sm";
+      editBtn.textContent = "编辑收官/冠军";
+      editBtn.addEventListener("click", () => {
+        el("season-editor-title").textContent = `编辑赛季：${item.league_name} · ${item.season_id}`;
+        el("season-edit-league-id").value = item.league_id;
+        el("season-edit-season-id").value = item.season_id;
+        el("season-edit-manual-completed").checked = Boolean(item.manual_override);
+        el("season-edit-champion").value = item.champion_team_name ?? "";
+        el("season-edit-reason").value = "";
+        setVisible(el("season-editor-card"), true);
+      });
+      opTd.appendChild(editBtn);
+      tr.appendChild(opTd);
+
+      tbody.appendChild(tr);
+    }
+  } catch (err) {
+    if (requestSerial !== seasonsRequestSerial) return;
     showToast(formatApiError(err), "error");
   }
 }
@@ -599,6 +704,34 @@ function bindEvents() {
       });
       showToast(`映射操作完成：${res.status}（审计 ${res.audit_id}）`);
       await loadTeams();
+    } catch (err) {
+      showToast(formatApiError(err), "error");
+    }
+  });
+
+  // Seasons
+  el("seasons-league-filter").addEventListener("change", () => void loadLeagueSeasons());
+  el("seasons-refresh-btn").addEventListener("click", () => void loadLeagueSeasons());
+  el("season-editor-close").addEventListener("click", () => {
+    setVisible(el("season-editor-card"), false);
+  });
+  el("season-editor-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const leagueId = el("season-edit-league-id").value;
+    const seasonId = el("season-edit-season-id").value;
+    const manualCompleted = el("season-edit-manual-completed").checked;
+    const championRaw = el("season-edit-champion").value.trim();
+    const reasonErr = validateReason(el("season-edit-reason").value);
+    if (reasonErr) return showToast(reasonErr, "error");
+    try {
+      const res = await api.updateLeagueSeason(leagueId, seasonId, {
+        manual_completed: manualCompleted,
+        champion_team_name: championRaw === "" ? null : championRaw,
+        reason: el("season-edit-reason").value.trim(),
+      });
+      setVisible(el("season-editor-card"), false);
+      showToast(`赛季设置已保存：${res.league_id} ${res.season_id}（审计 ${res.audit_id}）`);
+      await loadLeagueSeasons();
     } catch (err) {
       showToast(formatApiError(err), "error");
     }

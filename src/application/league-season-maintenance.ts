@@ -1,4 +1,4 @@
-import { activeLeagueSeason, SUPPORTED_LEAGUES } from "../domain/config.js";
+import { activeLeagueSeason, leagueSeasonFormat, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SCHEMA_VERSION } from "../domain/enums.js";
 import { evaluateLeagueSeason, isTerminalSeasonMatch } from "../domain/league-season-status.js";
 import type { LeagueSeason, LeagueSeasonFormat, Match } from "../domain/types.js";
@@ -42,14 +42,14 @@ export class LeagueSeasonMaintenanceService {
             matches: matches.filter((match) => match.superseded_by == null).length });
         }
         result.seasons_checked++;
-        const format: LeagueSeasonFormat = { kind: "double_round_robin", round_count: league.round_max, team_count: league.round_max / 2 + 1 };
+        const format: LeagueSeasonFormat = leagueSeasonFormat(league);
         let previous = await seasons.findByKey(league.league_id, seasonId);
         const inserted = previous === null;
         if (!previous) {
           previous = {
             schema_version: SCHEMA_VERSION, league_id: league.league_id, season_id: seasonId, format,
             schedule_status: "uninitialized", completion_status: "open", completion_confirmed_at: null,
-            reopened_at: null, reopen_count: 0, ended_at: null, manual_override: null, created_at: serverNow, updated_at: serverNow,
+            reopened_at: null, reopen_count: 0, ended_at: null, manual_override: null, champion_team_name: null, created_at: serverNow, updated_at: serverNow,
           };
           await seasons.insert(previous);
         }

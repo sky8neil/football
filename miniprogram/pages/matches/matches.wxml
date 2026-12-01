@@ -8,7 +8,7 @@
     <scroll-view class="leagues" scroll-x enable-flex scroll-with-animation>
       <view wx:for="{{leagues}}" wx:key="id" class="league {{item.id === selectedLeague ? 'active' : ''}}" data-id="{{item.id}}" bindtap="onLeagueTap">
         <image class="league-logo" src="{{item.logo}}" mode="aspectFit"></image>
-        <view class="league-label"><text>{{item.name}}</text><text wx:if="{{item.offSeason}}" class="offseason-badge">休赛</text></view>
+        <view class="league-label"><text>{{item.name}}</text></view>
       </view>
     </scroll-view>
   </view>
@@ -34,30 +34,12 @@
       <view wx:elif="{{nextMatch}}" class="next-match-note">{{nextMatch.displayText}}</view>
     </view>
     <view wx:elif="{{state === 'offseason'}}" class="offseason-card">
-      <view class="offseason-title">本赛季已收官</view>
-      <view class="empty-copy">{{summarySeasonLabel ? summarySeasonLabel + ' 赛季 · ' : ''}}{{offseasonInfo.leagueName}}</view>
-      <view class="summary-title">我的本联赛小结</view>
-      <view wx:if="{{summaryState === 'loading'}}" class="empty-copy">正在加载个人小结</view>
-      <view wx:elif="{{summaryState === 'guest'}}" class="summary-guest">
-        <view class="empty-copy">登录后查看本赛季个人小结</view>
-        <button class="season-action season-login" bindtap="onSummaryLoginTap">去登录</button>
-      </view>
-      <view wx:elif="{{summaryState === 'error'}}" class="summary-retry" bindtap="onSummaryRetry">小结暂时加载失败，重试</view>
-      <block wx:elif="{{leagueSummary}}">
-        <view wx:if="{{leagueSummary.predicted_matches > 0}}" class="summary-stats">
-          <view class="summary-stat"><text>预测场次</text><text class="summary-number">{{leagueSummary.predicted_matches}}</text></view>
-          <view class="summary-stat"><text>胜平负命中</text><text class="summary-number">{{leagueSummary.wdl_hits}}</text></view>
-          <view class="summary-stat"><text>精确比分命中</text><text class="summary-number">{{leagueSummary.exact_hits}}</text></view>
-        </view>
-        <view wx:else class="empty-copy">你本赛季还没有参与该联赛预测</view>
-        <view wx:if="{{leagueSummary.is_provisional}}" class="summary-provisional">结算更新中</view>
-      </block>
-      <view wx:else class="empty-copy">{{summaryReason === 'data_conflict' ? '数据核对中' : '小结暂不可用'}}</view>
-      <view wx:if="{{offseasonInfo.nextSeasonDate}}" class="offseason-countdown">距离新赛季揭幕战还有 {{offseasonInfo.countdownDays}} 天</view>
-      <view wx:else class="offseason-countdown">新赛季赛程公布后将第一时间开放预测</view>
-      <button wx:if="{{offseasonInfo.activeLeagueId}}" class="season-action" data-id="{{offseasonInfo.activeLeagueId}}" bindtap="onLeagueTap">去看看正在进行的 {{offseasonInfo.activeLeagueName}} →</button>
-      <button wx:if="{{levelSeasonLabel}}" class="season-action season-rankings" bindtap="onRankingsTap">查看 {{levelSeasonLabel}}榜 →</button>
-      <button wx:else class="season-action season-rankings" bindtap="onRankingsTap">查看赛季排行榜 →</button>
+      <view class="offseason-trophy"><text class="offseason-trophy-icon">🏆</text></view>
+      <view class="offseason-eyebrow">{{offseasonInfo.seasonLabel ? offseasonInfo.seasonLabel + ' 赛季 · ' : ''}}{{offseasonInfo.leagueName}}</view>
+      <view wx:if="{{offseasonInfo.championTeamName}}" class="offseason-title">祝贺<text class="offseason-champion">{{offseasonInfo.championTeamName}}</text>获得{{offseasonInfo.seasonLabel ? offseasonInfo.seasonLabel + '赛季' : '本赛季'}}联赛冠军!</view>
+      <view wx:else class="offseason-title">本赛季已收官</view>
+      <view class="offseason-divider"><view class="offseason-divider-line"></view><text class="offseason-divider-star">✦</text><view class="offseason-divider-line"></view></view>
+      <view class="offseason-farewell">下赛季见!</view>
     </view>
     <view wx:elif="{{state === 'error'}}" class="error"><text>{{errorMessage}}</text><button class="retry" bindtap="onRetry">重试</button></view>
     <scroll-view wx:elif="{{state === 'list'}}" class="feed" scroll-y scroll-with-animation scroll-into-view="{{scrollIntoView}}" bindtap="onFeedTap">

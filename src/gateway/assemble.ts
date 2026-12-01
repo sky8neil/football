@@ -25,6 +25,7 @@ import {
   postAdminRetrySettlement,
 } from "../api/v1/admin.js";
 import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
+import { getAdminLeagueSeasons, patchAdminLeagueSeason } from "../api/v1/admin-league-seasons.js";
 import { getAdminTeams, patchAdminTeam, postAdminTeamMapping } from "../api/v1/admin-teams.js";
 import {
   createGroup,
@@ -60,6 +61,7 @@ import { AdminResultCorrectionService } from "../application/admin-result-correc
 import { AdminRetrySettlementService } from "../application/admin-retry-settlement.js";
 import { AdminRebuildUserStatsService } from "../application/admin-rebuild-user-stats.js";
 import { AdminRebuildRankingsService } from "../application/admin-rebuild-rankings.js";
+import { AdminLeagueSeasonsService } from "../application/admin-league-seasons.js";
 import { AdminTeamsService } from "../application/admin-teams.js";
 import { UserStatus } from "../domain/enums.js";
 import { DomainError, conflictError, validationError } from "../domain/errors.js";
@@ -100,7 +102,7 @@ export interface GatewayRequestInput {
   services: {
     session: Pick<SessionService, "init">;
     matches: Pick<MatchQueryService, "list" | "get">;
-    league_status?: Pick<LeagueStatusService, "list">;
+    league_status?: Pick<LeagueStatusService, "list"> & Partial<Pick<LeagueStatusService, "invalidate">>;
     personal_league_summary?: Pick<PersonalLeagueSummaryService, "get">;
     crowd?: Pick<CrowdQueryService, "get">;
     predictions?: Pick<PredictionService, "submit"> &
@@ -924,6 +926,35 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/league-seasons") {
+      const result = await getAdminLeagueSeasons(new AdminLeagueSeasonsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+      });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    const leagueSeasonMatch = path.match(/^\/v1\/admin\/league-seasons\/([^/]+)\/([^/]+)$/);
+    if (method === "PATCH" && leagueSeasonMatch !== null) {
+      const result = await patchAdminLeagueSeason(new AdminLeagueSeasonsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        league_id: leagueSeasonMatch[1],
+        season_id: leagueSeasonMatch[2],
+        query: input.query,
+        body: input.body,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+      });
+      input.services.league_status?.invalidate?.();
       logGateway(requestId, path, result.status, undefined);
       return result;
     }

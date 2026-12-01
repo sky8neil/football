@@ -178,5 +178,20 @@ export function createAdminApiClient(options = {}) {
         },
       });
     },
+
+    listLeagueSeasons(params = {}) {
+      return request("GET", "/admin/league-seasons", { query: params });
+    },
+
+    updateLeagueSeason(leagueId, seasonId, { manual_completed, champion_team_name, reason }) {
+      const body = { reason };
+      if (manual_completed !== undefined) body.manual_completed = manual_completed;
+      if (champion_team_name !== undefined) body.champion_team_name = champion_team_name;
+      return request(
+        "PATCH",
+        `/admin/league-seasons/${encodeURIComponent(leagueId)}/${encodeURIComponent(seasonId)}`,
+        { body },
+      );
+    },
   };
 }

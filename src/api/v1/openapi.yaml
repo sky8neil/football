@@ -1186,13 +1186,13 @@ paths:
           required: false
           schema:
             type: string
-            enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping]
+            enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season]
         - name: target_type
           in: query
           required: false
           schema:
             type: string
-            enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping]
+            enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season]
         - name: target_id
           in: query
           required: false
@@ -1342,6 +1342,79 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/league-seasons:
+    get:
+      tags: [admin]
+      summary: 查询各联赛赛季收官状态与冠军设置
+      x-requires-trusted-openid: true
+      parameters:
+        - name: league_id
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/LeagueId'
+      responses:
+        '200':
+          description: 联赛赛季列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminLeagueSeasonsEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/league-seasons/{league_id}/{season_id}:
+    patch:
+      tags: [admin]
+      summary: 维护联赛赛季收官覆盖与冠军球队（含审计）
+      x-requires-trusted-openid: true
+      parameters:
+        - name: league_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/LeagueId'
+        - name: season_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpdateLeagueSeasonRequest'
+      responses:
+        '200':
+          description: 赛季状态或冠军信息更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUpdateLeagueSeasonEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
         '422':
@@ -1626,7 +1699,7 @@ components:
                 $ref: '#/components/schemas/LeagueStatusItem'
     LeagueStatusItem:
       type: object
-      required: [league_id, phase, active_season_id, has_live_match, next_kickoff_at, next_matchday, next_season_kickoff_at]
+      required: [league_id, phase, active_season_id, has_live_match, next_kickoff_at, next_matchday, next_season_kickoff_at, champion_team_name]
       properties:
         league_id: { $ref: '#/components/schemas/LeagueId' }
         phase: { type: string, enum: [in_season, break, completed, between_seasons] }
@@ -1640,6 +1713,7 @@ components:
             date: { type: string, format: date }
             kickoff_at: { type: string, format: date-time }
         next_season_kickoff_at: { type: [string, 'null'], format: date-time }
+        champion_team_name: { type: [string, 'null'] }
     PersonalLeagueSummaryEnvelope:
       type: object
       required: [data, request_id]
@@ -1684,7 +1758,7 @@ components:
       enum: [provider, admin]
     LeagueId:
       type: string
-      enum: [premier_league, la_liga, serie_a, bundesliga, ligue_1, chinese_super_league]
+      enum: [premier_league, la_liga, serie_a, bundesliga, ligue_1, chinese_super_league, champions_league]
     MatchScore:
       type: integer
       enum: [0, 3, 12]
@@ -3461,10 +3535,10 @@ components:
           format: uuid
         action:
           type: string
-          enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping]
+          enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season]
         target_type:
           type: string
-          enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping]
+          enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season]
         target_id:
           type: string
         old_value:
@@ -3658,6 +3732,84 @@ components:
             audit_id:
               type: string
               format: uuid
+        request_id:
+          type: string
+    AdminLeagueSeasonItem:
+      type: object
+      additionalProperties: false
+      required: [league_id, league_name, season_id, schedule_status, completion_status, manual_override, champion_team_name, ended_at, updated_at, persisted]
+      properties:
+        league_id: { $ref: '#/components/schemas/LeagueId' }
+        league_name: { type: string }
+        season_id: { type: string }
+        schedule_status: { type: string, enum: [uninitialized, partial, locked] }
+        completion_status: { type: string, enum: [open, completed] }
+        manual_override:
+          type: object
+          nullable: true
+          properties:
+            confirmed_by: { type: string }
+            confirmed_at: { type: string, format: date-time }
+            evidence: { type: string }
+        champion_team_name: { type: [string, 'null'] }
+        ended_at: { type: [string, 'null'], format: date-time }
+        updated_at: { type: [string, 'null'], format: date-time }
+        persisted: { type: boolean }
+    AdminLeagueSeasonsEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [items]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminLeagueSeasonItem'
+        request_id:
+          type: string
+    AdminUpdateLeagueSeasonRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        manual_completed:
+          type: boolean
+        champion_team_name:
+          type: [string, 'null']
+          maxLength: 80
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AdminUpdateLeagueSeasonEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [league_id, season_id, schedule_status, completion_status, manual_override, champion_team_name, ended_at, updated_at, audit_id]
+          properties:
+            league_id: { $ref: '#/components/schemas/LeagueId' }
+            season_id: { type: string }
+            schedule_status: { type: string, enum: [uninitialized, partial, locked] }
+            completion_status: { type: string, enum: [open, completed] }
+            manual_override:
+              type: object
+              nullable: true
+              properties:
+                confirmed_by: { type: string }
+                confirmed_at: { type: string, format: date-time }
+                evidence: { type: string }
+            champion_team_name: { type: [string, 'null'] }
+            ended_at: { type: [string, 'null'], format: date-time }
+            updated_at: { type: string, format: date-time }
+            audit_id: { type: string, format: uuid }
         request_id:
           type: string
     AdminMatchDetailTeam:

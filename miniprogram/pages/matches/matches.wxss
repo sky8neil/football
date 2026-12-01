@@ -62,7 +62,6 @@ page { background: var(--surface-canvas); color: var(--text-primary); font-famil
 .league.active text { position: relative; }
 .league.active text::after { content: ""; display: block; width: 12px; height: 2px; margin: 3px auto 0; border-radius: var(--radius-pill); background: var(--color-brand-primary); }   /* ✂︎ 选中下划线尺寸是纯装饰几何 */
 .league-label { display: flex; align-items: center; justify-content: center; gap: 2px; }
-.offseason-badge { padding: 1px 3px; border-radius: var(--radius-xs); background: var(--color-state-done-soft); color: var(--text-muted); font-size: 9px; font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; }
 
 /* —— 日期条 —— */
 /* 日期条铺满整行（2026-09-26）：日历入口已移除，日期项尺寸与间距刻意不变
@@ -166,8 +165,8 @@ page { background: var(--surface-canvas); color: var(--text-primary); font-famil
 .welcome-title { font-size:14px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
 .welcome-note { font-size:11px;color:var(--text-secondary); }
 .leagues-wrap { margin:0 16px 8px;padding:5px 8px;border-radius:16px; }
-.leagues { display:flex;justify-content:space-between; }
-.league { position:relative;box-sizing:border-box;width:calc((100% - 40px) / 6);min-height:46px;padding:4px 2px;margin-right:8px;border-radius:12px;border:1px solid transparent;font-size:12px;gap:4px;overflow:hidden;transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,color .18s ease; }
+.leagues { display:flex; }
+.league { position:relative;box-sizing:border-box;flex:0 0 52px;width:52px;min-height:46px;padding:4px 2px;margin-right:6px;border-radius:12px;border:1px solid transparent;font-size:12px;gap:4px;overflow:hidden;transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,color .18s ease; }
 .league:last-child { margin-right:0; }
 .league-logo { width:24px;height:24px;opacity:.78;transition:opacity .18s ease,transform .18s ease; }
 .league.active { color:var(--ui-positive);font-weight:600;background:linear-gradient(155deg,rgba(255,255,255,.78) 0%,rgba(255,255,255,.34) 52%,rgba(255,255,255,.58) 100%);border-color:rgba(255,255,255,.92);box-shadow:0 4px 12px rgba(15,23,42,.12),inset 0 1px 1px rgba(255,255,255,.95),inset 0 -1px 2px rgba(255,255,255,.35);backdrop-filter:blur(12px) saturate(160%);-webkit-backdrop-filter:blur(12px) saturate(160%); }
@@ -191,9 +190,18 @@ page { background: var(--surface-canvas); color: var(--text-primary); font-famil
 .no-match-card,.offseason-card { margin:var(--space-4) var(--page-padding-inline);padding:var(--space-8);border:var(--match-card-border);border-radius:var(--match-card-radius);background:var(--match-card-background-strong);box-shadow:var(--match-card-shadow);backdrop-filter:blur(var(--match-card-blur));-webkit-backdrop-filter:blur(var(--match-card-blur));text-align:center; }
 .empty-title,.offseason-title { color:var(--text-primary);font-size:var(--font-30);font-weight:var(--weight-bold); }
 .empty-copy,.next-match-note { margin-top:var(--space-3);color:var(--text-muted);font-size:var(--font-22); }
-.offseason-card { border-color:var(--color-brand-soft); }
-.offseason-eyebrow { color:var(--color-brand-primary);font-size:var(--font-20);font-weight:var(--weight-bold); }
-.offseason-title { margin-top:var(--space-2); }
+.offseason-card { position:relative;overflow:hidden;padding:28px 20px 24px;border:1px solid rgba(212,168,75,.42);background:linear-gradient(160deg,rgba(255,253,246,.90) 0%,rgba(255,255,255,.76) 55%,rgba(236,248,238,.84) 100%);box-shadow:0 12px 28px rgba(23,60,35,.10),0 2px 10px rgba(184,134,38,.10),inset 0 1px 0 rgba(255,255,255,.94); }
+.offseason-card::before { content:"";position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,rgba(212,168,75,0) 0%,#e6c268 28%,#c89228 50%,#e6c268 72%,rgba(212,168,75,0) 100%); }
+.offseason-card::after { content:"";position:absolute;left:50%;top:-36px;width:200px;height:120px;transform:translateX(-50%);background:radial-gradient(ellipse at center,rgba(243,210,122,.28) 0%,rgba(243,210,122,0) 70%);pointer-events:none; }
+.offseason-trophy { position:relative;z-index:1;width:54px;height:54px;margin:0 auto 12px;border-radius:50%;background:linear-gradient(145deg,#fff7dc 0%,#f4d378 52%,#d49a2a 100%);border:1px solid rgba(255,255,255,.88);box-shadow:0 6px 16px rgba(196,144,38,.26),inset 0 1px 2px rgba(255,255,255,.9);display:flex;align-items:center;justify-content:center; }
+.offseason-trophy-icon { font-size:26px;line-height:1; }
+.offseason-eyebrow { position:relative;z-index:1;display:inline-flex;align-items:center;justify-content:center;padding:3px 12px;border-radius:99px;background:rgba(212,158,53,.14);border:1px solid rgba(212,158,53,.30);color:#8a5d10;font-size:11px;font-weight:var(--weight-semibold);letter-spacing:.4px; }
+.offseason-title { position:relative;z-index:1;margin-top:14px;color:var(--text-primary);font-size:16px;font-weight:var(--weight-bold);line-height:1.65;letter-spacing:.2px; }
+.offseason-champion { margin:0 3px;padding:1px 6px;border-radius:6px;background:linear-gradient(180deg,rgba(255,244,210,.7),rgba(246,216,132,.45));color:#7a4f06;font-weight:var(--weight-heavy); }
+.offseason-divider { position:relative;z-index:1;display:flex;align-items:center;justify-content:center;gap:10px;margin:16px auto 12px;width:62%; }
+.offseason-divider-line { flex:1;height:1px;background:linear-gradient(90deg,rgba(212,168,75,0),rgba(200,146,40,.42),rgba(212,168,75,0)); }
+.offseason-divider-star { color:#c89228;font-size:10px;line-height:1; }
+.offseason-farewell { position:relative;z-index:1;color:var(--text-positive);font-size:13px;font-weight:var(--weight-semibold);letter-spacing:1.2px; }
 .summary-title { margin-top:var(--space-5);color:var(--text-primary);font-size:var(--font-24);font-weight:var(--weight-bold); }
 .summary-stats { display:flex;flex-wrap:wrap;justify-content:center;gap:var(--space-4);margin-top:var(--space-3); }
 .summary-stat { display:flex;flex:1 1 80px;flex-direction:column;color:var(--text-secondary);font-size:var(--font-22); }

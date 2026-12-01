@@ -172,6 +172,7 @@ describe("matches page gateway workflows", () => {
       ["bundesliga", "德甲", "league.png"],
       ["ligue_1", "法甲", "league.png"],
       ["chinese_super_league", "中超", "league.png"],
+      ["champions_league", "欧冠", "league.png"],
     ]);
   });
 
@@ -563,40 +564,31 @@ describe("matches page gateway workflows", () => {
     expect(listMatches).toHaveBeenCalledTimes(2);
   });
 
-  it("does not keep a previous identity summary after login generation changes", async () => {
-    const pendingSummary = deferred();
-    const nextSummary = deferred();
+  it("reloads offseason card cleanly after login generation changes without requesting personal summary", async () => {
+    const pendingList = deferred();
+    const nextList = deferred();
     const { page, getMyLeagueSummary, listMatches, bumpLoginGeneration } = loadPage({
-      getMyLeagueSummary: queuePromises([pendingSummary, nextSummary]),
-      listMatches: vi.fn(async () => listResult([])),
+      listMatches: queuePromises([pendingList, nextList]),
       getLeagueStatus: vi.fn(async () => ({
         statusCode: 200,
-        data: { items: [{ league_id: "premier_league", phase: "completed", next_season_kickoff_at: null }] },
+        data: { items: [{ league_id: "premier_league", phase: "completed", active_season_id: "2026", champion_team_name: "阿森纳", next_season_kickoff_at: null }] },
       })),
     });
     page.setData({ selectedLeague: "premier_league", selectedDate: "2026-09-01" });
     const stale = page.loadFirstPage();
     await vi.waitFor(() => expect(listMatches).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(getMyLeagueSummary).toHaveBeenCalledTimes(1));
-    expect(page.data.state).toBe("offseason");
-    expect(page.data.summaryState).toBe("loading");
     bumpLoginGeneration();
-    pendingSummary.resolve({
-      statusCode: 200,
-      data: { availability: "available", season_id: "2025", summary: { predicted_matches: 9, wdl_hits: 4, exact_hits: 1, is_provisional: false } },
-    });
-    await vi.waitFor(() => expect(getMyLeagueSummary).toHaveBeenCalledTimes(2));
-    expect(page.data.leagueSummary).toBeNull();
-    nextSummary.resolve({
-      statusCode: 200,
-      data: { availability: "available", season_id: "2026", summary: { predicted_matches: 1, wdl_hits: 0, exact_hits: 0, is_provisional: false } },
-    });
+    pendingList.resolve(listResult([]));
+    await vi.waitFor(() => expect(listMatches).toHaveBeenCalledTimes(2));
+    nextList.resolve(listResult([]));
     await stale;
-    expect(page.data.summaryState).toBe("ready");
-    expect(page.data.summarySeasonId).toBe("2026");
-    expect(page.data.leagueSummary).toEqual({ predicted_matches: 1, wdl_hits: 0, exact_hits: 0, is_provisional: false });
-    expect(getMyLeagueSummary).toHaveBeenCalledTimes(2);
-    expect(listMatches).toHaveBeenCalledTimes(2);
+    expect(page.data.state).toBe("offseason");
+    expect(page.data.offseasonInfo).toEqual({
+      leagueName: "英超",
+      seasonLabel: "2026",
+      championTeamName: "阿森纳",
+    });
+    expect(getMyLeagueSummary).not.toHaveBeenCalled();
   });
 
   it("does not apply a late submit or reset a newer identity load after generation changes", async () => {
@@ -699,7 +691,7 @@ describe("matches page gateway workflows", () => {
     expect(listMatches).toHaveBeenCalledTimes(2);
   });
 
-  it("clears already rendered previous-identity predictions and summary when generation changes", () => {
+  it("clears already rendered previous-identity predictions when generation changes", () => {
     const { page, bumpLoginGeneration } = loadPage();
     const key = "premier_league:2026-09-01:match-1";
     page.setData({ selectedLeague: "premier_league", selectedDate: "2026-09-01" });
@@ -708,9 +700,6 @@ describe("matches page gateway workflows", () => {
     page.setData({
       items: [page.decorateItem(predictedMatch("match-1", 2, 1))],
       state: "list",
-      leagueSummary: { predicted_matches: 9, wdl_hits: 4, exact_hits: 1, is_provisional: false },
-      summarySeasonId: "2025",
-      summaryState: "ready",
     });
     expect(page.data.items[0].predText).toBe("已提交 2 : 1 · 不可修改");
     bumpLoginGeneration();
@@ -718,8 +707,6 @@ describe("matches page gateway workflows", () => {
     expect(page.submittedMap).toEqual({});
     expect(page.uiStates).toEqual({});
     expect(page.data.items).toEqual([]);
-    expect(page.data.leagueSummary).toBeNull();
-    expect(page.data.summarySeasonId).toBeNull();
   });
 
   it("does not submit a previous identity draft after refreshItems clears idempotency keys", async () => {
@@ -1025,17 +1012,6 @@ describe("matches page gateway workflows", () => {
     expect(page.data.openCount).toBe(0);
     expect(page.data.doneCount).toBe(0);
     expect(page.data.hintText).toBe("");
-  });
-
-  it("stores the target season before switching to the season rankings tab", () => {
-    const { page, storage, switchTab } = loadPage();
-
-    page.onRankingsTap();
-
-    expect(storage.get("pending_ranking_target")).toEqual({
-      board: "season",
-    });
-    expect(switchTab).toHaveBeenCalledWith({ url: "/pages/rankings/rankings" });
   });
 
   it("does not render a stale submit error on a submitted card", () => {

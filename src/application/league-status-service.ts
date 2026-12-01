@@ -1,5 +1,6 @@
 import {
   activeLeagueSeason,
+  leagueSeasonFormat,
   nextLeagueSeasonId,
   previousLeagueSeasonId,
   SUMMARY_UPCOMING_WINDOW_DAYS,
@@ -22,6 +23,7 @@ export interface LeagueStatusItem {
   next_kickoff_at: string | null;
   next_matchday: { date: string; kickoff_at: string } | null;
   next_season_kickoff_at: string | null;
+  champion_team_name: string | null;
 }
 
 export interface LeagueStatusServiceOptions {
@@ -76,7 +78,7 @@ export async function loadLeagueStatus(repo: AppRepository, league: SupportedLea
     if (knownIds.has(seasonId)) continue;
     const season: LeagueSeason = {
       schema_version: SCHEMA_VERSION, league_id: league.league_id, season_id: seasonId,
-      format: { kind: "double_round_robin", round_count: league.round_max, team_count: league.round_max / 2 + 1 },
+      format: leagueSeasonFormat(league),
       schedule_status: "uninitialized", completion_status: "open", completion_confirmed_at: null,
       reopened_at: null, reopen_count: 0, ended_at: null, manual_override: null, created_at: serverNow, updated_at: serverNow,
     };
@@ -89,6 +91,7 @@ export async function loadLeagueStatus(repo: AppRepository, league: SupportedLea
     has_live_match: result.has_live_match, next_kickoff_at: kickoff,
     next_matchday: kickoff === null ? null : { date: new Date(result.next_kickoff_at!.getTime() + 8 * 3_600_000).toISOString().slice(0, 10), kickoff_at: kickoff },
     next_season_kickoff_at: result.next_season_kickoff_at?.toISOString() ?? null,
+    champion_team_name: result.champion_team_name,
   };
 }
 
@@ -102,6 +105,10 @@ export class LeagueStatusService {
     options: LeagueStatusServiceOptions = {},
   ) {
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? DEFAULT_LEAGUE_STATUS_CACHE_TTL_MS);
+  }
+
+  invalidate(): void {
+    this.cached = null;
   }
 
   async list(serverNow: Date): Promise<LeagueStatusItem[]> {

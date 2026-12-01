@@ -63,6 +63,7 @@
         <button type="button" class="nav-tab active" data-tab="anomalies">异常监控与解除</button>
         <button type="button" class="nav-tab" data-tab="settlement">赛果修正与重试结算</button>
         <button type="button" class="nav-tab" data-tab="teams">升班马资料与映射</button>
+        <button type="button" class="nav-tab" data-tab="seasons">赛季收官与冠军</button>
         <button type="button" class="nav-tab" data-tab="rebuild">统计与榜单重建</button>
         <button type="button" class="nav-tab" data-tab="audit">只读审计日志</button>
       </nav>
@@ -76,16 +77,16 @@
               <span>状态</span>
               <select id="anomaly-status-filter">
                 <option value="">全部</option>
-                <option value="open" selected>open</option>
-                <option value="resolved">resolved</option>
+                <option value="open" selected>待处理 (open)</option>
+                <option value="resolved">已解决 (resolved)</option>
               </select>
             </label>
             <label class="inline-field">
-              <span>阻塞</span>
+              <span>影响程度</span>
               <select id="anomaly-blocking-filter">
                 <option value="">全部</option>
-                <option value="true">仅阻塞 (true)</option>
-                <option value="false">非阻塞 (false)</option>
+                <option value="true">仅看阻塞结算</option>
+                <option value="false">仅看一般提醒</option>
               </select>
             </label>
             <label class="inline-field">
@@ -126,9 +127,9 @@
           <table>
             <thead>
               <tr>
-                <th>状态 / 阻塞</th>
-                <th>类型</th>
-                <th>match_id / anomaly_id</th>
+                <th>状态 / 影响</th>
+                <th>异常说明</th>
+                <th>关联对象 ID</th>
                 <th>最近发现</th>
                 <th>次数</th>
                 <th>解决说明</th>
@@ -284,6 +285,68 @@
               </tr>
             </thead>
             <tbody id="teams-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tab 3.5: League Seasons & Champions -->
+      <section id="tab-seasons" class="panel tab-panel hidden">
+        <div class="panel-header">
+          <h2>联赛赛季收官与冠军设置</h2>
+          <div class="toolbar">
+            <label class="inline-field">
+              <span>联赛</span>
+              <select id="seasons-league-filter">
+                <option value="">全部联赛</option>
+              </select>
+            </label>
+            <button id="seasons-refresh-btn" type="button" class="btn btn-primary">刷新</button>
+          </div>
+        </div>
+        <p class="hint">
+          开启「人工确认收官」后，即使源站存在历史延期残留场次，该赛季也会保持收官状态并进入休赛期；若填写冠军球队，小程序休赛期卡片将展示冠军祝贺语。
+        </p>
+
+        <div id="season-editor-card" class="subcard hidden">
+          <div class="panel-header">
+            <h3 id="season-editor-title">编辑赛季</h3>
+            <button id="season-editor-close" type="button" class="btn btn-secondary">收起</button>
+          </div>
+          <form id="season-editor-form" class="form-grid">
+            <input id="season-edit-league-id" type="hidden">
+            <input id="season-edit-season-id" type="hidden">
+            <label class="checkbox-field full-width">
+              <input id="season-edit-manual-completed" type="checkbox">
+              <span>人工确认收官（manual_override，强制置为 completed）</span>
+            </label>
+            <label>
+              <span>联赛冠军球队（champion_team_name，留空表示清除）</span>
+              <input id="season-edit-champion" type="text" maxlength="80" placeholder="例如：上海海港">
+            </label>
+            <label>
+              <span>变更原因（必填，写入审计日志）</span>
+              <input id="season-edit-reason" type="text" maxlength="500" required placeholder="例如：2026 赛季中超已收官，设置冠军球队">
+            </label>
+            <div class="actions-row full-width">
+              <button type="submit" class="btn btn-primary">保存赛季设置</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>联赛</th>
+                <th>赛季</th>
+                <th>赛程状态</th>
+                <th>收官状态</th>
+                <th>冠军球队</th>
+                <th>更新时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="seasons-tbody"></tbody>
           </table>
         </div>
       </section>

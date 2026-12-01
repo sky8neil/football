@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>休赛期冠军卡片预览 · 赛事预言家</title>
+  <style>
+    :root {
+      --green-100: #d5ead4;
+      --green-400: #7ed56f;
+      --green-700: #2f8a3a;
+      --green-800: #1a5c26;
+      --green-900: #163024;
+      --mint-100: #e8f8df;
+      --slate-200: #f3f6fb;
+      --white: #ffffff;
+      --ink-700: #3b4f43;
+      --ink-600: #42564a;
+      --alpha-white-48: rgba(255, 255, 255, 0.48);
+      --alpha-white-60: rgba(255, 255, 255, 0.60);
+      --alpha-white-82: rgba(255, 255, 255, 0.82);
+      --alpha-white-88: rgba(255, 255, 255, 0.88);
+      --ui-ink: #163024;
+      --ui-secondary: #42564a;
+      --ui-muted: #52665b;
+      --ui-positive: #1a5c26;
+      --text-primary: var(--ui-ink);
+      --text-secondary: var(--ui-secondary);
+      --text-muted: var(--ui-muted);
+      --text-positive: var(--ui-positive);
+      --color-brand-primary: var(--green-400);
+      --color-brand-soft: var(--mint-100);
+      --color-state-done-soft: var(--slate-200);
+      --surface-tray: var(--alpha-white-48);
+      --surface-date-active: var(--white);
+      --border-hairline: 1px;
+      --border-glass: var(--alpha-white-82);
+      --border-glass-strong: var(--alpha-white-88);
+      --shadow-tray: inset 0 1px 0 var(--alpha-white-82), 0 6px 16px rgba(47, 106, 62, 0.05);
+      --shadow-sm: 0 4px 10px rgba(63, 138, 72, 0.05);
+      --blur-tray: 7px;
+      --blur-card: 18px;
+      --space-1: 2px;
+      --space-2: 4px;
+      --space-3: 6px;
+      --space-4: 8px;
+      --space-5: 10px;
+      --space-8: 16px;
+      --space-9: 18px;
+      --page-padding-inline: 16px;
+      --radius-xs: 8px;
+      --radius-card: 16px;
+      --font-20: 10px;
+      --font-22: 11px;
+      --font-30: 15px;
+      --font-36: 18px;
+      --weight-medium: 600;
+      --weight-semibold: 650;
+      --weight-bold: 700;
+      --weight-heavy: 750;
+      --match-card-radius: var(--radius-card);
+      --match-card-border: 1px solid var(--border-glass-strong);
+      --match-card-shadow: 0 8px 24px rgba(23, 60, 35, 0.08);
+      --match-card-blur: var(--blur-card);
+      --font-family-cn: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: var(--font-family-cn);
+      background: radial-gradient(circle at 20% 0%, #1b3628 0%, #0d1c15 65%, #08120e 100%);
+      color: #e8f1eb;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px 36px;
+      gap: 18px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 8px 12px;
+      border-radius: 14px;
+      backdrop-filter: blur(12px);
+    }
+    .toolbar button {
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: #e8f1eb;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .toolbar button.active {
+      background: linear-gradient(135deg, #f3d27a, #d49a2a);
+      border-color: rgba(255, 245, 214, 0.85);
+      color: #2b1b02;
+    }
+    .toolbar input {
+      width: 136px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(0, 0, 0, 0.28);
+      color: #fff;
+      font-size: 12px;
+      outline: none;
+    }
+    .toolbar input::placeholder { color: rgba(255, 255, 255, 0.45); }
+
+    .phone {
+      width: 390px;
+      max-width: 100%;
+      height: 780px;
+      border-radius: 38px;
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55), 0 0 0 8px #1a2420, 0 0 0 9px rgba(255, 255, 255, 0.12);
+      background: var(--green-100);
+      color: var(--text-primary);
+    }
+
+    .page {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      overflow: hidden;
+    }
+    .page-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center top;
+      z-index: 0;
+    }
+    .stadium-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(244, 248, 244, 0.5));
+    }
+
+    .status-bar {
+      position: relative;
+      z-index: 2;
+      height: 44px;
+      padding: 14px 24px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+    .capsule {
+      width: 78px;
+      height: 26px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.58);
+      border: 1px solid rgba(255, 255, 255, 0.8);
+      display: flex;
+      align-items: center;
+      justify-content: space-around;
+      font-size: 12px;
+      color: #163024;
+    }
+
+    .welcome {
+      position: relative;
+      z-index: 1;
+      padding: 10px 16px 14px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      line-height: 1.5;
+    }
+    .welcome-avatar {
+      width: 34px;
+      height: 34px;
+      border: 1px solid #fff;
+      border-radius: 50%;
+      background: var(--color-brand-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-positive);
+      font-size: 14px;
+      font-weight: 700;
+      flex: none;
+    }
+    .welcome-title { font-size: 14px; font-weight: 650; }
+    .welcome-note { font-size: 11px; color: var(--text-secondary); }
+
+    .leagues-wrap {
+      position: relative;
+      z-index: 1;
+      margin: 0 16px 8px;
+      padding: 5px 8px;
+      min-height: 56px;
+      display: flex;
+      align-items: center;
+      background: var(--surface-tray);
+      border: 1px solid var(--border-glass);
+      border-radius: 16px;
+      box-shadow: var(--shadow-tray);
+      backdrop-filter: blur(var(--blur-tray));
+      -webkit-backdrop-filter: blur(var(--blur-tray));
+    }
+    .leagues {
+      display: flex;
+      width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .leagues::-webkit-scrollbar { display: none; }
+    .league {
+      position: relative;
+      flex: 0 0 52px;
+      width: 52px;
+      min-height: 46px;
+      padding: 4px 2px;
+      margin-right: 6px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      color: var(--text-secondary);
+      font-size: 11px;
+      font-weight: 600;
+      overflow: hidden;
+    }
+    .league:last-child { margin-right: 0; }
+    .league-logo { width: 24px; height: 24px; object-fit: contain; opacity: 0.78; }
+    .league.active {
+      color: var(--ui-positive);
+      background: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.34) 52%, rgba(255, 255, 255, 0.58) 100%);
+      border-color: rgba(255, 255, 255, 0.92);
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12), inset 0 1px 1px rgba(255, 255, 255, 0.95);
+      backdrop-filter: blur(12px) saturate(160%);
+    }
+    .league.active .league-logo { opacity: 1; transform: scale(1.04); }
+    .league-label { display: flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap; }
+    .offseason-badge {
+      padding: 1px 3px;
+      border-radius: 6px;
+      background: var(--color-state-done-soft);
+      color: var(--text-muted);
+      font-size: 9px;
+      font-weight: 600;
+      line-height: 1;
+    }
+
+    .dates-wrap { position: relative; z-index: 1; padding: 6px 16px 0; }
+    .dates { display: flex; overflow-x: auto; scrollbar-width: none; }
+    .dates::-webkit-scrollbar { display: none; }
+    .date {
+      flex: 0 0 56px;
+      width: 56px;
+      height: 48px;
+      margin-right: 6px;
+      border-radius: 12px;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      color: var(--text-secondary);
+    }
+    .date-label { font-size: 11px; line-height: 1; }
+    .date-num { color: var(--text-primary); font-size: 18px; font-weight: 750; line-height: 1; }
+    .date.active { background: var(--surface-date-active); box-shadow: var(--shadow-sm); color: var(--color-brand-primary); }
+    .date.active .date-num { color: var(--color-brand-primary); }
+
+    .hint {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 18px 2px;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+
+    .results { position: relative; z-index: 1; margin-top: 8px; }
+
+    /* ===== 美化后的休赛期卡片（与 matches.wxss 完全一致） ===== */
+    .offseason-card {
+      margin: var(--space-4) var(--page-padding-inline);
+      border-radius: var(--match-card-radius);
+      backdrop-filter: blur(var(--match-card-blur));
+      -webkit-backdrop-filter: blur(var(--match-card-blur));
+      text-align: center;
+      position: relative;
+      overflow: hidden;
+      padding: 28px 20px 24px;
+      border: 1px solid rgba(212, 168, 75, 0.42);
+      background: linear-gradient(160deg, rgba(255, 253, 246, 0.90) 0%, rgba(255, 255, 255, 0.76) 55%, rgba(236, 248, 238, 0.84) 100%);
+      box-shadow: 0 12px 28px rgba(23, 60, 35, 0.10), 0 2px 10px rgba(184, 134, 38, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    }
+    .offseason-card::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 3px;
+      background: linear-gradient(90deg, rgba(212, 168, 75, 0) 0%, #e6c268 28%, #c89228 50%, #e6c268 72%, rgba(212, 168, 75, 0) 100%);
+    }
+    .offseason-card::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: -36px;
+      width: 200px;
+      height: 120px;
+      transform: translateX(-50%);
+      background: radial-gradient(ellipse at center, rgba(243, 210, 122, 0.28) 0%, rgba(243, 210, 122, 0) 70%);
+      pointer-events: none;
+    }
+    .offseason-trophy {
+      position: relative;
+      z-index: 1;
+      width: 54px;
+      height: 54px;
+      margin: 0 auto 12px;
+      border-radius: 50%;
+      background: linear-gradient(145deg, #fff7dc 0%, #f4d378 52%, #d49a2a 100%);
+      border: 1px solid rgba(255, 255, 255, 0.88);
+      box-shadow: 0 6px 16px rgba(196, 144, 38, 0.26), inset 0 1px 2px rgba(255, 255, 255, 0.9);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .offseason-trophy-icon { font-size: 26px; line-height: 1; }
+    .offseason-eyebrow {
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3px 12px;
+      border-radius: 99px;
+      background: rgba(212, 158, 53, 0.14);
+      border: 1px solid rgba(212, 158, 53, 0.30);
+      color: #8a5d10;
+      font-size: 11px;
+      font-weight: var(--weight-semibold);
+      letter-spacing: 0.4px;
+    }
+    .offseason-title {
+      position: relative;
+      z-index: 1;
+      margin-top: 14px;
+      color: var(--text-primary);
+      font-size: 16px;
+      font-weight: var(--weight-bold);
+      line-height: 1.65;
+      letter-spacing: 0.2px;
+    }
+    .offseason-champion {
+      margin: 0 3px;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: linear-gradient(180deg, rgba(255, 244, 210, 0.7), rgba(246, 216, 132, 0.45));
+      color: #7a4f06;
+      font-weight: var(--weight-heavy);
+    }
+    .offseason-divider {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin: 16px auto 12px;
+      width: 62%;
+    }
+    .offseason-divider-line {
+      flex: 1;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(212, 168, 75, 0), rgba(200, 146, 40, 0.42), rgba(212, 168, 75, 0));
+    }
+    .offseason-divider-star { color: #c89228; font-size: 10px; line-height: 1; }
+    .offseason-farewell {
+      position: relative;
+      z-index: 1;
+      color: var(--text-positive);
+      font-size: 13px;
+      font-weight: var(--weight-semibold);
+      letter-spacing: 1.2px;
+    }
+
+    .tabbar {
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 18px;
+      height: 56px;
+      border-radius: 28px;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.9);
+      box-shadow: 0 10px 26px rgba(23, 60, 35, 0.12);
+      backdrop-filter: blur(18px);
+      display: flex;
+      align-items: center;
+      justify-content: space-around;
+      z-index: 2;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .tabbar .active { color: var(--text-positive); font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <button type="button" class="active" data-mode="csl">中超 2026（冠军态）</button>
+    <button type="button" data-mode="epl">英超 2025/2026（跨年态）</button>
+    <button type="button" data-mode="fallback">未配冠军（回退态）</button>
+    <input id="champion-input" type="text" value="上海海港" placeholder="输入冠军队名预览" />
+  </div>
+
+  <div class="phone">
+    <div class="page">
+      <img class="page-bg" src="/miniprogram/assets/images/baseline-pitch.webp" alt="" />
+      <div class="stadium-overlay"></div>
+
+      <div class="status-bar">
+        <span>11:15</span>
+        <div class="capsule"><span>•••</span><span>◎</span></div>
+      </div>
+
+      <div class="welcome">
+        <div class="welcome-avatar">球</div>
+        <div>
+          <div class="welcome-title">球迷，今天看哪场？</div>
+          <div class="welcome-note">每一次预测，都是对足球的理解</div>
+        </div>
+      </div>
+
+      <div class="leagues-wrap">
+        <div class="leagues">
+          <div class="league" data-league="premier_league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/premier_league.png" alt="英超" />
+            <div class="league-label"><span>英超</span></div>
+          </div>
+          <div class="league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/la_liga.png" alt="西甲" />
+            <div class="league-label"><span>西甲</span></div>
+          </div>
+          <div class="league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/serie_a.png" alt="意甲" />
+            <div class="league-label"><span>意甲</span></div>
+          </div>
+          <div class="league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/bundesliga.png" alt="德甲" />
+            <div class="league-label"><span>德甲</span></div>
+          </div>
+          <div class="league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/ligue_1.png" alt="法甲" />
+            <div class="league-label"><span>法甲</span></div>
+          </div>
+          <div class="league active" data-league="chinese_super_league">
+            <img class="league-logo" src="/miniprogram/assets/logos/leagues/chinese_super_league.png" alt="中超" />
+            <div class="league-label"><span>中超</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dates-wrap">
+        <div class="dates">
+          <div class="date"><span class="date-label">周日</span><span class="date-num">29</span></div>
+          <div class="date"><span class="date-label">昨天</span><span class="date-num">30</span></div>
+          <div class="date active"><span class="date-label">今天</span><span class="date-num">01</span></div>
+          <div class="date"><span class="date-label">明天</span><span class="date-num">02</span></div>
+          <div class="date"><span class="date-label">周四</span><span class="date-num">03</span></div>
+          <div class="date"><span class="date-label">周五</span><span class="date-num">04</span></div>
+        </div>
+      </div>
+
+      <div class="hint">
+        <span>今天 · 待预测 0 场 · 已预测 0 场</span>
+      </div>
+
+      <div class="results">
+        <div class="offseason-card">
+          <div class="offseason-trophy"><span class="offseason-trophy-icon">🏆</span></div>
+          <div class="offseason-eyebrow" id="card-eyebrow">2026 赛季 · 中超</div>
+          <div class="offseason-title" id="card-title">
+            祝贺<span class="offseason-champion" id="card-champion">上海海港</span>获得<span id="card-season">2026赛季</span>联赛冠军!
+          </div>
+          <div class="offseason-divider">
+            <div class="offseason-divider-line"></div>
+            <span class="offseason-divider-star">✦</span>
+            <div class="offseason-divider-line"></div>
+          </div>
+          <div class="offseason-farewell">下赛季见!</div>
+        </div>
+      </div>
+
+      <div class="tabbar">
+        <span class="active">赛程</span>
+        <span>榜单</span>
+        <span>圈子</span>
+        <span>我的</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const buttons = document.querySelectorAll(".toolbar button");
+    const championInput = document.getElementById("champion-input");
+    const eyebrow = document.getElementById("card-eyebrow");
+    const title = document.getElementById("card-title");
+    let currentMode = "csl";
+
+    function render() {
+      const customTeam = championInput.value.trim();
+      if (currentMode === "fallback") {
+        eyebrow.textContent = "2026 赛季 · 中超";
+        title.textContent = "本赛季已收官";
+        return;
+      }
+      const isEpl = currentMode === "epl";
+      const leagueName = isEpl ? "英超" : "中超";
+      const seasonLabel = isEpl ? "2025/2026" : "2026";
+      const teamName = customTeam || (isEpl ? "阿森纳" : "上海海港");
+      eyebrow.textContent = `${seasonLabel} 赛季 · ${leagueName}`;
+      title.innerHTML = "";
+      title.append("祝贺");
+      const span = document.createElement("span");
+      span.className = "offseason-champion";
+      span.textContent = teamName;
+      title.append(span, `获得${seasonLabel}赛季联赛冠军!`);
+    }
+
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        buttons.forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+        if (currentMode === "epl") championInput.value = "阿森纳";
+        if (currentMode === "csl") championInput.value = "上海海港";
+        render();
+      });
+    });
+
+    championInput.addEventListener("input", render);
+    render();
+  </script>
+</body>
+</html>

@@ -121,12 +121,12 @@ async function mountAdminApp(fetchHandler) {
     btn.dataset.authMode = mode;
     return btn;
   });
-  const navTabBtns = ["anomalies", "settlement", "teams", "rebuild", "audit"].map((tab) => {
+  const navTabBtns = ["anomalies", "settlement", "teams", "seasons", "rebuild", "audit"].map((tab) => {
     const btn = makeElement("button");
     btn.dataset.tab = tab;
     return btn;
   });
-  const tabPanels = ["anomalies", "settlement", "teams", "rebuild", "audit"].map((tab) =>
+  const tabPanels = ["anomalies", "settlement", "teams", "seasons", "rebuild", "audit"].map((tab) =>
     getEl(`tab-${tab}`),
   );
 
@@ -238,6 +238,12 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       provider_team_id: "Promoted FC",
       overwrite: true,
       reason: "补齐映射",
+    });
+    await client.listLeagueSeasons({ league_id: "chinese_super_league" });
+    await client.updateLeagueSeason("chinese_super_league", "2026", {
+      manual_completed: true,
+      champion_team_name: "上海海港",
+      reason: "设置中超收官与冠军",
     });
     await client.listAuditLogs({ action: "resolve_anomaly", limit: 20 });
     await client.logout();
@@ -808,6 +814,108 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       deferredAFail.reject(new Error("stale network error"));
       await loadAFail;
       expect(el("global-toast").textContent).toBe("已清空");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("赛季收官与冠军 Tab 支持查询列表并提交收官与冠军设置", async () => {
+    const patchCalls = [];
+    const fetchHandler = vi.fn(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (url.endsWith("/admin/auth/me")) {
+        return new Response(
+          JSON.stringify({ data: { admin_id: "a1", role: "admin", status: "active" }, request_id: "r1" }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/v1/admin/anomalies")) {
+        return new Response(
+          JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } }, request_id: "r2" }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/v1/admin/league-seasons") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  league_id: "chinese_super_league",
+                  league_name: "中超",
+                  season_id: "2026",
+                  schedule_status: "locked",
+                  completion_status: "open",
+                  manual_override: null,
+                  champion_team_name: null,
+                  ended_at: null,
+                  updated_at: "2026-12-01T02:00:00.000Z",
+                  persisted: true,
+                },
+              ],
+            },
+            request_id: "r3",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "/v1/admin/league-seasons/chinese_super_league/2026" && method === "PATCH") {
+        const body = JSON.parse(String(init.body));
+        patchCalls.push({ url, body });
+        return new Response(
+          JSON.stringify({
+            data: {
+              league_id: "chinese_super_league",
+              season_id: "2026",
+              schedule_status: "locked",
+              completion_status: "completed",
+              manual_override: { confirmed_by: "a1", confirmed_at: "2026-12-01T02:05:00.000Z", evidence: body.reason },
+              champion_team_name: body.champion_team_name,
+              ended_at: null,
+              updated_at: "2026-12-01T02:05:00.000Z",
+              audit_id: "00000000-0000-4000-8000-000000000099",
+            },
+            request_id: "r4",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ data: {}, request_id: "r0" }), { status: 200 });
+    });
+
+    const app = await mountAdminApp(fetchHandler);
+    try {
+      const { el } = app;
+      // Switch to seasons tab
+      el("seasons-league-filter").value = "chinese_super_league";
+      await el("seasons-refresh-btn").trigger("click");
+      await flushTasks();
+
+      const rows = el("seasons-tbody").children;
+      expect(rows).toHaveLength(1);
+      const editBtn = rows[0].children[6].children[0];
+      await editBtn.trigger("click");
+
+      expect(el("season-edit-league-id").value).toBe("chinese_super_league");
+      expect(el("season-edit-season-id").value).toBe("2026");
+
+      el("season-edit-manual-completed").checked = true;
+      el("season-edit-champion").value = "上海海港";
+      el("season-edit-reason").value = "中超 2026 收官设置冠军";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+
+      expect(patchCalls).toEqual([
+        {
+          url: "/v1/admin/league-seasons/chinese_super_league/2026",
+          body: {
+            manual_completed: true,
+            champion_team_name: "上海海港",
+            reason: "中超 2026 收官设置冠军",
+          },
+        },
+      ]);
+      expect(el("global-toast").textContent).toContain("赛季设置已保存");
     } finally {
       app.cleanup();
     }

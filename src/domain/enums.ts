@@ -90,6 +90,7 @@ export const LeagueId = {
   Bundesliga: "bundesliga",
   Ligue1: "ligue_1",
   ChineseSuperLeague: "chinese_super_league",
+  ChampionsLeague: "champions_league",
 } as const;
 export type LeagueId = (typeof LeagueId)[keyof typeof LeagueId];
 
@@ -231,6 +232,7 @@ export const AdminAuditAction = {
   ResolveAnomaly: "resolve_anomaly",
   UpdateTeam: "update_team",
   UpsertTeamMapping: "upsert_team_mapping",
+  UpdateLeagueSeason: "update_league_season",
 } as const;
 export type AdminAuditAction =
   (typeof AdminAuditAction)[keyof typeof AdminAuditAction];
@@ -244,6 +246,7 @@ export const AdminAuditEntityType = {
   Anomaly: "anomaly",
   Team: "team",
   TeamProviderMapping: "team_provider_mapping",
+  LeagueSeason: "league_season",
 } as const;
 export type AdminAuditEntityType =
   (typeof AdminAuditEntityType)[keyof typeof AdminAuditEntityType];
@@ -259,6 +262,7 @@ export const ADMIN_AUDIT_ENTITY_TYPE_BY_ACTION: Readonly<
   [AdminAuditAction.ResolveAnomaly]: AdminAuditEntityType.Anomaly,
   [AdminAuditAction.UpdateTeam]: AdminAuditEntityType.Team,
   [AdminAuditAction.UpsertTeamMapping]: AdminAuditEntityType.TeamProviderMapping,
+  [AdminAuditAction.UpdateLeagueSeason]: AdminAuditEntityType.LeagueSeason,
 };
 
 /** 单场计分结果枚举：0 / 3 / 12（规范 9.2）。 */

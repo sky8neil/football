@@ -67,6 +67,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
         confirmed_at: { type: "date", required: true },
         evidence: { type: "string", required: true },
       } },
+      champion_team_name: { type: "string", required: false, nullable: true, maxLength: 80 },
       created_at: { type: "date", required: true, immutable: true },
       updated_at: { type: "date", required: true },
       schema_version: { type: "int", required: true, default: 1 },
@@ -426,6 +427,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
           AdminAuditAction.ResolveAnomaly,
           AdminAuditAction.UpdateTeam,
           AdminAuditAction.UpsertTeamMapping,
+          AdminAuditAction.UpdateLeagueSeason,
         ],
       },
       entity_type: {
@@ -440,6 +442,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
           AdminAuditEntityType.Anomaly,
           AdminAuditEntityType.Team,
           AdminAuditEntityType.TeamProviderMapping,
+          AdminAuditEntityType.LeagueSeason,
         ],
       },
       entity_id: { type: "string", required: true },

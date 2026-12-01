@@ -8,6 +8,7 @@ export const LEAGUES = [
   { id: "bundesliga", label: "德甲 (bundesliga)" },
   { id: "ligue_1", label: "法甲 (ligue_1)" },
   { id: "chinese_super_league", label: "中超 (chinese_super_league)" },
+  { id: "champions_league", label: "欧冠 (champions_league)" },
 ];
 
 export const PROVIDERS = [
@@ -28,6 +29,7 @@ export const AUDIT_ACTIONS = [
   "resolve_anomaly",
   "update_team",
   "upsert_team_mapping",
+  "update_league_season",
 ];
 
 export const AUDIT_TARGET_TYPES = [
@@ -39,7 +41,76 @@ export const AUDIT_TARGET_TYPES = [
   "anomaly",
   "team",
   "team_provider_mapping",
+  "league_season",
 ];
+
+export const ANOMALY_TYPE_DESCRIPTIONS = {
+  LIVE_SYNC_STALE: {
+    title: "直播同步超时",
+    hint: "比赛进行中，数据源超过 10 分钟未刷新",
+  },
+  LIVE_TOO_LONG: {
+    title: "比赛超时未完场",
+    hint: "开球超过 150 分钟仍显示进行中，请核实是否延期或腰斩",
+  },
+  FINISHED_NO_SCORE: {
+    title: "已完场但缺少比分",
+    hint: "数据源标记完场但没给比分，核实后请去修正赛果",
+  },
+  INVALID_FINAL_SCORE: {
+    title: "终场比分异常",
+    hint: "比分超出合理范围或格式异常，请核实后修正赛果",
+  },
+  PROVIDER_STATE_CONFLICT: {
+    title: "比赛状态冲突",
+    hint: "数据源返回的状态与库中已有状态冲突（如完场回退），需人工核实",
+  },
+  DIAG_PROVIDER_RESULT_CONFLICT: {
+    title: "多数据源比分不一致",
+    hint: "主源与副源比分对不上，请核对官方赛果并修正",
+  },
+  DIAG_PROVIDER_MATCH_UNLINKED: {
+    title: "副源未关联到本场比赛",
+    hint: "仅提醒，不影响主源正常同步与结算",
+  },
+  DIAG_PROVIDER_RESULT_PENDING: {
+    title: "副源赛果暂未同步",
+    hint: "仅提醒，等待副源更新即可",
+  },
+  PROVIDER_DATA_INVALID: {
+    title: "球队资料或数据源映射缺失",
+    hint: "通常是球队缺中文名或缺少副源队名映射，请去「升班马资料与映射」检查",
+  },
+  UNEXPECTED_PROVIDER_STATUS: {
+    title: "数据源返回未知状态",
+    hint: "遇到系统未识别的比赛状态码，请核实该场比赛",
+  },
+  TEAM_CHANGE_AFTER_PREDICTION: {
+    title: "开赛预测后对阵球队变更",
+    hint: "已有用户预测，但数据源变更了主客队",
+  },
+  KICKOFF_CHANGE_AFTER_ANCHOR: {
+    title: "开球时间发生较大变更",
+    hint: "比赛可能改期，请核实最新开球时间",
+  },
+  ADMIN_PROVIDER_RESULT_CONFLICT: {
+    title: "人工赛果与数据源不一致",
+    hint: "已人工修正过比分，数据源仍返回不同比分",
+  },
+  DAILY_CONSISTENCY_MISMATCH: {
+    title: "每日数据对账不一致",
+    hint: "用户统计与结算明细存在差异，可考虑重建统计",
+  },
+};
+
+export function describeAnomalyType(type) {
+  return (
+    ANOMALY_TYPE_DESCRIPTIONS[type] ?? {
+      title: String(type || "未知异常"),
+      hint: "请结合关联对象 ID 排查",
+    }
+  );
+}
 
 export function isValidUuid(value) {
   return typeof value === "string" && UUID_V4_PATTERN.test(value.trim());
@@ -87,6 +158,7 @@ export function formatApiError(error) {
     RATE_LIMITED: "请求过于频繁，请稍后再试",
     ANOMALY_ALREADY_RESOLVED: "该异常已被解决，请刷新列表",
     TEAM_MAPPING_CONFLICT: "该外部源队名/队 ID 已映射到其他球队，如需覆盖请勾选允许覆盖",
+    LEAGUE_SEASON_UNCHANGED: "赛季收官状态与冠军球队均未发生变化",
     RESULT_VERSION_CONFLICT:
       error.details?.actual_result_version !== undefined
         ? `比赛 result_version 已更新为 v${error.details.actual_result_version}，请先重新读取最新赛果`

@@ -129,6 +129,20 @@ describe("league phase", () => {
       .toMatchObject({ phase: "between_seasons", active_season_id: "2025_2026", next_season_kickoff_at: null });
   });
   it("returns break and no active season when no match records exist", () => {
-    expect(evaluateLeaguePhase(phaseInput())).toEqual({ phase: "break", active_season_id: null, has_live_match: false, next_kickoff_at: null, next_season_kickoff_at: null });
+    expect(evaluateLeaguePhase(phaseInput())).toEqual({
+      phase: "break",
+      active_season_id: null,
+      has_live_match: false,
+      next_kickoff_at: null,
+      next_season_kickoff_at: null,
+      champion_team_name: null,
+    });
+  });
+
+  it("exposes champion_team_name only when the active season is completed", () => {
+    const completed = { ...season("2025_2026", "completed"), champion_team_name: "上海海港" };
+    const open = { ...season("2025_2026", "open"), champion_team_name: "上海海港" };
+    expect(evaluateLeaguePhase(phaseInput({ seasons: [completed], matches: [games[0]!] })).champion_team_name).toBe("上海海港");
+    expect(evaluateLeaguePhase(phaseInput({ seasons: [open], matches: [games[0]!] })).champion_team_name).toBeNull();
   });
 });
