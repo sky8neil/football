@@ -80,6 +80,7 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
       league("fd", "serie_a", "primary", "primary", "secondary", "primary", "reconcile"),
       league("fd", "bundesliga", "primary", "primary", "secondary", "primary", "reconcile"),
       league("fd", "ligue_1", "primary", "primary", "secondary", "primary", "reconcile"),
+      league("fd", "champions_league", "primary", "primary", "primary", "primary", "reconcile"),
     ],
   },
   bsd: {
@@ -173,10 +174,10 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
     .filter((value): value is ProviderSourceId => value in DEFINITIONS);
   const syncProfile = env.FOOTBALL_SYNC_PROFILE === "prod" ? "prod" : "test";
   const requestedLeagueIds = new Set<SupportedLeagueId>(
-    (env.FOOTBALL_SYNC_LEAGUES ?? "premier_league,la_liga,serie_a,bundesliga,ligue_1,chinese_super_league")
+    (env.FOOTBALL_SYNC_LEAGUES ?? "premier_league,la_liga,serie_a,bundesliga,ligue_1,chinese_super_league,champions_league")
       .split(",").map((value) => value.trim())
       .filter((value): value is SupportedLeagueId => [
-        "premier_league", "la_liga", "serie_a", "bundesliga", "ligue_1", "chinese_super_league",
+        "premier_league", "la_liga", "serie_a", "bundesliga", "ligue_1", "chinese_super_league", "champions_league",
       ].includes(value)),
   );
 

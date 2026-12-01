@@ -37,7 +37,7 @@ describe("league summary gateway routes", () => {
     const { request } = harness();
     const response = await request("/v1/leagues/status");
     expect(response.status).toBe(200);
-    expect((response.body as { data: { items: unknown[] } }).data.items).toHaveLength(6);
+    expect((response.body as { data: { items: unknown[] } }).data.items).toHaveLength(7);
     expect(await request("/v1/leagues/status", { foo: "1" })).toMatchObject({ status: 422, body: { code: "VALIDATION_ERROR" } });
   });
 });

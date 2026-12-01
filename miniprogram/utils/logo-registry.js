@@ -144,6 +144,26 @@ const MANIFEST = {
       "zhejiang-professional": "../../assets/logos/teams/chinese-super-league/zhejiang-professional.png"
     },
   },
+  champions_league: {
+    logo: "../../assets/logos/leagues/champions_league.png",
+    teams: {
+      "aek-athens": "../../assets/logos/teams/champions-league/aek-athens.png",
+      "bodo-glimt": "../../assets/logos/teams/champions-league/bodo-glimt.png",
+      "club-brugge": "../../assets/logos/teams/champions-league/club-brugge.png",
+      "fc-porto": "../../assets/logos/teams/champions-league/fc-porto.png",
+      "fenerbahce": "../../assets/logos/teams/champions-league/fenerbahce.png",
+      "feyenoord": "../../assets/logos/teams/champions-league/feyenoord.png",
+      "galatasaray": "../../assets/logos/teams/champions-league/galatasaray.png",
+      "lask": "../../assets/logos/teams/champions-league/lask.png",
+      "psv": "../../assets/logos/teams/champions-league/psv.png",
+      "sabah": "../../assets/logos/teams/champions-league/sabah.png",
+      "shakhtar-donetsk": "../../assets/logos/teams/champions-league/shakhtar-donetsk.png",
+      "slavia-praha": "../../assets/logos/teams/champions-league/slavia-praha.png",
+      "slovan-bratislava": "../../assets/logos/teams/champions-league/slovan-bratislava.png",
+      "sporting-cp": "../../assets/logos/teams/champions-league/sporting-cp.png",
+      "viking": "../../assets/logos/teams/champions-league/viking.png",
+    },
+  },
 };
 
 const { findTeam } = require("./team-registry.js");
@@ -211,6 +231,22 @@ const TEAM_ALIASES = {
     "henan": "henan-songshan-longmen", "tianjin-jinmen-hu": "tianjin-jinmen-tiger",
     "liaoning-tieren-fc": "liaoning-tiening", "liaoning-tieren": "liaoning-tiening",
     "shenzhen-peng-city": "shenzhen-xinpengcheng",
+  },
+  champions_league: {
+    "pae-aek": "aek-athens",
+    "fk-bod-glimt": "bodo-glimt", "fk-bodo-glimt": "bodo-glimt", "bodo": "bodo-glimt",
+    "club-brugge-kv": "club-brugge",
+    "porto": "fc-porto",
+    "fenerbahce-sk": "fenerbahce",
+    "feyenoord-rotterdam": "feyenoord",
+    "galatasaray-sk": "galatasaray",
+    "lask-linz": "lask",
+    "sabah-fk": "sabah",
+    "fk-shakhtar-donetsk": "shakhtar-donetsk", "shakhtar": "shakhtar-donetsk",
+    "sk-slavia-praha": "slavia-praha",
+    "sk-slovan-bratislava": "slovan-bratislava", "s-bratislava": "slovan-bratislava",
+    "sporting-clube-de-portugal": "sporting-cp",
+    "viking-fk": "viking",
   },
 };
 

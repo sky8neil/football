@@ -48,8 +48,8 @@ describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
     expect(FIXED_CONFIG_V1.LEVEL_FIRST_EVAL_AS_OF).toBeNull();
   });
 
-  it("SUPPORTED_LEAGUES 封闭六联赛，与 LEVEL_ELIGIBLE_LEAGUES 同源", () => {
-    expect(SUPPORTED_LEAGUES).toHaveLength(6);
+  it("SUPPORTED_LEAGUES 封闭七联赛（含欧冠），与 LEVEL_ELIGIBLE_LEAGUES 同源", () => {
+    expect(SUPPORTED_LEAGUES).toHaveLength(7);
     expect(LEVEL_ELIGIBLE_LEAGUES).toBe(SUPPORTED_LEAGUES);
     expect(SUPPORTED_LEAGUES.map((row) => row.league_id)).toEqual([
       "premier_league",
@@ -58,6 +58,7 @@ describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
       "bundesliga",
       "ligue_1",
       "chinese_super_league",
+      "champions_league",
     ]);
     expect(SUPPORTED_LEAGUES[0]).toMatchObject({
       api_football_league_id: "39",

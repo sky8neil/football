@@ -18,6 +18,7 @@ const LEAGUE_NAMES = {
   bundesliga: "德甲",
   ligue_1: "法甲",
   chinese_super_league: "中超",
+  champions_league: "欧冠",
 };
 
 const DELETED_API_DISPLAY_NAME = "\u5df2\u6ce8\u9500\u7528\u6237";
@@ -212,7 +213,7 @@ function presentCard(data) {
   const favoriteTeam = resolveFavoriteTeam(payload.favorite_team_id || null, isDeleted);
   const rawMatches = Array.isArray(payload.matches) ? payload.matches : [];
   const leagueName = LEAGUE_NAMES[payload.league_id] || payload.league_id;
-  const roundText = formatRound(payload.round_id);
+  const roundText = formatRound(payload.round_id, payload.league_id);
   const numericRoundScore = Number(payload.round_score);
   const roundScoreText = Number.isFinite(numericRoundScore)
     ? (numericRoundScore > 0 ? `+${numericRoundScore}` : String(numericRoundScore))

@@ -18,6 +18,30 @@ function mapStatus(status: unknown): string {
   }
 }
 
+const CHAMPIONS_LEAGUE_STAGE_OFFSET: Readonly<Record<string, number>> = {
+  LEAGUE_STAGE: 0,
+  PLAYOFFS: 8,
+  LAST_16: 10,
+  QUARTER_FINALS: 12,
+  SEMI_FINALS: 14,
+  FINAL: 16,
+};
+
+function mapRound(match: Record<string, unknown>, league: ProviderAdapterLeague): string {
+  const matchday = match.matchday;
+  if (league.league_id === "champions_league") {
+    const stage = typeof match.stage === "string" ? match.stage : "";
+    const offset = CHAMPIONS_LEAGUE_STAGE_OFFSET[stage];
+    if (offset === undefined) return "";
+    if (stage === "FINAL") return "Matchday 17";
+    const leg = typeof matchday === "number" && Number.isInteger(matchday) && matchday >= 1
+      ? matchday
+      : 1;
+    return `Matchday ${offset + leg}`;
+  }
+  return typeof matchday === "number" ? `Matchday ${matchday}` : "";
+}
+
 function mapMatch(value: unknown, league: ProviderAdapterLeague): ApiFootballFixture {
   const match = asRecord(value);
   if (match === null) return {} as ApiFootballFixture;
@@ -28,12 +52,20 @@ function mapMatch(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
   const score = asRecord(match.score);
   const duration = score?.duration;
   const scoreIsRegular = duration === "REGULAR";
-  const finalScoreIsUsable = match.status !== "FINISHED" || scoreIsRegular;
-  const regularTime = asRecord(scoreIsRegular ? score?.regularTime : null);
+  const scoreIsExtraOrPen = duration === "EXTRA_TIME" || duration === "PENALTY_SHOOTOUT";
+  const rawRegularTime = asRecord(score?.regularTime);
+  const hasExplicitRegularTime =
+    rawRegularTime !== null &&
+    typeof rawRegularTime.home === "number" &&
+    typeof rawRegularTime.away === "number";
+  const finalScoreIsUsable =
+    match.status !== "FINISHED" ||
+    scoreIsRegular ||
+    (scoreIsExtraOrPen && hasExplicitRegularTime);
+  const regularTime = scoreIsRegular || scoreIsExtraOrPen ? rawRegularTime : null;
   const fullTime = asRecord(scoreIsRegular ? score?.fullTime : null);
   const finalScore = regularTime ?? fullTime;
   const kickoff = typeof match.utcDate === "string" ? match.utcDate : "";
-  const round = match.matchday;
 
   return {
     provider: "football_data",
@@ -47,7 +79,7 @@ function mapMatch(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
       id: asIdentifier(competition?.code) ?? league.source_league_ref,
       ...(asText(competition?.name) ? { name: asText(competition?.name)! } : {}),
       season: typeof season?.startDate === "string" ? season.startDate.slice(0, 4) : "",
-      round: typeof round === "number" ? `Matchday ${round}` : "",
+      round: mapRound(match, league),
     },
     teams: {
       home: { id: asIdentifier(home?.id) ?? "", ...(asText(home?.name) ? { name: asText(home?.name)! } : {}) },
@@ -100,10 +132,22 @@ export class FootballDataAdapter implements ProviderAdapter {
 
   private filterRegularSeasonMatches(matches: unknown[], league: ProviderAdapterLeague): ApiFootballFixture[] {
     const regular: ApiFootballFixture[] = [];
+    const isChampionsLeague = league.league_id === "champions_league";
     for (const item of matches) {
       const record = asRecord(item);
       const stage = record?.stage;
-      if (stage !== undefined && stage !== null && stage !== "" && stage !== "REGULAR_SEASON") {
+      if (isChampionsLeague) {
+        if (typeof stage !== "string" || !(stage in CHAMPIONS_LEAGUE_STAGE_OFFSET)) {
+          this.log?.({
+            event: "provider_fixture_ignored",
+            source_id: this.sourceId,
+            league_id: league.league_id,
+            reason: "unsupported_cl_stage",
+            stage,
+          });
+          continue;
+        }
+      } else if (stage !== undefined && stage !== null && stage !== "" && stage !== "REGULAR_SEASON") {
         this.log?.({
           event: "provider_fixture_ignored",
           source_id: this.sourceId,
@@ -120,9 +164,13 @@ export class FootballDataAdapter implements ProviderAdapter {
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
     await options?.beforeRequest?.();
+    const query: Record<string, string> = { season: league.season_ref };
+    if (league.league_id !== "champions_league") {
+      query.stage = "REGULAR_SEASON";
+    }
     const matches = parseMatches(await this.http.getJson(
       `competitions/${encodeURIComponent(league.source_league_ref)}/matches`,
-      { season: league.season_ref, stage: "REGULAR_SEASON" },
+      query,
     ));
     return this.filterRegularSeasonMatches(matches, league);
   }

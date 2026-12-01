@@ -46,7 +46,7 @@ async function seedMatches(repo: InMemoryRepository, ids: string[], omit?: (home
 describe("league season maintenance", () => {
   it("does nothing on an empty database and requires the repositories", async () => {
     const repo = new InMemoryRepository();
-    expect(await new LeagueSeasonMaintenanceService(repo).run(now)).toEqual({ seasons_checked: 6, completed: 0, reopened: 0 });
+    expect(await new LeagueSeasonMaintenanceService(repo).run(now)).toEqual({ seasons_checked: 7, completed: 0, reopened: 0 });
     await expect(new LeagueSeasonMaintenanceService({ ...repo, matches: repo.matches } as never).run(now)).rejects.toThrow("league season repositories unavailable");
   });
   it("leaves an empty roster uninitialized and logs the number of effective matches without writing teams", async () => {
@@ -63,7 +63,7 @@ describe("league season maintenance", () => {
     const writeTeams = vi.spyOn(repo.seasonTeams, "upsertMany");
     const log = vi.fn();
     const service = new LeagueSeasonMaintenanceService(repo, log);
-    expect(await service.run(now)).toEqual({ seasons_checked: 6, completed: 0, reopened: 0 });
+    expect(await service.run(now)).toEqual({ seasons_checked: 7, completed: 0, reopened: 0 });
     expect(findBySeasonSpy).not.toHaveBeenCalled();
     const season = await repo.leagueSeasons.findByKey("chinese_super_league", "2026");
     expect(season).toMatchObject({ format: { team_count: 16, round_count: 30 }, schedule_status: "uninitialized", completion_status: "open", ended_at: null, updated_at: now });
@@ -72,7 +72,7 @@ describe("league season maintenance", () => {
     expect(log.mock.calls.filter(([event]) => event.event === "league_season_roster_missing" && event.league_id === "chinese_super_league")).toEqual([
       [{ event: "league_season_roster_missing", league_id: "chinese_super_league", season_id: "2026", matches: 1 }],
     ]);
-    expect(await service.run(later)).toEqual({ seasons_checked: 6, completed: 0, reopened: 0 });
+    expect(await service.run(later)).toEqual({ seasons_checked: 7, completed: 0, reopened: 0 });
     expect((await repo.leagueSeasons.findByKey("chinese_super_league", "2026"))?.updated_at).toEqual(now);
   });
   it("locks and completes a complete roster with all matches finished", async () => {

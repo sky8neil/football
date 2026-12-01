@@ -115,6 +115,21 @@ const TEAM_REGISTRY = {
   "57f0e8cb-eb35-41f8-b050-46ec0d7786d6": { league_id: "chinese_super_league", source_name: "Wuhan Three Towns", name_zh: "武汉三镇" },
   "2c32a9e4-9c0b-44f1-a95c-becb095f2bc5": { league_id: "chinese_super_league", source_name: "Yunnan Yukun", name_zh: "云南玉昆" },
   "b8bf8337-20dc-4340-84ae-e4a0654de958": { league_id: "chinese_super_league", source_name: "Zhejiang", name_zh: "浙江队" },
+  "24fc9b6f-b52f-4e9d-afca-184eb405d6df": { league_id: "champions_league", source_name: "Club Brugge KV", name_zh: "布鲁日" },
+  "230f541e-f2fc-4e90-a21d-574c0e202184": { league_id: "champions_league", source_name: "FC Porto", name_zh: "波尔图" },
+  "ad66961a-747e-4b9e-950a-0c34bfbe1db5": { league_id: "champions_league", source_name: "Fenerbahçe SK", name_zh: "费内巴切" },
+  "390829cd-651d-40cd-8ffc-c263d069512b": { league_id: "champions_league", source_name: "Feyenoord Rotterdam", name_zh: "费耶诺德" },
+  "453505c1-3ae0-4929-946a-c922108f7717": { league_id: "champions_league", source_name: "FK Bodø/Glimt", name_zh: "博德闪耀" },
+  "c930190e-61ee-4865-85e0-9237adf97d18": { league_id: "champions_league", source_name: "FK Shakhtar Donetsk", name_zh: "顿涅茨克矿工" },
+  "717dabd4-a5c9-41eb-a4bf-2d70edf393cb": { league_id: "champions_league", source_name: "Galatasaray SK", name_zh: "加拉塔萨雷" },
+  "1943d4de-d4e0-41d3-adf5-8e80a8e76229": { league_id: "champions_league", source_name: "LASK Linz", name_zh: "林茨" },
+  "c84e3225-d44d-47eb-9814-c7c6624f5d4d": { league_id: "champions_league", source_name: "PAE AEK", name_zh: "雅典AEK" },
+  "d2940eb9-27de-41f9-a7fb-71ae6ee6d60c": { league_id: "champions_league", source_name: "PSV", name_zh: "埃因霍温" },
+  "90635854-c2c7-47eb-b5ca-1679728a692d": { league_id: "champions_league", source_name: "Sabah FK", name_zh: "萨巴赫" },
+  "85688af9-8244-4b7c-b9c7-f2f2d02ac5b2": { league_id: "champions_league", source_name: "SK Slavia Praha", name_zh: "布拉格斯拉维亚" },
+  "e37958da-70df-4d9f-a5e9-c7391f7fc04a": { league_id: "champions_league", source_name: "ŠK Slovan Bratislava", name_zh: "布拉迪斯拉发" },
+  "1c617613-4327-46a9-a9a5-41a74b7ce283": { league_id: "champions_league", source_name: "Sporting Clube de Portugal", name_zh: "葡萄牙体育" },
+  "f991d815-eeac-4977-8294-25fba815c334": { league_id: "champions_league", source_name: "Viking FK", name_zh: "维京" },
 };
 
 function findTeam(teamId) {

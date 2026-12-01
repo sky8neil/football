@@ -15,6 +15,7 @@ const LEAGUES = [
   { id: "bundesliga", name: "德甲", logo: "/assets/logos/leagues/bundesliga.png" },
   { id: "ligue_1", name: "法甲", logo: "/assets/logos/leagues/ligue_1.png" },
   { id: "chinese_super_league", name: "中超", logo: "/assets/logos/leagues/chinese_super_league.png" },
+  { id: "champions_league", name: "欧冠其他球队", logo: "/assets/logos/leagues/champions_league.png" },
 ];
 const LEAGUE_ORDER = LEAGUES.map((league) => league.id);
 const LEAGUE_NAMES = LEAGUES.reduce((acc, league) => {

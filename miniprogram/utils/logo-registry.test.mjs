@@ -179,7 +179,7 @@ describe("team_id-first logo resolution", () => {
       r.MANIFEST.chinese_super_league.teams["shenzhen-xinpengcheng"],
     );
     const entries = Object.entries(teamRegistry.TEAM_REGISTRY);
-    expect(entries.length).toBe(112);
+    expect(entries.length).toBe(127);
     for (const [teamId, team] of entries) {
       const byId = r.getTeamLogo(team.league_id, { team_id: teamId });
       const byIdAndName = r.getTeamLogo(team.league_id, { team_id: teamId, name: team.source_name });
@@ -187,5 +187,18 @@ describe("team_id-first logo resolution", () => {
       expect(byIdAndName).toBe(byId);
       expect(existsSync(join(ROOT, "pages", "matches", byId))).toBe(true);
     }
+  });
+
+  it("resolves all 15 non-top-5 Champions League teams by name and team_id", () => {
+    const r = loadLogoRegistry();
+    expect(r.getLeagueLogo("champions_league")).toBe("../../assets/logos/leagues/champions_league.png");
+    expect(Object.keys(r.MANIFEST.champions_league.teams)).toHaveLength(15);
+    for (const [slug, path] of Object.entries(r.MANIFEST.champions_league.teams)) {
+      expect(existsSync(join(ROOT, "pages", "matches", path))).toBe(true);
+      expect(readFileSync(join(ROOT, "pages", "matches", path)).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(r.getTeamLogo("champions_league", slug)).toBe(path);
+    }
+    expect(r.getTeamLogo("champions_league", "FK Bodø/Glimt")).toBe(r.MANIFEST.champions_league.teams["bodo-glimt"]);
+    expect(r.getTeamLogo("champions_league", "ŠK Slovan Bratislava")).toBe(r.MANIFEST.champions_league.teams["slovan-bratislava"]);
   });
 });

@@ -114,7 +114,7 @@ describe("Cloud Function league routes", () => {
     const runtime = createCloudFunctionRuntime({ env: ENV, db: fakeDatabase().db, sdkVersion: "4.0.2", nodeVersion: "v24", log: vi.fn() });
     const status = await runtime({ method: "GET", path: "/v1/leagues/status" }, {});
     expect(status.result.status).toBe(200);
-    expect((status.result.body as { data: { items: unknown[] } }).data.items).toHaveLength(6);
+    expect((status.result.body as { data: { items: unknown[] } }).data.items).toHaveLength(7);
     const init = await runtime({ method: "POST", path: "/v1/session/init", body: { nickname: "Player" } }, { OPENID: "openid" });
     expect(init.result.status).toBe(201);
     const summary = await runtime({ method: "GET", path: "/v1/predictions/summary", query: { league_id: "chinese_super_league" } }, { OPENID: "openid" });

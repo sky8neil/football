@@ -246,9 +246,50 @@ export const SUPPORTED_LEAGUES = [
     season_id: "2026",
     round_max: 30,
   },
+  {
+    league_id: "champions_league",
+    name: "欧冠",
+    provider: "football_data",
+    api_football_league_id: "2",
+    api_football_season: "2026",
+    provider_source_id: "fd",
+    source_league_ref: "CL",
+    source_season_ref: "2026",
+    provider_refs: {
+      fd: "CL",
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: "2026/27",
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 17,
+  },
 ] as const;
 
 export const LEVEL_ELIGIBLE_LEAGUES = SUPPORTED_LEAGUES;
+
+export function leagueSeasonFormat(league: SupportedLeague): {
+  kind: "double_round_robin" | "single_round_robin" | "custom";
+  round_count: number;
+  team_count: number;
+} {
+  if (league.league_id === "champions_league") {
+    return { kind: "custom", round_count: league.round_max, team_count: 36 };
+  }
+  return {
+    kind: "double_round_robin",
+    round_count: league.round_max,
+    team_count: league.round_max / 2 + 1,
+  };
+}
 
 export type SupportedLeague = (typeof SUPPORTED_LEAGUES)[number];
 export type SupportedLeagueId = SupportedLeague["league_id"];

@@ -46,6 +46,7 @@ const LEAGUE_NAMES = {
   bundesliga: "德甲",
   ligue_1: "法甲",
   chinese_super_league: "中超",
+  champions_league: "欧冠",
 };
 
 const LEAGUE_LOGOS = {
@@ -55,6 +56,7 @@ const LEAGUE_LOGOS = {
   bundesliga: "/assets/logos/leagues/bundesliga.png",
   ligue_1: "/assets/logos/leagues/ligue_1.png",
   chinese_super_league: "/assets/logos/leagues/chinese_super_league.png",
+  champions_league: "/assets/logos/leagues/champions_league.png",
 };
 
 const STATUS_TEXT = {
@@ -403,7 +405,7 @@ Page({
     const awayPresented = presentTeam(match.away_team, match.league_id);
     const scoreCaption = SCORE_CAPTION[match.match_status] || "开球时间";
     const kickoffText = formatKickoff(match.kickoff_at);
-    const roundText = formatRound(match.round_id);
+    const roundText = formatRound(match.round_id, match.league_id);
     const leagueName = LEAGUE_NAMES[match.league_id] || "";
     const leagueLogo = LEAGUE_LOGOS[match.league_id] || "";
     const leagueRoundText = leagueName && roundText

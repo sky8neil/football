@@ -15,6 +15,7 @@ const LEAGUE_NAMES = {
   bundesliga: "德甲",
   ligue_1: "法甲",
   chinese_super_league: "中超",
+  champions_league: "欧冠",
 };
 const MAX_EMPTY_SCAN_PAGES = 5;
 const MATCH_STATUS = {
@@ -131,7 +132,7 @@ function presentItem(item) {
   const homePresented = presentTeam(resolveHistoryTeam(item.home_team, item.home_team_id), leagueId);
   const awayPresented = presentTeam(resolveHistoryTeam(item.away_team, item.away_team_id), leagueId);
   const leagueName = LEAGUE_NAMES[leagueId] || "比赛";
-  const roundText = formatRound(item.round_id);
+  const roundText = formatRound(item.round_id, item.league_id);
   const cancelled = item.match_status === "cancelled" || item.settlement_status === "voided";
   const points = cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score}`;
   const resultText = cancelled
