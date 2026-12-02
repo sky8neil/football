@@ -2,7 +2,6 @@
   <image class="stadium-background" src="/assets/images/baseline-pitch.webp" mode="aspectFill" />
   <view class="stadium-overlay"></view>
   <view class="secondary-content">
-    <view class="welcome"><view class="avatar welcome-fallback">{{avatarText}}</view><view class="welcome-copy"><text class="html-b">{{nickname || '球友'}} 的预言档案</text><text class="html-small">每一次预测，都是对足球的理解</text></view></view>
     <view wx:if="{{state === 'loading'}}" class="loading">加载中</view>
     <view wx:elif="{{state !== 'ready'}}" class="state-panel"><text>{{state === 'unauthorized' ? '登录后查看个人资料' : errorMessage}}</text><button wx:if="{{state === 'unauthorized'}}" bindtap="onLoginTap">登录</button><button wx:elif="{{state === 'error'}}" bindtap="onRetry">重试</button></view>
     <view wx:else class="content">

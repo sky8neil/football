@@ -2,10 +2,6 @@
   <image class="stadium-background" src="/assets/images/baseline-pitch.webp" mode="aspectFill" />
   <view class="stadium-overlay"></view>
   <view class="secondary-content">
-    <view class="page-header">
-      <view class="page-title">{{state === 'card' && card ? card.pageTitle : '预测分享卡'}}</view>
-    </view>
-
     <view wx:if="{{state === 'picker'}}" class="glass-card strong state-panel picker-panel">
       <view class="state-title">未指定轮次</view>
       <view class="state-desc">请从「我的预测」中选择对应轮次后再生成分享卡。</view>
