@@ -104,10 +104,10 @@
               wx:key="id"
               class="league-tab {{!search && activeLeagueId === item.id ? 'active' : ''}}"
               data-league="{{item.id}}"
+              aria-label="{{item.name}}"
               bindtap="onLeagueTabTap"
             >
               <image class="league-tab-logo" src="{{item.logo}}" mode="aspectFit" />
-              <text>{{item.name}}</text>
             </button>
           </view>
         </scroll-view>

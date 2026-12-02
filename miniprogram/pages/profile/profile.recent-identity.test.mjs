@@ -453,4 +453,14 @@ describe("profile recent predictions identity isolation", () => {
     await page.onCreateGroupTap();
     expect(page.data.state).toBe("unauthorized");
   });
+
+  it("[F9 + F11] removes raw UUID pill and home greeting copy, and applies resultClass on result-points", () => {
+    const wxml = readFileSync(new URL("./profile.wxml", import.meta.url), "utf8");
+    const wxss = readFileSync(new URL("./profile.wxss", import.meta.url), "utf8");
+    expect(wxml).not.toContain("今天看哪场");
+    expect(wxml).not.toContain("welcome-id");
+    expect(wxml).not.toContain("ID {{userId}}");
+    expect(wxml).toContain('class="result-points {{item.resultClass}}"');
+    expect(wxss).toMatch(/\.result-points\.miss,\.result-points\.pending\s*\{color:var\(--text-secondary\)\}/);
+  });
 });

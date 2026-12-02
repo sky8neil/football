@@ -207,4 +207,34 @@ describe("team_id-first logo resolution", () => {
     expect(r.getTeamLogo("champions_league", "FK Bodø/Glimt")).toBe(r.MANIFEST.champions_league.teams["bodo-glimt"]);
     expect(r.getTeamLogo("champions_league", "ŠK Slovan Bratislava")).toBe(r.MANIFEST.champions_league.teams["slovan-bratislava"]);
   });
+
+  it("[F7] resolves all 6 supported domestic cup competition logos from packaged WebP assets", () => {
+    const r = loadLogoRegistry();
+    for (const cupId of ["fa_cup", "efl_cup", "copa_del_rey", "coppa_italia", "dfb_pokal", "coupe_de_france"]) {
+      const logoPath = r.getLeagueLogo(cupId);
+      expect(logoPath).toBe(`../../assets/logos/cup/${cupId}.webp`);
+      const file = join(ROOT, "pages", "matches", logoPath);
+      expect(existsSync(file)).toBe(true);
+      expectWebp(file);
+    }
+  });
+
+  it("[F7] falls back to parent league crests for domestic cup matches when team_id is missing from TEAM_REGISTRY", () => {
+    const r = loadLogoRegistry();
+    expect(r.CUP_PARENT_LEAGUE).toEqual({
+      fa_cup: "premier_league",
+      efl_cup: "premier_league",
+      copa_del_rey: "la_liga",
+      coppa_italia: "serie_a",
+      dfb_pokal: "bundesliga",
+      coupe_de_france: "ligue_1",
+    });
+    expect(r.getTeamLogo("fa_cup", { team_id: UNKNOWN_ID, name: "Chelsea FC" })).toBe(r.MANIFEST.premier_league.teams.chelsea);
+    expect(r.getTeamLogo("efl_cup", { team_id: UNKNOWN_ID, name: "Arsenal" })).toBe(r.MANIFEST.premier_league.teams.arsenal);
+    expect(r.getTeamLogo("copa_del_rey", { team_id: UNKNOWN_ID, name: "Real Madrid CF" })).toBe(r.MANIFEST.la_liga.teams["real-madrid"]);
+    expect(r.getTeamLogo("coppa_italia", { team_id: UNKNOWN_ID, name: "AC Milan" })).toBe(r.MANIFEST.serie_a.teams.milan);
+    expect(r.getTeamLogo("dfb_pokal", { team_id: UNKNOWN_ID, name: "Bayern Munich" })).toBe(r.MANIFEST.bundesliga.teams["bayern-munchen"]);
+    expect(r.getTeamLogo("coupe_de_france", { team_id: UNKNOWN_ID, name: "PSG" })).toBe(r.MANIFEST.ligue_1.teams["paris-saint-germain"]);
+    expect(r.getTeamLogo("fa_cup", { team_id: UNKNOWN_ID, name: "Wimborne Town" })).toBe(r.PLACEHOLDER);
+  });
 });

@@ -1709,4 +1709,164 @@ describe("ProviderFixtureSyncService", () => {
       repo.anomalies.findByKey(`${adminCupMatch.match_id}:${AnomalyType.AdminProviderResultConflict}`),
     ).resolves.toBeNull();
   });
+
+  it("[F2] 已完场或核实任务中的 live 比赛收到滞后 NS/TBD 观测直接忽略，不开 PROVIDER_STATE_CONFLICT", async () => {
+    const repo = new InMemoryRepository();
+    const finished = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: new Date("2026-08-08T12:00:00.000Z"),
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 1,
+      result_version: 1,
+      result_source: ResultSource.Provider,
+    });
+    await seedMatch(repo, finished, "1199400", Provider.FootballData);
+
+    const live = makeMatch({
+      match_status: MatchStatus.Live,
+      period_anchor_at: new Date("2026-08-08T12:00:00.000Z"),
+    });
+    await seedMatch(repo, live, "1199401", Provider.FootballData);
+
+    const service = new ProviderFixtureSyncService(repo);
+
+    await expect(
+      service.applyFixture(makeFixture("1199400", "NS", undefined, Provider.FootballData), {}, NOW),
+    ).resolves.toMatchObject({
+      kind: "unchanged",
+      match_id: finished.match_id,
+      match_status: MatchStatus.Finished,
+      ignored: true,
+    });
+    await expect(
+      service.applyFixtureForJob(
+        makeFixture("1199400", "TBD", undefined, Provider.FootballData),
+        {},
+        NOW,
+        undefined,
+        SyncJobType.PostFinishVerify,
+      ),
+    ).resolves.toMatchObject({ kind: "unchanged", match_id: finished.match_id, ignored: true });
+    expect(await repo.anomalies.findOpenBlockingByMatch(finished.match_id)).toEqual([]);
+
+    for (const jobType of [
+      SyncJobType.PostFinishVerify,
+      SyncJobType.FullScheduleVerify,
+      SyncJobType.FutureSchedule,
+      SyncJobType.StaleRecovery,
+    ]) {
+      await expect(
+        service.applyFixtureForJob(
+          makeFixture("1199401", "NS", undefined, Provider.FootballData),
+          {},
+          NOW,
+          undefined,
+          jobType,
+        ),
+      ).resolves.toMatchObject({
+        kind: "unchanged",
+        match_id: live.match_id,
+        match_status: MatchStatus.Live,
+        ignored: true,
+      });
+    }
+    expect(await repo.anomalies.findOpenBlockingByMatch(live.match_id)).toEqual([]);
+  });
+
+  it("[F2] 滞后 NS 核实会关闭已存在的 stale NS PROVIDER_STATE_CONFLICT", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: new Date("2026-08-08T12:00:00.000Z"),
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 1,
+      result_version: 1,
+      result_source: ResultSource.Provider,
+    });
+    await seedMatch(repo, match, "1199410", Provider.FootballData);
+    const anomalyKey = `${match.match_id}:${AnomalyType.ProviderStateConflict}`;
+    await repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderStateConflict,
+        { open: true, blocking: true },
+        { provider_match_id: "1199410", provider_status: "NS" },
+        NOW,
+      );
+    });
+    await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+      blocking: true,
+    });
+
+    await expect(
+      new ProviderFixtureSyncService(repo).applyFixtureForJob(
+        makeFixture("1199410", "NS", undefined, Provider.FootballData),
+        {},
+        NOW,
+        undefined,
+        SyncJobType.PostFinishVerify,
+      ),
+    ).resolves.toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+
+    await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
+      status: AnomalyStatus.Resolved,
+      resolution: "auto_resolved_stale_ns_on_finished",
+      resolved_at: NOW,
+    });
+  });
+
+  it("[F2] 滞后 NS 核实不会关闭 CANC 的 PROVIDER_STATE_CONFLICT", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: new Date("2026-08-08T12:00:00.000Z"),
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 1,
+      result_version: 1,
+      result_source: ResultSource.Provider,
+    });
+    await seedMatch(repo, match, "1199411", Provider.FootballData);
+    const anomalyKey = `${match.match_id}:${AnomalyType.ProviderStateConflict}`;
+    await repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderStateConflict,
+        { open: true, blocking: true },
+        { provider_match_id: "1199411", provider_status: "CANC" },
+        NOW,
+      );
+    });
+
+    await expect(
+      new ProviderFixtureSyncService(repo).applyFixtureForJob(
+        makeFixture("1199411", "NS", undefined, Provider.FootballData),
+        {},
+        NOW,
+        undefined,
+        SyncJobType.PostFinishVerify,
+      ),
+    ).resolves.toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+
+    await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+      resolution: null,
+    });
+  });
 });

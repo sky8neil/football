@@ -236,7 +236,7 @@ button::after { border:0; }
 .stadium-background,.stadium-overlay { position:fixed; top:0;left:0;width:100%;height:100vh;z-index:0;pointer-events:none; }
 .stadium-overlay { background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(244,248,244,.5)); }
 .secondary-content { position:relative;z-index:1; padding-top:var(--native-header-height,88px); }
-.content { padding-top:6px; }
+.content { padding-top:10px; }
 .state-panel,.loading { padding:32px 16px;text-align:center; }
 .state-panel .go-predict,
 .state-panel .switch-global {
@@ -265,8 +265,9 @@ button::after { border:0; }
 .podium-person:nth-child(3) { order:3; }
 .hero-scope { display:block;margin-top:3px;font-size:11px;font-weight:400;color:#dbe5e3; }
 .rank-row .level { display:inline-block; }
-.summary-note { margin:8px 0;padding:8px 10px;background:rgba(255,255,255,.6);border-radius:8px; }
-.summary-note button { color:var(--text-positive);font-size:11px; }
+.summary-note { display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;padding:8px 10px;background:rgba(255,255,255,.6);border-radius:8px; }
+.summary-note text { flex:1;min-width:0; }
+.summary-note button { flex:none;margin:0;padding:0;width:auto;background:transparent;line-height:1.4;white-space:nowrap;color:var(--text-positive);font-size:11px; }
 .board-meta picker { max-width:65%; }
 .hero-metrics .html-b { overflow:hidden;text-overflow:ellipsis; }
 

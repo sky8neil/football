@@ -75,9 +75,26 @@ describe("auth session cache", () => {
   it("clears the cached session", () => {
     const { storage, store } = loadStorage({
       [AUTH_SESSION_STORAGE_KEY]: { access_token: "opaque-token", expires_at: FUTURE },
+      auth_user_id: "user-123",
     });
     storage.clearAuthSession();
     expect(store.has(AUTH_SESSION_STORAGE_KEY)).toBe(false);
+    expect(store.has("auth_user_id")).toBe(false);
     expect(storage.readAuthSession()).toBeNull();
+    expect(storage.readAuthUserId()).toBe("");
+  });
+
+  it("writes and reads auth_user_id with auth_session.user_id fallback", () => {
+    const { storage } = loadStorage();
+    expect(storage.readAuthUserId()).toBe("");
+    expect(storage.writeAuthUserId("  user-abc  ")).toBe(true);
+    expect(storage.readAuthUserId()).toBe("user-abc");
+    storage.clearAuthUserId();
+    expect(storage.readAuthUserId()).toBe("");
+
+    const withEmbedded = loadStorage({
+      [AUTH_SESSION_STORAGE_KEY]: { access_token: "tok", expires_at: FUTURE, user_id: "embedded-id" },
+    });
+    expect(withEmbedded.storage.readAuthUserId()).toBe("embedded-id");
   });
 });

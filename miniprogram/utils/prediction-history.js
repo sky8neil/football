@@ -23,7 +23,7 @@ function formatShanghaiKickoff(value) {
   const time = Date.parse(value || "");
   if (!Number.isFinite(time)) return "";
   const date = new Date(time + SHANGHAI_OFFSET_MS);
-  return `${date.getUTCMonth() + 1}月${date.getUTCDate()}日${WEEKDAYS[date.getUTCDay()]} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
+  return `${date.getUTCMonth() + 1}月${date.getUTCDate()}日 ${WEEKDAYS[date.getUTCDay()]} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
 }
 
 function groupPredictionsByWeek(items) {

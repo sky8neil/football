@@ -377,39 +377,37 @@
 }
 
 .league-tabs-inner {
-  display: inline-flex;
-  gap: 12rpx;
+  display: flex;
+  width: 100%;
+  gap: 10rpx;
   padding-bottom: 4rpx;
 }
 
 .league-tab {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 10rpx;
-  height: 60rpx;
-  padding: 0 20rpx;
+  justify-content: center;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  height: 68rpx;
+  padding: 0;
   margin: 0;
   border-radius: 999rpx;
   border: 2rpx solid var(--border-subtle);
   background: #ffffff;
-  color: var(--text-secondary);
-  font-size: 24rpx;
-  font-weight: 600;
   line-height: 1;
-  white-space: nowrap;
-  flex: none;
 }
 
 .league-tab.active {
   background: var(--color-brand-soft);
   border-color: rgba(47, 138, 58, 0.42);
-  color: var(--text-positive);
-  font-weight: 700;
+  box-shadow: 0 4rpx 12rpx rgba(47, 138, 58, 0.14);
 }
 
 .league-tab-logo {
-  width: 30rpx;
-  height: 30rpx;
+  width: 38rpx;
+  height: 38rpx;
   flex: none;
 }
 

@@ -9,7 +9,13 @@ const { formatRound, formatKickoff, formatLeagueName } = require("../../utils/ma
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { findTeam } = require("../../utils/team-registry.js");
 const { PLACEHOLDER } = require("../../utils/logo-registry.js");
-const { isAuthSessionActive, readAuthSession } = require("../../utils/auth-storage.js");
+const { isAuthSessionActive, readAuthSession, readAuthUserId, writeAuthUserId } = require("../../utils/auth-storage.js");
+let profileService = null;
+try {
+  profileService = require("../../services/profile.js");
+} catch (_error) {
+  profileService = null;
+}
 
 const DELETED_API_DISPLAY_NAME = "\u5df2\u6ce8\u9500\u7528\u6237";
 const HISTORICAL_DISPLAY_NAME = "历史用户";
@@ -47,8 +53,9 @@ function formatGeneratedAt(iso) {
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
 }
 
-function presentMatchItem(item, leagueId) {
+function presentMatchItem(item, leagueId, options = {}) {
   const row = item || {};
+  const isOwner = Boolean(options && options.isOwner);
   const homePresented = presentTeam(row.home_team, leagueId);
   const awayPresented = presentTeam(row.away_team, leagueId);
   const matchId = readQueryValue(row.match_id) || "";
@@ -61,12 +68,13 @@ function presentMatchItem(item, leagueId) {
     Number.isInteger(predAway) &&
     predAway >= 0 &&
     predAway <= 20;
-  const canFollow = Boolean(
+  const isOpenScheduled = Boolean(
     matchId &&
     validPred &&
     row.match_status === "scheduled" &&
     row.is_prediction_closed !== true,
   );
+  const canFollow = !isOwner && isOpenScheduled;
   const cancelled = row.match_status === "cancelled" || row.settlement_status === "voided";
   const hasActualScore =
     row.regular_home_score !== null &&
@@ -98,6 +106,15 @@ function presentMatchItem(item, leagueId) {
     statusClass = "open";
     headChipText = "未开赛";
     headChipClass = "chip-brand";
+    rowClass = "is-open";
+  } else if (isOpenScheduled && isOwner) {
+    statusText = "待开赛 · 已预测";
+    statusClass = "open";
+    pointsText = "待结算";
+    headChipText = "未开赛";
+    headChipClass = "chip-brand";
+    footChipText = "已锁定";
+    footChipClass = "chip-hit";
     rowClass = "is-open";
   } else if (row.match_status === "scheduled") {
     statusText = "已截止 · 未开赛";
@@ -173,6 +190,10 @@ function presentMatchItem(item, leagueId) {
     awayNameZh: awayPresented.nameZh,
     homeLogo: homePresented.logo,
     awayLogo: awayPresented.logo,
+    homeIsPlaceholder: Boolean(homePresented.isPlaceholderLogo),
+    awayIsPlaceholder: Boolean(awayPresented.isPlaceholderLogo),
+    homeMonogram: homePresented.monogram || "",
+    awayMonogram: awayPresented.monogram || "",
     kickoffText: formatKickoff(row.kickoff_at),
     predictionText: validPred ? `${predHome} : ${predAway}` : "—",
     predHomeScore: validPred ? predHome : null,
@@ -193,8 +214,9 @@ function presentMatchItem(item, leagueId) {
   };
 }
 
-function presentCard(data) {
+function presentCard(data, options = {}) {
   const payload = data || {};
+  const isOwner = Boolean(options && options.isOwner);
   const settledCount = Number(payload.round_predictions) || 0;
   const showFullSummary = settledCount > FULL_SUMMARY_SETTLED_THRESHOLD;
   const rawDisplayName = payload.display_name || "预言家";
@@ -233,7 +255,7 @@ function presentCard(data) {
     generatedAtText: formatGeneratedAt(payload.generated_at),
     userId: payload.user_id,
     shareToken: readQueryValue(payload.share_token),
-    matches: rawMatches.map((item) => presentMatchItem(item, payload.league_id)),
+    matches: rawMatches.map((item) => presentMatchItem(item, payload.league_id, { isOwner })),
   };
 }
 
@@ -392,7 +414,17 @@ Page({
 
   applyCardResult(result, serial) {
     if (result && result.statusCode === 200) {
-      const card = presentCard(result.data);
+      const payload = result.data || {};
+      const payloadUserId = payload.user_id ? String(payload.user_id) : "";
+      if (this.data.mode === "preview" && payloadUserId && typeof writeAuthUserId === "function") {
+        writeAuthUserId(payloadUserId);
+      }
+      const session = readAuthSession();
+      const sessionUserId = session && session.user_id ? String(session.user_id) : "";
+      const storedUserId = typeof readAuthUserId === "function" ? readAuthUserId() : "";
+      const currentUserId = sessionUserId || storedUserId;
+      const isOwner = this.data.mode === "preview" || Boolean(currentUserId && payloadUserId === currentUserId);
+      const card = presentCard(payload, { isOwner });
       if (this.unloaded || serial !== this.requestSerial) return;
       this.setData({
         state: "card",
@@ -401,6 +433,16 @@ Page({
         errorMessage: "",
       });
       this.syncShareMenu();
+      const isHttpTransport = (config.transport || "http") === "http";
+      if (
+        this.data.mode === "receiver" &&
+        !isOwner &&
+        !currentUserId &&
+        payloadUserId &&
+        (!isHttpTransport || isAuthSessionActive(session, new Date()))
+      ) {
+        this.resolveOwnerIdentityFallback(payload, serial);
+      }
       return this.hydrateFavoriteTeam(card, serial);
     }
     if (this.unloaded || serial !== this.requestSerial) return;
@@ -412,6 +454,31 @@ Page({
       errorMessage: mapped.errorMessage,
     });
     this.syncShareMenu();
+  },
+
+  async resolveOwnerIdentityFallback(payload, serial) {
+    if (!profileService || typeof profileService.getMyProfile !== "function") return;
+    try {
+      const profileResult = await profileService.getMyProfile();
+      if (this.unloaded || serial !== this.requestSerial) return;
+      if (!profileResult || profileResult.statusCode !== 200 || !profileResult.data) return;
+      const myUserId = profileResult.data.user_id ? String(profileResult.data.user_id) : "";
+      if (!myUserId) return;
+      if (typeof writeAuthUserId === "function") {
+        writeAuthUserId(myUserId);
+      }
+      const payloadUserId = payload && payload.user_id ? String(payload.user_id) : "";
+      if (myUserId !== payloadUserId || this.data.state !== "card") return;
+      const currentCard = this.data.card;
+      const nextCard = presentCard(payload, { isOwner: true });
+      if (currentCard && currentCard.favoriteTeamId === nextCard.favoriteTeamId) {
+        nextCard.favoriteTeamText = currentCard.favoriteTeamText;
+        nextCard.favoriteTeamLogo = currentCard.favoriteTeamLogo;
+      }
+      this.setData({ card: nextCard });
+    } catch (_error) {
+      /* 身份补充失败时保持好友视角，不影响卡片展示 */
+    }
   },
 
   async hydrateFavoriteTeam(card, serial) {

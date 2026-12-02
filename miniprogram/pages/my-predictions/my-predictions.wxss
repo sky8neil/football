@@ -159,7 +159,8 @@
 .team { width: auto; min-width: 0; flex: 1; flex-direction: row; justify-content: flex-start; text-align: left; font-size: var(--font-26); }
 .team image { width: var(--secondary-crest); height: var(--secondary-crest); }
 .versus { color: var(--text-muted); font-size: var(--font-22); }
-.prediction-points { flex: none; font-size: var(--font-36); color: var(--text-positive); font-family: var(--font-family-number); font-weight: var(--weight-bold); }
+.prediction-points { flex: none; font-size: var(--font-36); color: var(--text-positive); font-family: var(--font-family-number); font-weight: var(--weight-bold); white-space: nowrap; }
+.prediction-points.miss, .prediction-points.pending { color: var(--text-muted); }
 .prediction-detail { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .scores { flex-direction: row; flex-wrap: wrap; justify-content: flex-start; font-family: var(--font-family-cn); font-size: var(--font-22); font-weight: var(--weight-regular); gap: var(--space-3); }
 .actual, .card-foot { font-size: var(--font-22); }
@@ -306,9 +307,11 @@
   font-weight: 700;
 }
 
-.share-confirm-btn[disabled] {
-  background: #e6efe8;
-  color: #7c8b81;
+.share-confirm-btn[disabled],
+button.share-confirm-btn[disabled]:not([type]) {
+  background: #e2ebe4;
+  color: #5b6d61;
+  opacity: 1;
   box-shadow: none;
 }
 

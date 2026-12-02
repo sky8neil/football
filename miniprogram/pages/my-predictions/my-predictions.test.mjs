@@ -229,7 +229,7 @@ describe("DATA-01 my-predictions registry names", () => {
     expect(page.data.items[0].homeNameZh).toBe("阿森纳");
     expect(page.data.items[0].awayNameZh).toBe("切尔西");
     expect(page.data.items[0].actualText).toBe("3 : 0");
-    expect(page.data.items[0].pointsText).toBe("+3");
+    expect(page.data.items[0].pointsText).toBe("+3 分");
     expect(page.data.items[0].resultText).toBe("赛果命中");
     expect(page.data.items[0].statusText).toBe("已完场");
     expect(page.data.weeks.length).toBeGreaterThan(0);
@@ -1023,5 +1023,30 @@ describe("my-predictions league/season filters", () => {
     expect(page.data.leagueOptions).toEqual(["全部联赛", "足总杯"]);
     page.onShareCardTap();
     expect(page.data.shareRoundChoices[0].label).toBe("足总杯 · 2026—2027 · 第 3 轮");
+  });
+
+  it("[F9 + F10 + F13] applies muted styling for miss/pending points, fixes disabled share button contrast, and formats points with 分", async () => {
+    const wxml = readFileSync(join(HERE, "my-predictions.wxml"), "utf8");
+    const wxss = readFileSync(join(HERE, "my-predictions.wxss"), "utf8");
+    expect(wxml).toContain('class="prediction-points {{prediction.resultClass}}"');
+    expect(wxss).toMatch(/\.prediction-points\.miss,\s*\.prediction-points\.pending\s*\{[^}]*color:\s*var\(--text-muted\);/);
+    expect(wxss).toMatch(/button\.share-confirm-btn\[disabled\]:not\(\[type\]\)\s*\{[^}]*background:\s*#e2ebe4;[^}]*color:\s*#5b6d61;/);
+
+    const listMyPredictions = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [
+          prediction({ prediction_id: "p-miss", regular_home_score: 0, regular_away_score: 3, match_score: 0, wdl_hit: false, exact_hit: false }),
+          prediction({ prediction_id: "p-pend", match_status: "scheduled", regular_home_score: null, regular_away_score: null, match_score: null, wdl_hit: null, exact_hit: null }),
+        ],
+        page: { has_more: false, next_cursor: null },
+      },
+    }));
+    const { page } = loadPage({ listMyPredictions });
+    await page.onLoad();
+    expect(page.data.items[0].pointsText).toBe("+0 分");
+    expect(page.data.items[0].resultClass).toBe("miss");
+    expect(page.data.items[1].pointsText).toBe("待结算");
+    expect(page.data.items[1].resultClass).toBe("pending");
   });
 });

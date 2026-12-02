@@ -26,6 +26,7 @@ const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "�
 const scope = (league, date, matchId) => `${league}:${date}:${matchId}`;
 const pad = (n) => (n < 10 ? `0${n}` : String(n));
 const DAY_MS = 24 * 60 * 60 * 1000;
+const LEAGUE_STATUS_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function formatSummarySeasonLabel(seasonId) {
   const match = /^(\d{4})_(\d{4})$/.exec(seasonId || "");
@@ -182,7 +183,7 @@ Page({
     leagues: [], leagueStatusById: {}, selectedLeague: "premier_league", dates: [], selectedDate: "", dateScrollIntoView: "", nextMatch: null, offseasonInfo: null, emptyIsBreak: false, openCount: 0, doneCount: 0, hintText: "", recentScore: null, levelSeasonLabel: "", submitErrors: {},
     scrollIntoView: "", resultsTransition: "results-enter",
   },
-  drafts: {}, uiStates: {}, submittedMap: {}, idempotencyKeys: {}, lastPayloads: {}, requestSerial: 0, statusSerial: 0, loginGeneration: undefined, reloadTimer: null, scrollTimer: null,
+  drafts: {}, uiStates: {}, submittedMap: {}, idempotencyKeys: {}, lastPayloads: {}, leagueStatusCache: null, requestSerial: 0, statusSerial: 0, loginGeneration: undefined, reloadTimer: null, scrollTimer: null,
 
   onLoad() {
     const now = new Date();
@@ -218,6 +219,9 @@ Page({
   syncHeaderDatesAndSeason() {
     const now = new Date();
     const today = beijingParts(now);
+    if (today && this.leagueStatusCache && this.leagueStatusCache.dayKey !== today.key) {
+      this.leagueStatusCache = null;
+    }
     const nextSeasonLabel = formatLevelSeasonLabel(currentSeasonId(now.toISOString()));
     const currentDates = Array.isArray(this.data.dates) ? this.data.dates : [];
     const currentToday = currentDates.find((item) => item.label === "今天");
@@ -270,6 +274,7 @@ Page({
       this.drafts = {};
       this.idempotencyKeys = {};
       this.lastPayloads = {};
+      this.leagueStatusCache = null;
       this.setData({
         items: [],
         submitErrors: {},
@@ -357,34 +362,91 @@ Page({
   onRetry() { this.loadFirstPage(); },
 
   onPullDownRefresh() {
+    this.leagueStatusCache = null;
     this.syncHeaderDatesAndSeason();
-    return this.loadFirstPage().finally(() => wx.stopPullDownRefresh());
+    return this.loadFirstPage(false, { forceRefreshStatus: true }).finally(() => wx.stopPullDownRefresh());
   },
 
-  async loadFirstPage(chooseDefault = false) {
+  getCachedLeagueStatus(now = Date.now()) {
+    const cache = this.leagueStatusCache;
+    if (!cache || !Array.isArray(cache.items)) return null;
+    const today = beijingParts(new Date(now));
+    const todayKey = today ? today.key : "";
+    if (!todayKey || cache.dayKey !== todayKey) return null;
+    if (now - cache.fetchedAt >= LEAGUE_STATUS_CACHE_TTL_MS) return null;
+    return cache.items;
+  },
+
+  setCachedLeagueStatus(items, now = Date.now()) {
+    const today = beijingParts(new Date(now));
+    const todayKey = today ? today.key : "";
+    if (!todayKey || !Array.isArray(items)) return;
+    this.leagueStatusCache = { items, fetchedAt: now, dayKey: todayKey };
+  },
+
+  applyLeagueStatusItems(statuses) {
+    const leagueStatusById = {};
+    statuses.forEach((item) => { leagueStatusById[item.league_id] = item; });
+    this.setData({
+      leagueStatusById,
+      leagues: this.data.leagues.map((league) => ({
+        ...league,
+        offSeason: !!leagueStatusById[league.id] && ["completed", "between_seasons"].includes(leagueStatusById[league.id].phase),
+      })),
+    });
+    return statuses;
+  },
+
+  async loadFirstPage(chooseDefault = false, options = {}) {
     const serial = ++this.requestSerial;
     const statusSerial = ++this.statusSerial;
     const loginGeneration = this.rememberLoginGeneration();
     const leagueId = this.data.selectedLeague;
-    this.setData({ state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, errorMessage: "", loadingMore: false, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-enter" });
-    let statusResult;
-    try {
-      statusResult = await getLeagueStatus();
-    } catch (error) {
-      statusResult = null;
+    const forceRefreshStatus = Boolean(options && options.forceRefreshStatus);
+    if (forceRefreshStatus) {
+      this.leagueStatusCache = null;
     }
-    if (serial !== this.requestSerial || statusSerial !== this.statusSerial || leagueId !== this.data.selectedLeague) return;
-    const staleAfterStatus = this.handleStaleLoginGeneration(loginGeneration);
-    if (staleAfterStatus) return staleAfterStatus;
-    const statusOk = Boolean(statusResult && statusResult.statusCode === 200 && statusResult.data && Array.isArray(statusResult.data.items));
-    const statuses = statusOk ? statusResult.data.items : [];
-    const leagueStatusById = {};
-    statuses.forEach((item) => { leagueStatusById[item.league_id] = item; });
-    this.setData({ leagueStatusById, leagues: this.data.leagues.map((league) => ({ ...league, offSeason: !!leagueStatusById[league.id] && ["completed", "between_seasons"].includes(leagueStatusById[league.id].phase) })) });
-    if ((chooseDefault || this.needsDefaultLeague) && !this.userChangedLeague) {
+    this.setData({ state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, errorMessage: "", loadingMore: false, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-enter" });
+
+    const cachedStatuses = forceRefreshStatus ? null : this.getCachedLeagueStatus();
+    const shouldChooseDefault = Boolean((chooseDefault || this.needsDefaultLeague) && !this.userChangedLeague);
+    const isStale = (expectedLeague = leagueId) => (
+      serial !== this.requestSerial ||
+      statusSerial !== this.statusSerial ||
+      expectedLeague !== this.data.selectedLeague
+    );
+    const resolveStatusOutcome = (statusResult) => {
+      const statusOk = Boolean(statusResult && statusResult.statusCode === 200 && statusResult.data && Array.isArray(statusResult.data.items));
+      const statuses = statusOk ? statusResult.data.items : [];
+      if (statusOk) {
+        this.setCachedLeagueStatus(statuses);
+      }
+      this.applyLeagueStatusItems(statuses);
+      return { statusOk, statuses };
+    };
+
+    if (shouldChooseDefault) {
+      let statusOk = false;
+      let statuses = [];
+      if (cachedStatuses) {
+        statusOk = true;
+        statuses = cachedStatuses;
+        this.applyLeagueStatusItems(statuses);
+      } else {
+        let statusResult;
+        try {
+          statusResult = await getLeagueStatus();
+        } catch (_error) {
+          statusResult = null;
+        }
+        if (isStale()) return;
+        const staleAfterStatus = this.handleStaleLoginGeneration(loginGeneration);
+        if (staleAfterStatus) return staleAfterStatus;
+        ({ statusOk, statuses } = resolveStatusOutcome(statusResult));
+      }
       if (statusOk) {
         const selection = resolveDefaultLeagueFromStatus(statuses);
-        if (serial !== this.requestSerial || statusSerial !== this.statusSerial || leagueId !== this.data.selectedLeague) return;
+        if (isStale()) return;
         const staleAfterSelect = this.handleStaleLoginGeneration(loginGeneration);
         if (staleAfterSelect) return staleAfterSelect;
         this.setData({ selectedLeague: selection.leagueId });
@@ -392,22 +454,53 @@ Page({
       } else {
         this.needsDefaultLeague = true;
       }
-    }
-    const selectedLeague = this.data.selectedLeague;
-    let result;
-    try {
-      result = await listMatches({ ...dayBounds(this.data.selectedDate), league_id: selectedLeague, limit: 100 });
-    } catch (error) {
+      const selectedLeague = this.data.selectedLeague;
+      let result;
+      try {
+        result = await listMatches({ ...dayBounds(this.data.selectedDate), league_id: selectedLeague, limit: 100 });
+      } catch (error) {
+        if (serial !== this.requestSerial || selectedLeague !== this.data.selectedLeague) return;
+        const staleAfterError = this.handleStaleLoginGeneration(loginGeneration);
+        if (staleAfterError) return staleAfterError;
+        this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
+        return;
+      }
       if (serial !== this.requestSerial || selectedLeague !== this.data.selectedLeague) return;
-      const staleAfterError = this.handleStaleLoginGeneration(loginGeneration);
-      if (staleAfterError) return staleAfterError;
+      const staleAfterList = this.handleStaleLoginGeneration(loginGeneration);
+      if (staleAfterList) return staleAfterList;
+      return this.applyListResult(result, true, loginGeneration);
+    }
+
+    const selectedDate = this.data.selectedDate;
+    const listPromise = Promise.resolve()
+      .then(() => listMatches({ ...dayBounds(selectedDate), league_id: leagueId, limit: 100 }))
+      .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+
+    let statusPromise;
+    if (cachedStatuses) {
+      this.applyLeagueStatusItems(cachedStatuses);
+      statusPromise = Promise.resolve({ cached: true });
+    } else {
+      statusPromise = Promise.resolve()
+        .then(() => getLeagueStatus())
+        .then((value) => ({ cached: false, value }), () => ({ cached: false, value: null }));
+    }
+
+    const [statusOutcome, listOutcome] = await Promise.all([statusPromise, listPromise]);
+    if (isStale(leagueId)) return;
+    const staleAfterParallel = this.handleStaleLoginGeneration(loginGeneration);
+    if (staleAfterParallel) return staleAfterParallel;
+
+    if (!statusOutcome.cached) {
+      resolveStatusOutcome(statusOutcome.value);
+    }
+
+    if (!listOutcome.ok) {
+      const error = listOutcome.error;
       this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
       return;
     }
-    if (serial !== this.requestSerial || selectedLeague !== this.data.selectedLeague) return;
-    const staleAfterList = this.handleStaleLoginGeneration(loginGeneration);
-    if (staleAfterList) return staleAfterList;
-    return this.applyListResult(result, true, loginGeneration);
+    return this.applyListResult(listOutcome.value, true, loginGeneration);
   },
 
   loadEmptyStateFollowup(_serial, loginGeneration) {
@@ -528,6 +621,10 @@ Page({
       crowdLinkText: CROWD_COPY.homeLink,
       homeLogo: homePresented.logo,
       awayLogo: awayPresented.logo,
+      homeIsPlaceholder: Boolean(homePresented.isPlaceholderLogo),
+      awayIsPlaceholder: Boolean(awayPresented.isPlaceholderLogo),
+      homeMonogram: homePresented.monogram || "",
+      awayMonogram: awayPresented.monogram || "",
       homeNameZh: homePresented.nameZh,
       awayNameZh: awayPresented.nameZh,
       homeMissing: homePresented.missing,
@@ -588,6 +685,17 @@ Page({
       this.scrollTimer = null;
       this.setData({ scrollIntoView: "" });
     }, 900);
+  },
+
+  onCollapseTap(event) {
+    const id = event && event.currentTarget && event.currentTarget.dataset && event.currentTarget.dataset.matchId;
+    if (!id) return;
+    const key = scope(this.data.selectedLeague, this.data.selectedDate, id);
+    if (this.uiStates[key] === "submitting" || this.uiStates[key] === "submitted_locked") return;
+    this.uiStates[key] = "collapsed";
+    delete this.drafts[key];
+    this.clearSubmitError(key);
+    this.refreshItems();
   },
 
   onScoreTap(event) {

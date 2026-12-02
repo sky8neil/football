@@ -23,7 +23,8 @@
 
         <view class="faceoff">
           <view class="team-col">
-            <image class="team-crest" src="{{homeLogo}}" mode="aspectFit" />
+            <view wx:if="{{homeIsPlaceholder}}" class="team-crest team-crest-monogram">{{homeMonogram}}</view>
+            <image wx:else class="team-crest" src="{{homeLogo}}" mode="aspectFit" />
             <text class="team-name">{{homeNameZh}}</text>
             <text class="team-role">主队</text>
           </view>
@@ -33,15 +34,17 @@
             <text wx:if="{{match.regular_home_score !== null && match.regular_home_score !== undefined}}" class="bug-main num">{{match.regular_home_score}} : {{match.regular_away_score}}</text>
             <text wx:else class="bug-main num">VS</text>
             <text class="bug-sub num">{{scoreBugSubText}}</text>
-            <text wx:if="{{scoreLine}}" class="bug-sub">{{scoreLine}}</text>
           </view>
 
           <view class="team-col">
-            <image class="team-crest" src="{{awayLogo}}" mode="aspectFit" />
+            <view wx:if="{{awayIsPlaceholder}}" class="team-crest team-crest-monogram">{{awayMonogram}}</view>
+            <image wx:else class="team-crest" src="{{awayLogo}}" mode="aspectFit" />
             <text class="team-name">{{awayNameZh}}</text>
             <text class="team-role">客队</text>
           </view>
         </view>
+
+        <view wx:if="{{scoreLine}}" class="score-line">{{scoreLine}}</view>
 
         <view wx:if="{{kickoffText || (match.prediction_deadline_at && canSubmit)}}" class="deadline-bar">
           <text wx:if="{{kickoffText}}">开球 {{kickoffText}}</text>
@@ -83,7 +86,8 @@
         <view class="steppers">
           <view class="stepper-group">
             <view class="stepper-team">
-              <image class="stepper-team-logo" src="{{homeLogo}}" mode="aspectFit" />
+              <view wx:if="{{homeIsPlaceholder}}" class="stepper-team-logo stepper-team-monogram">{{homeMonogram}}</view>
+              <image wx:else class="stepper-team-logo" src="{{homeLogo}}" mode="aspectFit" />
               <text class="stepper-team-name">{{homeNameZh}}</text>
             </view>
             <view class="stepper-ctrl">
@@ -95,7 +99,8 @@
           <text class="stepper-sep">:</text>
           <view class="stepper-group">
             <view class="stepper-team">
-              <image class="stepper-team-logo" src="{{awayLogo}}" mode="aspectFit" />
+              <view wx:if="{{awayIsPlaceholder}}" class="stepper-team-logo stepper-team-monogram">{{awayMonogram}}</view>
+              <image wx:else class="stepper-team-logo" src="{{awayLogo}}" mode="aspectFit" />
               <text class="stepper-team-name">{{awayNameZh}}</text>
             </view>
             <view class="stepper-ctrl">

@@ -164,11 +164,44 @@ const MANIFEST = {
       "viking": "../../assets/logos/teams/champions-league/viking.webp",
     },
   },
+  fa_cup: {
+    logo: "../../assets/logos/cup/fa_cup.webp",
+    teams: {},
+  },
+  efl_cup: {
+    logo: "../../assets/logos/cup/efl_cup.webp",
+    teams: {},
+  },
+  copa_del_rey: {
+    logo: "../../assets/logos/cup/copa_del_rey.webp",
+    teams: {},
+  },
+  coppa_italia: {
+    logo: "../../assets/logos/cup/coppa_italia.webp",
+    teams: {},
+  },
+  dfb_pokal: {
+    logo: "../../assets/logos/cup/dfb_pokal.webp",
+    teams: {},
+  },
+  coupe_de_france: {
+    logo: "../../assets/logos/cup/coupe_de_france.webp",
+    teams: {},
+  },
 };
 
 const { findTeam } = require("./team-registry.js");
 
 const PLACEHOLDER = "../../assets/logos/placeholders/team-placeholder.png";
+
+const CUP_PARENT_LEAGUE = {
+  fa_cup: "premier_league",
+  efl_cup: "premier_league",
+  copa_del_rey: "la_liga",
+  coppa_italia: "serie_a",
+  dfb_pokal: "bundesliga",
+  coupe_de_france: "ligue_1",
+};
 
 // API display names differ from the packaged asset slugs. Keep those naming
 // aliases here, scoped by league; an alias never supplies a missing asset.
@@ -289,7 +322,14 @@ function getTeamLogo(leagueId, team) {
     if (logo) return logo;
   }
   const name = team && typeof team === "object" ? team.name : team;
-  return lookupLeagueLogo(leagueId, name) || PLACEHOLDER;
+  const directLogo = lookupLeagueLogo(leagueId, name);
+  if (directLogo) return directLogo;
+  const parentLeagueId = CUP_PARENT_LEAGUE[leagueId];
+  if (parentLeagueId) {
+    const parentLogo = lookupLeagueLogo(parentLeagueId, name);
+    if (parentLogo) return parentLogo;
+  }
+  return PLACEHOLDER;
 }
 
 function isPlaceholderLogo(logo) {
@@ -302,4 +342,4 @@ function getLeagueLogo(leagueId) {
   return MANIFEST[leagueId] ? MANIFEST[leagueId].logo : PLACEHOLDER;
 }
 
-module.exports = { getTeamLogo, getLeagueLogo, isPlaceholderLogo, PLACEHOLDER, MANIFEST, normalizeTeamName, TEAM_ALIASES };
+module.exports = { getTeamLogo, getLeagueLogo, isPlaceholderLogo, PLACEHOLDER, MANIFEST, normalizeTeamName, TEAM_ALIASES, CUP_PARENT_LEAGUE };

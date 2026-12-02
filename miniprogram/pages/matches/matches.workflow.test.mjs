@@ -1604,4 +1604,82 @@ describe("matches page gateway workflows", () => {
     });
     expect(leagueRound.metaText).toBe("英超 · 第 3 轮");
   });
+
+  it("[F4 + F6 + F7 + F14] aligns editor separator, prevents league tray clipping, renders monogram badges, supports collapse toggle, skeleton loading, and caches/parallelizes league status", async () => {
+    const wxml = readFileSync(MATCHES_WXML, "utf8");
+    const wxss = readFileSync(join(HERE, "matches.wxss"), "utf8");
+
+    // F4: colon alignment
+    expect(wxss).toMatch(/\.pred-editor\s*\{[^}]*align-items:\s*flex-end;/);
+    expect(wxss).toMatch(/\.stepper-sep\s*\{[^}]*flex:\s*none;\s*height:\s*var\(--stepper-button-size\);\s*line-height:\s*var\(--stepper-button-size\);/);
+
+    // F6: 7 leagues distributed cleanly without clipping
+    expect(wxss).toMatch(/\.league\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0;[^}]*margin-right:\s*4px;/);
+
+    // F7: monogram badges
+    expect(wxml).toContain("item.homeIsPlaceholder");
+    expect(wxml).toContain("crest-monogram");
+    expect(wxml).toContain("stepper-team-monogram");
+
+    // F14: collapse button, skeleton loading, and no offseason badge
+    expect(wxml).toContain('wx:elif="{{item.showPredict && item.editorVisible}}" class="cta-collapse"');
+    expect(wxml).toContain('catchtap="onCollapseTap"');
+    expect(wxml).toContain('class="loading-skeleton"');
+    expect(wxml).not.toContain("offseason-badge");
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-15T10:00:00.000Z"));
+      const pendingStatus = deferred();
+      const pendingMatches = deferred();
+      const getLeagueStatus = vi.fn()
+        .mockResolvedValueOnce({ statusCode: 200, data: { items: [{ league_id: "premier_league", phase: "in_season" }, { league_id: "la_liga", phase: "in_season" }] } })
+        .mockReturnValueOnce(pendingStatus.promise)
+        .mockResolvedValueOnce({ statusCode: 200, data: { items: [{ league_id: "bundesliga", phase: "in_season" }] } });
+      const listMatches = vi.fn()
+        .mockResolvedValueOnce(listResult([match("match-1"), match("match-2")]))
+        .mockResolvedValueOnce(listResult([]))
+        .mockReturnValueOnce(pendingMatches.promise)
+        .mockResolvedValueOnce(listResult([]));
+      const { page } = loadPage({ getLeagueStatus, listMatches });
+      page.onLoad();
+      await vi.waitFor(() => expect(page.data.state).toBe("list"));
+      expect(getLeagueStatus).toHaveBeenCalledTimes(1);
+
+      // Expand & collapse via onCollapseTap
+      const key1 = `${page.data.selectedLeague}:${page.data.selectedDate}:match-1`;
+      page.onPredictTap({ currentTarget: { dataset: { matchId: "match-1" } } });
+      expect(page.data.items[0].editorVisible).toBe(true);
+      page.onCollapseTap({ currentTarget: { dataset: { matchId: "match-1" } } });
+      expect(page.uiStates[key1]).toBe("collapsed");
+      expect(page.data.items[0].editorVisible).toBe(false);
+
+      // Manual switch within 5 min hits cache (no extra getLeagueStatus call)
+      page.onLeagueTap({ currentTarget: { dataset: { id: "la_liga" } } });
+      await vi.advanceTimersByTimeAsync(180);
+      await vi.waitFor(() => expect(listMatches).toHaveBeenCalledTimes(2));
+      expect(getLeagueStatus).toHaveBeenCalledTimes(1);
+
+      // Advance > 5 min -> cache expires, next league switch runs getLeagueStatus & listMatches in parallel
+      vi.setSystemTime(new Date("2026-11-15T10:06:00.000Z"));
+      page.onLeagueTap({ currentTarget: { dataset: { id: "serie_a" } } });
+      await vi.advanceTimersByTimeAsync(180);
+      expect(getLeagueStatus).toHaveBeenCalledTimes(2);
+      expect(listMatches).toHaveBeenCalledTimes(3); // issued immediately without awaiting getLeagueStatus!
+      pendingStatus.resolve({ statusCode: 200, data: { items: [{ league_id: "serie_a", phase: "completed", champion_team_name: "国际米兰", active_season_id: "2025_2026" }] } });
+      pendingMatches.resolve(listResult([]));
+      await vi.waitFor(() => expect(page.data.state).toBe("offseason"));
+      expect(page.data.offseasonInfo.championTeamName).toBe("国际米兰");
+
+      // Cross Beijing midnight (< 5 min elapsed, e.g., 23:59 -> 00:01) invalidates status cache
+      vi.setSystemTime(new Date("2026-11-15T15:59:00.000Z")); // 23:59 Beijing
+      page.setCachedLeagueStatus([{ league_id: "bundesliga", phase: "in_season" }]);
+      vi.setSystemTime(new Date("2026-11-15T16:01:00.000Z")); // 00:01 Beijing next day
+      page.onLeagueTap({ currentTarget: { dataset: { id: "bundesliga" } } });
+      await vi.advanceTimersByTimeAsync(180);
+      await vi.waitFor(() => expect(getLeagueStatus).toHaveBeenCalledTimes(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

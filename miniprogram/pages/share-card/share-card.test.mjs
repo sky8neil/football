@@ -134,6 +134,7 @@ function shareCardData(overrides = {}) {
 function loadPage({
   getMyShareCard,
   getShareCardForUser,
+  getMyProfile,
   listTeams,
   stored,
   pages,
@@ -182,6 +183,9 @@ function loadPage({
     if (id === "../../config.js") return { transport };
     if (id === "../../services/share-card.js") {
       return { getMyShareCard: getMyShareCardFn, getShareCardForUser: getShareCardForUserFn };
+    }
+    if (id === "../../services/profile.js" && getMyProfile) {
+      return { getMyProfile };
     }
     if (id === "../../services/teams.js") return teamsService;
     if (id === "../../utils/match-presentation.js") return matchPresentation;
@@ -1084,5 +1088,131 @@ describe("share-card page", () => {
     expect(page.data.card.roundText).toBe("1/16 决赛");
     expect(page.data.card.kickerText).toBe("足总杯 · 1/16 决赛战绩");
     expect(page.onShareAppMessage().title).toContain("足总杯1/16决赛战绩");
+  });
+
+  it("[F7 + F8] hides follow button in owner preview and owner receiver views while keeping it for friends, and exposes monogram placeholders", async () => {
+    const wxml = readFileSync(join(HERE, "share-card.wxml"), "utf8");
+    expect(wxml).toContain("item.homeIsPlaceholder");
+    expect(wxml).toContain("m-team-monogram");
+
+    const openMatch = {
+      match_id: "match-open",
+      home_team: { team_id: "t-new", name: "Wimborne Town", name_zh: null, logo_url: null },
+      away_team: { team_id: "e575463d-244b-461b-9b17-dd49f90adb4c", name: "Chelsea FC", name_zh: "切尔西", logo_url: null },
+      kickoff_at: "2026-11-16T19:00:00.000Z",
+      match_status: "scheduled",
+      settlement_status: "not_ready",
+      is_prediction_closed: false,
+      pred_home_score: 2,
+      pred_away_score: 1,
+      regular_home_score: null,
+      regular_away_score: null,
+      match_score: null,
+      wdl_hit: null,
+      exact_hit: null,
+    };
+
+    // 1) Owner preview mode
+    const preview = loadPage({
+      getMyShareCard: vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({ user_id: SELF_ID, matches: [openMatch] }),
+      })),
+    });
+    await preview.page.onLoad({ ...QUERY });
+    expect(preview.store.get("auth_user_id")).toBe(SELF_ID);
+    const previewMatch = preview.page.data.card.matches[0];
+    expect(previewMatch).toMatchObject({
+      canFollow: false,
+      footChipText: "已锁定",
+      footChipClass: "chip-hit",
+      homeIsPlaceholder: true,
+      homeMonogram: "WT",
+      awayIsPlaceholder: false,
+    });
+    preview.page.onMatchTap({
+      currentTarget: {
+        dataset: {
+          matchId: previewMatch.matchId,
+          canFollow: previewMatch.canFollow,
+          prefillHome: previewMatch.predHomeScore,
+          prefillAway: previewMatch.predAwayScore,
+        },
+      },
+    });
+    expect(preview.navs.at(-1)).toEqual([
+      "navigateTo",
+      "/pages/match-detail/match-detail?match_id=match-open",
+    ]);
+
+    // 2) Owner opens own shared link in receiver mode
+    const ownerReceiver = loadPage({
+      getShareCardForUser: vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({ user_id: SELF_ID, matches: [openMatch] }),
+      })),
+      stored: { auth_user_id: SELF_ID },
+    });
+    await ownerReceiver.page.onLoad({ user_id: SELF_ID, ...QUERY, share_token: "tok-self" });
+    const ownerItem = ownerReceiver.page.data.card.matches[0];
+    expect(ownerItem.canFollow).toBe(false);
+    expect(ownerItem.footChipText).toBe("已锁定");
+    ownerReceiver.page.onMatchTap({
+      currentTarget: {
+        dataset: {
+          matchId: ownerItem.matchId,
+          canFollow: ownerItem.canFollow,
+          prefillHome: ownerItem.predHomeScore,
+          prefillAway: ownerItem.predAwayScore,
+        },
+      },
+    });
+    expect(ownerReceiver.navs.at(-1)).toEqual([
+      "navigateTo",
+      "/pages/match-detail/match-detail?match_id=match-open",
+    ]);
+
+    // 3) Friend opens shared link in receiver mode -> still shows follow button & prefill params
+    const friendReceiver = loadPage({
+      getShareCardForUser: vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({ user_id: SHARER_ID, matches: [openMatch] }),
+      })),
+      stored: { auth_user_id: SELF_ID },
+    });
+    await friendReceiver.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok-friend" });
+    const friendItem = friendReceiver.page.data.card.matches[0];
+    expect(friendItem.canFollow).toBe(true);
+    friendReceiver.page.onMatchTap({
+      currentTarget: {
+        dataset: {
+          matchId: friendItem.matchId,
+          canFollow: friendItem.canFollow,
+          prefillHome: friendItem.predHomeScore,
+          prefillAway: friendItem.predAwayScore,
+        },
+      },
+    });
+    expect(friendReceiver.navs.at(-1)).toEqual([
+      "navigateTo",
+      "/pages/match-detail/match-detail?match_id=match-open&prefill_home=2&prefill_away=1",
+    ]);
+
+    // 4) Owner opens own shared link without cached auth_user_id -> resolves via getMyProfile and removes follow button
+    const fallbackOwner = loadPage({
+      getShareCardForUser: vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({ user_id: SELF_ID, matches: [openMatch] }),
+      })),
+      getMyProfile: vi.fn(async () => ({
+        statusCode: 200,
+        data: { user_id: SELF_ID },
+      })),
+      stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION },
+    });
+    await fallbackOwner.page.onLoad({ user_id: SELF_ID, ...QUERY, share_token: "tok-self-cold" });
+    await vi.waitFor(() => expect(fallbackOwner.page.data.card.matches[0].canFollow).toBe(false));
+    expect(fallbackOwner.page.data.card.matches[0].footChipText).toBe("已锁定");
+    expect(fallbackOwner.store.get("auth_user_id")).toBe(SELF_ID);
   });
 });

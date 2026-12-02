@@ -18,6 +18,7 @@ import { normalizeFixture, type MapperAnomaly, type NormalizedFixture } from "..
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import {
   ProviderResultSyncService,
+  resolveStaleScheduledStateConflictAnomaly,
   type ProviderResultSyncOutcome,
 } from "./provider-result-sync.js";
 import {
@@ -111,6 +112,10 @@ function anomalyDetails(
     provider_status: rawStatus,
     ...mapperAnomaly.details,
   };
+}
+
+function isRegularScore(value: number | null): value is number {
+  return value !== null && Number.isInteger(value) && value >= 0 && value <= 99;
 }
 
 /** 将 mapper 的 fail-closed 结果写入快照与既有 match anomaly。 */
@@ -499,12 +504,58 @@ export class ProviderFixtureSyncService {
         };
       }
       switch (normalized.fixture.status.kind) {
-      case MatchStatus.Scheduled:
+      case MatchStatus.Scheduled: {
+        const effective = await this.resolveMappedMatch(
+          provider,
+          normalized.fixture.providerMatchId,
+          mappedMatchId,
+        );
+        const isLaggingScheduledOnFinished =
+          effective !== null && effective.match_status === MatchStatus.Finished;
+        const isLaggingScheduledInBatchVerify =
+          effective !== null &&
+          effective.match_status === MatchStatus.Live &&
+          (options?.jobType === SyncJobType.FutureSchedule ||
+            options?.jobType === SyncJobType.FullScheduleVerify ||
+            options?.jobType === SyncJobType.PostFinishVerify ||
+            options?.jobType === SyncJobType.StaleRecovery);
+        if (isLaggingScheduledOnFinished || isLaggingScheduledInBatchVerify) {
+          // 赛后核实/全量核实/滞后调度返回的 NS/TBD 属于上游缓存或状态滞后观测，
+          // 忽略状态回退，避免打开阻塞性 PROVIDER_STATE_CONFLICT 卡住结算。
+          if (
+            effective !== null &&
+            effective.match_status === MatchStatus.Finished &&
+            isRegularScore(effective.regular_home_score) &&
+            isRegularScore(effective.regular_away_score) &&
+            effective.result_version >= 1 &&
+            effective.finish_detected_at !== null
+          ) {
+            await this.repo.withTransaction(async (tx) => {
+              if (tx.anomalies === undefined) {
+                return;
+              }
+              await resolveStaleScheduledStateConflictAnomaly(
+                tx,
+                effective,
+                normalized.fixture,
+                serverNow,
+              );
+            });
+          }
+          ignoredSecondaryObservation = true;
+          return {
+            kind: "unchanged",
+            match_id: effective.match_id,
+            match_status: effective.match_status,
+            ignored: true,
+          };
+        }
         return this.statusSync.applyScheduledFixture(
           normalized.fixture,
           payload,
           serverNow,
         );
+      }
       case MatchStatus.Postponed:
         return this.statusSync.applyPostponedFixture(
           normalized.fixture,

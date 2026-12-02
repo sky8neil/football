@@ -67,7 +67,7 @@ button {color:inherit;border:0;padding:0;background:none;cursor:pointer}
 .result-state {font-size:9px;padding:3px 6px;border-radius:6px;background:var(--color-brand-soft);color:var(--text-positive);white-space:nowrap}
 .result-state.wdl {background:var(--color-state-hit-soft);color:var(--color-state-locked)}
 .result-state.miss {background:var(--color-state-done-soft);color:var(--text-secondary)}
-.result-points.miss {color:var(--text-secondary)}
+.result-points.miss,.result-points.pending {color:var(--text-secondary)}
 .utility {margin-top:20px;padding:0 14px}
 .utility button {display:flex;width:100%;min-height:50px;align-items:center;gap:10px;font-size:11px}
 .utility button+button {border-top:1px solid var(--border-glass-strong)}

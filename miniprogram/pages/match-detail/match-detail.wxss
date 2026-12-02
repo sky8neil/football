@@ -97,6 +97,21 @@
   flex: none;
 }
 
+.team-crest-monogram {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #f2f8f3, #e3efe5);
+  border: 2rpx solid rgba(47, 138, 58, 0.16);
+  color: var(--text-secondary);
+  font-size: 28rpx;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .team-name {
   font-size: 28rpx;
   font-weight: 700;
@@ -150,6 +165,14 @@
 
 .score-bug.dark .bug-sub {
   color: rgba(255, 255, 255, 0.78);
+}
+
+.score-line {
+  margin-top: 18rpx;
+  text-align: center;
+  font-size: 22rpx;
+  line-height: 1.4;
+  color: var(--text-secondary);
 }
 
 .deadline-bar {
@@ -234,6 +257,21 @@
   width: 36rpx;
   height: 36rpx;
   flex: none;
+}
+
+.stepper-team-monogram {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #f2f8f3, #e3efe5);
+  border: 2rpx solid rgba(47, 138, 58, 0.16);
+  color: var(--text-secondary);
+  font-size: 16rpx;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .stepper-team-name {

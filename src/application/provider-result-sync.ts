@@ -1,4 +1,5 @@
 import {
+  AnomalyStatus,
   AnomalyType,
   MatchLivePhase,
   MatchStatus,
@@ -188,6 +189,39 @@ async function resolveProviderResultConflictAnomaly(
   );
 }
 
+const STALE_SCHEDULED_PROVIDER_STATUSES = new Set(["NS", "TBD"]);
+
+export async function resolveStaleScheduledStateConflictAnomaly(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: ProviderResultFixture,
+  serverNow: Date,
+): Promise<void> {
+  const existing = await tx.anomalies!.findByKey(`${match.match_id}:${AnomalyType.ProviderStateConflict}`);
+  if (existing === null || existing.status !== AnomalyStatus.Open) {
+    return;
+  }
+  const providerStatus = existing.details?.provider_status;
+  if (typeof providerStatus !== "string" || !STALE_SCHEDULED_PROVIDER_STATUSES.has(providerStatus)) {
+    return;
+  }
+  await persistAnomalyInTransaction(
+    tx,
+    match.match_id,
+    AnomalyType.ProviderStateConflict,
+    {
+      open: false,
+      blocking: existing.blocking,
+      resolve: {
+        resolution: "auto_resolved_stale_ns_on_finished",
+        resolvedAt: serverNow,
+      },
+    },
+    providerScoreDetails(fixture, match),
+    serverNow,
+  );
+}
+
 async function resolveProviderResultPendingAnomaly(
   tx: UnitOfWork,
   match: Match,
@@ -358,14 +392,36 @@ export class ProviderResultSyncService {
         match.regular_home_score === fixture.fulltime.home &&
         match.regular_away_score === fixture.fulltime.away;
       if (sameScore) {
+        const fields: Partial<Match> = {};
         if (match.result_source === ResultSource.Provider && fixture.comparedProviders !== undefined &&
           JSON.stringify(match.compared_providers ?? []) !== JSON.stringify(fixture.comparedProviders)) {
-          await patchFields(match.match_id, {
-            compared_providers: fixture.comparedProviders,
-            updated_at: serverNow,
-          });
+          fields.compared_providers = fixture.comparedProviders;
+        }
+        if (
+          match.finish_detected_at === null &&
+          typeof match.regular_home_score === "number" &&
+          typeof match.regular_away_score === "number" &&
+          Number.isInteger(match.regular_home_score) &&
+          Number.isInteger(match.regular_away_score) &&
+          match.regular_home_score >= 0 &&
+          match.regular_home_score <= 99 &&
+          match.regular_away_score >= 0 &&
+          match.regular_away_score <= 99
+        ) {
+          fields.finish_detected_at = serverNow;
+        }
+        if (Object.keys(fields).length > 0) {
+          fields.updated_at = serverNow;
+          await patchFields(match.match_id, fields);
+          if (fields.compared_providers !== undefined) {
+            match.compared_providers = fields.compared_providers;
+          }
+          if (fields.finish_detected_at !== undefined) {
+            match.finish_detected_at = fields.finish_detected_at;
+          }
         }
         await saveSnapshot(tx, match.match_id, fixture, "result_observed", payload, serverNow);
+        await resolveStaleScheduledStateConflictAnomaly(tx, match, fixture, serverNow);
         return {
           kind: "unchanged",
           match_id: match.match_id,
@@ -432,6 +488,7 @@ export class ProviderResultSyncService {
       );
       await resolveProviderResultConflictAnomaly(tx, match, fixture, serverNow);
       await resolveProviderResultPendingAnomaly(tx, match, fixture, serverNow);
+      await resolveStaleScheduledStateConflictAnomaly(tx, match, fixture, serverNow);
 
       return {
         kind: "applied",

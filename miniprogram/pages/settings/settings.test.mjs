@@ -762,4 +762,15 @@ describe("personal profile settings", () => {
     expect(page.data.nickname).toBe(overlongName);
     expect(wx.navigateBack).not.toHaveBeenCalled();
   });
+
+  it("[F6] renders logo-only accessible league tabs distributed evenly in the team sheet", () => {
+    const wxml = readFileSync(new URL("./settings.wxml", import.meta.url), "utf8");
+    const wxss = readFileSync(new URL("./settings.wxss", import.meta.url), "utf8");
+    const leagueTabBlock = wxml.match(/<button[\s\S]*?class="league-tab[\s\S]*?<\/button>/)[0];
+    expect(leagueTabBlock).toContain('aria-label="{{item.name}}"');
+    expect(leagueTabBlock).toContain('class="league-tab-logo"');
+    expect(leagueTabBlock).not.toContain("{{item.name}}</text>");
+    expect(wxss).toMatch(/\.league-tabs-inner\s*\{[^}]*display:\s*flex;[^}]*width:\s*100%;/);
+    expect(wxss).toMatch(/\.league-tab\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0;/);
+  });
 });

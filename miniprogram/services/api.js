@@ -1,8 +1,9 @@
 const config = require("../config.js");
 const { classifyCloudClientError } = require("./cloud-diagnostics.js");
-const { clearAuthSession, isAuthSessionActive, readAuthSession } = require("../utils/auth-storage.js");
+const { clearAuthSession, isAuthSessionActive, readAuthSession, writeAuthUserId } = require("../utils/auth-storage.js");
 
 const AUTH_LOGIN_PATH = "/v1/auth/wechat";
+const SELF_IDENTITY_PATHS = new Set(["/v1/session/init", "/v1/profile/me", "/v1/share-card/me"]);
 const WRITE_METHODS = ["POST", "PATCH", "PUT"];
 
 let accessTokenProvider = null;
@@ -254,13 +255,31 @@ function recoverUnauthorized(result, context) {
   });
 }
 
+function recordSelfIdentityUserId(path, result, context) {
+  if (!result || (result.statusCode !== 200 && result.statusCode !== 201)) return;
+  if (!SELF_IDENTITY_PATHS.has(requestPathname(path))) return;
+  const userId = result.data && typeof result.data.user_id === "string" ? result.data.user_id.trim() : "";
+  if (!userId) return;
+  if (context && context.transport === "http" && typeof context.loginGeneration === "number") {
+    const currentGeneration = resolveLoginGeneration();
+    if (typeof currentGeneration === "number" && currentGeneration !== context.loginGeneration) return;
+  }
+  if (typeof writeAuthUserId === "function") {
+    writeAuthUserId(userId);
+  }
+}
+
 function send({ method, path, data, query, transport, envVersion, authMode, anonymousRetry }, retried) {
   const sentToken = transport === "http" ? resolveRequestToken(path, authMode, { anonymousRetry }) : undefined;
   const hadAuthorization = Boolean(sentToken);
   const loginGeneration = transport === "http" ? resolveLoginGeneration() : undefined;
-  return dispatchRequest({ method, path, data, query, transport, envVersion, authMode, anonymousRetry }).then((result) => (
-    recoverUnauthorized(result, { method, path, data, query, transport, envVersion, authMode, anonymousRetry, retried, hadAuthorization, sentToken, loginGeneration })
-  ));
+  const context = { method, path, data, query, transport, envVersion, authMode, anonymousRetry, retried, hadAuthorization, sentToken, loginGeneration };
+  return dispatchRequest({ method, path, data, query, transport, envVersion, authMode, anonymousRetry })
+    .then((result) => recoverUnauthorized(result, context))
+    .then((finalResult) => {
+      recordSelfIdentityUserId(path, finalResult, context);
+      return finalResult;
+    });
 }
 
 function dispatchRequest({ method, path, data, query, transport, envVersion, authMode, anonymousRetry }) {

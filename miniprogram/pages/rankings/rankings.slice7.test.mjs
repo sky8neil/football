@@ -147,13 +147,18 @@ describe("rankings slice 7 fixes", () => {
     expect(wxml).toContain("{{selectedWeekIndex ? '历史周' : '预测进行中'}}");
   });
 
-  it("[D-S5-04] renders guestBars blurred placeholder and hides welcome/tabs in guest state", () => {
+  it("[D-S5-04 + F11 + F12] removes duplicate welcome/ID header, aligns invite notice action inline, and hides tabs in guest state", () => {
     const wxml = readFileSync(WXML, "utf8");
-    expect(wxml).toMatch(/wx:if="\{\{state !== 'guest'\}\}"[^>]*class="welcome"/);
+    const wxss = readFileSync(new URL("./rankings.wxss", import.meta.url), "utf8");
+    expect(wxml).not.toContain('class="welcome"');
+    expect(wxml).not.toContain("今天看哪场");
+    expect(wxml).not.toContain("welcome-id");
     expect(wxml).toMatch(/wx:if="\{\{state !== 'guest'\}\}"[^>]*class="board-tabs"/);
     expect(wxml).toContain('wx:for="{{guestBars}}"');
     expect(wxml).toContain("{{guestText}}");
     expect(wxml).toContain('bindtap="onLoginTap"');
+    expect(wxss).toMatch(/\.summary-note\s*\{\s*display:flex;align-items:center;justify-content:space-between;/);
+    expect(wxss).toMatch(/\.summary-note button\s*\{[^}]*flex:none;[^}]*white-space:nowrap;/);
 
     const { page } = loadPage({
       profile: { getMyProfile: vi.fn(async () => ({ statusCode: 401, code: "UNAUTHORIZED" })) },

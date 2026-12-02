@@ -3,7 +3,7 @@ import { MatchStatus, SettlementStatus, UserStatus } from "../domain/enums.js";
 import type { Match, Prediction, Team, User } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { newUuid } from "../domain/ids.js";
-import { MatchQueryService } from "./match-query.js";
+import { MatchCursorCodec, MatchQueryService } from "./match-query.js";
 import { defaultLevelState } from "../domain/types.js";
 
 const NOW = new Date("2026-08-09T12:00:00.000Z");
@@ -959,5 +959,519 @@ describe("MatchQueryService", () => {
     const detailLeague = await service.get(MATCH_B, null, NOW);
     expect(detailLeague.round_name).toBeNull();
     expect(detailLeague.stage).toBeNull();
+  });
+
+  it("[F3] 母联赛晚开球 vs 低级别杯赛早开球：母联赛排前", async () => {
+    const repo = await seedRepository();
+    const lowHome = "00000000-0000-4000-8000-000000000201";
+    const lowAway = "00000000-0000-4000-8000-000000000202";
+    await repo.teams.insert(makeTeam(lowHome, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowAway, "Wycombe Wanderers", { league_id: "fa_cup" }));
+
+    const earlyCupMatchId = "00000000-0000-4000-8000-000000000301";
+    const lateLeagueMatchId = "00000000-0000-4000-8000-000000000302";
+    await repo.matches.insert(makeMatch(earlyCupMatchId, new Date("2026-08-09T12:30:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: lowHome,
+      away_team_id: lowAway,
+    }));
+    await repo.matches.insert(makeMatch(lateLeagueMatchId, new Date("2026-08-09T20:30:00.000Z"), {
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: AWAY_TEAM_ID,
+    }));
+
+    const result = await new MatchQueryService(repo, "test-match-cursor-secret").list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "premier_league",
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+
+    expect(result.items.map((item) => item.match_id)).toEqual([
+      lateLeagueMatchId,
+      earlyCupMatchId,
+    ]);
+  });
+
+  it("[F3] 顶级联赛球队参战的子杯赛 vs 低级别内战：顶级队参战排前，且同层级按 kickoff_at ASC / match_id ASC", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    const lowC = "00000000-0000-4000-8000-000000000203";
+    const plExtra = "00000000-0000-4000-8000-000000000204";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowC, "Wrexham", { league_id: "efl_cup" }));
+    await repo.teams.insert(makeTeam(plExtra, "Liverpool", { league_id: "premier_league" }));
+
+    const tier2Early = "00000000-0000-4000-8000-000000000311";
+    const tier1AwayTop = "00000000-0000-4000-8000-000000000312";
+    const tier1HomeTopTieB = "00000000-0000-4000-8000-000000000314";
+    const tier1HomeTopTieA = "00000000-0000-4000-8000-000000000313";
+    const tier0Late = "00000000-0000-4000-8000-000000000315";
+
+    await repo.matches.insert(makeMatch(tier2Early, new Date("2026-08-09T12:15:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+    await repo.matches.insert(makeMatch(tier1AwayTop, new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: lowC,
+      away_team_id: AWAY_TEAM_ID,
+    }));
+    await repo.matches.insert(makeMatch(tier1HomeTopTieB, new Date("2026-08-09T14:00:00.000Z"), {
+      league_id: "efl_cup",
+      season_id: "2026_2027",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch(tier1HomeTopTieA, new Date("2026-08-09T14:00:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: plExtra,
+      away_team_id: lowB,
+    }));
+    await repo.matches.insert(makeMatch(tier0Late, new Date("2026-08-09T20:00:00.000Z"), {
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: AWAY_TEAM_ID,
+    }));
+
+    const result = await new MatchQueryService(repo, "test-match-cursor-secret").list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "premier_league",
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+
+    expect(result.items.map((item) => item.match_id)).toEqual([
+      tier0Late,
+      tier1HomeTopTieA,
+      tier1HomeTopTieB,
+      tier1AwayTop,
+      tier2Early,
+    ]);
+  });
+
+  it("[F3] 跨 Tier 分页游标：limit 截断后用 next_cursor 翻页，顺序完整无重复无遗漏", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    const plExtraA = "00000000-0000-4000-8000-000000000203";
+    const plExtraB = "00000000-0000-4000-8000-000000000204";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(plExtraA, "Liverpool", { league_id: "premier_league" }));
+    await repo.teams.insert(makeTeam(plExtraB, "Manchester City", { league_id: "premier_league" }));
+
+    const tier0A = "00000000-0000-4000-8000-000000000321";
+    const tier0B = "00000000-0000-4000-8000-000000000322";
+    const tier1A = "00000000-0000-4000-8000-000000000323";
+    const tier1B = "00000000-0000-4000-8000-000000000324";
+    const tier2A = "00000000-0000-4000-8000-000000000325";
+    const tier2B = "00000000-0000-4000-8000-000000000326";
+
+    // Tier 0 晚开球，Tier 1 中间开球，Tier 2 最早开球，刻意倒置开球时间验证跨 Tier 游标比较
+    await repo.matches.insert(makeMatch(tier0A, new Date("2026-08-09T19:00:00.000Z"), {
+      league_id: "premier_league",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: AWAY_TEAM_ID,
+    }));
+    await repo.matches.insert(makeMatch(tier0B, new Date("2026-08-09T20:00:00.000Z"), {
+      league_id: "premier_league",
+      home_team_id: plExtraA,
+      away_team_id: plExtraB,
+    }));
+    await repo.matches.insert(makeMatch(tier1A, new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch(tier1B, new Date("2026-08-09T16:00:00.000Z"), {
+      league_id: "efl_cup",
+      home_team_id: lowB,
+      away_team_id: plExtraA,
+    }));
+    await repo.matches.insert(makeMatch(tier2A, new Date("2026-08-09T12:30:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+    await repo.matches.insert(makeMatch(tier2B, new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowB,
+      away_team_id: lowA,
+    }));
+
+    const codec = new MatchCursorCodec("test-match-cursor-secret");
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+
+    const page1 = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "premier_league",
+      limit: 2,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(page1.items.map((item) => item.match_id)).toEqual([tier0A, tier0B]);
+    expect(page1.has_more).toBe(true);
+    expect(codec.decode(page1.next_cursor!).sort_tier).toBe(0);
+
+    const page2 = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "premier_league",
+      limit: 2,
+      cursor: page1.next_cursor,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(page2.items.map((item) => item.match_id)).toEqual([tier1A, tier1B]);
+    expect(page2.has_more).toBe(true);
+    expect(codec.decode(page2.next_cursor!).sort_tier).toBe(1);
+
+    const page3 = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "premier_league",
+      limit: 2,
+      cursor: page2.next_cursor,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(page3.items.map((item) => item.match_id)).toEqual([tier2A, tier2B]);
+    expect(page3.has_more).toBe(false);
+    expect(page3.next_cursor).toBeNull();
+
+    // limit=1 验证同 Tier 内继续翻页以及跨 Tier 边界均完整无重复无遗漏
+    const collected: string[] = [];
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 10; guard += 1) {
+      const page = await service.list({
+        from: null,
+        to: null,
+        status: null,
+        league_id: "premier_league",
+        limit: 1,
+        cursor,
+        server_now: NOW,
+        authenticated_user_id: null,
+      });
+      collected.push(...page.items.map((item) => item.match_id));
+      cursor = page.next_cursor;
+      if (!page.has_more) break;
+    }
+    expect(collected).toEqual([tier0A, tier0B, tier1A, tier1B, tier2A, tier2B]);
+    expect(cursor).toBeNull();
+  });
+
+  it("[F3] 全局查询（league_id 为空）及无子杯赛联赛保持纯时间排序不变", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+
+    const cupEarly = "00000000-0000-4000-8000-000000000331";
+    const cupTopMid = "00000000-0000-4000-8000-000000000332";
+    const plLate = "00000000-0000-4000-8000-000000000333";
+    await repo.matches.insert(makeMatch(plLate, new Date("2026-08-09T20:00:00.000Z"), {
+      league_id: "premier_league",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: AWAY_TEAM_ID,
+    }));
+    await repo.matches.insert(makeMatch(cupTopMid, new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch(cupEarly, new Date("2026-08-09T12:30:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+
+    const codec = new MatchCursorCodec("test-match-cursor-secret");
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+
+    const page1 = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: null,
+      limit: 2,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(page1.items.map((item) => item.match_id)).toEqual([cupEarly, cupTopMid]);
+    expect(codec.decode(page1.next_cursor!).sort_tier).toBeUndefined();
+
+    const page2 = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: null,
+      limit: 2,
+      cursor: page1.next_cursor,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(page2.items.map((item) => item.match_id)).toEqual([plLate]);
+
+    // 单独查子杯赛 fa_cup（无子杯赛）也保持纯时间排序
+    const cupOnly = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      league_id: "fa_cup",
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(cupOnly.items.map((item) => item.match_id)).toEqual([cupEarly, cupTopMid]);
+  });
+
+  it("[F3] 排序前仅预加载当前窗口内子杯赛 teamIds，并复用 teamsById 避免重复查库", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    const plOnlyHome = "00000000-0000-4000-8000-000000000203";
+    const plOnlyAway = "00000000-0000-4000-8000-000000000204";
+    const outWindowHome = "00000000-0000-4000-8000-000000000205";
+    const outWindowAway = "00000000-0000-4000-8000-000000000206";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(plOnlyHome, "Liverpool", { league_id: "premier_league" }));
+    await repo.teams.insert(makeTeam(plOnlyAway, "Manchester City", { league_id: "premier_league" }));
+    await repo.teams.insert(makeTeam(outWindowHome, "Out Window A", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(outWindowAway, "Out Window B", { league_id: "fa_cup" }));
+
+    await repo.matches.insert(makeMatch("00000000-0000-4000-8000-000000000341", new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+    await repo.matches.insert(makeMatch("00000000-0000-4000-8000-000000000342", new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch("00000000-0000-4000-8000-000000000343", new Date("2026-08-09T18:00:00.000Z"), {
+      league_id: "premier_league",
+      home_team_id: plOnlyHome,
+      away_team_id: plOnlyAway,
+    }));
+    // 窗口外的子杯赛不应触发预加载
+    await repo.matches.insert(makeMatch("00000000-0000-4000-8000-000000000344", new Date("2026-08-11T15:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: outWindowHome,
+      away_team_id: outWindowAway,
+    }));
+
+    const findByIdsCalls: string[][] = [];
+    const baseTeams = repo.teams;
+    const trackedTeams = new Proxy(baseTeams, {
+      get(target, prop, receiver) {
+        if (prop === "findByIds") {
+          return async (ids: readonly string[]) => {
+            findByIdsCalls.push([...ids]);
+            return target.findByIds!(ids);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const trackedRepo = new Proxy(repo, {
+      get(target, prop, receiver) {
+        if (prop === "teams") return trackedTeams;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const service = new MatchQueryService(trackedRepo, "test-match-cursor-secret");
+    const result = await service.list({
+      from: new Date("2026-08-09T00:00:00.000Z"),
+      to: new Date("2026-08-10T00:00:00.000Z"),
+      status: null,
+      league_id: "premier_league",
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+
+    expect(result.items).toHaveLength(3);
+    expect(findByIdsCalls).toHaveLength(2);
+    expect([...findByIdsCalls[0]!].sort()).toEqual([HOME_TEAM_ID, lowA, lowB].sort());
+    expect([...findByIdsCalls[1]!].sort()).toEqual([plOnlyHome, plOnlyAway].sort());
+
+    // 若当前页仅含已在排序前预加载过的子杯赛场次，不再发起第二次 findByIds
+    findByIdsCalls.length = 0;
+    const cupPage = await service.list({
+      from: new Date("2026-08-09T00:00:00.000Z"),
+      to: new Date("2026-08-10T00:00:00.000Z"),
+      status: null,
+      league_id: "premier_league",
+      limit: 2,
+      cursor: new MatchCursorCodec("test-match-cursor-secret").encode({
+        from: "2026-08-09T00:00:00.000Z",
+        to: "2026-08-10T00:00:00.000Z",
+        status: null,
+        league_id: "premier_league",
+        kickoff_at: "2026-08-09T18:00:00.000Z",
+        match_id: "00000000-0000-4000-8000-000000000343",
+        sort_tier: 0,
+      }),
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(cupPage.items).toHaveLength(2);
+    expect(findByIdsCalls).toHaveLength(1);
+    expect([...findByIdsCalls[0]!].sort()).toEqual([HOME_TEAM_ID, lowA, lowB].sort());
+  });
+
+  it("[F3] 游标兼容：支持不含 sort_tier 的旧游标，拒绝非法 sort_tier", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+
+    const plFirst = "00000000-0000-4000-8000-000000000351";
+    const plSecond = "00000000-0000-4000-8000-000000000352";
+    const cupLow = "00000000-0000-4000-8000-000000000353";
+    await repo.matches.insert(makeMatch(plFirst, new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "premier_league",
+    }));
+    await repo.matches.insert(makeMatch(plSecond, new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "premier_league",
+    }));
+    await repo.matches.insert(makeMatch(cupLow, new Date("2026-08-09T12:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+
+    const codec = new MatchCursorCodec("test-match-cursor-secret");
+    const legacyCursor = codec.encode({
+      from: "2026-08-09T00:00:00.000Z",
+      to: "2026-08-10T00:00:00.000Z",
+      status: null,
+      league_id: "premier_league",
+      kickoff_at: "2026-08-09T13:00:00.000Z",
+      match_id: plFirst,
+    });
+    expect(codec.decode(legacyCursor).sort_tier).toBeUndefined();
+
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+    const result = await service.list({
+      from: new Date("2026-08-09T00:00:00.000Z"),
+      to: new Date("2026-08-10T00:00:00.000Z"),
+      status: null,
+      league_id: "premier_league",
+      limit: 20,
+      cursor: legacyCursor,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(result.items.map((item) => item.match_id)).toEqual([plSecond]);
+
+    for (const invalidTier of [-1, 3, 1.5]) {
+      const badCursor = codec.encode({
+        from: "2026-08-09T00:00:00.000Z",
+        to: "2026-08-10T00:00:00.000Z",
+        status: null,
+        league_id: "premier_league",
+        kickoff_at: "2026-08-09T13:00:00.000Z",
+        match_id: plFirst,
+        sort_tier: invalidTier,
+      });
+      await expect(service.list({
+        from: new Date("2026-08-09T00:00:00.000Z"),
+        to: new Date("2026-08-10T00:00:00.000Z"),
+        status: null,
+        league_id: "premier_league",
+        limit: 20,
+        cursor: badCursor,
+        server_now: NOW,
+        authenticated_user_id: null,
+      })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    }
+  });
+
+  it("[F3] 游标兼容：锚点为 tier 2 杯赛场次时，旧游标不会重复返回该场", async () => {
+    const repo = await seedRepository();
+    const lowA = "00000000-0000-4000-8000-000000000201";
+    const lowB = "00000000-0000-4000-8000-000000000202";
+    await repo.teams.insert(makeTeam(lowA, "Wimborne Town", { league_id: "fa_cup" }));
+    await repo.teams.insert(makeTeam(lowB, "Wycombe Wanderers", { league_id: "fa_cup" }));
+
+    const cupEarlierTier1 = "00000000-0000-4000-8000-000000000361";
+    const cupAnchorTier2 = "00000000-0000-4000-8000-000000000362";
+    const cupLaterTier2 = "00000000-0000-4000-8000-000000000363";
+    const plLater = "00000000-0000-4000-8000-000000000364";
+    await repo.matches.insert(makeMatch(cupEarlierTier1, new Date("2026-08-09T11:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: HOME_TEAM_ID,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch(cupAnchorTier2, new Date("2026-08-09T12:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowA,
+      away_team_id: lowB,
+    }));
+    await repo.matches.insert(makeMatch(cupLaterTier2, new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "fa_cup",
+      home_team_id: lowB,
+      away_team_id: lowA,
+    }));
+    await repo.matches.insert(makeMatch(plLater, new Date("2026-08-09T14:00:00.000Z"), {
+      league_id: "premier_league",
+    }));
+
+    const codec = new MatchCursorCodec("test-match-cursor-secret");
+    const legacyCursor = codec.encode({
+      from: "2026-08-09T00:00:00.000Z",
+      to: "2026-08-10T00:00:00.000Z",
+      status: null,
+      league_id: "premier_league",
+      kickoff_at: "2026-08-09T12:00:00.000Z",
+      match_id: cupAnchorTier2,
+    });
+    expect(codec.decode(legacyCursor).sort_tier).toBeUndefined();
+
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+    const result = await service.list({
+      from: new Date("2026-08-09T00:00:00.000Z"),
+      to: new Date("2026-08-10T00:00:00.000Z"),
+      status: null,
+      league_id: "premier_league",
+      limit: 20,
+      cursor: legacyCursor,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+    expect(result.items.map((item) => item.match_id)).toEqual([plLater, cupLaterTier2]);
   });
 });

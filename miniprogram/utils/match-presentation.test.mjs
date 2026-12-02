@@ -132,9 +132,9 @@ describe("formatLeagueName", () => {
 describe("formatKickoff", () => {
   it("formats kickoff in Beijing time without locale APIs", () => {
     disableLocaleFormatting();
-    expect(formatKickoff("2026-10-06T04:00:00.000Z")).toBe("10月6日周二 12:00");
-    expect(formatKickoff("2026-10-06T15:59:00.000Z")).toBe("10月6日周二 23:59");
-    expect(formatKickoff("2026-10-06T16:05:00.000Z")).toBe("10月7日周三 00:05");
+    expect(formatKickoff("2026-10-06T04:00:00.000Z")).toBe("10月6日 周二 12:00");
+    expect(formatKickoff("2026-10-06T15:59:00.000Z")).toBe("10月6日 周二 23:59");
+    expect(formatKickoff("2026-10-06T16:05:00.000Z")).toBe("10月7日 周三 00:05");
   });
 
   it("returns an empty string for invalid values", () => {

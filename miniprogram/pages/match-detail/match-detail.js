@@ -47,6 +47,12 @@ const LEAGUE_LOGOS = {
   ligue_1: "/assets/logos/leagues/ligue_1.webp",
   chinese_super_league: "/assets/logos/leagues/chinese_super_league.webp",
   champions_league: "/assets/logos/leagues/champions_league.webp",
+  fa_cup: "/assets/logos/cup/fa_cup.webp",
+  efl_cup: "/assets/logos/cup/efl_cup.webp",
+  copa_del_rey: "/assets/logos/cup/copa_del_rey.webp",
+  coppa_italia: "/assets/logos/cup/coppa_italia.webp",
+  dfb_pokal: "/assets/logos/cup/dfb_pokal.webp",
+  coupe_de_france: "/assets/logos/cup/coupe_de_france.webp",
 };
 
 const STATUS_TEXT = {
@@ -116,7 +122,7 @@ function formatRegularScore(match) {
   ) {
     return "待结算/暂无比分";
   }
-  return match.regular_home_score + " - " + match.regular_away_score;
+  return match.regular_home_score + " : " + match.regular_away_score;
 }
 
 function settlementText(value) {
@@ -173,6 +179,10 @@ Page({
     submittedText: "",
     homeLogo: "",
     awayLogo: "",
+    homeIsPlaceholder: false,
+    awayIsPlaceholder: false,
+    homeMonogram: "",
+    awayMonogram: "",
     homeNameZh: "",
     awayNameZh: "",
     homeMissing: false,
@@ -467,7 +477,7 @@ Page({
       // 同 deadlineText：submitted_at 是云端 ISO 字符串，必须格式化后再插值。
       submittedText: myPrediction ? formatKickoff(myPrediction.submitted_at) : "",
       myPredictionScore: myPrediction
-        ? myPrediction.pred_home_score + " - " + myPrediction.pred_away_score
+        ? myPrediction.pred_home_score + " : " + myPrediction.pred_away_score
         : "",
       myMatchScoreText: myPrediction ? (cancelled ? "—" : settlementText(myPrediction.match_score)) : "",
       myWdlHitText: myPrediction ? (cancelled ? "—" : settlementText(myPrediction.wdl_hit)) : "",
@@ -495,6 +505,10 @@ Page({
       submitting: false,
       homeLogo: homePresented.logo,
       awayLogo: awayPresented.logo,
+      homeIsPlaceholder: Boolean(homePresented.isPlaceholderLogo),
+      awayIsPlaceholder: Boolean(awayPresented.isPlaceholderLogo),
+      homeMonogram: homePresented.monogram || "",
+      awayMonogram: awayPresented.monogram || "",
       homeNameZh: homePresented.nameZh,
       awayNameZh: awayPresented.nameZh,
       homeMissing: homePresented.missing,

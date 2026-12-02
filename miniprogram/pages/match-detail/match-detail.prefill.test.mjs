@@ -207,7 +207,7 @@ describe("match detail copy-bet prefill (Q-PLAN-3)", () => {
     expect(alreadySubmitted.page.data.homeScore).toBe(0);
     expect(alreadySubmitted.page.data.awayScore).toBe(0);
     expect(alreadySubmitted.page.data.prefillBannerText).toBe("");
-    expect(alreadySubmitted.page.data.myPredictionScore).toBe("0 - 0");
+    expect(alreadySubmitted.page.data.myPredictionScore).toBe("0 : 0");
 
     const closed = loadPage({
       detail: async () => ({
@@ -386,5 +386,45 @@ describe("match detail copy-bet prefill (Q-PLAN-3)", () => {
     page.onScoreStep({ currentTarget: { dataset: { side: "away", delta: 1 } } });
     expect(page.data.homeScore).toBe(0);
     expect(page.data.awayScore).toBe(20);
+  });
+
+  it("[F5 + F7 + F13] moves scoreLine below faceoff, uses colon separator for regularScoreText, and binds monogram placeholders", async () => {
+    const wxml = readFileSync(join(HERE, "match-detail.wxml"), "utf8");
+    const wxss = readFileSync(join(HERE, "match-detail.wxss"), "utf8");
+
+    expect(wxml).toContain('<view wx:if="{{scoreLine}}" class="score-line">{{scoreLine}}</view>');
+    expect(wxml.indexOf('<view wx:if="{{scoreLine}}" class="score-line">')).toBeGreaterThan(wxml.indexOf("</view>\n\n        <view wx:if=\"{{scoreLine}}\"") - 10);
+    const scoreBugMatch = wxml.match(/<view class="score-bug[\s\S]*?<\/view>/)[0];
+    expect(scoreBugMatch).not.toContain("scoreLine");
+    expect(wxss).toMatch(/\.score-line\s*\{[^}]*text-align:\s*center;/);
+    expect(wxml).toContain("homeIsPlaceholder");
+    expect(wxml).toContain("team-crest-monogram");
+    expect(wxml).toContain("stepper-team-monogram");
+
+    const { page } = loadPage({
+      detail: async () => ({
+        statusCode: 200,
+        data: {
+          match_id: "match-pen",
+          match_status: "finished",
+          live_phase: "pen_ft",
+          regular_home_score: 1,
+          regular_away_score: 1,
+          extra_home_score: 0,
+          extra_away_score: 0,
+          penalty_home_score: 4,
+          penalty_away_score: 3,
+          can_predict: false,
+          can_predict_reason: "CLOSED",
+          my_prediction: null,
+          home_team: {},
+          away_team: {},
+        },
+      }),
+    });
+    await page.onLoad({ id: "match-pen" });
+    await vi.waitFor(() => expect(page.data.state).toBe("ready"));
+    expect(page.data.regularScoreText).toBe("1 : 1");
+    expect(page.data.scoreLine).toBe("90分钟 1 : 1 · 加时 1 : 1 · 点球 4 : 3");
   });
 });

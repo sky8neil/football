@@ -93,12 +93,13 @@ function validateLogoAssets() {
     }
   }
 
-  for (const folder of ["teams", "leagues"]) {
+  for (const folder of ["teams", "leagues", "cup"]) {
     const directory = resolve(miniProgramRoot, "assets", "logos", folder);
     if (!existsSync(directory)) continue;
     for (const relativePath of readdirSync(directory, { recursive: true })) {
-      if (String(relativePath).toLowerCase().endsWith(".png")) {
-        problems.push(`stale PNG remains: ${folder}/${relativePath}`);
+      const lower = String(relativePath).toLowerCase();
+      if (lower.endsWith(".png") || lower.endsWith(".svg")) {
+        problems.push(`stale non-WebP asset remains: ${folder}/${relativePath}`);
       }
     }
   }

@@ -125,7 +125,14 @@ function presentItem(item) {
   const leagueName = formatLeagueName(leagueId, item.competition_name, "比赛");
   const roundText = formatRound(item.round_id, item.league_id, item.stage, item.round_name);
   const cancelled = item.match_status === "cancelled" || item.settlement_status === "voided";
-  const points = cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score}`;
+  const points = cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score} 分`;
+  const resultClass = cancelled || item.match_score === null
+    ? "pending"
+    : item.exact_hit === true
+      ? "exact"
+      : item.wdl_hit === true
+        ? "hit"
+        : "miss";
   const resultText = cancelled
     ? (item.match_status === "abandoned" ? "比赛腰斩 · 不计分" : "比赛取消 · 不计分")
     : item.exact_hit === true
@@ -149,6 +156,7 @@ function presentItem(item) {
     predictionText: `${item.pred_home_score} : ${item.pred_away_score}`,
     actualText: cancelled ? "—" : formatScore(item.regular_home_score, item.regular_away_score),
     pointsText: points,
+    resultClass,
     resultText,
     statusText: MATCH_STATUS[item.match_status] || item.match_status,
   };

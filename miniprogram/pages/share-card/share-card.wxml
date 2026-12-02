@@ -109,13 +109,15 @@
 
           <view class="match-teams">
             <view class="m-team">
-              <image class="m-team-logo" src="{{item.homeLogo}}" mode="aspectFit" />
+              <view wx:if="{{item.homeIsPlaceholder}}" class="m-team-logo m-team-monogram">{{item.homeMonogram}}</view>
+              <image wx:else class="m-team-logo" src="{{item.homeLogo}}" mode="aspectFit" />
               <text class="m-team-name">{{item.homeNameZh}}</text>
             </view>
             <text class="m-vs">VS</text>
             <view class="m-team away">
               <text class="m-team-name">{{item.awayNameZh}}</text>
-              <image class="m-team-logo" src="{{item.awayLogo}}" mode="aspectFit" />
+              <view wx:if="{{item.awayIsPlaceholder}}" class="m-team-logo m-team-monogram">{{item.awayMonogram}}</view>
+              <image wx:else class="m-team-logo" src="{{item.awayLogo}}" mode="aspectFit" />
             </view>
           </view>
 

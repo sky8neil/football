@@ -5,6 +5,7 @@ import {
   MatchLivePhase,
   MatchStatus,
   Provider,
+  ResultSource,
   SettlementStatus,
   SyncJobType,
   TeamStatus,
@@ -632,5 +633,59 @@ describe("ProviderPostFinishVerifyService", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("[F2] post_finish_verify 遇到足球数据权威源滞后缓存 NS 时忽略回退，不阻塞 waiting 场次结算", async () => {
+    const repo = new InMemoryRepository();
+    await seedMappedMatch(repo, "1200090", Provider.FootballData);
+    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
+      Provider.FootballData,
+      "1200090",
+    );
+    const match = (await repo.matches.findById(mapping!.match_id))!;
+    await repo.matches.update({
+      ...match,
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 1,
+      regular_away_score: 0,
+      result_version: 1,
+      result_source: ResultSource.Provider,
+    });
+    await repo.matchResults.insert({
+      schema_version: 1,
+      match_id: match.match_id,
+      result_version: 1,
+      regular_home_score: 1,
+      regular_away_score: 0,
+      source: ResultSource.Provider,
+      provider_status: "FT",
+      admin_id: null,
+      reason: null,
+      created_at: NOW,
+    });
+
+    const staleNs = makeApiFixture({
+      fixtureId: 1200090,
+      statusShort: "NS",
+      date: KICKOFF_OVER_24_HOURS_AGO.toISOString(),
+      timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
+    });
+    staleNs.provider = Provider.FootballData;
+    staleNs.league.id = "PL";
+
+    const outcome = await new ProviderPostFinishVerifyService(repo, {
+      getTeams: vi.fn(async () => []),
+      getFixtures: vi.fn(async () => [staleNs]),
+    }).run(NOW);
+
+    expect(outcome).toMatchObject({
+      kind: "completed",
+      fixtures: { kind: "completed", items_read: 1, items_failed: 0 },
+    });
+    expect(await repo.anomalies.findOpenBlockingByMatch(match.match_id)).toEqual([]);
+    expect(await repo.matches.findById(match.match_id)).toMatchObject({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Waiting,
+    });
   });
 });

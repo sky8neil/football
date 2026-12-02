@@ -282,6 +282,21 @@
   flex: none;
 }
 
+.m-team-monogram {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #f2f8f3, #e3efe5);
+  border: 2rpx solid rgba(47, 138, 58, 0.16);
+  color: var(--text-secondary);
+  font-size: 18rpx;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .m-team-name {
   font-size: 26rpx;
   font-weight: 650;

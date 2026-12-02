@@ -40,8 +40,8 @@ describe("prediction week grouping", () => {
 
   it("formats kickoff using the Beijing time zone without locale APIs", () => {
     disableLocaleFormatting();
-    expect(formatShanghaiKickoff("2026-10-06T04:00:00.000Z")).toBe("10月6日周二 12:00");
-    expect(formatShanghaiKickoff("2026-10-06T16:05:00.000Z")).toBe("10月7日周三 00:05");
+    expect(formatShanghaiKickoff("2026-10-06T04:00:00.000Z")).toBe("10月6日 周二 12:00");
+    expect(formatShanghaiKickoff("2026-10-06T16:05:00.000Z")).toBe("10月7日 周三 00:05");
     expect(formatShanghaiKickoff("not-a-date")).toBe("");
   });
 

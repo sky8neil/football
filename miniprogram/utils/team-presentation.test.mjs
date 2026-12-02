@@ -135,6 +135,8 @@ describe("presentTeam", () => {
       teamId: BAYERN_ID,
       nameZh: "拜仁（服务端覆盖）",
       logo: "../../assets/logos/teams/bundesliga/bayern-munchen.webp",
+      isPlaceholderLogo: false,
+      monogram: "拜仁",
       missing: false,
     });
 
@@ -148,6 +150,8 @@ describe("presentTeam", () => {
       teamId: UNKNOWN_ID,
       nameZh: "升班马联",
       logo: "https://cdn.example.com/promoted-united.png",
+      isPlaceholderLogo: false,
+      monogram: "升班",
       missing: false,
     });
 
@@ -161,6 +165,8 @@ describe("presentTeam", () => {
       teamId: UNKNOWN_ID,
       nameZh: "升班马城",
       logo: "/assets/custom/promoted-city.png",
+      isPlaceholderLogo: false,
+      monogram: "升班",
       missing: false,
     });
 
@@ -175,8 +181,53 @@ describe("presentTeam", () => {
         teamId: UNKNOWN_ID,
         nameZh: "Promoted FC",
         logo: "../../assets/logos/placeholders/team-placeholder.png",
+        isPlaceholderLogo: true,
+        monogram: "PR",
         missing: false,
       });
     }
+  });
+
+  it("[F7] exposes isPlaceholderLogo and Chinese/English monogram badges", () => {
+    const getTeamLogo = vi.fn((_leagueId, team) => (
+      team && team.name === "Chelsea FC"
+        ? "../../assets/logos/teams/premier-league/chelsea.webp"
+        : "../../assets/logos/placeholders/team-placeholder.png"
+    ));
+    const { presentTeam } = loadPresentation(getTeamLogo);
+
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "Chelsea FC" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: false,
+      monogram: "CH",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "Wimborne Town" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "WT",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "Bristol City" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "BC",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "Barnet" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "BA",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "Reading FC" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "RE",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "长春亚泰" }, "chinese_super_league")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "长春",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "龙" }, "chinese_super_league")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "龙",
+    });
+    expect(presentTeam({ team_id: UNKNOWN_ID, name: "" }, "fa_cup")).toMatchObject({
+      isPlaceholderLogo: true,
+      monogram: "?",
+      missing: true,
+    });
   });
 });

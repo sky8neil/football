@@ -150,7 +150,7 @@ function formatKickoff(value) {
   const time = Date.parse(value || "");
   if (!Number.isFinite(time)) return "";
   const d = new Date(time + SHANGHAI_OFFSET_MS);
-  return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日${WEEKDAYS[d.getUTCDay()]} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+  return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${WEEKDAYS[d.getUTCDay()]} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
 function formatShanghaiDate(value) {

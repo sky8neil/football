@@ -55,14 +55,14 @@
             <text class="versus">vs</text>
             <view class="team away"><image src="{{prediction.awayLogo}}" mode="aspectFit"></image><text>{{prediction.awayNameZh}}</text></view>
           </view>
-          <text class="prediction-points">{{prediction.pointsText}}</text>
+          <text class="prediction-points {{prediction.resultClass}}">{{prediction.pointsText}}</text>
         </view>
         <view class="prediction-detail">
           <view class="scores">
             <text>预测 {{prediction.predictionText}}</text>
             <text class="actual">实际 {{prediction.actualText}}</text>
           </view>
-          <text class="result {{prediction.exact_hit ? 'exact' : prediction.wdl_hit ? 'hit' : prediction.match_score === null ? 'pending' : 'miss'}}">{{prediction.resultText}}</text>
+          <text class="result {{prediction.resultClass}}">{{prediction.resultText}}</text>
         </view>
         <view class="card-foot"><text>{{prediction.kickoffText}}</text></view>
       </view>

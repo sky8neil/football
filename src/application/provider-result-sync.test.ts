@@ -661,6 +661,81 @@ describe("ProviderResultSyncService", () => {
     ]);
   });
 
+  it("同分 FT 在 finish_detected_at 缺失时补齐，且不改结果账本", async () => {
+    const repo = await setup(
+      {
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Waiting,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        result_version: 1,
+        result_source: ResultSource.Provider,
+        compared_providers: [Provider.ApiFootball],
+        finish_detected_at: null,
+      },
+      makeResult(),
+    );
+    const later = new Date(NOW.getTime() + 60_000);
+
+    const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(
+      makeFixture(),
+      {},
+      later,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      result_version: 1,
+      settlement_status: SettlementStatus.Waiting,
+    });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      finish_detected_at: later,
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+    expect(await repo.matchResults.findByMatchAndVersion(MATCH_ID, 1)).toMatchObject({
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+    expect(await repo.matchResults.findByMatchAndVersion(MATCH_ID, 2)).toBeNull();
+    expect(await repo.matchResults.findLatestByMatch(MATCH_ID)).toMatchObject({
+      result_version: 1,
+    });
+  });
+
+  it("已存在 finish_detected_at 的同分 FT 不改动该字段", async () => {
+    const finishAt = new Date("2026-08-08T16:00:00.000Z");
+    const repo = await setup(
+      {
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Waiting,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        result_version: 1,
+        result_source: ResultSource.Provider,
+        compared_providers: [Provider.ApiFootball],
+        finish_detected_at: finishAt,
+      },
+      makeResult(),
+    );
+    const watched = watchMatchPatch(repo);
+
+    const outcome = await new ProviderResultSyncService(watched.repo).applyFinishedFixture(
+      makeFixture(),
+      {},
+      new Date(NOW.getTime() + 60_000),
+    );
+
+    expect(outcome).toMatchObject({ kind: "unchanged", result_version: 1 });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      finish_detected_at: finishAt,
+      result_version: 1,
+    });
+    expect(watched.patches.every((fields) => !("finish_detected_at" in fields))).toBe(true);
+  });
+
   it("AET 写入加时净增与 live_phase，结算仍用 90 分钟比分", async () => {
     const repo = await setup();
     const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(
@@ -745,6 +820,74 @@ describe("ProviderResultSyncService", () => {
     expect(await repo2.matches.findById(MATCH_ID)).toMatchObject({
       result_provider: Provider.FiveDollar,
       result_provider_used: Provider.FiveDollar,
+    });
+  });
+
+  it("[F2] applyFinishedFixture 写入或确认正式比分时自动 resolve 陈旧 NS/TBD 的 PROVIDER_STATE_CONFLICT，但保留 CANC 等真实冲突", async () => {
+    const repo = await setup({ match_status: MatchStatus.Live });
+    await repo.anomalies.insert({
+      schema_version: 1,
+      anomaly_id: newUuid(),
+      anomaly_key: `${MATCH_ID}:${AnomalyType.ProviderStateConflict}`,
+      match_id: MATCH_ID,
+      type: AnomalyType.ProviderStateConflict,
+      blocking: true,
+      status: AnomalyStatus.Open,
+      first_seen_at: new Date(NOW.getTime() - 60_000),
+      last_seen_at: new Date(NOW.getTime() - 60_000),
+      occurrence_count: 2,
+      details: {
+        provider_match_id: PROVIDER_MATCH_ID,
+        provider_status: "NS",
+        current_match_status: MatchStatus.Live,
+      },
+      resolved_at: null,
+      resolution: null,
+    });
+
+    await new ProviderResultSyncService(repo).applyFinishedFixture(makeFixture(), {}, NOW);
+    await expect(
+      repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderStateConflict}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Resolved,
+      resolution: "auto_resolved_stale_ns_on_finished",
+      resolved_at: NOW,
+    });
+
+    // 同分二次确认也应清理遗留的 TBD 冲突，而不影响 CANC 等非滞后 Scheduled 冲突
+    const repo2 = await setup(
+      {
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Waiting,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        result_version: 1,
+        result_source: ResultSource.Provider,
+        finish_detected_at: NOW,
+      },
+      makeResult(),
+    );
+    await repo2.anomalies.insert({
+      schema_version: 1,
+      anomaly_id: newUuid(),
+      anomaly_key: `${MATCH_ID}:${AnomalyType.ProviderStateConflict}`,
+      match_id: MATCH_ID,
+      type: AnomalyType.ProviderStateConflict,
+      blocking: true,
+      status: AnomalyStatus.Open,
+      first_seen_at: NOW,
+      last_seen_at: NOW,
+      occurrence_count: 1,
+      details: { provider_status: "CANC", current_match_status: MatchStatus.Finished },
+      resolved_at: null,
+      resolution: null,
+    });
+    await new ProviderResultSyncService(repo2).applyFinishedFixture(makeFixture(), {}, NOW);
+    await expect(
+      repo2.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderStateConflict}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+      blocking: true,
     });
   });
 });

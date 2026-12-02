@@ -1,4 +1,4 @@
-import { activeLeagueSeason, SUPPORTED_LEAGUES, type SupportedLeague, type SupportedLeagueId } from "../domain/config.js";
+import { activeLeagueSeason, findSupportedLeagueById, SUPPORTED_LEAGUES, type SupportedLeague, type SupportedLeagueId } from "../domain/config.js";
 import { AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
@@ -46,6 +46,155 @@ function normalizeOptionalString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+const CANONICAL_CLUB_ALIAS_MAP = new Map<string, string>([
+  ["inter", "fc internazionale milano"],
+  ["internazionale", "fc internazionale milano"],
+  ["fc internazionale", "fc internazionale milano"],
+  ["aek athens", "pae aek"],
+  ["lask", "lask linz"],
+  ["psv eindhoven", "psv"],
+  ["sporting cp", "sporting clube de portugal"],
+  ["borussia m gladbach", "borussia monchengladbach"],
+  ["borussia mgladbach", "borussia monchengladbach"],
+  ["atletico madrid", "club atletico de madrid"],
+  ["real betis", "real betis balompie"],
+  ["real sociedad", "real sociedad de futbol"],
+  ["espanyol", "rcd espanyol de barcelona"],
+  ["celta vigo", "rc celta de vigo"],
+  ["rayo vallecano", "rayo vallecano de madrid"],
+  ["deportivo de a coruna", "rc deportivo la coruna"],
+  ["real racing club", "real racing club de santander"],
+  ["rc strasbourg", "rc strasbourg alsace"],
+  ["rc lens", "racing club de lens"],
+  ["stade brestois", "stade brestois 29"],
+]);
+
+const CLUB_AFFIX_TOKENS = new Set([
+  "fc", "afc", "cf", "sc", "acf", "ac", "rc", "rcd", "ca", "ud", "ssc", "ss", "us", "as",
+  "fk", "sk", "kv", "sv", "tsg", "osc", "sco", "ogc", "aj", "bc", "cfc", "es",
+  "football", "club", "calcio", "pae", "rotterdam",
+]);
+
+function normalizeTeamBasic(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ø/gi, "o")
+    .replace(/ł/gi, "l")
+    .replace(/đ/gi, "d")
+    .replace(/ı/gi, "i")
+    .replace(/ß/g, "ss")
+    .toLowerCase()
+    .replace(/['’`]/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function canonicalAliasKey(name: string): string {
+  const basic = normalizeTeamBasic(name);
+  return CANONICAL_CLUB_ALIAS_MAP.get(basic) ?? basic;
+}
+
+function normalizeTeamCore(name: string): string {
+  return canonicalAliasKey(name)
+    .split(" ")
+    .filter((tok) => tok.length > 0 && !/^(18\d{2}|19\d{2})$/.test(tok) && !CLUB_AFFIX_TOKENS.has(tok))
+    .join(" ");
+}
+
+function eligibleLeaguePriority(batchLeague: SupportedLeague, existingLeagueId: string): number | null {
+  if (existingLeagueId === batchLeague.league_id) return 0;
+  const existingLeague = findSupportedLeagueById(existingLeagueId);
+  if (
+    (batchLeague.parent_league_id !== null && existingLeagueId === batchLeague.parent_league_id) ||
+    existingLeague?.parent_league_id === batchLeague.league_id
+  ) {
+    return 1;
+  }
+  if (
+    batchLeague.parent_league_id !== null &&
+    existingLeague?.parent_league_id === batchLeague.parent_league_id
+  ) {
+    return 2;
+  }
+  if (
+    batchLeague.league_id === "champions_league" &&
+    existingLeague !== undefined &&
+    !existingLeague.is_cup &&
+    existingLeague.league_id !== "chinese_super_league"
+  ) {
+    return 2;
+  }
+  if (
+    existingLeagueId === "champions_league" &&
+    !batchLeague.is_cup &&
+    batchLeague.league_id !== "chinese_super_league"
+  ) {
+    return 3;
+  }
+  return null;
+}
+
+function findReusableActiveTeam(
+  candidateTeams: readonly Team[],
+  batchLeague: SupportedLeague,
+  providerTeamName: string,
+): Team | null {
+  const targetBasic = normalizeTeamBasic(providerTeamName);
+  const targetAlias = canonicalAliasKey(providerTeamName);
+  const targetCore = normalizeTeamCore(providerTeamName);
+  if (targetBasic.length === 0) return null;
+
+  const scored: Array<{
+    team: Team;
+    hasNameZhRank: number;
+    leagueRank: number;
+    nameRank: number;
+  }> = [];
+
+  for (const team of candidateTeams) {
+    if (team.status !== TeamStatus.Active) continue;
+    const leagueRank = eligibleLeaguePriority(batchLeague, team.league_id);
+    if (leagueRank === null) continue;
+
+    const candBasic = normalizeTeamBasic(team.name);
+    const candAlias = canonicalAliasKey(team.name);
+    const candCore = normalizeTeamCore(team.name);
+
+    let nameRank: number | null = null;
+    if (candBasic === targetBasic || candAlias === targetAlias) {
+      nameRank = 0;
+    } else if (targetCore.length > 0 && candCore === targetCore) {
+      nameRank = 1;
+    }
+    if (nameRank === null) continue;
+
+    scored.push({
+      team,
+      hasNameZhRank: team.name_zh != null ? 0 : 1,
+      leagueRank,
+      nameRank,
+    });
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort(
+    (left, right) =>
+      left.hasNameZhRank - right.hasNameZhRank ||
+      left.leagueRank - right.leagueRank ||
+      left.nameRank - right.nameRank,
+  );
+  const best = scored[0]!;
+  const tiedCount = scored.filter(
+    (entry) =>
+      entry.hasNameZhRank === best.hasNameZhRank &&
+      entry.leagueRank === best.leagueRank &&
+      entry.nameRank === best.nameRank,
+  ).length;
+  return tiedCount === 1 ? best.team : null;
 }
 
 function parseProviderTeam(raw: ApiFootballTeam): {
@@ -166,12 +315,30 @@ export class ProviderTeamSyncService {
 
     return this.repo.withTransaction(async (tx) => {
       requireTeamSyncPorts(tx);
+      const candidateTeams: Team[] = ((await tx.teams.findAll?.()) ?? []).filter(
+        (team) => team.status === TeamStatus.Active,
+      );
       let teamsCreated = 0;
       let teamsUnchanged = 0;
 
       for (const batch of batches) {
         const seasonTeams = await tx.seasonTeams?.findByLeagueSeason(batch.league.league_id, batch.seasonId) ?? [];
         const seasonTeamIds = new Set(seasonTeams.map((team) => team.team_id));
+        const ensureSeasonTeam = async (teamId: string, provider: Provider, providerTeamId: string): Promise<void> => {
+          if (tx.seasonTeams === undefined || seasonTeamIds.has(teamId)) return;
+          seasonTeamIds.add(teamId);
+          await tx.seasonTeams.upsertMany([{
+            schema_version: SCHEMA_VERSION,
+            league_id: batch.league.league_id,
+            season_id: batch.seasonId,
+            team_id: teamId,
+            source: "map_teams",
+            provider,
+            provider_team_id: providerTeamId,
+            created_at: serverNow,
+            updated_at: serverNow,
+          }]);
+        };
         for (const raw of batch.teams) {
           const parsed = parseProviderTeam(raw);
           const existingMapping =
@@ -185,10 +352,23 @@ export class ProviderTeamSyncService {
             if (existingTeam === null) {
               throw internalError("Provider team mapping 指向不存在的 team");
             }
-            if (tx.seasonTeams && !seasonTeamIds.has(existingMapping.team_id)) {
-              seasonTeamIds.add(existingMapping.team_id);
-              await tx.seasonTeams.upsertMany([{ schema_version: SCHEMA_VERSION, league_id: batch.league.league_id, season_id: batch.seasonId, team_id: existingMapping.team_id, source: "map_teams", provider: parsed.provider, provider_team_id: parsed.provider_team_id, created_at: serverNow, updated_at: serverNow }]);
-            }
+            await ensureSeasonTeam(existingMapping.team_id, parsed.provider, parsed.provider_team_id);
+            teamsUnchanged += 1;
+            continue;
+          }
+
+          // 自动建队前先按规范化队名复用既有活跃规范队（优先带 name_zh，支持杯赛父联赛与欧冠跨联赛），防止 BSD 重复建队。
+          const reusableTeam = findReusableActiveTeam(candidateTeams, batch.league, parsed.name);
+          if (reusableTeam !== null) {
+            await tx.teamProviderMappings.insert({
+              schema_version: SCHEMA_VERSION,
+              team_id: reusableTeam.team_id,
+              provider: parsed.provider,
+              provider_team_id: parsed.provider_team_id,
+              created_at: serverNow,
+              updated_at: serverNow,
+            });
+            await ensureSeasonTeam(reusableTeam.team_id, parsed.provider, parsed.provider_team_id);
             teamsUnchanged += 1;
             continue;
           }
@@ -218,9 +398,9 @@ export class ProviderTeamSyncService {
           };
 
           await tx.teams.insert(team);
+          candidateTeams.push(team);
           await tx.teamProviderMappings.insert(mapping);
-          seasonTeamIds.add(teamId);
-          await tx.seasonTeams?.upsertMany([{ schema_version: SCHEMA_VERSION, league_id: batch.league.league_id, season_id: batch.seasonId, team_id: teamId, source: "map_teams", provider: parsed.provider, provider_team_id: parsed.provider_team_id, created_at: serverNow, updated_at: serverNow }]);
+          await ensureSeasonTeam(teamId, parsed.provider, parsed.provider_team_id);
           if (team.name_zh == null && tx.anomalies !== undefined) {
             await persistAnomalyInTransaction(
               tx,

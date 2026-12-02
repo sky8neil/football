@@ -112,6 +112,7 @@ interface MatchCursorPayload {
   league_id: string | null;
   kickoff_at: string;
   match_id: string;
+  sort_tier?: number;
 }
 
 function requireTeams(repo: Pick<AppRepository, "teams">): TeamRepository {
@@ -171,13 +172,16 @@ function parseCursorPayload(value: unknown): MatchCursorPayload {
   const payload = value as Record<string, unknown>;
   const status = payload.status;
   const leagueId = payload.league_id;
+  const sortTier = payload.sort_tier;
   if (
     payload.version !== CURSOR_VERSION ||
     (status !== null && !Object.values(MatchStatus).includes(status as MatchStatusValue)) ||
     (leagueId !== null && (typeof leagueId !== "string" || !isSupportedLeagueId(leagueId))) ||
     typeof payload.match_id !== "string" ||
     !isValidUuid(payload.match_id) ||
-    typeof payload.kickoff_at !== "string"
+    typeof payload.kickoff_at !== "string" ||
+    (sortTier !== undefined &&
+      (typeof sortTier !== "number" || !Number.isInteger(sortTier) || sortTier < 0 || sortTier > 2))
   ) {
     throw validationError("cursor 内容无效", { field: "cursor" });
   }
@@ -195,6 +199,7 @@ function parseCursorPayload(value: unknown): MatchCursorPayload {
     league_id: leagueId as string | null,
     kickoff_at: kickoffAt.toISOString(),
     match_id: payload.match_id,
+    ...(sortTier !== undefined ? { sort_tier: sortTier } : {}),
   };
 }
 
@@ -206,7 +211,16 @@ export class MatchCursorCodec {
   }
 
   encode(position: Omit<MatchCursorPayload, "version">): string {
-    const payload: MatchCursorPayload = { version: CURSOR_VERSION, ...position };
+    const payload: MatchCursorPayload = {
+      version: CURSOR_VERSION,
+      from: position.from,
+      to: position.to,
+      status: position.status,
+      league_id: position.league_id,
+      kickoff_at: position.kickoff_at,
+      match_id: position.match_id,
+      ...(position.sort_tier !== undefined ? { sort_tier: position.sort_tier } : {}),
+    };
     const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
     const signature = createHmac("sha256", this.secret).update(encoded).digest("base64url");
     return `${encoded}.${signature}`;
@@ -404,6 +418,60 @@ function toItem(
   };
 }
 
+/** 计算杯赛混排优先级：0=母联赛，1=顶级联赛球队参战的子杯赛，2=低级别球队杯赛内战。 */
+function computeCupSortTier(
+  match: Match,
+  parentLeagueId: string,
+  teamsById: ReadonlyMap<string, Team>,
+): 0 | 1 | 2 {
+  if (match.league_id === parentLeagueId) {
+    return 0;
+  }
+  const homeTeam = teamsById.get(match.home_team_id);
+  const awayTeam = teamsById.get(match.away_team_id);
+  if (homeTeam?.league_id === parentLeagueId || awayTeam?.league_id === parentLeagueId) {
+    return 1;
+  }
+  return 2;
+}
+
+function compareMatches(
+  a: Match,
+  b: Match,
+  sortTiersByMatchId: ReadonlyMap<string, number> | null,
+): number {
+  if (sortTiersByMatchId !== null) {
+    const tierDifference = (sortTiersByMatchId.get(a.match_id) ?? 2) - (sortTiersByMatchId.get(b.match_id) ?? 2);
+    if (tierDifference !== 0) {
+      return tierDifference;
+    }
+  }
+  const kickoffDifference = a.kickoff_at.getTime() - b.kickoff_at.getTime();
+  if (kickoffDifference !== 0) {
+    return kickoffDifference;
+  }
+  return a.match_id < b.match_id ? -1 : a.match_id > b.match_id ? 1 : 0;
+}
+
+function isMatchAfterCursor(
+  match: Match,
+  cursor: MatchCursorPayload,
+  sortTiersByMatchId: ReadonlyMap<string, number> | null,
+): boolean {
+  if (sortTiersByMatchId !== null && cursor.sort_tier !== undefined) {
+    const matchTier = sortTiersByMatchId.get(match.match_id) ?? 2;
+    const cursorTier = cursor.sort_tier;
+    if (matchTier !== cursorTier) {
+      return matchTier > cursorTier;
+    }
+  }
+  const kickoffIso = match.kickoff_at.toISOString();
+  return (
+    kickoffIso > cursor.kickoff_at ||
+    (kickoffIso === cursor.kickoff_at && match.match_id > cursor.match_id)
+  );
+}
+
 export class MatchQueryService {
   private readonly cursorCodec: MatchCursorCodec;
 
@@ -455,29 +523,54 @@ export class MatchQueryService {
     for (const match of loadedMatches) {
       assertMatch(match);
     }
-    const matches = loadedMatches
+    const parentLeagueId = window.league_id !== null && childCupLeagues.length > 0
+      ? window.league_id
+      : null;
+    const filteredMatches = loadedMatches
       .filter((match) => match.superseded_by == null)
       .filter((match) => findSupportedLeagueById(match.league_id) !== undefined)
       .filter((match) => allowedLeagueIds === null || allowedLeagueIds.has(match.league_id))
       .filter((match) => window.status === null || match.match_status === window.status)
       .filter((match) => match.kickoff_at.getTime() >= window.from.getTime())
-      .filter((match) => match.kickoff_at.getTime() < window.to.getTime())
-      .sort((a, b) => {
-        const kickoffDifference = a.kickoff_at.getTime() - b.kickoff_at.getTime();
-        if (kickoffDifference !== 0) {
-          return kickoffDifference;
-        }
-        return a.match_id < b.match_id ? -1 : a.match_id > b.match_id ? 1 : 0;
-      });
+      .filter((match) => match.kickoff_at.getTime() < window.to.getTime());
 
+    const teams = requireTeams(this.repo);
+    const teamsById = new Map<string, Team>();
+    const fetchedTeamIds = new Set<string>();
+    let sortTiersByMatchId: Map<string, number> | null = null;
+    if (parentLeagueId !== null) {
+      // 仅预加载当前窗口内子杯赛涉及的球队，并在分页组装阶段复用 teamsById 避免重复查库
+      const cupTeamIds = [
+        ...new Set(
+          filteredMatches
+            .filter((match) => match.league_id !== parentLeagueId)
+            .flatMap((match) => [match.home_team_id, match.away_team_id])
+            .filter((teamId) => teamId.length > 0),
+        ),
+      ];
+      if (cupTeamIds.length > 0) {
+        const cupTeamsById = await fetchByIds(teams, cupTeamIds);
+        for (const teamId of cupTeamIds) {
+          fetchedTeamIds.add(teamId);
+        }
+        for (const [teamId, team] of cupTeamsById) {
+          teamsById.set(teamId, team);
+        }
+      }
+      sortTiersByMatchId = new Map<string, number>();
+      for (const match of filteredMatches) {
+        sortTiersByMatchId.set(
+          match.match_id,
+          computeCupSortTier(match, parentLeagueId, teamsById),
+        );
+      }
+    }
+
+    const matches = [...filteredMatches].sort((a, b) => compareMatches(a, b, sortTiersByMatchId));
     const remaining = cursor === null
       ? matches
-      : matches.filter((match) =>
-        match.kickoff_at.toISOString() > cursor.kickoff_at ||
-        match.kickoff_at.toISOString() === cursor.kickoff_at && match.match_id > cursor.match_id,
-      );
+      : matches.filter((match) => isMatchAfterCursor(match, cursor, sortTiersByMatchId));
     const page = remaining.slice(0, input.limit);
-    const teams = requireTeams(this.repo);
     const canonicalIds = page.map((match) => match.canonical_match_id ?? match.match_id);
     const predictionsByCanonical = new Map<string, Prediction>();
     if (user !== null) {
@@ -489,8 +582,15 @@ export class MatchQueryService {
         predictionsByCanonical.set(prediction.canonical_match_id, prediction);
       }
     }
-    const teamIds = page.flatMap((match) => [match.home_team_id, match.away_team_id]);
-    const teamsById = await fetchByIds(teams, teamIds);
+    const missingPageTeamIds = page
+      .flatMap((match) => [match.home_team_id, match.away_team_id])
+      .filter((teamId) => teamId.length > 0 && !fetchedTeamIds.has(teamId));
+    if (missingPageTeamIds.length > 0) {
+      const pageTeamsById = await fetchByIds(teams, missingPageTeamIds);
+      for (const [teamId, team] of pageTeamsById) {
+        teamsById.set(teamId, team);
+      }
+    }
     const items: MatchListItem[] = [];
     for (const match of page) {
       const homeTeam = teamsById.get(match.home_team_id) ?? null;
@@ -514,6 +614,9 @@ export class MatchQueryService {
             league_id: window.league_id,
             kickoff_at: last.kickoff_at.toISOString(),
             match_id: last.match_id,
+            ...(sortTiersByMatchId !== null
+              ? { sort_tier: sortTiersByMatchId.get(last.match_id) ?? 2 }
+              : {}),
           })
         : null,
     };

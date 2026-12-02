@@ -260,4 +260,133 @@ describe("ProviderTeamSyncService", () => {
       logo_url: "https://cdn.example.com/promoted-town.png",
     });
   });
+
+  it("[F1] BSD 自动同步前优先按规范化队名复用既有活跃规范队（含后缀差异、杯赛父联赛与欧冠跨联赛），并防止误匹配不同俱乐部", async () => {
+    const repo = new InMemoryRepository();
+    const cityId = newUuid();
+    const interId = newUuid();
+    const gladbachId = newUuid();
+    const inactiveUnitedId = newUuid();
+
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: cityId,
+      league_id: "premier_league",
+      name: "Manchester City FC",
+      name_zh: "曼城",
+      logo_url: "https://cdn.example.com/city.png",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: interId,
+      league_id: "serie_a",
+      name: "FC Internazionale Milano",
+      name_zh: "国际米兰",
+      logo_url: "https://cdn.example.com/inter.png",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: gladbachId,
+      league_id: "bundesliga",
+      name: "Borussia Mönchengladbach",
+      name_zh: "门兴格拉德巴赫",
+      logo_url: null,
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: inactiveUnitedId,
+      league_id: "premier_league",
+      name: "Manchester United FC",
+      name_zh: "曼联",
+      logo_url: null,
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Inactive,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => {
+        if (query.leagueKey === "fa_cup") {
+          return [
+            { provider: Provider.Bsd, team: { id: 9001, name: "Manchester City" } },
+            { provider: Provider.Bsd, team: { id: 9002, name: "Manchester United" } },
+          ];
+        }
+        if (query.leagueKey === "coppa_italia") {
+          return [{ provider: Provider.Bsd, team: { id: 9003, name: "Inter" } }];
+        }
+        if (query.leagueKey === "dfb_pokal") {
+          return [{ provider: Provider.Bsd, team: { id: 9004, name: "Borussia M'gladbach" } }];
+        }
+        if (query.leagueKey === "champions_league") {
+          return [
+            { provider: Provider.Bsd, team: { id: 9001, name: "Manchester City" } },
+            { provider: Provider.Bsd, team: { id: 9005, name: "Inter Club d'Escaldes" } },
+          ];
+        }
+        return [];
+      },
+    });
+
+    const outcome = await service.sync(NOW, SyncJobType.FullScheduleVerify, [
+      "fa_cup",
+      "coppa_italia",
+      "dfb_pokal",
+      "champions_league",
+    ]);
+
+    expect(outcome).toEqual({
+      kind: "completed",
+      teams_read: 6,
+      teams_created: 2, // 仅失活的 Manchester United 替代新队 + Inter Club d'Escaldes
+      teams_unchanged: 4, // City (fa_cup 复用 + CL 命中已有映射) + Inter + Gladbach
+    });
+
+    const bsdCity = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.Bsd, "9001");
+    const bsdUnited = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.Bsd, "9002");
+    const bsdInter = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.Bsd, "9003");
+    const bsdGladbach = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.Bsd, "9004");
+    const bsdInterEscaldes = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.Bsd, "9005");
+
+    expect(bsdCity?.team_id).toBe(cityId);
+    expect(bsdInter?.team_id).toBe(interId);
+    expect(bsdGladbach?.team_id).toBe(gladbachId);
+    expect(bsdUnited?.team_id).not.toBe(cityId);
+    expect(bsdUnited?.team_id).not.toBe(inactiveUnitedId);
+    expect(bsdInterEscaldes?.team_id).not.toBe(interId);
+
+    // 复用既有带中文名球队时不得覆盖字段，也不得打开 team_name_zh_missing 异常
+    expect(await repo.teams.findById(cityId)).toMatchObject({
+      name: "Manchester City FC",
+      name_zh: "曼城",
+      logo_url: "https://cdn.example.com/city.png",
+    });
+    expect(await repo.anomalies.findByKey(`${cityId}:${AnomalyType.ProviderDataInvalid}`)).toBeNull();
+    expect(await repo.anomalies.findByKey(`${interId}:${AnomalyType.ProviderDataInvalid}`)).toBeNull();
+    expect(await repo.seasonTeams.findByLeagueSeason("fa_cup", activeLeagueSeason(SUPPORTED_LEAGUES.find((l) => l.league_id === "fa_cup")!, NOW).season_id))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ team_id: cityId })]));
+    expect(await repo.seasonTeams.findByLeagueSeason("champions_league", activeLeagueSeason(SUPPORTED_LEAGUES.find((l) => l.league_id === "champions_league")!, NOW).season_id))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ team_id: cityId })]));
+  });
 });

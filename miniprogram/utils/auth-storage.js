@@ -1,4 +1,5 @@
 const AUTH_SESSION_STORAGE_KEY = "auth_session";
+const AUTH_USER_ID_STORAGE_KEY = "auth_user_id";
 
 function parseExpiresAt(value) {
   if (typeof value !== "string" || !value) return null;
@@ -34,6 +35,20 @@ function readAuthSession() {
   }
 }
 
+function readAuthUserId() {
+  try {
+    const direct = wx.getStorageSync(AUTH_USER_ID_STORAGE_KEY);
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    const rawSession = wx.getStorageSync(AUTH_SESSION_STORAGE_KEY);
+    if (rawSession && typeof rawSession === "object" && typeof rawSession.user_id === "string" && rawSession.user_id.trim()) {
+      return rawSession.user_id.trim();
+    }
+    return "";
+  } catch (_error) {
+    return "";
+  }
+}
+
 function writeAuthSession(session) {
   const normalized = normalizeAuthSession(session);
   if (!normalized) return false;
@@ -41,15 +56,40 @@ function writeAuthSession(session) {
   return true;
 }
 
+function writeAuthUserId(userId) {
+  if (typeof userId !== "string") return false;
+  const trimmed = userId.trim();
+  if (!trimmed) return false;
+  try {
+    wx.setStorageSync(AUTH_USER_ID_STORAGE_KEY, trimmed);
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function clearAuthUserId() {
+  try {
+    wx.removeStorageSync(AUTH_USER_ID_STORAGE_KEY);
+  } catch (_error) {
+    /* ignore storage cleanup errors */
+  }
+}
+
 function clearAuthSession() {
   wx.removeStorageSync(AUTH_SESSION_STORAGE_KEY);
+  clearAuthUserId();
 }
 
 module.exports = {
   AUTH_SESSION_STORAGE_KEY,
+  AUTH_USER_ID_STORAGE_KEY,
   normalizeAuthSession,
   isAuthSessionActive,
   readAuthSession,
+  readAuthUserId,
   writeAuthSession,
+  writeAuthUserId,
+  clearAuthUserId,
   clearAuthSession,
 };
