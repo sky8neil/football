@@ -5,21 +5,11 @@ const {
   resolveFavoriteTeamSync,
   resolveFavoriteTeamRemote,
 } = require("../../services/teams.js");
-const { formatRound, formatKickoff } = require("../../utils/match-presentation.js");
+const { formatRound, formatKickoff, formatLeagueName } = require("../../utils/match-presentation.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { findTeam } = require("../../utils/team-registry.js");
 const { PLACEHOLDER } = require("../../utils/logo-registry.js");
 const { isAuthSessionActive, readAuthSession } = require("../../utils/auth-storage.js");
-
-const LEAGUE_NAMES = {
-  premier_league: "英超",
-  la_liga: "西甲",
-  serie_a: "意甲",
-  bundesliga: "德甲",
-  ligue_1: "法甲",
-  chinese_super_league: "中超",
-  champions_league: "欧冠",
-};
 
 const DELETED_API_DISPLAY_NAME = "\u5df2\u6ce8\u9500\u7528\u6237";
 const HISTORICAL_DISPLAY_NAME = "历史用户";
@@ -212,8 +202,8 @@ function presentCard(data) {
   const displayName = isDeleted ? HISTORICAL_DISPLAY_NAME : rawDisplayName;
   const favoriteTeam = resolveFavoriteTeam(payload.favorite_team_id || null, isDeleted);
   const rawMatches = Array.isArray(payload.matches) ? payload.matches : [];
-  const leagueName = LEAGUE_NAMES[payload.league_id] || payload.league_id;
-  const roundText = formatRound(payload.round_id, payload.league_id);
+  const leagueName = formatLeagueName(payload.league_id, payload.competition_name, payload.league_id);
+  const roundText = formatRound(payload.round_id, payload.league_id, payload.stage, payload.round_name);
   const numericRoundScore = Number(payload.round_score);
   const roundScoreText = Number.isFinite(numericRoundScore)
     ? (numericRoundScore > 0 ? `+${numericRoundScore}` : String(numericRoundScore))
@@ -278,7 +268,7 @@ function buildShareQuery(card) {
 
 function buildShareTitle(card) {
   const displayName = card.displayName || "预测分享卡";
-  const leagueName = card.leagueName || LEAGUE_NAMES[card.leagueId] || card.leagueId || "";
+  const leagueName = formatLeagueName(card.leagueId, card.leagueName, "");
   const roundLabel = compactRoundLabel(card.roundText, card.roundId) || "第?轮";
   if (card.showFullSummary) {
     const hasScore =

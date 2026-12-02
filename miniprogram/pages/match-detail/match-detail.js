@@ -4,7 +4,7 @@ const authService = require("../../services/auth.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { crowdPlan, crowdCard } = require("../../utils/crowd-view-model.js");
 const { COPY } = require("../../utils/crowd-copy.js");
-const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine } = require("../../utils/match-presentation.js");
+const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine, formatLeagueName } = require("../../utils/match-presentation.js");
 
 function currentLoginGeneration() {
   if (!authService || typeof authService.getLoginGeneration !== "function") return 0;
@@ -39,24 +39,14 @@ const REASON_TEXT = {
   CLOSED: "预测已截止",
 };
 
-const LEAGUE_NAMES = {
-  premier_league: "英超",
-  la_liga: "西甲",
-  serie_a: "意甲",
-  bundesliga: "德甲",
-  ligue_1: "法甲",
-  chinese_super_league: "中超",
-  champions_league: "欧冠",
-};
-
 const LEAGUE_LOGOS = {
-  premier_league: "/assets/logos/leagues/premier_league.png",
-  la_liga: "/assets/logos/leagues/la_liga.png",
-  serie_a: "/assets/logos/leagues/serie_a.png",
-  bundesliga: "/assets/logos/leagues/bundesliga.png",
-  ligue_1: "/assets/logos/leagues/ligue_1.png",
-  chinese_super_league: "/assets/logos/leagues/chinese_super_league.png",
-  champions_league: "/assets/logos/leagues/champions_league.png",
+  premier_league: "/assets/logos/leagues/premier_league.webp",
+  la_liga: "/assets/logos/leagues/la_liga.webp",
+  serie_a: "/assets/logos/leagues/serie_a.webp",
+  bundesliga: "/assets/logos/leagues/bundesliga.webp",
+  ligue_1: "/assets/logos/leagues/ligue_1.webp",
+  chinese_super_league: "/assets/logos/leagues/chinese_super_league.webp",
+  champions_league: "/assets/logos/leagues/champions_league.webp",
 };
 
 const STATUS_TEXT = {
@@ -406,7 +396,7 @@ Page({
     const scoreCaption = SCORE_CAPTION[match.match_status] || "开球时间";
     const kickoffText = formatKickoff(match.kickoff_at);
     const roundText = formatRound(match.round_id, match.league_id, match.stage, match.round_name);
-    const leagueName = match.competition_name || LEAGUE_NAMES[match.league_id] || match.league_id || "";
+    const leagueName = formatLeagueName(match.league_id, match.competition_name);
     const leagueLogo = LEAGUE_LOGOS[match.league_id] || "";
     const leagueRoundText = leagueName && roundText
       ? `${leagueName} · ${roundText}`

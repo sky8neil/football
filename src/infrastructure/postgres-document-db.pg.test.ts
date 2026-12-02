@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import pg from "pg";
-import { PeriodType, SCHEMA_VERSION } from "../domain/enums.js";
+import { MatchStatus, PeriodType, SCHEMA_VERSION } from "../domain/enums.js";
 import { calculatePeriodKey } from "../domain/time.js";
 import { defaultLevelState } from "../domain/types.js";
 import { renewSettlementLockForFinalize } from "../application/first-settlement-service.js";
@@ -17,6 +17,7 @@ import {
   type CloudBaseRepositoryConfig,
 } from "./cloudbase-db.js";
 import { CloudBaseProviderUsageStore } from "./cloudbase-provider-usage.js";
+import { createCountingDb } from "./db-op-counter.js";
 import {
   createPostgresDocumentDb,
   createPostgresQueryFn,
@@ -423,6 +424,131 @@ describe.skipIf(!ENABLED)("PostgresDocumentDb 预测历史分页 superseded_by �
       limit: 20,
     });
     expect(rows.documents.map((row) => row.prediction_id).sort()).toEqual(["p-missing", "p-null"]);
+  });
+});
+
+describe.skipIf(!ENABLED)("PostgresDocumentDb v0.3beta-opt 1.2 到期 OR 缺失 next_poll_at", () => {
+  const DUE_SCHEMA = "football_vps03_due";
+  const dueConfig = { schema: DUE_SCHEMA, namespace: NAMESPACE };
+  let pool!: pg.Pool;
+  let db!: PostgresDocumentDb;
+  let repo!: CloudBaseAppRepository;
+
+  function dueMatchDoc(id: string, extra: Record<string, unknown> = {}): CloudBaseDocument {
+    return {
+      _id: id,
+      match_id: id,
+      canonical_match_id: id,
+      superseded_by: null,
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+      home_team_id: "home",
+      away_team_id: "away",
+      kickoff_at: NOW,
+      kickoff_confirmed: true,
+      prediction_deadline_at: NOW,
+      match_status: MatchStatus.Scheduled,
+      ...extra,
+    };
+  }
+
+  beforeAll(async () => {
+    pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4 });
+    const queryFn = createPostgresQueryFn(pool);
+    const connect: PostgresConnectFn = async () => {
+      const client = await pool.connect();
+      return {
+        query: createPostgresQueryFn(client),
+        release: (err?: Error) => client.release(err),
+      };
+    };
+    db = createPostgresDocumentDb(queryFn, dueConfig, { connect });
+    repo = new CloudBaseAppRepository(REPO_CONFIG, db);
+    const plan = buildPostgresSchemaPlan(NAMESPACE, DUE_SCHEMA);
+    await pool.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(DUE_SCHEMA)}`);
+    for (const fn of plan.functions) await pool.query(fn.sql);
+    const table = plan.tables.find((item) => item.logical === "matches");
+    if (table === undefined) throw new Error("missing matches table plan");
+    await pool.query(table.sql);
+    const index = plan.indexes.find((item) => item.name === "ix_matches_next_poll_at");
+    if (index === undefined) throw new Error("missing ix_matches_next_poll_at");
+    await pool.query(index.sql);
+  });
+
+  afterAll(async () => {
+    if (pool === undefined) return;
+    await pool.query(`DROP SCHEMA IF EXISTS ${quoteIdent(DUE_SCHEMA)} CASCADE`);
+    await pool.end();
+  });
+
+  it("单条 OR 查询保持到期/缺失/null/superseded/状态/开球/排序/日期语义", async () => {
+    await pool.query(`TRUNCATE ${qualifiedTable(DUE_SCHEMA, matches())}`);
+    const at = (offsetMs: number): Date => new Date(NOW.getTime() + offsetMs);
+    const documents: Array<[string, Record<string, unknown>]> = [
+      ["due-old", { next_poll_at: at(-3 * 60_000) }],
+      ["due-a", { next_poll_at: at(-2 * 60_000) }],
+      ["due-b", { next_poll_at: at(-2 * 60_000) }],
+      ["due-finished", { next_poll_at: at(-60_000), match_status: MatchStatus.Finished }],
+      ["due-postponed", { next_poll_at: NOW, match_status: "postponed" }],
+      ["future", { next_poll_at: at(60_000) }],
+      ["missing-live-old", { kickoff_at: at(-3 * 60 * 60_000), match_status: MatchStatus.Live }],
+      ["missing-scheduled", { kickoff_at: at(-2 * 60 * 60_000) }],
+      ["missing-null", { next_poll_at: null, kickoff_at: at(-60 * 60_000) }],
+      ["missing-future-kickoff", { kickoff_at: at(60 * 60_000) }],
+      ["missing-finished", { kickoff_at: at(-60 * 60_000), match_status: MatchStatus.Finished }],
+      ["missing-postponed", { kickoff_at: at(-60 * 60_000), match_status: "postponed" }],
+      ["superseded-due", { next_poll_at: at(-2 * 60_000), superseded_by: "due-a" }],
+      ["superseded-missing", { kickoff_at: at(-60 * 60_000), superseded_by: "due-a" }],
+    ];
+    for (const [id, extra] of documents) {
+      await db.add(matches(), id, dueMatchDoc(id, extra));
+    }
+
+    const found = await repo.matches.findDueByNextPollAt(NOW);
+    expect(found.map((match) => match.match_id)).toEqual([
+      "due-old",
+      "due-a",
+      "due-b",
+      "due-finished",
+      "due-postponed",
+      "missing-live-old",
+      "missing-scheduled",
+      "missing-null",
+    ]);
+    expect(found.find((match) => match.match_id === "due-old")?.next_poll_at).toBeInstanceOf(Date);
+    expect(found.find((match) => match.match_id === "due-old")?.kickoff_at).toBeInstanceOf(Date);
+    expect(found.find((match) => match.match_id === "missing-scheduled")?.next_poll_at).toBeUndefined();
+    expect(found.find((match) => match.match_id === "missing-null")?.next_poll_at).toBeNull();
+
+    const dueOnly = await repo.matches.findDueByNextPollAt(NOW, { includeMissingNextPollAt: false });
+    expect(dueOnly.map((match) => match.match_id)).toEqual([
+      "due-old",
+      "due-a",
+      "due-b",
+      "due-finished",
+      "due-postponed",
+    ]);
+  });
+
+  it("经 db-op-counter 只对 matches 计一次 read", async () => {
+    await pool.query(`TRUNCATE ${qualifiedTable(DUE_SCHEMA, matches())}`);
+    await db.add(matches(), "counted-due", dueMatchDoc("counted-due", {
+      next_poll_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const counted = createCountingDb(db);
+    const countedRepo = new CloudBaseAppRepository(REPO_CONFIG, counted.db);
+
+    counted.counter.begin();
+    const found = await countedRepo.matches.findDueByNextPollAt(NOW);
+    const ops = counted.counter.end();
+
+    expect(found.map((match) => match.match_id)).toEqual(["counted-due"]);
+    expect(ops).toEqual({
+      read: 1,
+      write: 0,
+      by_collection: [{ collection: matches(), read: 1, write: 0 }],
+    });
   });
 });
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=Football resident jobs worker (VPS realtime profile)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=neilxu
+WorkingDirectory=/home/neilxu/football/current
+EnvironmentFile=/home/neilxu/football/shared/football.env
+Environment=FOOTBALL_PG_POOL_MAX=2
+ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/worker.js
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

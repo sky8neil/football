@@ -173,10 +173,11 @@ function compareMatchIdAsc(left: string, right: string): number {
   return left < right ? -1 : 1;
 }
 
-function isDueByNextPollAt(match: Match, nowMs: number): boolean {
+function isDueByNextPollAt(match: Match, nowMs: number, includeMissingNextPollAt = true): boolean {
   if (match.superseded_by != null) return false;
   if (match.next_poll_at instanceof Date && match.next_poll_at.getTime() <= nowMs) return true;
   if (match.next_poll_at != null) return false;
+  if (!includeMissingNextPollAt) return false;
   if (match.match_status !== MatchStatus.Scheduled && match.match_status !== MatchStatus.Live) return false;
   return match.kickoff_at instanceof Date && match.kickoff_at.getTime() <= nowMs;
 }
@@ -580,7 +581,8 @@ export class CloudBaseAppRepository implements AppRepository {
       findSettlementTodos: async (query) => this.findSettlementTodos(query),
       findSettlementFallbackPage: async (query) => this.findSettlementFallbackPage(query),
       findActiveWindow: async (query) => this.findActiveWindow(query),
-      findDueByNextPollAt: async (now) => this.findDueByNextPollAt(now),
+      findDueByNextPollAt: async (now, options) => this.findDueByNextPollAt(now, options),
+      findMissingNextPollAt: async () => this.findMissingNextPollAt(),
       insert: async (match) => {
         assertMatchResultVersionInvariants(match);
         if (match.superseded_by !== null) {
@@ -1186,13 +1188,32 @@ export class CloudBaseAppRepository implements AppRepository {
     return selectActiveWindow(collected.values(), query);
   }
 
-  private async findDueByNextPollAt(now: Date): Promise<Match[]> {
-    const range = this.db.lteFilter?.("next_poll_at", now);
-    const rows = range === undefined
-      ? await this.where<Match>("matches", {})
-      : await this.where<Match>("matches", range);
-    // 范围条件下推匹配不到缺失 next_poll_at；开球已到的 scheduled/live 另查，轮询写回后收敛。
-    const legacy = range === undefined ? [] : await this.findMatchesMissingNextPollAt(now);
+  private async findDueByNextPollAt(
+    now: Date,
+    options?: { includeMissingNextPollAt?: boolean },
+  ): Promise<Match[]> {
+    const includeMissingNextPollAt = options?.includeMissingNextPollAt !== false;
+    const dedicated = this.db.findDueMatchesByNextPollAt;
+    let rows: Match[];
+    let legacy: Match[] = [];
+    if (dedicated !== undefined) {
+      // PostgreSQL 单条 OR 查询：到期 OR 缺失 next_poll_at 且 scheduled/live 且已开球。
+      const documents = await dedicated.call(this.db, {
+        collection: this.collection("matches"),
+        now,
+        includeMissingNextPollAt,
+      });
+      rows = documents.map((document) => withoutId<Match>("matches", document));
+    } else {
+      const range = this.db.lteFilter?.("next_poll_at", now);
+      rows = range === undefined
+        ? await this.where<Match>("matches", {})
+        : await this.where<Match>("matches", range);
+      // 范围条件下推匹配不到缺失 next_poll_at。默认另查开球已到的 scheduled/live；显式 false 时不做该兜底。
+      legacy = !includeMissingNextPollAt || range === undefined
+        ? []
+        : await this.findMatchesMissingNextPollAt(now);
+    }
     const nowMs = now.getTime();
     const seen = new Set<string>();
     const merged: Match[] = [];
@@ -1201,7 +1222,9 @@ export class CloudBaseAppRepository implements AppRepository {
       seen.add(match.match_id);
       merged.push(match);
     }
-    return merged.filter((match) => isDueByNextPollAt(match, nowMs)).sort(compareDueByNextPollAt);
+    return merged
+      .filter((match) => isDueByNextPollAt(match, nowMs, includeMissingNextPollAt))
+      .sort(compareDueByNextPollAt);
   }
 
   private async findMatchesMissingNextPollAt(now: Date): Promise<Match[]> {
@@ -1212,6 +1235,15 @@ export class CloudBaseAppRepository implements AppRepository {
       return this.where<Match>("matches", filter);
     }));
     return groups.flat();
+  }
+
+  private async findMissingNextPollAt(): Promise<Match[]> {
+    const groups = await Promise.all([MatchStatus.Scheduled, MatchStatus.Live].map((status) =>
+      this.where<Match>("matches", { match_status: status })));
+    return groups
+      .flat()
+      .filter((match) => match.superseded_by == null && match.next_poll_at == null)
+      .sort(compareDueByNextPollAt);
   }
 
   /**

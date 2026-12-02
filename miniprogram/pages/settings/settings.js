@@ -9,13 +9,13 @@ const { clearAuth } = authService;
 
 const TEAM_PLACEHOLDER = "/assets/logos/placeholders/team-placeholder.png";
 const LEAGUES = [
-  { id: "premier_league", name: "英超", logo: "/assets/logos/leagues/premier_league.png" },
-  { id: "la_liga", name: "西甲", logo: "/assets/logos/leagues/la_liga.png" },
-  { id: "serie_a", name: "意甲", logo: "/assets/logos/leagues/serie_a.png" },
-  { id: "bundesliga", name: "德甲", logo: "/assets/logos/leagues/bundesliga.png" },
-  { id: "ligue_1", name: "法甲", logo: "/assets/logos/leagues/ligue_1.png" },
-  { id: "chinese_super_league", name: "中超", logo: "/assets/logos/leagues/chinese_super_league.png" },
-  { id: "champions_league", name: "欧冠其他球队", logo: "/assets/logos/leagues/champions_league.png" },
+  { id: "premier_league", name: "英超", logo: "/assets/logos/leagues/premier_league.webp" },
+  { id: "la_liga", name: "西甲", logo: "/assets/logos/leagues/la_liga.webp" },
+  { id: "serie_a", name: "意甲", logo: "/assets/logos/leagues/serie_a.webp" },
+  { id: "bundesliga", name: "德甲", logo: "/assets/logos/leagues/bundesliga.webp" },
+  { id: "ligue_1", name: "法甲", logo: "/assets/logos/leagues/ligue_1.webp" },
+  { id: "chinese_super_league", name: "中超", logo: "/assets/logos/leagues/chinese_super_league.webp" },
+  { id: "champions_league", name: "欧冠其他球队", logo: "/assets/logos/leagues/champions_league.webp" },
 ];
 const LEAGUE_ORDER = LEAGUES.map((league) => league.id);
 const LEAGUE_NAMES = LEAGUES.reduce((acc, league) => {

@@ -578,6 +578,32 @@ export function compilePostgresDocumentQuery(
   return { sql, params };
 }
 
+export function compileDueMatchesByNextPollAt(
+  config: PostgresDocumentDbConfig,
+  params: {
+    collection: string;
+    now: Date;
+    includeMissingNextPollAt: boolean;
+  },
+): CompiledSql {
+  const table = qualifiedCollection(config.schema, params.collection);
+  const pollExpr = postgresDocumentFieldExpr(config.schema, "matches", "next_poll_at");
+  const kickoffExpr = postgresDocumentFieldExpr(config.schema, "matches", "kickoff_at");
+  const statusExpr = postgresDocumentFieldExpr(config.schema, "matches", "match_status");
+  const supersededExpr = postgresDocumentFieldExpr(config.schema, "matches", "superseded_by");
+  const matchIdExpr = postgresDocumentFieldExpr(config.schema, "matches", "match_id");
+  const queryParams: unknown[] = [encodeQueryValue(params.now)];
+  let missingSql = "";
+  if (params.includeMissingNextPollAt) {
+    queryParams.push(MatchStatus.Scheduled, MatchStatus.Live, encodeQueryValue(params.now));
+    missingSql = ` OR (${pollExpr} IS NULL AND ${statusExpr} IN ($2, $3) AND ${kickoffExpr} <= $4::timestamptz)`;
+  }
+  return {
+    sql: `SELECT document FROM ${table} WHERE ${supersededExpr} IS NULL AND (${pollExpr} <= $1::timestamptz${missingSql}) ORDER BY ${pollExpr} ASC NULLS LAST, CASE WHEN ${pollExpr} IS NULL THEN ${kickoffExpr} END ASC NULLS LAST, ${matchIdExpr} ASC`,
+    params: queryParams,
+  };
+}
+
 export function compilePredictionHistoryPage(
   config: PostgresDocumentDbConfig,
   params: {
@@ -1019,6 +1045,19 @@ export class PostgresDocumentDb implements CloudBaseDb {
     after?: { kickoff_at: Date; match_id: string } | null;
   }): Promise<CloudBaseDocument[]> {
     const compiled = compileSettlementFallbackPage(this.config, params);
+    const result = await this.queryFn(compiled.sql, compiled.params);
+    return result.rows.flatMap((row) => {
+      const document = asDocument(row.document);
+      return document === null ? [] : [decodeDocument(params.collection, document)];
+    });
+  }
+
+  async findDueMatchesByNextPollAt(params: {
+    collection: string;
+    now: Date;
+    includeMissingNextPollAt: boolean;
+  }): Promise<CloudBaseDocument[]> {
+    const compiled = compileDueMatchesByNextPollAt(this.config, params);
     const result = await this.queryFn(compiled.sql, compiled.params);
     return result.rows.flatMap((row) => {
       const document = asDocument(row.document);

@@ -192,6 +192,12 @@ export function createCountingDb(db: CloudBaseDb): { db: CloudBaseDb; counter: D
         return inner.findSettlementFallbackPage!(params);
       };
     }
+    if (inner.findDueMatchesByNextPollAt) {
+      wrapped.findDueMatchesByNextPollAt = async (params) => {
+        bump("read", params.collection);
+        return inner.findDueMatchesByNextPollAt!(params);
+      };
+    }
     if (inner.findAnomalyPage) {
       wrapped.findAnomalyPage = async (params) => {
         bump("read", params.collection);

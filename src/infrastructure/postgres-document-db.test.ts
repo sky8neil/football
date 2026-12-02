@@ -11,13 +11,14 @@ import {
   type CloudBaseRepositoryConfig,
 } from "./cloudbase-db.js";
 import { UniqueConstraintError } from "./repositories.js";
-import { JSONB_UTC_TIMESTAMPTZ_FUNCTION, postgresDocumentFieldExpr } from "./postgres-schema.js";
+import { JSONB_UTC_TIMESTAMPTZ_FUNCTION, buildPostgresSchemaPlan, postgresDocumentFieldExpr } from "./postgres-schema.js";
 import {
   POSTGRES_IN_OP,
   POSTGRES_LT_OP,
   POSTGRES_LTE_OP,
   POSTGRES_NE_OP,
   compileAnomalyPage,
+  compileDueMatchesByNextPollAt,
   compileLatestRegularBoardSnapshot,
   compilePostgresAdjustCounter,
   compilePostgresBeginTransaction,
@@ -2997,5 +2998,44 @@ describe("PostgresDocumentDb 事务内 getForUpdate 与局部 patch [Slice 2]", 
       `SELECT document FROM "${SCHEMA}"."${matches()}" WHERE ${statusExpr} = $1 ORDER BY ${kickoffExpr} ASC, ${matchIdExpr} ASC LIMIT $2`,
     );
     expect(compiled.params).toEqual([MatchStatus.Scheduled, 10]);
+  });
+
+  it("[v0.3beta-opt 1.2] 到期 OR 缺失 next_poll_at 单条查询与索引表达式一致", () => {
+    const compiled = compileDueMatchesByNextPollAt(CONFIG, {
+      collection: matches(),
+      now: NOW,
+      includeMissingNextPollAt: true,
+    });
+    const pollExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "next_poll_at");
+    const kickoffExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "kickoff_at");
+    const statusExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "match_status");
+    const supersededExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "superseded_by");
+    const matchIdExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "match_id");
+    expect(compiled.sql).toBe(
+      `SELECT document FROM "${SCHEMA}"."${matches()}" WHERE ${supersededExpr} IS NULL AND (${pollExpr} <= $1::timestamptz OR (${pollExpr} IS NULL AND ${statusExpr} IN ($2, $3) AND ${kickoffExpr} <= $4::timestamptz)) ORDER BY ${pollExpr} ASC NULLS LAST, CASE WHEN ${pollExpr} IS NULL THEN ${kickoffExpr} END ASC NULLS LAST, ${matchIdExpr} ASC`,
+    );
+    expect(compiled.params).toEqual([
+      NOW.toISOString(),
+      MatchStatus.Scheduled,
+      MatchStatus.Live,
+      NOW.toISOString(),
+    ]);
+
+    const index = buildPostgresSchemaPlan(NAMESPACE, SCHEMA).indexes
+      .find((item) => item.name === "ix_matches_next_poll_at");
+    expect(index?.sql).toContain(`(${pollExpr})`);
+    expect(compiled.sql).toContain(`${pollExpr} <= $1::timestamptz`);
+    expect(compiled.sql).toContain(`${pollExpr} IS NULL`);
+
+    const dueOnly = compileDueMatchesByNextPollAt(CONFIG, {
+      collection: matches(),
+      now: NOW,
+      includeMissingNextPollAt: false,
+    });
+    expect(dueOnly.sql).toBe(
+      `SELECT document FROM "${SCHEMA}"."${matches()}" WHERE ${supersededExpr} IS NULL AND (${pollExpr} <= $1::timestamptz) ORDER BY ${pollExpr} ASC NULLS LAST, CASE WHEN ${pollExpr} IS NULL THEN ${kickoffExpr} END ASC NULLS LAST, ${matchIdExpr} ASC`,
+    );
+    expect(dueOnly.sql).not.toContain(`${pollExpr} IS NULL AND`);
+    expect(dueOnly.params).toEqual([NOW.toISOString()]);
   });
 });

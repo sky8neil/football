@@ -440,7 +440,12 @@ export interface MatchRepository {
   findSettlementFallbackPage(query: SettlementTodoQuery): Promise<Match[]>;
   /** RP09：按比赛窗口在数据库侧筛选候选，避免整赛季读入内存。 */
   findActiveWindow(query: ActiveWindowQuery): Promise<Match[]>;
-  findDueByNextPollAt(now: Date): Promise<Match[]>;
+  /** 不传 options 时含缺失 next_poll_at 的开球兜底；includeMissingNextPollAt 为 false 时排除。 */
+  findDueByNextPollAt(
+    now: Date,
+    options?: { includeMissingNextPollAt?: boolean },
+  ): Promise<Match[]>;
+  findMissingNextPollAt?(): Promise<Match[]>;
   insert(match: Match): Promise<void>;
   update(match: Match): Promise<void>;
   /** 事务内按 match_id 行锁读取。事务外必须拒绝；缺失返回 null。 */
@@ -915,10 +920,11 @@ function compareMatchIdAsc(left: string, right: string): number {
   return left < right ? -1 : 1;
 }
 
-function isDueByNextPollAt(match: Match, nowMs: number): boolean {
+function isDueByNextPollAt(match: Match, nowMs: number, includeMissingNextPollAt = true): boolean {
   if (match.superseded_by != null) return false;
   if (match.next_poll_at instanceof Date && match.next_poll_at.getTime() <= nowMs) return true;
   if (match.next_poll_at != null) return false;
+  if (!includeMissingNextPollAt) return false;
   if (match.match_status !== MatchStatus.Scheduled && match.match_status !== MatchStatus.Live) return false;
   return match.kickoff_at instanceof Date && match.kickoff_at.getTime() <= nowMs;
 }
@@ -1198,7 +1204,8 @@ export class InMemoryRepository implements AppRepository {
       findSettlementTodos: (query) => self.findSettlementTodos(query),
       findSettlementFallbackPage: (query) => self.findSettlementFallbackPage(query),
       findActiveWindow: (query) => self.findActiveWindow(query),
-      findDueByNextPollAt: (now) => self.findDueByNextPollAt(now),
+      findDueByNextPollAt: (now, options) => self.findDueByNextPollAt(now, options),
+      findMissingNextPollAt: () => self.findMissingNextPollAt(),
       insert: (match) => self.insertMatch(match),
       update: (match) => self.updateMatch(match),
       findByIdForUpdate: (matchId) => self.findMatchByIdForUpdate(matchId),
@@ -1933,10 +1940,23 @@ export class InMemoryRepository implements AppRepository {
     return selectActiveWindow(this.store.matchesById.values(), query);
   }
 
-  private async findDueByNextPollAt(now: Date): Promise<Match[]> {
+  private async findDueByNextPollAt(
+    now: Date,
+    options?: { includeMissingNextPollAt?: boolean },
+  ): Promise<Match[]> {
     const nowMs = now.getTime();
+    const includeMissingNextPollAt = options?.includeMissingNextPollAt !== false;
     return [...this.store.matchesById.values()]
-      .filter((match) => isDueByNextPollAt(match, nowMs))
+      .filter((match) => isDueByNextPollAt(match, nowMs, includeMissingNextPollAt))
+      .sort(compareDueByNextPollAt);
+  }
+
+  private async findMissingNextPollAt(): Promise<Match[]> {
+    return [...this.store.matchesById.values()]
+      .filter((match) =>
+        match.superseded_by == null &&
+        match.next_poll_at == null &&
+        (match.match_status === MatchStatus.Scheduled || match.match_status === MatchStatus.Live))
       .sort(compareDueByNextPollAt);
   }
 

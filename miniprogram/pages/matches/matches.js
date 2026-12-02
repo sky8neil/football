@@ -7,7 +7,7 @@ const { getLeagueStatus } = require("../../services/leagues.js");
 const { resolveDefaultLeagueFromStatus } = require("../../utils/matches-default-league.js");
 const { createUuidV4, submitPrediction } = require("../../services/predictions.js");
 const { COPY: CROWD_COPY } = require("../../utils/crowd-copy.js");
-const { formatRound, formatLiveLabel, formatScoreLine } = require("../../utils/match-presentation.js");
+const { formatRound, formatLiveLabel, formatScoreLine, formatLeagueName } = require("../../utils/match-presentation.js");
 const { buildCardState } = require("../../utils/match-card-state.js");
 const { currentSeasonId } = require("../../utils/rankings-view-model.js");
 const { formatLevelSeasonLabel } = require("../../utils/level-season.js");
@@ -512,7 +512,9 @@ Page({
       draft = { home: 0, away: 0 };
     }
     const uiState = submitted ? "submitted_locked" : (storedUi && storedUi !== "submitted_locked" ? storedUi : "collapsed");
-    const leagueName = item.competition_name || (LEAGUES.find((league) => league.id === item.league_id) || {}).name || "比赛";
+    const leagueName = typeof formatLeagueName === "function"
+      ? formatLeagueName(item.league_id, item.competition_name, "比赛")
+      : (item.competition_name || (LEAGUES.find((league) => league.id === item.league_id) || {}).name || "比赛");
     const roundText = formatRound(item.round_id, item.league_id, item.stage, item.round_name);
     const leagueId = item.league_id || this.data.selectedLeague;
     const homePresented = presentTeam(item.home_team, leagueId);

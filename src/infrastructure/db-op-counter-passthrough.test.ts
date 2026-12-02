@@ -309,6 +309,36 @@ describe("createCountingDb passthrough of inFilter/lteFilter", () => {
     expect(counter.end()).toEqual({ read: 0, write: 0, by_collection: [] });
   });
 
+  it("[v0.3beta-opt 1.2] 透传 findDueMatchesByNextPollAt 并只计一次 read", async () => {
+    const inner = new FakeDb(true, true) as CloudBaseDb;
+    const seen: unknown[] = [];
+    inner.findDueMatchesByNextPollAt = async (params) => {
+      seen.push(params);
+      return [];
+    };
+    const { db, counter } = createCountingDb(inner);
+    const params = { collection: "ft_matches", now: NOW, includeMissingNextPollAt: true };
+
+    counter.begin();
+    await expect(db.findDueMatchesByNextPollAt!(params)).resolves.toEqual([]);
+    expect(seen).toEqual([params]);
+    expect(counter.end()).toEqual({
+      read: 1,
+      write: 0,
+      by_collection: [{ collection: "ft_matches", read: 1, write: 0 }],
+    });
+
+    await db.transaction(async (tx) => {
+      counter.begin();
+      await expect(tx.findDueMatchesByNextPollAt!(params)).resolves.toEqual([]);
+      expect(counter.end()).toEqual({
+        read: 1,
+        write: 0,
+        by_collection: [{ collection: "ft_matches", read: 1, write: 0 }],
+      });
+    });
+  });
+
   it("[Slice 3.2/3.3] 透传 deleteWhere({ limit })、findLatestRegularBoardSnapshot、findSettlementFallbackPage 与 findAnomalyPage 并准确计数", async () => {
     const inner = new FakeDb(true, true) as CloudBaseDb;
     const seen: Record<string, unknown> = {};

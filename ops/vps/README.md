@@ -8,8 +8,11 @@
 |---|---|---|---|
 | API | `src/gateway/http.ts` | `dist/gateway/http.js` | `/usr/bin/node …/dist/gateway/http.js` |
 | 单轮任务 | `src/jobs/tick.ts` | `dist/jobs/tick.js` | `/usr/bin/node …/dist/jobs/tick.js` |
+| 常驻 worker | `src/jobs/worker.ts` | `dist/jobs/worker.js` | `/usr/bin/node …/dist/jobs/worker.js` |
 
 `npm run jobs:tick` 会先 `build` 再跑 `node dist/jobs/tick.js`。systemd 在 release 目录已构建后应直接执行编译产物，不要再走 npm script。
+
+常驻 worker 启动时只初始化一次 `pg.Pool`，随后按自然分钟串行执行 `--mode=realtime` 的同一套调度逻辑。上一轮未结束时跳过该分钟，`SIGTERM` / `SIGINT` 会等待当前轮结束并关闭连接池。
 
 API 监听写死为 `127.0.0.1:8787`（`GATEWAY_LISTEN_HOST` / `GATEWAY_LISTEN_PORT`）。进程不读 `PORT`。SIGTERM 时 `server.close()`，`close` 事件里关闭 PostgreSQL 连接池。
 
@@ -20,9 +23,10 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 | 文件 | 用途 |
 |---|---|
 | `football-api.service` | API unit，`Type=simple`（含 `postgresql.service` 依赖、资源限额与进程沙箱） |
-| `football-jobs.service` | 实时轮任务，`Type=oneshot`（`--mode=realtime`，`TimeoutStartSec=150`，`FOOTBALL_PG_POOL_MAX=5`） |
-| `football-jobs.timer` | 每分钟（VPS 实时档，`*:*:00`），`Persistent=true` |
-| `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=5`） |
+| `football-jobs.service` | 实时轮任务，`Type=oneshot`（`--mode=realtime`，`TimeoutStartSec=150`，`FOOTBALL_PG_POOL_MAX=2`，`MemoryMax=256M`，`NoNewPrivileges=true`，`PrivateTmp=true`）；保留作 worker 的一键回滚 |
+| `football-jobs.timer` | 每分钟（VPS 实时档，`*:*:00`），`Persistent=true`；启用 worker 后可停用 |
+| `football-worker.service` | 常驻实时 worker，`Type=simple`（`Restart=on-failure`，`RestartSec=5`，`MemoryMax=256M`，`FOOTBALL_PG_POOL_MAX=2`） |
+| `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=2`，`MemoryMax=256M`，`NoNewPrivileges=true`，`PrivateTmp=true`） |
 | `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true` |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
 | `football.env.example` | VPS EnvironmentFile 占位，无真实凭据 |
@@ -62,19 +66,40 @@ npm run cloudbase:deploy         # 预检已串在部署链第一位，云端降
 # 1. 收紧凭据文件权限（仅运行用户可读）
 chmod 600 /home/neilxu/football/shared/football.env
 
-# 2. 安装依赖、构建与数据库/管理员初始化
+# 2. 安装依赖并构建
+# 方案 A（VPS 本机编译）：全量安装、类型检查、编译后立刻裁掉 devDependencies，仅保留 pg
 npm ci
 npm run typecheck
 npm run build
-npm run vps:db -- --plan
-npm run vps:db -- --apply
-npm run vps:admin -- --apply --openid <wechat-openid>
-npm run jobs:tick -- --dry-run
+npm prune --omit=dev
 
-# 3. 启用 API 与双定时器（realtime 每分钟 + periodic 15m 错峰）
-sudo cp ops/vps/football-api.service ops/vps/football-jobs.* ops/vps/football-periodic.* /etc/systemd/system/
+# 方案 B（推荐，本地/CI 产包）：本地执行 npm run build 后，只同步
+# dist/、admin/、scripts/、ops/、package.json、package-lock.json。
+# VPS 不装开发依赖、不编译：
+# npm ci --omit=dev
+
+# 生产构建走 tsconfig.build.json：declaration 关闭（不产出 .d.ts），sourceMap 保留。
+# prune 或 npm ci --omit=dev 之后，不要再跑会先执行 tsc 的 npm script
+# （vps:db、vps:admin、jobs:tick、vps:preflight、deploy:preflight）。直接跑已编译入口。
+
+# 3. 数据库与管理员初始化
+node scripts/vps-db.mjs --plan
+node scripts/vps-db.mjs --apply
+node scripts/vps-admin.mjs --apply --openid <wechat-openid>
+node dist/jobs/tick.js --dry-run
+
+# 4. 启用 API、常驻实时 worker 与 periodic 定时器
+sudo cp ops/vps/football-api.service ops/vps/football-worker.service ops/vps/football-jobs.* ops/vps/football-periodic.* /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now football-api.service football-jobs.timer football-periodic.timer
+sudo systemctl disable --now football-jobs.timer  # 已启用旧实时 timer 时先停用，避免双跑
+sudo systemctl enable --now football-api.service football-worker.service football-periodic.timer
+```
+
+worker 异常退出由 systemd 自动拉起。需要回滚到 oneshot 模式时：
+
+```bash
+sudo systemctl disable --now football-worker.service
+sudo systemctl enable --now football-jobs.timer
 ```
 
 ### 独立 Web 管理端（`/admin/`）与一次性登录令牌
@@ -84,15 +109,17 @@ sudo systemctl enable --now football-api.service football-jobs.timer football-pe
 推荐通过 CLI 为活跃管理员签发短期一次性登录令牌（`login_token`）：
 
 ```bash
-npm run vps:admin -- --issue-login --openid <wechat-openid>
+node scripts/vps-admin.mjs --issue-login --openid <wechat-openid>
 ```
+
+生产目录若仍保留 devDependencies，也可用 `npm run vps:admin -- --issue-login --openid <wechat-openid>`（该 script 会先 `build`）。
 
 也可在 `football.env` 中可选配置 `FOOTBALL_ADMIN_LOGIN_SECRET`（未配置时回退至 `FOOTBALL_MATCH_CURSOR_SECRET`）；若需启用口令登录，需配置哈希口令映射。
 
 模板校验（本仓库可做，不启动服务）：
 
 ```bash
-systemd-analyze verify ops/vps/football-api.service ops/vps/football-jobs.service ops/vps/football-jobs.timer ops/vps/football-periodic.service ops/vps/football-periodic.timer
+systemd-analyze verify ops/vps/football-api.service ops/vps/football-worker.service ops/vps/football-jobs.service ops/vps/football-jobs.timer ops/vps/football-periodic.service ops/vps/football-periodic.timer
 systemd-analyze calendar '*-*-* *:*:00' '*-*-* *:01/15:00'
 caddy validate --config ops/vps/Caddyfile --adapter caddyfile
 ```

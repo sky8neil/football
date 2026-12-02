@@ -111,7 +111,7 @@ function schedulerPolicy(
   };
 }
 
-function createHandle(
+export function createJobsTickHandle(
   config: GatewayRuntimeConfig,
   env: Record<string, string | undefined>,
   log: (entry: Record<string, unknown>) => void,
@@ -141,6 +141,73 @@ function createHandle(
   };
 }
 
+export interface JobsTickExecutionOptions {
+  mode: TickMode;
+  serverNow: Date;
+  log: (entry: Record<string, unknown>) => void;
+  dryRun?: boolean;
+}
+
+export async function executeJobsTick(
+  handle: JobsTickHandle,
+  options: JobsTickExecutionOptions,
+): Promise<JobsTickResult> {
+  const { mode, serverNow, log } = options;
+  if (options.dryRun === true) {
+    const planned = await planScheduledJobs({ runtime: handle.application, serverNow, mode });
+    const todos = mode === "periodic"
+      ? []
+      : await handle.application.repo.matches.findSettlementTodos({ limit: 100 });
+    const plan = {
+      event: "jobs_tick_plan",
+      dry_run: true,
+      mode,
+      server_now: serverNow.toISOString(),
+      tasks: planned.tasks,
+      settlement: planned.settlement,
+      settlement_todo_count: todos.length,
+      wired_periodic_tasks: planned.wired_periodic_tasks,
+      unwired_periodic_tasks: planned.unwired_periodic_tasks,
+      settlement_orchestration_tasks: planned.settlement_orchestration_tasks,
+      fifteen_items_complete: planned.fifteen_items_complete,
+    };
+    log(plan);
+    return { exitCode: 0, plan };
+  }
+
+  handle.counter.begin();
+  const startedAt = Date.now();
+  let scheduled: Awaited<ReturnType<typeof runScheduledJobs>>;
+  let dbOps: ReturnType<JobsTickHandle["counter"]["end"]>;
+  try {
+    scheduled = await runScheduledJobs({ runtime: handle.application, serverNow, mode });
+  } finally {
+    dbOps = handle.counter.end();
+  }
+  const timerSummary = buildTimerSummary({
+    taskTypes: TIMER_TASK_TYPES,
+    provider: providerScheduleSummary(scheduled.providerData),
+    settlements: scheduled.settlements,
+    dbOps,
+    durationMs: Date.now() - startedAt,
+    errors: scheduled.errors,
+  });
+  const summary = {
+    ...timerSummary,
+    mode,
+    wired_periodic_tasks: WIRED_PERIODIC_TASKS,
+    unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
+    settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
+    fifteen_items_complete: true,
+  };
+  log({ event: "timer_summary", ...summary });
+  const failed = scheduled.errors.length > 0
+    || settlementFailed(scheduled.settlements)
+    || timerSummary.outcome === "failed"
+    || timerSummary.outcome === "partial";
+  return { exitCode: failed ? 1 : 0, summary };
+}
+
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
   const env = options.env ?? process.env;
   const argv = options.argv ?? process.argv.slice(2);
@@ -152,58 +219,11 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
     const mode = parseTickMode(argv);
     const config = loadGatewayRuntimeConfig(env);
     handle = options.assemble === undefined
-      ? createHandle(config, env, log)
+      ? createJobsTickHandle(config, env, log)
       : await options.assemble(config);
     const policy = schedulerPolicy(config, handle.application.providerSources.sync_profile);
     log({ ...policy, mode });
-    if (dryRun) {
-      const planned = await planScheduledJobs({ runtime: handle.application, serverNow, mode });
-      const todos = mode === "periodic"
-        ? []
-        : await handle.application.repo.matches.findSettlementTodos({ limit: 100 });
-      const plan = {
-        event: "jobs_tick_plan",
-        dry_run: true,
-        mode,
-        server_now: serverNow.toISOString(),
-        tasks: planned.tasks,
-        settlement: planned.settlement,
-        settlement_todo_count: todos.length,
-        wired_periodic_tasks: planned.wired_periodic_tasks,
-        unwired_periodic_tasks: planned.unwired_periodic_tasks,
-        settlement_orchestration_tasks: planned.settlement_orchestration_tasks,
-        fifteen_items_complete: planned.fifteen_items_complete,
-      };
-      log(plan);
-      return { exitCode: 0, plan };
-    }
-
-    handle.counter.begin();
-    const startedAt = Date.now();
-    const scheduled = await runScheduledJobs({ runtime: handle.application, serverNow, mode });
-    const dbOps = handle.counter.end();
-    const timerSummary = buildTimerSummary({
-      taskTypes: TIMER_TASK_TYPES,
-      provider: providerScheduleSummary(scheduled.providerData),
-      settlements: scheduled.settlements,
-      dbOps,
-      durationMs: Date.now() - startedAt,
-      errors: scheduled.errors,
-    });
-    const summary = {
-      ...timerSummary,
-      mode,
-      wired_periodic_tasks: WIRED_PERIODIC_TASKS,
-      unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
-      settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
-      fifteen_items_complete: true,
-    };
-    log({ event: "timer_summary", ...summary });
-    const failed = scheduled.errors.length > 0
-      || settlementFailed(scheduled.settlements)
-      || timerSummary.outcome === "failed"
-      || timerSummary.outcome === "partial";
-    return { exitCode: failed ? 1 : 0, summary };
+    return await executeJobsTick(handle, { mode, serverNow, log, dryRun });
   } catch (error) {
     log({
       event: "jobs_tick_error",

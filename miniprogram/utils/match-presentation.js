@@ -1,3 +1,32 @@
+const LEAGUE_NAMES = {
+  premier_league: "英超",
+  la_liga: "西甲",
+  serie_a: "意甲",
+  bundesliga: "德甲",
+  ligue_1: "法甲",
+  chinese_super_league: "中超",
+  champions_league: "欧冠",
+  fa_cup: "足总杯",
+  efl_cup: "联赛杯",
+  copa_del_rey: "国王杯",
+  coppa_italia: "意大利杯",
+  dfb_pokal: "德国杯",
+  coupe_de_france: "法国杯",
+};
+
+const ENGLISH_ORDINAL_WORDS = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+};
+
 const CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS = {
   9: "附加赛 首回合",
   10: "附加赛 次回合",
@@ -25,10 +54,31 @@ function formatNumericRound(num, leagueId) {
   return `第 ${num} 轮`;
 }
 
+function formatLeagueName(leagueId, competitionName, fallback) {
+  const explicit = typeof competitionName === "string" ? competitionName.trim() : "";
+  if (explicit) return explicit;
+  const id = typeof leagueId === "string" ? leagueId.trim() : "";
+  if (id && LEAGUE_NAMES[id]) return LEAGUE_NAMES[id];
+  if (fallback !== undefined) return fallback;
+  return id || "";
+}
+
 function mapEnglishRoundLabel(raw) {
   if (typeof raw !== "string") return "";
   const normalized = raw.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
   if (!normalized) return "";
+  if (/\bpreliminary\b/.test(normalized)) {
+    return "预赛";
+  }
+  if (/\bqualifying\b/.test(normalized)) {
+    return "资格赛";
+  }
+  if (/\b(?:third|3rd)\s+place\b/.test(normalized)) {
+    return "三四名决赛";
+  }
+  if (/\bplay\s*offs?\b/.test(normalized)) {
+    return "附加赛";
+  }
   if (normalized.includes("semi") || /(?:^|\s)1[\/\s]2(?:\s|$)/.test(normalized)) {
     return "半决赛";
   }
@@ -50,6 +100,19 @@ function mapEnglishRoundLabel(raw) {
   if (earlyFraction) {
     return `1/${earlyFraction[1]} 决赛`;
   }
+  if (/\b(?:round of|last)\s*32\b/.test(normalized)) return "1/16 决赛";
+  if (/\b(?:round of|last)\s*64\b/.test(normalized)) return "1/32 决赛";
+  if (/\b(?:round of|last)\s*128\b/.test(normalized)) return "1/64 决赛";
+
+  const ordinalNum = normalized.match(/^(\d+)(?:st|nd|rd|th)\s+round$/);
+  if (ordinalNum) return `第 ${Number(ordinalNum[1])} 轮`;
+  const roundAfter = normalized.match(/^(?:round|regular season)\s+(\d+)$/);
+  if (roundAfter) return `第 ${Number(roundAfter[1])} 轮`;
+  const wordRound = normalized.match(/^([a-z]+)\s+round$/);
+  if (wordRound && ENGLISH_ORDINAL_WORDS[wordRound[1]]) {
+    return `第 ${ENGLISH_ORDINAL_WORDS[wordRound[1]]} 轮`;
+  }
+
   if (
     /\bfinals?\b/.test(normalized) &&
     !/(?:(?:^|\s)1[\/\s](?:16|32|64|128)(?:\s|$)|round of (?:32|64|128)|play ?off|preliminary|qualifying|third|3rd|consolation)/.test(normalized)
@@ -183,6 +246,8 @@ function formatScoreLine(item) {
 }
 
 module.exports = {
+  LEAGUE_NAMES,
+  formatLeagueName,
   formatRound,
   formatKickoff,
   formatShanghaiDate,

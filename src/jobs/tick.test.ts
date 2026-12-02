@@ -3,7 +3,9 @@ import { SyncJobType } from "../domain/enums.js";
 import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import { UNWIRED_PERIODIC_TASKS, WIRED_PERIODIC_TASKS } from "../runtime/scheduled-jobs.js";
-import { parseTickMode, runJobsTick, type JobsTickHandle } from "./tick.js";
+import { executeJobsTick, parseTickMode, runJobsTick, type JobsTickHandle } from "./tick.js";
+import { createCountingDb } from "../infrastructure/db-op-counter.js";
+import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 
 const ENV = {
   FOOTBALL_ENVIRONMENT: "test",
@@ -445,5 +447,52 @@ describe("runJobsTick", () => {
       assemble: async () => handle,
     });
     expect(bad.exitCode).toBe(1);
+  });
+
+  it("closes db op counter in finally even when runScheduledJobs throws", async () => {
+    const innerDb: CloudBaseDb = {
+      get: async () => null,
+      add: async () => undefined,
+      update: async () => undefined,
+      query: async () => [],
+      count: async () => 0,
+      transaction: async (work) => work(innerDb),
+    };
+    const counted = createCountingDb(innerDb);
+    const endSpy = vi.spyOn(counted.counter, "end");
+    const beginTickCache = vi.fn().mockImplementationOnce(() => {
+      throw new Error("cache boom");
+    });
+    const base = handleStub({
+      providerRegistry: {
+        beginTickCache,
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+      },
+    });
+    const handle: JobsTickHandle = {
+      ...base,
+      counter: counted.counter,
+    };
+
+    await expect(
+      executeJobsTick(handle, {
+        mode: "realtime",
+        serverNow: new Date("2026-08-09T00:00:00.000Z"),
+        log: vi.fn(),
+      }),
+    ).rejects.toThrow("cache boom");
+
+    expect(endSpy).toHaveBeenCalledTimes(1);
+    expect(counted.counter.active).toBe(false);
+
+    const next = await executeJobsTick(handle, {
+      mode: "realtime",
+      serverNow: new Date("2026-08-09T00:01:00.000Z"),
+      log: vi.fn(),
+    });
+    expect(next.exitCode).toBe(0);
+    expect(endSpy).toHaveBeenCalledTimes(2);
+    expect(counted.counter.active).toBe(false);
   });
 });

@@ -12,6 +12,7 @@ import { createDueMatchFallbackObserver, createDueMatchObserver } from "../appli
 import { createOneHourRecheckObserver } from "../application/one-hour-recheck-run.js";
 import { createSecondaryScoreObserver } from "../application/secondary-score-observer.js";
 import { pollDueMatches } from "../application/due-match-poll-run.js";
+import { backfillMissingNextPollAt } from "../application/match-poll-backfill.js";
 import { ProviderResultSyncService } from "../application/provider-result-sync.js";
 import { ProviderSyncDispatcher, type ProviderSyncJobType, type ProviderSyncOutcome } from "../application/provider-sync-dispatcher.js";
 import { DAILY_CONSISTENCY_MISMATCH_CODE } from "../application/daily-consistency-service.js";
@@ -990,6 +991,8 @@ export async function runDuePeriodicJobs(input: {
   const ran: string[] = [];
   const failed: ProviderJobFailed[] = [];
   const errors: unknown[] = [];
+  const backfill = await backfillMissingNextPollAt(input.runtime.repo, input.serverNow, input.runtime.log);
+  errors.push(...backfill.errors);
   let leagueSeasonsOutcome: LeagueSeasonMaintenanceResult | null = null;
   for (const decision of decisions) {
     if (decision.action === "skip") {

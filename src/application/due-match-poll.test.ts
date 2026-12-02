@@ -122,4 +122,26 @@ describe("runDueMatchPoll", () => {
 
     expect(result).toEqual({ bucket: "ran", match_ids: [due.match_id] });
   });
+
+  it("首轮周期回填前仍实时兜底缺失 next_poll_at 的历史 scheduled/live 比赛", async () => {
+    const repo = new InMemoryRepository();
+    const scheduled = {
+      ...makeMatch("00000000-0000-4000-8000-000000000316", null),
+      match_status: "scheduled" as const,
+      kickoff_at: new Date(NOW.getTime() - 60_000),
+    };
+    const live = {
+      ...makeMatch("00000000-0000-4000-8000-000000000317", null),
+      match_status: "live" as const,
+      kickoff_at: new Date(NOW.getTime() - 30 * 60_000),
+    };
+    await repo.matches.insert(scheduled);
+    await repo.matches.insert(live);
+
+    expect((await repo.matches.findDueByNextPollAt(NOW)).map((match) => match.match_id))
+      .toEqual([live.match_id, scheduled.match_id]);
+    const result = await runDueMatchPoll(repo, NOW);
+
+    expect(result).toEqual({ bucket: "ran", match_ids: [live.match_id, scheduled.match_id] });
+  });
 });

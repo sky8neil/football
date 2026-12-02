@@ -6,17 +6,8 @@ const { getLeagueLogo } = require("../../utils/logo-registry.js");
 const { findTeam } = require("../../utils/team-registry.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { groupPredictionsByWeek } = require("../../utils/prediction-history.js");
-const { formatRound, formatKickoff } = require("../../utils/match-presentation.js");
+const { formatRound, formatKickoff, formatLeagueName } = require("../../utils/match-presentation.js");
 
-const LEAGUE_NAMES = {
-  premier_league: "英超",
-  la_liga: "西甲",
-  serie_a: "意甲",
-  bundesliga: "德甲",
-  ligue_1: "法甲",
-  chinese_super_league: "中超",
-  champions_league: "欧冠",
-};
 const MAX_EMPTY_SCAN_PAGES = 5;
 const MATCH_STATUS = {
   scheduled: "未开赛",
@@ -91,12 +82,12 @@ function buildShareRoundChoices(items, seasonsByLeague) {
     const key = `${leagueId}|${seasonId}|${roundId}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const leagueName = LEAGUE_NAMES[leagueId] || leagueId;
+    const leagueName = formatLeagueName(leagueId, item && item.competition_name, leagueId);
     const seasons = (seasonsByLeague && seasonsByLeague[leagueId]) || [];
     const matchedSeason = seasons.find((season) => season && season.id === seasonId);
     const rawSeasonLabel = (matchedSeason && matchedSeason.label) || seasonId.replace(/_/g, "—");
     const seasonLabel = String(rawSeasonLabel).replace(/(\d{4})\/(\d{4})/, "$1—$2");
-    const roundText = formatRound(roundId) || roundId;
+    const roundText = formatRound(roundId, leagueId, item && item.stage, item && item.round_name) || roundId;
     choices.push({
       key,
       leagueId,
@@ -131,8 +122,8 @@ function presentItem(item) {
   const leagueId = item.league_id;
   const homePresented = presentTeam(resolveHistoryTeam(item.home_team, item.home_team_id), leagueId);
   const awayPresented = presentTeam(resolveHistoryTeam(item.away_team, item.away_team_id), leagueId);
-  const leagueName = LEAGUE_NAMES[leagueId] || "比赛";
-  const roundText = formatRound(item.round_id, item.league_id);
+  const leagueName = formatLeagueName(leagueId, item.competition_name, "比赛");
+  const roundText = formatRound(item.round_id, item.league_id, item.stage, item.round_name);
   const cancelled = item.match_status === "cancelled" || item.settlement_status === "voided";
   const points = cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score}`;
   const resultText = cancelled
@@ -302,7 +293,7 @@ Page({
           seen.add(leagueId);
           leagues.push({
             id: leagueId,
-            name: LEAGUE_NAMES[leagueId] || leagueId,
+            name: formatLeagueName(leagueId, item && item.competition_name, leagueId),
           });
         }
         if (!seasonsByLeague[leagueId]) seasonsByLeague[leagueId] = [];
@@ -356,7 +347,7 @@ Page({
             shareSeasonIndex = seasonOffset + 1;
             shareSeasonId = seasonId;
             const rounds = roundsBySeason[leagueId + "|" + seasonId] || [];
-            shareRoundOptions = [SHARE_ROUND_PLACEHOLDER, ...rounds.map((round) => formatRound(round))];
+            shareRoundOptions = [SHARE_ROUND_PLACEHOLDER, ...rounds.map((round) => formatRound(round, leagueId))];
           }
         }
       }

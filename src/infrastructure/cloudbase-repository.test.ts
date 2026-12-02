@@ -2799,3 +2799,54 @@ describe("CloudBaseAppRepository.findDueByNextPollAt", () => {
     expect(found).toEqual([]);
   });
 });
+
+describe("CloudBaseAppRepository.findMissingNextPollAt", () => {
+  it.each([
+    ["无范围下推", () => new MemoryCloudBaseDb()],
+    ["有 lteFilter", () => new RangeAwareMemoryCloudBaseDb()],
+  ])("%s 时只返回 scheduled/live、未 superseded 且缺失 next_poll_at 的比赛", async (_label, createDb) => {
+    const repo = createCloudBaseRepository(createDb());
+    const scheduled = makeWindowMatch({
+      match_id: "missing-scheduled",
+      match_status: MatchStatus.Scheduled,
+      kickoff_at: new Date(NOW.getTime() + 60_000),
+    });
+    const live = makeWindowMatch({
+      match_id: "missing-live",
+      match_status: MatchStatus.Live,
+      kickoff_at: new Date(NOW.getTime() - 60_000),
+    });
+    const finished = makeWindowMatch({
+      match_id: "missing-finished",
+      match_status: MatchStatus.Finished,
+    });
+    const scheduledWithPoll = makeWindowMatch({
+      match_id: "scheduled-with-poll",
+      match_status: MatchStatus.Scheduled,
+      next_poll_at: new Date(NOW.getTime() + 60_000),
+    });
+    const replacement = makeWindowMatch({
+      match_id: "replacement",
+      canonical_match_id: "replacement",
+      match_status: MatchStatus.Scheduled,
+      kickoff_at: new Date(NOW.getTime() + 2 * 60_000),
+      next_poll_at: new Date(NOW.getTime() + 3 * 60_000),
+    });
+    const superseded = makeWindowMatch({
+      match_id: "missing-superseded",
+      canonical_match_id: "replacement",
+      match_status: MatchStatus.Scheduled,
+    });
+    for (const match of [scheduled, live, finished, scheduledWithPoll, replacement, superseded]) {
+      await repo.matches.insert(match);
+    }
+    await repo.matches.update({ ...superseded, superseded_by: replacement.match_id });
+
+    const found = await repo.matches.findMissingNextPollAt!();
+
+    expect(found.map((match) => match.match_id)).toEqual([
+      live.match_id,
+      scheduled.match_id,
+    ]);
+  });
+});

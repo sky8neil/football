@@ -30,6 +30,12 @@ function loadTeamRegistry() {
   });
 }
 
+function expectWebp(file) {
+  const header = readFileSync(file).subarray(0, 12);
+  expect(header.subarray(0, 4).toString("ascii")).toBe("RIFF");
+  expect(header.subarray(8, 12).toString("ascii")).toBe("WEBP");
+}
+
 function loadLogoRegistry() {
   const teamRegistry = loadTeamRegistry();
   return loadCommonJs(join(HERE, "logo-registry.js"), (id) => {
@@ -42,32 +48,32 @@ describe("mini program league logos", () => {
   it("resolves the Bundesliga and Serie A logos from packaged assets", () => {
     const registry = loadLogoRegistry();
     const logoPaths = {
-      bundesliga: "../../assets/logos/leagues/bundesliga.png",
-      serie_a: "../../assets/logos/leagues/serie_a.png",
+      bundesliga: "../../assets/logos/leagues/bundesliga.webp",
+      serie_a: "../../assets/logos/leagues/serie_a.webp",
     };
 
     for (const [leagueId, logoPath] of Object.entries(logoPaths)) {
       expect(registry.getLeagueLogo(leagueId)).toBe(logoPath);
-      expect(existsSync(join(ROOT, "assets", "logos", "leagues", `${leagueId}.png`))).toBe(true);
+      expect(existsSync(join(ROOT, "assets", "logos", "leagues", `${leagueId}.webp`))).toBe(true);
       expect(registry.getTeamLogo(leagueId, "unknown-team")).toBe(registry.PLACEHOLDER);
     }
   });
 
   it("keeps the design and mini program manifests in sync for the new leagues", () => {
-    const paths = [
-      join(ROOT, "assets", "logos", "manifest.json"),
-      join(ROOT, "..", "docs", "design", "assets", "logos", "manifest.json"),
-    ];
-    const manifests = paths.map((path) => JSON.parse(readFileSync(path, "utf8")));
+    const miniManifest = JSON.parse(readFileSync(join(ROOT, "assets", "logos", "manifest.json"), "utf8"));
+    const designManifest = JSON.parse(readFileSync(join(ROOT, "..", "docs", "design", "assets", "logos", "manifest.json"), "utf8"));
+    const withoutExtension = (path) => path.replace(/\.(?:png|webp)$/, "");
+    const stripPaths = (teamLogos) => Object.fromEntries(
+      Object.entries(teamLogos).map(([slug, path]) => [slug, withoutExtension(path)]),
+    );
 
-    for (const manifest of manifests) {
-      for (const leagueId of LEAGUE_IDS) {
-        expect(manifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.png`);
-        expect(manifest.team_logos[leagueId]).toEqual(manifests[0].team_logos[leagueId]);
-        const registered = loadLogoRegistry().MANIFEST[leagueId].teams;
-        expect(Object.keys(registered).length).toBe(leagueId === "bundesliga" ? 18 : 20);
-        expect(Object.fromEntries(Object.entries(registered).map(([slug, path]) => [slug, path.replace("../../", "")]))).toEqual(manifest.team_logos[leagueId]);
-      }
+    for (const leagueId of LEAGUE_IDS) {
+      expect(miniManifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.webp`);
+      expect(designManifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.png`);
+      expect(stripPaths(designManifest.team_logos[leagueId])).toEqual(stripPaths(miniManifest.team_logos[leagueId]));
+      const registered = loadLogoRegistry().MANIFEST[leagueId].teams;
+      expect(Object.keys(registered).length).toBe(leagueId === "bundesliga" ? 18 : 20);
+      expect(Object.fromEntries(Object.entries(registered).map(([slug, path]) => [slug, path.replace("../../", "")]))).toEqual(miniManifest.team_logos[leagueId]);
     }
   });
 });
@@ -117,7 +123,7 @@ describe("new Bundesliga and Serie A team assets", () => {
     for (const [slug, path] of Object.entries(r.MANIFEST[league].teams)) {
       expect(r.getTeamLogo(league, { team_id: "uuid", name: slug })).toBe(path);
       expect(existsSync(join(ROOT, "pages", "matches", path))).toBe(true);
-      expect(readFileSync(join(ROOT, "pages", "matches", path)).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expectWebp(join(ROOT, "pages", "matches", path));
     }
   });
   it.each([
@@ -191,11 +197,11 @@ describe("team_id-first logo resolution", () => {
 
   it("resolves all 15 non-top-5 Champions League teams by name and team_id", () => {
     const r = loadLogoRegistry();
-    expect(r.getLeagueLogo("champions_league")).toBe("../../assets/logos/leagues/champions_league.png");
+    expect(r.getLeagueLogo("champions_league")).toBe("../../assets/logos/leagues/champions_league.webp");
     expect(Object.keys(r.MANIFEST.champions_league.teams)).toHaveLength(15);
     for (const [slug, path] of Object.entries(r.MANIFEST.champions_league.teams)) {
       expect(existsSync(join(ROOT, "pages", "matches", path))).toBe(true);
-      expect(readFileSync(join(ROOT, "pages", "matches", path)).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expectWebp(join(ROOT, "pages", "matches", path));
       expect(r.getTeamLogo("champions_league", slug)).toBe(path);
     }
     expect(r.getTeamLogo("champions_league", "FK Bodø/Glimt")).toBe(r.MANIFEST.champions_league.teams["bodo-glimt"]);

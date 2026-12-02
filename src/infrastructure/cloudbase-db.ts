@@ -93,6 +93,15 @@ export interface CloudBaseDb {
     limit: number;
     after?: { kickoff_at: Date; match_id: string } | null;
   }): Promise<CloudBaseDocument[]>;
+  /**
+   * 专有单条查询：已到期，或缺失 next_poll_at 且 scheduled/live 且已开球。
+   * 仅 PostgreSQL 实现；未实现时仓储保留原有范围查询 + 缺失兜底。
+   */
+  findDueMatchesByNextPollAt?(params: {
+    collection: string;
+    now: Date;
+    includeMissingNextPollAt: boolean;
+  }): Promise<CloudBaseDocument[]>;
   findAnomalyPage?(params: CloudBaseAnomalyPageQuery): Promise<CloudBaseDocument[]>;
   findAuditLogPage?(params: CloudBaseAuditLogPageQuery): Promise<CloudBaseDocument[]>;
   /** 专有聚合：按 COALESCE(canonical_match_id, match_id) 统计单场胜平负预测分布。 */

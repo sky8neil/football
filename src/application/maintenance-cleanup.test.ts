@@ -305,8 +305,10 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
     }));
   });
 
-  it("永不按时间自动物理删除关键审计与观测 provider_snapshots (A-S3-11)", async () => {
-    const oldCreatedAt = new Date(NOW.getTime() - 365 * DAY_MS);
+  it("关键审计 event_type 不豁免 180 天清理：早于截止删除，179 天与恰在截止保留 (A-S3-11)", async () => {
+    const cutoff = new Date(
+      NOW.getTime() - MAINTENANCE_CLEANUP_DEFAULTS.providerSnapshotsRetentionDays * DAY_MS,
+    );
     const eventTypes = [
       "discovered",
       "kickoff_changed",
@@ -317,16 +319,21 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
       "admin_conflict",
       "provider_error",
     ] as const;
-    const { db, store } = makeCleanupFakeDb({
-      provider_snapshots: eventTypes.map((eventType, idx) => ({
-        _id: `snap-${idx}`,
-        event_type: eventType,
-        created_at: oldCreatedAt,
-      })),
-    });
+    const rows: StoredRow[] = [];
+    for (const [idx, eventType] of eventTypes.entries()) {
+      rows.push(
+        { _id: `old-${idx}`, event_type: eventType, created_at: new Date(cutoff.getTime() - 1) },
+        { _id: `exact-${idx}`, event_type: eventType, created_at: cutoff },
+        { _id: `keep-${idx}`, event_type: eventType, created_at: new Date(NOW.getTime() - 179 * DAY_MS) },
+      );
+    }
+    const { db, store } = makeCleanupFakeDb({ provider_snapshots: rows });
     const res = await new MaintenanceCleanupService({ db, namespace: NS }).run(NOW);
-    expect(res.deleted.provider_snapshots).toBe(0);
-    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))).toHaveLength(eventTypes.length);
+    expect(res.deleted.provider_snapshots).toBe(eventTypes.length);
+    expect(res.truncated).toBe(false);
+    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((row) => row._id)).toEqual(
+      eventTypes.flatMap((_, idx) => [`exact-${idx}`, `keep-${idx}`]),
+    );
   });
 
   it("只清理超过 15 天的 football_data 快照，其他 provider_snapshots 保留", async () => {
@@ -350,5 +357,236 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
       "bsd-40d",
       "no-provider-40d",
     ]);
+  });
+
+  it("football_data 超过 15 天删除、14 天保留；非 football_data 超过 180 天删除，179 天与恰在截止保留", async () => {
+    const fdCutoff = new Date(
+      NOW.getTime() - MAINTENANCE_CLEANUP_DEFAULTS.footballDataSnapshotsRetentionDays * DAY_MS,
+    );
+    const allCutoff = new Date(
+      NOW.getTime() - MAINTENANCE_CLEANUP_DEFAULTS.providerSnapshotsRetentionDays * DAY_MS,
+    );
+    const otherProviders = ["5dollar", "bsd", "openfoot", "sportapi", "api_football"] as const;
+    const rows: StoredRow[] = [
+      { _id: "fd-before-15", provider: "football_data", created_at: new Date(fdCutoff.getTime() - 1) },
+      { _id: "fd-16d", provider: "football_data", created_at: new Date(NOW.getTime() - 16 * DAY_MS) },
+      { _id: "fd-exact-15", provider: "football_data", created_at: fdCutoff },
+      { _id: "fd-14d", provider: "football_data", created_at: new Date(NOW.getTime() - 14 * DAY_MS) },
+      { _id: "fd-200d", provider: "football_data", created_at: new Date(NOW.getTime() - 200 * DAY_MS) },
+    ];
+    for (const provider of otherProviders) {
+      rows.push(
+        { _id: `${provider}-before-180`, provider, created_at: new Date(allCutoff.getTime() - 1) },
+        { _id: `${provider}-181d`, provider, created_at: new Date(NOW.getTime() - 181 * DAY_MS) },
+        { _id: `${provider}-exact-180`, provider, created_at: allCutoff },
+        { _id: `${provider}-179d`, provider, created_at: new Date(NOW.getTime() - 179 * DAY_MS) },
+      );
+    }
+    rows.push(
+      { _id: "anon-before-180", created_at: new Date(allCutoff.getTime() - 1) },
+      { _id: "anon-exact-180", created_at: allCutoff },
+      { _id: "anon-179d", created_at: new Date(NOW.getTime() - 179 * DAY_MS) },
+      { _id: "bsd-16d", provider: "bsd", created_at: new Date(NOW.getTime() - 16 * DAY_MS) },
+    );
+
+    const { db, store } = makeCleanupFakeDb({
+      provider_snapshots: rows,
+      users: [{ _id: "u1", career_points: 100 }],
+      predictions: [{ _id: "p1", user_id: "u1" }],
+      matches: [{ _id: "m1", status: "finished" }],
+      settlements: [{ _id: "s1", status: "applied" }],
+    });
+    const result = await new MaintenanceCleanupService({ db, namespace: NS }).run(NOW);
+
+    expect(result.truncated).toBe(false);
+    expect(result.deleted).toEqual({
+      auth_sessions: 0,
+      provider_usage: 0,
+      sync_logs: 0,
+      provider_snapshots: 3 + otherProviders.length * 2 + 1,
+      board_snapshots: 0,
+    });
+    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((row) => row._id)).toEqual([
+      "fd-exact-15",
+      "fd-14d",
+      ...otherProviders.flatMap((provider) => [`${provider}-exact-180`, `${provider}-179d`]),
+      "anon-exact-180",
+      "anon-179d",
+      "bsd-16d",
+    ]);
+    expect(store.get(cloudBaseCollectionName(NS, "users"))).toHaveLength(1);
+    expect(store.get(cloudBaseCollectionName(NS, "predictions"))).toHaveLength(1);
+    expect(store.get(cloudBaseCollectionName(NS, "matches"))).toHaveLength(1);
+    expect(store.get(cloudBaseCollectionName(NS, "settlements"))).toHaveLength(1);
+  });
+
+  it("provider_snapshots 多批次累计删除数，且每批完成后续租", async () => {
+    const d = (daysAgo: number) => new Date(NOW.getTime() - daysAgo * DAY_MS);
+    const rows: StoredRow[] = [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        _id: `fd-16-${idx}`,
+        provider: "football_data",
+        created_at: d(16),
+      })),
+      ...Array.from({ length: 4 }, (_, idx) => ({
+        _id: `bsd-181-${idx}`,
+        provider: "bsd",
+        created_at: d(181),
+      })),
+      { _id: "fd-14d", provider: "football_data", created_at: d(14) },
+      { _id: "bsd-179d", provider: "bsd", created_at: d(179) },
+      { _id: "openfoot-exact-180", provider: "openfoot", created_at: d(180) },
+    ];
+    const { db, store } = makeCleanupFakeDb({ provider_snapshots: rows });
+    const table = cloudBaseCollectionName(NS, "provider_snapshots");
+    const snapshotRemoved: number[] = [];
+    const originalDeleteWhere = db.deleteWhere!;
+    db.deleteWhere = async (col, filter, options) => {
+      const removed = await originalDeleteWhere(col, filter, options);
+      if (col === table) snapshotRemoved.push(removed);
+      return removed;
+    };
+    const seenSizes: number[] = [];
+    const onProgress = vi.fn(async () => {
+      seenSizes.push(store.get(table)?.length ?? 0);
+    });
+
+    const service = new MaintenanceCleanupService({
+      db,
+      namespace: NS,
+      batchSize: 2,
+      maxBatchesPerTarget: 10,
+    });
+    const result = await service.run(NOW, onProgress);
+
+    // 5 条 football_data：2+2+1；4 条超 180 天：2+2 后补一次 0 才停。0 批不计入删除数。
+    expect(snapshotRemoved).toEqual([2, 2, 1, 2, 2, 0]);
+    expect(result.deleted.provider_snapshots).toBe(9);
+    expect(result.truncated).toBe(false);
+    expect(onProgress).toHaveBeenCalledTimes(seenSizes.length);
+    // usage 两组 + sync_logs 各空删一批，然后才是快照批次。
+    expect(seenSizes).toEqual([12, 12, 12, 10, 8, 7, 5, 3, 3]);
+    expect(store.get(table)?.map((row) => row._id)).toEqual([
+      "fd-14d",
+      "bsd-179d",
+      "openfoot-exact-180",
+    ]);
+  });
+
+  it("provider_snapshots 达到批次上限时截断，未扫到的行与边界行保留，删除数按批累加", async () => {
+    const d = (daysAgo: number) => new Date(NOW.getTime() - daysAgo * DAY_MS);
+    const rows: StoredRow[] = [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        _id: `fd-20-${idx}`,
+        provider: "football_data",
+        created_at: d(20),
+      })),
+      ...Array.from({ length: 3 }, (_, idx) => ({
+        _id: `fd-200-${idx}`,
+        provider: "football_data",
+        created_at: d(200),
+      })),
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        _id: `bsd-200-${idx}`,
+        provider: "bsd",
+        created_at: d(200),
+      })),
+      { _id: "fd-14d", provider: "football_data", created_at: d(14) },
+      { _id: "bsd-179d", provider: "bsd", created_at: d(179) },
+      { _id: "sportapi-exact-180", provider: "sportapi", created_at: d(180) },
+    ];
+    const { db, store } = makeCleanupFakeDb({ provider_snapshots: rows });
+    const table = cloudBaseCollectionName(NS, "provider_snapshots");
+    const log = vi.fn();
+    const onProgress = vi.fn(async () => undefined);
+    const service = new MaintenanceCleanupService({
+      db,
+      namespace: NS,
+      batchSize: 2,
+      maxBatchesPerTarget: 2,
+      log,
+      onProgress,
+    });
+    const result = await service.run(NOW);
+
+    // 15 天批次先删 4 条后截断；180 天批次再删剩余的 3 条 football_data 和 1 条 bsd，不重复计数。
+    expect(result.deleted.provider_snapshots).toBe(8);
+    expect(result.truncated).toBe(true);
+    expect(store.get(table)?.map((row) => row._id)).toEqual([
+      "fd-20-4",
+      "bsd-200-1",
+      "bsd-200-2",
+      "bsd-200-3",
+      "bsd-200-4",
+      "fd-14d",
+      "bsd-179d",
+      "sportapi-exact-180",
+    ]);
+    const capLogs = log.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((entry) => entry.event === "maintenance_cleanup_batch_cap_reached");
+    expect(capLogs).toEqual([
+      expect.objectContaining({
+        collection: table,
+        batch_size: 2,
+        max_batches_per_target: 2,
+        deleted_so_far: 4,
+      }),
+      expect.objectContaining({
+        collection: table,
+        batch_size: 2,
+        max_batches_per_target: 2,
+        deleted_so_far: 4,
+      }),
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      event: "maintenance_cleanup",
+      truncated: true,
+      deleted: expect.objectContaining({ provider_snapshots: 8 }),
+    }));
+    // usage 两组 + sync_logs + 两个快照目标各 2 批。
+    expect(onProgress).toHaveBeenCalledTimes(7);
+  });
+
+  it("续租回调抛错时立即中止，后续批次不再删除", async () => {
+    const d = (daysAgo: number) => new Date(NOW.getTime() - daysAgo * DAY_MS);
+    const { db, store } = makeCleanupFakeDb({
+      provider_snapshots: [
+        ...Array.from({ length: 6 }, (_, idx) => ({
+          _id: `fd-20-${idx}`,
+          provider: "football_data",
+          created_at: d(20),
+        })),
+        ...Array.from({ length: 2 }, (_, idx) => ({
+          _id: `bsd-200-${idx}`,
+          provider: "bsd",
+          created_at: d(200),
+        })),
+      ],
+    });
+    const log = vi.fn();
+    let calls = 0;
+    const onProgress = vi.fn(async () => {
+      calls += 1;
+      if (calls === 4) throw new Error("lease lost");
+    });
+    const service = new MaintenanceCleanupService({
+      db,
+      namespace: NS,
+      batchSize: 2,
+      maxBatchesPerTarget: 10,
+      log,
+    });
+
+    await expect(service.run(NOW, onProgress)).rejects.toThrow("lease lost");
+    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((row) => row._id)).toEqual([
+      "fd-20-2",
+      "fd-20-3",
+      "fd-20-4",
+      "fd-20-5",
+      "bsd-200-0",
+      "bsd-200-1",
+    ]);
+    expect(log).not.toHaveBeenCalled();
   });
 });

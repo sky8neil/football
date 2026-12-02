@@ -16,7 +16,7 @@ const presentation = (() => {
   return module.exports;
 })();
 
-const { formatRound, formatKickoff, formatShanghaiDate } = presentation;
+const { formatRound, formatKickoff, formatShanghaiDate, formatLeagueName } = presentation;
 
 const originalLocaleString = Date.prototype.toLocaleString;
 const originalLocaleDateString = Date.prototype.toLocaleDateString;
@@ -80,12 +80,20 @@ describe("formatRound", () => {
     expect(formatRound("01", "premier_league", null, "Regular Season - 1")).toBe("第 1 轮");
   });
 
-  it("falls back to roundName or raw value for unmapped non-numeric rounds without misclassifying early rounds as final", () => {
-    expect(formatRound("3rd-round", "fa_cup", null, "3rd Round")).toBe("3rd Round");
+  it("maps English cup rounds such as ordinal rounds, play-offs, qualifying, preliminary, and third-place into Chinese", () => {
+    expect(formatRound("3rd-round", "fa_cup", null, "3rd Round")).toBe("第 3 轮");
+    expect(formatRound("1st-round", "fa_cup")).toBe("第 1 轮");
+    expect(formatRound("round-5", "fa_cup", null, "Round 5")).toBe("第 5 轮");
+    expect(formatRound("first-round", "fa_cup")).toBe("第 1 轮");
     expect(formatRound("1/16-finals", "fa_cup", null, "1/16 Finals")).toBe("1/16 决赛");
-    expect(formatRound("play-offs", "champions_league")).toBe("play-offs");
-    expect(formatRound("third-place-final", "fa_cup")).toBe("third-place-final");
-    expect(formatRound("preliminary-final", "fa_cup")).toBe("preliminary-final");
+    expect(formatRound("round-of-32", "fa_cup")).toBe("1/16 决赛");
+    expect(formatRound("play-offs", "champions_league")).toBe("附加赛");
+    expect(formatRound("knockout-phase-play-offs", "champions_league")).toBe("附加赛");
+    expect(formatRound("third-place-final", "fa_cup")).toBe("三四名决赛");
+    expect(formatRound("preliminary-final", "fa_cup")).toBe("预赛");
+    expect(formatRound("preliminary-round", "fa_cup")).toBe("预赛");
+    expect(formatRound("qualifying-round", "fa_cup")).toBe("资格赛");
+    expect(formatRound("consolation-final", "fa_cup")).toBe("consolation-final");
   });
 
   it("maps fractional cup round slugs and texts without falling back to final", () => {
@@ -105,6 +113,19 @@ describe("formatRound", () => {
     expect(formatRound("round-of-16", "fa_cup", "round_of_16", "Round of 16")).toBe("1/8 决赛");
     expect(formatRound("2021/22", "fa_cup")).toBe("2021/22");
     expect(formatRound("2021/22-final", "fa_cup", null, "2021/22 Final")).toBe("决赛");
+  });
+});
+
+describe("formatLeagueName", () => {
+  it("maps all 6 domestic cups and 7 leagues to Chinese short names", () => {
+    expect(formatLeagueName("fa_cup")).toBe("足总杯");
+    expect(formatLeagueName("efl_cup")).toBe("联赛杯");
+    expect(formatLeagueName("copa_del_rey")).toBe("国王杯");
+    expect(formatLeagueName("coppa_italia")).toBe("意大利杯");
+    expect(formatLeagueName("dfb_pokal")).toBe("德国杯");
+    expect(formatLeagueName("coupe_de_france")).toBe("法国杯");
+    expect(formatLeagueName("premier_league")).toBe("英超");
+    expect(formatLeagueName("fa_cup", "英格兰足总杯")).toBe("英格兰足总杯");
   });
 });
 

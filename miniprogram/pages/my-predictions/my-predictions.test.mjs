@@ -986,4 +986,42 @@ describe("my-predictions league/season filters", () => {
     expect(page.data.state).toBe("list");
     expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p2", "p1"]);
   });
+
+  it("displays Chinese short names and Chinese round labels for domestic cups", async () => {
+    const listMyPredictions = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [
+          prediction({
+            prediction_id: "cup-p1",
+            league_id: "fa_cup",
+            round_id: "3rd-round",
+            round_name: "3rd Round",
+          }),
+          prediction({
+            prediction_id: "cup-p2",
+            league_id: "efl_cup",
+            round_id: "play-offs",
+          }),
+        ],
+        page: { has_more: false, next_cursor: null },
+      },
+    }));
+    const listLeagueSeasons = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [{ league_id: "fa_cup", season_id: "2026_2027", season_label: "2026/2027", round_ids: ["3rd-round", "1-16-finals"] }],
+      },
+    }));
+    const { page } = loadPage({ listMyPredictions, listLeagueSeasons });
+    await page.onLoad();
+
+    expect(page.data.items[0].leagueName).toBe("足总杯");
+    expect(page.data.items[0].leagueRoundText).toBe("足总杯 · 第 3 轮");
+    expect(page.data.items[1].leagueName).toBe("联赛杯");
+    expect(page.data.items[1].leagueRoundText).toBe("联赛杯 · 附加赛");
+    expect(page.data.leagueOptions).toEqual(["全部联赛", "足总杯"]);
+    page.onShareCardTap();
+    expect(page.data.shareRoundChoices[0].label).toBe("足总杯 · 2026—2027 · 第 3 轮");
+  });
 });

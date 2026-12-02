@@ -260,6 +260,7 @@ describe("postgres schema plan §6.1", () => {
       "ix_level_history_user_changed:changed_at",
       "ix_level_history_user_scope_season:changed_at",
       "ix_matches_league_season_kickoff:kickoff_at",
+      "ix_matches_next_poll_at:next_poll_at",
       "ix_matches_period_anchor:period_anchor_at",
       "ix_matches_season_kickoff:kickoff_at",
       "ix_matches_settlement_kickoff:kickoff_at",

@@ -1067,4 +1067,22 @@ describe("share-card page", () => {
     expect(store.get(`team_name:${inactiveId}`)).toBe("已停用老牌队");
     expect(store.get(`team_logo:${inactiveId}`)).toBe("https://cdn.example.com/relegated-athletic.png");
   });
+
+  it("maps domestic cup league_id and English cup rounds into Chinese on share cards", async () => {
+    const getMyShareCard = vi.fn(async () => ({
+      statusCode: 200,
+      data: shareCardData({
+        league_id: "fa_cup",
+        round_id: "1-16-finals",
+      }),
+    }));
+    const { page } = loadPage({ getMyShareCard });
+
+    await page.onLoad({ league_id: "fa_cup", season_id: "2026_2027", round_id: "1-16-finals" });
+
+    expect(page.data.card.leagueName).toBe("足总杯");
+    expect(page.data.card.roundText).toBe("1/16 决赛");
+    expect(page.data.card.kickerText).toBe("足总杯 · 1/16 决赛战绩");
+    expect(page.onShareAppMessage().title).toContain("足总杯1/16决赛战绩");
+  });
 });

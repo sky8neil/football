@@ -370,4 +370,40 @@ describe("第 22 节数据库索引定义", () => {
     expect(fields?.frozen_score?.fields?.frozen_at?.type).toBe("date");
     expect(fields?.observed_score?.fields?.observed_at?.type).toBe("date");
   });
+
+  it("matches.next_poll_at 查询索引存在，且字段是集合顶层 date", () => {
+    const named = QUERY_INDEXES.filter((item) => item.name === "ix_matches_next_poll_at");
+    expect(named).toEqual([
+      {
+        collection: "matches",
+        name: "ix_matches_next_poll_at",
+        fields: ["next_poll_at"],
+        unique: false,
+      },
+    ]);
+
+    const index = named[0]!;
+    const definition = COLLECTION_DEFINITIONS.find((item) => item.collection === index.collection);
+    expect(definition).toBeDefined();
+    for (const raw of index.fields) {
+      expect(raw.endsWith(":desc")).toBe(false);
+      const spec = definition?.fields[raw];
+      expect(spec, raw).toBeDefined();
+      expect(spec?.type).toBe("date");
+    }
+    expect(definition?.fields.next_poll_at).toMatchObject({
+      type: "date",
+      required: false,
+      nullable: true,
+    });
+
+    const all = [...UNIQUE_INDEXES, ...QUERY_INDEXES];
+    expect(all.filter((item) => item.name === index.name)).toHaveLength(1);
+    expect(
+      all.filter((item) => item.collection === "matches" && item.fields.join(",") === index.fields.join(",")),
+    ).toHaveLength(1);
+    expect(UNIQUE_INDEXES.some((item) => item.fields.some((field) => field.replace(/:desc$/, "") === "next_poll_at"))).toBe(
+      false,
+    );
+  });
 });

@@ -10,7 +10,7 @@ export const MAINTENANCE_CLEANUP_DEFAULTS = {
   providerUsageShortRetentionDays: 7,
   providerUsageLongRetentionDays: 365,
   syncLogsRetentionDays: 60,
-  providerSnapshotsRetentionDays: 60,
+  providerSnapshotsRetentionDays: 180,
   footballDataSnapshotsRetentionDays: 15,
   boardSnapshotsKeepVersions: 24,
   deleteBatchSize: 1000,
@@ -82,8 +82,8 @@ const SNAPSHOT_BOARDS: readonly RankingBoard[] = [
 ];
 
 /**
- * 定期数据清理服务（Slice 5.4）：只清理过期会话、短期用量桶、历史运行日志、超过 15 天的 football_data 快照与超量非终榜快照，
- * 其他 provider_snapshots 仍不按时间删除；绝不删除终榜（is_final=true）或核心业务账本（users/predictions/matches/settlements 等）。
+ * 定期数据清理服务（Slice 5.4）：清理过期会话、短期用量桶、历史运行日志、超过 15 天的 football_data 快照、
+ * 超过 180 天的全部 provider_snapshots，以及超量非终榜快照。绝不删除终榜（is_final=true）或核心业务账本（users/predictions/matches/settlements 等）。
  */
 export class MaintenanceCleanupService {
   private readonly batchSize: number;
@@ -164,10 +164,20 @@ export class MaintenanceCleanupService {
       );
       syncLogsDeleted = logs.deleted;
       truncated = truncated || logs.truncated;
-      // 只清理超过 15 天的 football_data 快照，其他 provider_snapshots 仍不按时间删除。
+      // 先删超过 15 天的 football_data；再删 created_at 早于 180 天的全部 provider_snapshots。
+      // 后者包含更旧的 football_data，已超出 15 天窗口，不必再按 provider 过滤。
       const snapshots = await this.cleanupFootballDataSnapshots(db, namespace, serverNow);
-      providerSnapshotsDeleted = snapshots.deleted;
+      providerSnapshotsDeleted += snapshots.deleted;
       truncated = truncated || snapshots.truncated;
+      const agedSnapshots = await this.cleanupCollectionBefore(
+        db,
+        namespace,
+        "provider_snapshots",
+        "created_at",
+        subtractDays(serverNow, MAINTENANCE_CLEANUP_DEFAULTS.providerSnapshotsRetentionDays),
+      );
+      providerSnapshotsDeleted += agedSnapshots.deleted;
+      truncated = truncated || agedSnapshots.truncated;
       const boards = await this.cleanupBoardSnapshots(db, namespace);
       boardSnapshotsDeleted = boards.deleted;
       truncated = truncated || boards.truncated;

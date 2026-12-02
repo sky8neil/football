@@ -8,6 +8,9 @@ Type=oneshot
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
 EnvironmentFile=/home/neilxu/football/shared/football.env
-Environment=FOOTBALL_PG_POOL_MAX=5
+Environment=FOOTBALL_PG_POOL_MAX=2
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/tick.js --mode=periodic
 TimeoutStartSec=600
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true

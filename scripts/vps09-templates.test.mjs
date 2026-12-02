@@ -13,6 +13,7 @@ describe("VPS09 templates match compiled entries", () => {
   const apiUnit = read("ops/vps/football-api.service");
   const jobsUnit = read("ops/vps/football-jobs.service");
   const jobsTimer = read("ops/vps/football-jobs.timer");
+  const workerUnit = read("ops/vps/football-worker.service");
   const periodicUnit = read("ops/vps/football-periodic.service");
   const periodicTimer = read("ops/vps/football-periodic.timer");
   const caddy = read("ops/vps/Caddyfile");
@@ -22,6 +23,7 @@ describe("VPS09 templates match compiled entries", () => {
   const pkg = JSON.parse(read("package.json"));
   const httpSrc = read("src/gateway/http.ts");
   const tickSrc = read("src/jobs/tick.ts");
+  const workerSrc = read("src/jobs/worker.ts");
   const cloudIndex = read("cloudfunctions/api/index.js");
   const cloudTimer = JSON.parse(read("cloudfunctions/api/config.json"));
   const tsconfigBuild = JSON.parse(read("tsconfig.build.json"));
@@ -30,6 +32,8 @@ describe("VPS09 templates match compiled entries", () => {
   it("API unit starts the build output of src/gateway/http.ts", () => {
     expect(tsconfigBuild.compilerOptions.outDir).toBe("dist");
     expect(tsconfigBuild.compilerOptions.rootDir).toBe("src");
+    expect(tsconfigBuild.compilerOptions.declaration).toBe(false);
+    expect(tsconfigBuild.compilerOptions.sourceMap).toBe(true);
     expect(pkg.scripts.build).toBe("tsc -p tsconfig.build.json");
     expect(httpSrc).toContain('export const GATEWAY_LISTEN_HOST = "127.0.0.1"');
     expect(httpSrc).toContain("export const GATEWAY_LISTEN_PORT = 8787");
@@ -55,7 +59,11 @@ describe("VPS09 templates match compiled entries", () => {
     expect(tickSrc).toContain("void runJobsTick()");
     expect(jobsUnit).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/tick.js --mode=realtime");
     expect(jobsUnit).toContain("Type=oneshot");
-    expect(jobsUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=5");
+    expect(jobsUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=2");
+    expect(jobsUnit).toContain("MemoryMax=256M");
+    expect(jobsUnit).toContain("NoNewPrivileges=true");
+    expect(jobsUnit).toContain("PrivateTmp=true");
+    expect(jobsUnit).not.toContain("FOOTBALL_PG_POOL_MAX=5");
     expect(jobsUnit).toContain("TimeoutStartSec=150");
     expect(jobsTimer).toContain("OnCalendar=*-*-* *:*:00");
     expect(jobsTimer).toContain("Persistent=true");
@@ -63,7 +71,11 @@ describe("VPS09 templates match compiled entries", () => {
     expect(jobsTimer).toContain("AccuracySec=5s");
     expect(periodicUnit).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/tick.js --mode=periodic");
     expect(periodicUnit).toContain("Type=oneshot");
-    expect(periodicUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=5");
+    expect(periodicUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=2");
+    expect(periodicUnit).toContain("MemoryMax=256M");
+    expect(periodicUnit).toContain("NoNewPrivileges=true");
+    expect(periodicUnit).toContain("PrivateTmp=true");
+    expect(periodicUnit).not.toContain("FOOTBALL_PG_POOL_MAX=5");
     expect(periodicUnit).toContain("TimeoutStartSec=600");
     expect(periodicTimer).toContain("OnCalendar=*-*-* *:01/15:00");
     expect(periodicTimer).toContain("Persistent=true");
@@ -71,13 +83,40 @@ describe("VPS09 templates match compiled entries", () => {
     expect(periodicTimer).toContain("AccuracySec=10s");
   });
 
+  it("worker unit starts the resident dist/jobs/worker.js entrypoint", () => {
+    expect(workerSrc).toContain("if (isDirectRun())");
+    expect(workerSrc).toContain("runJobsWorkerEntrypoint({");
+    expect(workerSrc).toContain("JOBS_WORKER_TICK_TIMEOUT_MS");
+    expect(workerSrc).toContain("jobs_worker_tick_timeout");
+    expect(workerUnit).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/worker.js");
+    expect(workerUnit).toContain("Type=simple");
+    expect(workerUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=2");
+    expect(workerUnit).toContain("MemoryMax=256M");
+    expect(workerUnit).toContain("NoNewPrivileges=true");
+    expect(workerUnit).toContain("PrivateTmp=true");
+    expect(workerUnit).toContain("Restart=on-failure");
+    expect(workerUnit).toContain("RestartSec=5");
+    expect(workerUnit).toContain("[Install]");
+    expect(workerUnit).toContain("WantedBy=multi-user.target");
+    expect(workerUnit).not.toContain("FOOTBALL_PG_POOL_MAX=5");
+  });
+
   it("ops/vps/README.md documents periodic timer, chmod 600, /admin/ and --issue-login", () => {
     expect(vpsReadme).toContain("football-periodic.service");
     expect(vpsReadme).toContain("football-periodic.timer");
+    expect(vpsReadme).toContain("football-worker.service");
+    expect(vpsReadme).toContain("dist/jobs/worker.js");
     expect(vpsReadme).toContain("*:01/15:00");
     expect(vpsReadme).toContain("chmod 600");
     expect(vpsReadme).toContain("/admin/");
     expect(vpsReadme).toContain("--issue-login");
+    expect(vpsReadme).toContain("FOOTBALL_PG_POOL_MAX=2");
+    expect(vpsReadme).toContain("MemoryMax=256M");
+    expect(vpsReadme).toContain("NoNewPrivileges=true");
+    expect(vpsReadme).toContain("PrivateTmp=true");
+    expect(vpsReadme).toContain("npm prune --omit=dev");
+    expect(vpsReadme).toContain("npm ci --omit=dev");
+    expect(vpsReadme).not.toContain("FOOTBALL_PG_POOL_MAX=5");
   });
 
   it("Caddy fragment proxies the compiled listen address", () => {

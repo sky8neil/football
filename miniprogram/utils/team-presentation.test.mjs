@@ -121,11 +121,11 @@ describe("presentTeam", () => {
 
   it("[Q-PLAN-2] prioritizes server team.name_zh over local registry and falls back to safe server logo_url when local logo misses", () => {
     const getTeamLogo = vi.fn((_leagueId, team) =>
-      team && team.team_id === BAYERN_ID ? "../../assets/logos/teams/bundesliga/bayern-munchen.png" : "../../assets/logos/placeholders/team-placeholder.png",
+      team && team.team_id === BAYERN_ID ? "../../assets/logos/teams/bundesliga/bayern-munchen.webp" : "../../assets/logos/placeholders/team-placeholder.png",
     );
     const { presentTeam } = loadPresentation(getTeamLogo);
 
-    // 1. Server name_zh overrides registry; local 114 PNG cache still wins over server logo_url
+    // 1. Server name_zh overrides registry; local WebP cache still wins over server logo_url
     expect(presentTeam({
       team_id: BAYERN_ID,
       name: "FC Bayern München",
@@ -134,7 +134,7 @@ describe("presentTeam", () => {
     }, "bundesliga")).toEqual({
       teamId: BAYERN_ID,
       nameZh: "拜仁（服务端覆盖）",
-      logo: "../../assets/logos/teams/bundesliga/bayern-munchen.png",
+      logo: "../../assets/logos/teams/bundesliga/bayern-munchen.webp",
       missing: false,
     });
 

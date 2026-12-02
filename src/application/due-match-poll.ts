@@ -7,7 +7,12 @@ export const DUE_MATCH_POLL_LOCK_KEY = "sync:due_match_poll";
 const DUE_MATCH_POLL_LEASE_MS = 90_000;
 
 export interface DueMatchPollRepository {
-  matches?: { findDueByNextPollAt?: (now: Date) => Promise<Match[]> };
+  matches?: {
+    findDueByNextPollAt?: (
+      now: Date,
+      options?: { includeMissingNextPollAt?: boolean },
+    ) => Promise<Match[]>;
+  };
   jobLocks?: JobLockRepository;
 }
 
@@ -73,6 +78,8 @@ export async function runDueMatchPoll(
   }
 
   try {
+    // 回填尚未证明可靠覆盖（首轮 periodic 前、periodic 失败、重启或分页并发）时，
+    // 保留缺失 next_poll_at 的实时兜底，避免历史比赛漏轮询。
     const matches = await findDueByNextPollAt.call(matchesRepo, serverNow);
     return { bucket: "ran", match_ids: matches.map((match) => match.match_id) };
   } finally {
