@@ -1,4 +1,4 @@
-const { headerHeight } = require("../../utils/ui-layout.js");
+const { headerHeight, headerMetrics } = require("../../utils/ui-layout.js");
 const { getLeagueLogo } = require("../../utils/logo-registry.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { resolveNickname, truncateNickname } = require("../../utils/nickname.js");
@@ -175,9 +175,27 @@ function upcomingMatchInfo(item, now, dates) {
   };
 }
 
+function resolveHeaderLayout() {
+  if (typeof headerMetrics === "function") {
+    return headerMetrics();
+  }
+  const totalHeight = typeof headerHeight === "function" ? headerHeight() : 88;
+  return {
+    top: Math.max(24, totalHeight - 40),
+    height: 32,
+    totalHeight,
+    rightReserve: 108,
+  };
+}
+
+const INITIAL_HEADER = resolveHeaderLayout();
+
 Page({
   data: {
-    headerHeight: headerHeight(),
+    headerHeight: INITIAL_HEADER.totalHeight,
+    headerTop: INITIAL_HEADER.top,
+    headerCapsuleHeight: INITIAL_HEADER.height,
+    headerRightReserve: INITIAL_HEADER.rightReserve,
     avatarText: "球",
     state: "loading", items: [], errorMessage: "", hasMore: false, nextCursor: null, loadingMore: false, nickname: "",
     leagues: [], leagueStatusById: {}, selectedLeague: "premier_league", dates: [], selectedDate: "", dateScrollIntoView: "", nextMatch: null, offseasonInfo: null, emptyIsBreak: false, openCount: 0, doneCount: 0, hintText: "", recentScore: null, levelSeasonLabel: "", submitErrors: {},

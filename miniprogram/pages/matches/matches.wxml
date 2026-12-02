@@ -1,7 +1,6 @@
-<view class="page" style="--native-header-height:{{headerHeight}}px">
+<view class="page" style="--native-header-height:{{headerHeight}}px;--native-header-top:{{headerTop}}px;--native-capsule-height:{{headerCapsuleHeight}}px;--native-capsule-reserve:{{headerRightReserve}}px">
   <image class="page-bg" src="/assets/images/baseline-pitch.webp" mode="aspectFill"></image>
   <view class="stadium-overlay"></view>
-  <view class="topbar-spacer" style="height:{{headerHeight}}px"></view>
   <view class="welcome"><view class="welcome-avatar">{{avatarText}}</view><view class="welcome-copy"><view class="welcome-title">{{nickname}}，今天看哪场？</view></view></view>
 
   <view class="leagues-wrap">
