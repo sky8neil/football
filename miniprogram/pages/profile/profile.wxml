@@ -8,7 +8,7 @@
       <view class="card strong emblem-head">
         <view class="hero-top"><text class="eyebrow">个人成长档案</text><button class="edit" bindtap="onSessionTap" aria-label="编辑个人资料"><image class="icon" src="/assets/icons/ui-settings.png" /></button></view>
         <view class="hero-core"><view class="ring"><view class="ring-track"></view><view class="ring-fill" style="background:conic-gradient(#3aa37a 0deg {{progressDegrees}}deg,transparent {{progressDegrees}}deg 360deg)"></view><view class="ring-center"><image class="favorite-team-logo" src="{{favoriteTeamLogo}}" mode="aspectFit" binderror="onTeamLogoError" aria-label="主队 {{favoriteTeamText}}" /></view></view>
-          <view class="identity"><view class="html-h1">{{nickname}} <text class="level-badge">Lv.{{careerLevel}}</text></view><view class="title-name">{{levelName}}</view><button class="team" bindtap="onFavoriteTeamTap">主队 · {{favoriteTeamText}} <text>›</text></button></view>
+          <view class="identity"><view class="html-h1">{{nickname}}</view><view class="title-name"><text>{{levelName}}</text><text class="level-badge">Lv.{{careerLevel}}</text></view><button class="team" bindtap="onFavoriteTeamTap">主队 · {{favoriteTeamText}} <text>›</text></button></view>
         </view>
       </view>
       <view class="card next-level-panel">
@@ -17,8 +17,8 @@
         <view wx:if="{{levelViewState !== 'unrated' && performanceText}}" class="upgrade-condition"><text>表现门槛</text><text class="html-b">{{performanceText}}</text></view>
         <view wx:if="{{levelShowProgress}}" class="upgrade-progress"><view class="upgrade-progress-fill" style="width: {{levelProgressPercent}}%;"></view></view>
         <view class="upgrade-integral"><text class="html-b num">{{levelViewTitle}}</text></view>
-        <view class="upgrade-integral-note">{{levelViewDetail}}</view>
-        <view class="upgrade-note">表现与积分需同时达线，每次最多升一级。</view><view class="evaluation">每周一 10:00 评估</view>
+        <view wx:if="{{levelViewDetail}}" class="upgrade-integral-note">{{levelViewDetail}}</view>
+        <view class="upgrade-note">表现与积分都要达标，每次升一级。</view>
       </view>
       <view wx:if="{{previousSeasonRecap}}" class="card recap">{{previousSeasonRecap}}</view>
       <view class="card stats-card"><view class="card-heading"><view class="html-h2">我的成绩单</view><view class="segmented"><button class="{{statScope === 'season' ? 'selected' : ''}}" aria-selected="{{statScope === 'season'}}" data-scope="season" bindtap="onStatScope">本赛季</button><button class="{{statScope === 'career' ? 'selected' : ''}}" aria-selected="{{statScope === 'career'}}" data-scope="career" bindtap="onStatScope">生涯</button></view></view>

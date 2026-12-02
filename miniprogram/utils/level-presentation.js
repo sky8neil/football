@@ -37,7 +37,7 @@ function buildLevelView(input) {
     const remaining = nextThreshold - bPoints;
     return {
       state: "below",
-      title: `评估积分 ${bPoints} / ${nextThreshold}`,
+      title: `积分 ${bPoints} / ${nextThreshold}`,
       detail: `还差 ${remaining} 分`,
       progressPercent: Math.min(100, Math.floor((bPoints / nextThreshold) * 100)),
       showProgress: true,

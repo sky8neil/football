@@ -232,7 +232,7 @@ Page({
         progressDegrees: progressPercent * 3.6,
         levelViewState: levelView.state,
         levelViewTitle: levelView.title,
-        levelViewDetail: levelView.detail,
+        levelViewDetail: levelView.state === "below" ? "" : levelView.detail,
         levelProgressPercent: levelView.progressPercent,
         levelShowProgress: levelView.showProgress,
         performanceText: career.is_rated ? "" : "还需 " + (career.remaining_to_rated || 0) + " 场有效预测定级",

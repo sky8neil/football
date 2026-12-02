@@ -111,7 +111,7 @@ describe("buildLevelView", () => {
       nextThreshold: 630,
     })).toEqual({
       state: "below",
-      title: "评估积分 474 / 630",
+      title: "积分 474 / 630",
       detail: "还差 156 分",
       progressPercent: 75,
       showProgress: true,

@@ -55,12 +55,18 @@
 }
 
 .card {
+  display: block;
+  box-sizing: border-box;
   padding: 18px;
   border: 1px solid var(--border-glass-strong);
   border-radius: 18px;
   background: var(--surface-card-strong);
   box-shadow: var(--shadow-card);
   backdrop-filter: blur(12px);
+}
+
+form {
+  display: block;
 }
 
 .field {
