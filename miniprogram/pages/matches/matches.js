@@ -204,6 +204,13 @@ Page({
   drafts: {}, uiStates: {}, submittedMap: {}, idempotencyKeys: {}, lastPayloads: {}, leagueStatusCache: null, requestSerial: 0, statusSerial: 0, loginGeneration: undefined, reloadTimer: null, scrollTimer: null,
 
   onLoad() {
+    // 兜底初始化：uiStates/drafts 等只依赖 Page 顶层字段，首次进入页面时
+    // rememberLoginGeneration 走非重置分支不会初始化它们，部分基础库下会为 undefined
+    this.uiStates = this.uiStates || {};
+    this.drafts = this.drafts || {};
+    this.submittedMap = this.submittedMap || {};
+    this.idempotencyKeys = this.idempotencyKeys || {};
+    this.lastPayloads = this.lastPayloads || {};
     const now = new Date();
     const dates = buildDates(now);
     const todayKey = todayKeyFromDates(dates, now);
@@ -676,10 +683,12 @@ Page({
     });
   },
   closeEditors() {
-    Object.keys(this.uiStates).forEach((key) => {
-      if (this.uiStates[key] !== "collapsed" && this.uiStates[key] !== "submitting") {
-        this.uiStates[key] = "collapsed";
-        delete this.drafts[key];
+    const uiStates = this.uiStates || (this.uiStates = {});
+    const drafts = this.drafts || (this.drafts = {});
+    Object.keys(uiStates).forEach((key) => {
+      if (uiStates[key] !== "collapsed" && uiStates[key] !== "submitting") {
+        uiStates[key] = "collapsed";
+        delete drafts[key];
       }
     });
     this.setData({ submitErrors: {} });

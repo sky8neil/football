@@ -1682,4 +1682,29 @@ describe("matches page gateway workflows", () => {
       vi.useRealTimers();
     }
   });
+
+  it("initializes editor state maps when Page custom fields are missing (regression)", () => {
+    const { page } = loadPage();
+
+    // 模拟部分基础库/编译链路下 Page 顶层自定义字段未挂到实例的场景
+    delete page.uiStates;
+    delete page.drafts;
+    delete page.submittedMap;
+    delete page.idempotencyKeys;
+    delete page.lastPayloads;
+
+    page.onLoad();
+    expect(page.uiStates).toEqual({});
+    expect(page.drafts).toEqual({});
+    expect(page.submittedMap).toEqual({});
+    expect(page.idempotencyKeys).toEqual({});
+    expect(page.lastPayloads).toEqual({});
+
+    // 即使 onLoad 前就调用 closeEditors 也不能抛 Object.keys(undefined)
+    delete page.uiStates;
+    delete page.drafts;
+    expect(() => page.closeEditors()).not.toThrow();
+    expect(page.uiStates).toEqual({});
+    expect(page.drafts).toEqual({});
+  });
 });
