@@ -115,7 +115,7 @@ Page({
   data: {
     state: "loading",
     headerHeight: headerHeight(),
-    statScope: "career",
+    statScope: "season",
     recentState: "loading",
     recentPredictions: [],
     errorMessage: "",
@@ -235,7 +235,7 @@ Page({
         levelViewDetail: levelView.detail,
         levelProgressPercent: levelView.progressPercent,
         levelShowProgress: levelView.showProgress,
-        performanceText: career.is_rated ? "以每周评估结果为准" : "还需 " + (career.remaining_to_rated || 0) + " 场有效预测定级",
+        performanceText: career.is_rated ? "" : "还需 " + (career.remaining_to_rated || 0) + " 场有效预测定级",
         levelPath: [startLevel, startLevel + 1, startLevel + 2].map(value => ({level:value, name:LEVEL_NAMES[value], kind:value === level ? "current" : value === level + 1 ? "next" : ""})),
         state: "ready",
         errorMessage: "",

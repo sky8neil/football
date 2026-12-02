@@ -284,4 +284,18 @@ describe("profile season report card and owned group count", () => {
     expect(page.data.groupCreating).toBe(false);
     expect(page.data.errorMessage).toBe("操作失败，请重试");
   });
+
+  it("defaults stats card to season scope with 本赛季 first and removes redundant evaluation/group copy", async () => {
+    const wxml = readFileSync(new URL("./profile.wxml", import.meta.url), "utf8");
+    expect(wxml).not.toContain("达线不即时升级");
+    expect(wxml).not.toContain("和熟悉的人，一起看球");
+    expect(wxml).not.toContain('class="welcome"');
+    expect(wxml.indexOf('data-scope="season"')).toBeGreaterThan(-1);
+    expect(wxml.indexOf('data-scope="season"')).toBeLessThan(wxml.indexOf('data-scope="career"'));
+
+    const { page } = loadPage();
+    expect(page.data.statScope).toBe("season");
+    await page.loadPage();
+    expect(page.data.performanceText).toBe("");
+  });
 });

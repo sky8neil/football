@@ -11,18 +11,18 @@ button {color:inherit;border:0;padding:0;background:none;cursor:pointer}
 .icon {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 .content {padding:6px 14px 100px}
 .card {background:var(--surface-card);border:1px solid var(--border-glass-strong);border-radius:var(--radius-card);box-shadow:var(--shadow-card);backdrop-filter:blur(var(--blur-card));-webkit-backdrop-filter:blur(var(--blur-card))}
-.emblem-head {position:relative;padding:16px 14px;text-align:center}
-.hero-top {display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+.emblem-head {position:relative;padding:12px 14px 10px;text-align:center}
+.hero-top {display:flex;align-items:center;justify-content:space-between;margin-bottom:0}
 .eyebrow {font-size:9px;font-weight:600;letter-spacing:1.5px;color:var(--text-secondary)}
-.edit {width:32px;height:32px;display:grid;place-items:center}
+.edit {width:30px;height:30px;display:grid;place-items:center}
 .edit .icon {width:17px;height:17px}
 .hero-core {position:relative}
-.identity {margin-top:12px}
+.identity {margin-top:8px}
 .identity>.eyebrow {display:none}
 .identity .html-h1 {font-size:18px;line-height:1.3}
 .identity .html-h1 .html-span {display:inline-flex;vertical-align:middle;background:var(--color-brand-soft);border:1px solid white;border-radius:8px;padding:2px 7px;margin-left:5px;font-size:10px;color:var(--text-positive)}
-.title-name {font-size:12px;color:var(--text-secondary);margin-top:3px}
-.team {display:inline-flex;align-items:center;gap:5px;font-size:11px;min-height:32px;color:var(--text-secondary)}
+.title-name {font-size:12px;color:var(--text-secondary);margin-top:2px}
+.team {display:inline-flex;align-items:center;gap:5px;font-size:11px;min-height:26px;color:var(--text-secondary)}
 .team .icon {width:12px;height:12px}
 .evaluation {display:flex;justify-content:center;align-items:center;gap:4px;margin-top:9px;font-size:9px;color:var(--text-secondary)}
 .evaluation .icon {width:12px;height:12px}
@@ -85,7 +85,7 @@ dialog .html-p+.html-p {margin-top:10px}
 .fixture .html-b {font-size:10px}
 .actual {margin-left:8px}}
 @media (prefers-reduced-motion:reduce){view {scroll-behavior:auto}}
-.ring {width:136px;height:136px;margin:0 auto;position:relative;display:grid;place-content:center}
+.ring {width:112px;height:112px;margin:0 auto;position:relative;display:grid;place-content:center}
 .ring .avatar {width:76px;height:76px;margin:auto;padding:10px;border:0;background:var(--surface-ghost);object-fit:contain}
 .ring.is-portrait .avatar {object-fit:cover;padding:0}
 .welcome .avatar {object-fit:cover;padding:0}
@@ -258,7 +258,7 @@ button::after { border:0; }
 .ring-track,.ring-fill { position:absolute;inset:5px;border-radius:50%; }
 .ring-track { border:4px solid var(--border-glass-strong); }
 .ring-fill { -webkit-mask:radial-gradient(transparent 65%,#000 66%);mask:radial-gradient(transparent 65%,#000 66%); }
-.ring-center { width:76px;height:76px;border-radius:50%;background:var(--surface-ghost);display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:700;z-index:1; }
+.ring-center { width:64px;height:64px;border-radius:50%;background:var(--surface-ghost);display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;z-index:1; }
 .identity .level-badge { display:inline-flex;vertical-align:middle;background:var(--color-brand-soft);border:1px solid white;border-radius:8px;padding:2px 7px;margin-left:5px;font-size:10px;color:var(--text-positive); }
 .level-path .level-step { position:relative;z-index:1;text-align:center;font-size:11px;color:var(--mint-100); }
 .level-dot { display:flex;align-items:center;justify-content:center;width:30px;height:30px;margin:0 auto 7px;border-radius:50%;background:var(--mint-50);color:var(--text-primary);font-size:12px;border:1px solid var(--border-subtle); }
@@ -277,7 +277,7 @@ button::after { border:0; }
 
 .welcome-id { margin-left:auto;flex-shrink:0;font-size:10px;padding:3px 7px;border:1px solid var(--ui-line);border-radius:99px;background:rgba(255,255,255,.6); }
 
-.ring-center .favorite-team-logo { width:58px;height:58px;display:block; }
+.ring-center .favorite-team-logo { width:48px;height:48px;display:block; }
 
 /* Match the baseline's compact crests in recent predictions. */
 .results-card .fixture .crest { width:20px;height:20px;min-width:20px;flex:0 0 20px;display:block; }

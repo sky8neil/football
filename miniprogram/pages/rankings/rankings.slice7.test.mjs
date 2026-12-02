@@ -153,6 +153,7 @@ describe("rankings slice 7 fixes", () => {
     expect(wxml).not.toContain('class="welcome"');
     expect(wxml).not.toContain("今天看哪场");
     expect(wxml).not.toContain("welcome-id");
+    expect(wxml).not.toContain("让每一次判断，都有回响");
     expect(wxml).toMatch(/wx:if="\{\{state !== 'guest'\}\}"[^>]*class="board-tabs"/);
     expect(wxml).toContain('wx:for="{{guestBars}}"');
     expect(wxml).toContain("{{guestText}}");
