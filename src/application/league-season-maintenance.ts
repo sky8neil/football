@@ -1,8 +1,11 @@
+import { applyChampionPollResult, planChampionPoll, type ChampionPollOutcomeInput } from "./champion-poll.js";
 import { activeLeagueSeason, leagueSeasonFormat, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SCHEMA_VERSION } from "../domain/enums.js";
 import { evaluateLeagueSeason, isTerminalSeasonMatch } from "../domain/league-season-status.js";
 import type { LeagueSeason, LeagueSeasonFormat, Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+
+export type ChampionFetchResult = ChampionPollOutcomeInput;
 
 export interface LeagueSeasonMaintenanceResult {
   seasons_checked: number;
@@ -24,7 +27,12 @@ function computeSeasonEndedAt(matches: readonly Match[]): Date | null {
 }
 
 export class LeagueSeasonMaintenanceService {
-  constructor(private readonly repo: AppRepository, private readonly log?: (entry: Record<string, unknown>) => void) {}
+  constructor(
+    private readonly repo: AppRepository,
+    private readonly log?: (entry: Record<string, unknown>) => void,
+    private readonly championFetcher?: (leagueId: string, seasonId: string) => Promise<ChampionFetchResult>,
+    private readonly onChampionConfirmed?: (leagueId: string, seasonId: string) => void,
+  ) {}
 
   async run(serverNow: Date): Promise<LeagueSeasonMaintenanceResult> {
     const seasons = this.repo.leagueSeasons;
@@ -36,6 +44,13 @@ export class LeagueSeasonMaintenanceService {
       const seasonIds = [...new Set([...known.map((row) => row.season_id), activeLeagueSeason(league, serverNow).season_id])];
       for (const seasonId of seasonIds) {
         const matches = await this.repo.matches.findByLeagueSeason(league.league_id, seasonId);
+        const kickoffMs = matches.filter((match) => match.superseded_by == null && match.kickoff_at instanceof Date).map((match) => match.kickoff_at.getTime());
+        const deadlineMs = kickoffMs.length === 0 ? null : Math.max(...kickoffMs);
+        const evaluatedMatches = deadlineMs === null ? matches : matches.map((match) => (
+          match.match_status === "postponed" && serverNow.getTime() > deadlineMs + 7 * 24 * 60 * 60 * 1000
+            ? { ...match, season_deadline_exceeded: true }
+            : match
+        ));
         const teamIds = [...new Set((await teams.findByLeagueSeason(league.league_id, seasonId)).map((team) => team.team_id))].sort();
         if (teamIds.length === 0) {
           this.log?.({ event: "league_season_roster_missing", league_id: league.league_id, season_id: seasonId,
@@ -53,9 +68,13 @@ export class LeagueSeasonMaintenanceService {
           };
           await seasons.insert(previous);
         }
-        const evaluation = evaluateLeagueSeason({ format, teamIds, matches, previous, now: serverNow });
+        const evaluation = evaluateLeagueSeason({
+          format, teamIds, matches: evaluatedMatches, previous, now: serverNow,
+          final_decides_season: league.is_cup === true || league.league_id === "champions_league",
+        });
         if (previous.manual_override !== null) {
           evaluation.completion_status = "completed";
+          evaluation.season_phase_state = "completed";
           evaluation.completion_confirmed_at = previous.completion_confirmed_at ?? previous.manual_override.confirmed_at;
           evaluation.reopened_at = previous.reopened_at;
           evaluation.reopen_count = previous.reopen_count;
@@ -66,12 +85,69 @@ export class LeagueSeasonMaintenanceService {
             ? computeSeasonEndedAt(matches)
             : null;
         const next: LeagueSeason = {
-          ...previous, format, schedule_status: evaluation.schedule_status, completion_status: evaluation.completion_status,
-          completion_confirmed_at: evaluation.completion_confirmed_at, reopened_at: evaluation.reopened_at,
-          reopen_count: evaluation.reopen_count, ended_at: endedAt,
+          ...previous,
+          format,
+          schedule_status: evaluation.schedule_status,
+          completion_status: evaluation.completion_status,
+          season_phase_state: evaluation.season_phase_state,
+          completion_confirmed_at: evaluation.completion_confirmed_at,
+          reopened_at: evaluation.reopened_at,
+          reopen_count: evaluation.reopen_count,
+          ended_at: endedAt,
         };
+        const reopenedToOpen =
+          previous.completion_status === "completed" &&
+          next.completion_status === "open";
+        const hasAutoChampionState =
+          next.champion_source !== "manual" &&
+          (next.champion_team_name != null ||
+            next.champion_wikidata_qid != null ||
+            (next.champion_status != null && next.champion_status !== "none") ||
+            next.champion_poll_started_at != null ||
+            next.champion_next_poll_at != null ||
+            (next.champion_poll_attempts ?? 0) > 0);
+        if (next.completion_status === "open" && next.champion_source !== "manual" && (reopenedToOpen || hasAutoChampionState)) {
+          next.champion_status = "none";
+          next.champion_team_name = null;
+          next.champion_source = null;
+          next.champion_wikidata_qid = null;
+          next.champion_poll_started_at = null;
+          next.champion_next_poll_at = null;
+          next.champion_poll_attempts = 0;
+        }
+        if (this.championFetcher !== undefined) {
+          const decision = planChampionPoll(next, serverNow);
+          if (decision.action === "query") {
+            let fetched: ChampionFetchResult = null;
+            try {
+              fetched = await this.championFetcher(league.league_id, seasonId);
+            } catch (error) {
+              this.log?.({ event: "champion_poll_failed", league_id: league.league_id, season_id: seasonId, error: error instanceof Error ? error.message : String(error) });
+              fetched = null;
+            }
+            // 网络返回后重新读取：期间管理员可能已写入人工冠军，人工值优先。
+            const current = (await seasons.findByKey(league.league_id, seasonId)) ?? next;
+            if (current.champion_source === "manual" || current.manual_override !== null) {
+              this.log?.({ event: "champion_poll_discarded_manual", league_id: league.league_id, season_id: seasonId });
+              Object.assign(next, current);
+            } else {
+              // 新建记录时 current 仍是插入前状态，完成状态以本轮计算值为准；冠军字段以最新记录为准。
+              const pollState = { ...current, completion_status: next.completion_status } as LeagueSeason;
+              if (planChampionPoll(pollState, serverNow).action === "query") {
+                Object.assign(next, applyChampionPollResult(pollState, fetched, serverNow));
+              }
+            }
+          }
+        }
         if (inserted || JSON.stringify(previous) !== JSON.stringify(next)) {
           await seasons.update({ ...next, updated_at: serverNow });
+        }
+        if (
+          next.champion_status === "confirmed" &&
+          next.champion_source === "wikidata" &&
+          (previous.champion_status !== "confirmed" || previous.champion_team_name !== next.champion_team_name)
+        ) {
+          this.onChampionConfirmed?.(league.league_id, seasonId);
         }
         if (previous.completion_status !== next.completion_status) {
           if (next.completion_status === "completed") result.completed++;

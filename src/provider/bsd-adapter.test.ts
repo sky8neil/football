@@ -1,0 +1,323 @@
+import { describe, expect, it, vi } from "vitest";
+import { deriveMatchStage } from "../domain/match-stage.js";
+import type { ProviderHttpClient } from "./adapter.js";
+import { BsdAdapter } from "./bsd-adapter.js";
+import { normalizeFixture } from "./fixture-mapper.js";
+
+const CSL = { league_id: "chinese_super_league", source_league_ref: "52", season_ref: "2026" };
+const EPL = { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" };
+const UCL = { league_id: "champions_league", source_league_ref: "7", season_ref: "2026" };
+const FA_CUP = { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" };
+
+function clientFor(results: unknown[]): ProviderHttpClient {
+  return {
+    getJson: vi.fn(async () => ({ count: results.length, next: null, results })),
+  };
+}
+
+function event(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "event-1",
+    league_id: 52,
+    stage: "regular-season",
+    event_date: "2026-08-08T14:00:00Z",
+    round_number: 1,
+    home_team_id: 10,
+    away_team_id: 11,
+    home_team: "Beijing Guoan",
+    away_team: "Shanghai Port",
+    home_score: 1,
+    away_score: 0,
+    ...overrides,
+  };
+}
+
+describe("BsdAdapter extra scores and live phase", () => {
+  it("maps extra-time and penalty shootout scores onto a finished event", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      status: "finished",
+      extra_time_score: { home: 3, away: 2 },
+      penalty_shootout: { home: 4, away: 3 },
+    })])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.score?.extratime).toEqual({ home: 3, away: 2 });
+    expect(fixture?.score?.penalty).toEqual({ home: 4, away: 3 });
+    expect(fixture?.fixture.status?.short).toBe("PEN");
+    expect(fixture?.live_phase).toBe("pen_ft");
+  });
+
+  it("maps finished + AET/extra_time_score to status AET and live_phase aet (CR-V03-10)", async () => {
+    const [withExtra] = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "finished",
+      extra_time_score: { home: 1, away: 0 },
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+    const [withPeriod] = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "finished",
+      period: "AET",
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(withExtra?.fixture.status?.short).toBe("AET");
+    expect(withExtra?.live_phase).toBe("aet");
+    expect(withPeriod?.fixture.status?.short).toBe("AET");
+    expect(withPeriod?.live_phase).toBe("aet");
+  });
+
+  it("maps live ET, ET_HT, and ET 105+ injury_time live phases (CR-V03-10)", async () => {
+    const fixtures = await new BsdAdapter(clientFor([
+      event({ id: "et1", league_id: 39, stage: "final", status: "live", period: "ET", current_minute: 98 }),
+      event({ id: "et1stop", league_id: 39, stage: "final", status: "live", period: "ET", current_minute: 105, injury_time: 2 }),
+      event({ id: "etht", league_id: 39, stage: "final", status: "live", period: "ET_HT", current_minute: 105 }),
+      event({ id: "et2", league_id: 39, stage: "final", status: "live", period: "EXTRATIME", current_minute: 112 }),
+    ])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixtures.map((f) => ({
+      short: f.fixture.status?.short,
+      live_phase: f.live_phase,
+      display_minute: f.display_minute,
+      stoppage_time: f.stoppage_time,
+    }))).toEqual([
+      { short: "ET", live_phase: "et_first_half", display_minute: 98, stoppage_time: null },
+      { short: "ET", live_phase: "et_first_half_stoppage", display_minute: 105, stoppage_time: 2 },
+      { short: "ET", live_phase: "et_halftime", display_minute: null, stoppage_time: null },
+      { short: "ET", live_phase: "et_second_half", display_minute: 112, stoppage_time: null },
+    ]);
+  });
+
+  it("maps aet status to a finished AET fixture with extra and penalty scores", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "aet",
+      extra_time_score: { home: 2, away: 1 },
+      penalty_shootout: { home: 4, away: 3 },
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe("AET");
+
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.fixture.rawStatus).toBe("AET");
+    expect(normalized.fixture.status.kind).toBe("finished");
+    expect(normalized.entityFailed).not.toBe(true);
+  });
+
+  it("maps live extra-time period to an in-progress ET fixture", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      status: "live",
+      period: "extratime",
+    })])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe("ET");
+
+    const normalized = normalizeFixture(fixture!);
+    expect(normalized.fixture.rawStatus).toBe("ET");
+    expect(normalized.fixture.status.kind).toBe("live");
+    expect(normalized.entityFailed).not.toBe(true);
+  });
+
+  it("maps second-half stoppage from period and current minute", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      status: "live",
+      period: "2H",
+      current_minute: 93,
+    })])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.live_phase).toBe("second_half_stoppage");
+    expect(fixture?.display_minute).toBe(90);
+    expect(fixture?.stoppage_time).toBe(3);
+  });
+
+  it("fills null extra scores and live phase when those fields are absent", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      status: "live",
+    })])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.score?.extratime).toEqual({ home: null, away: null });
+    expect(fixture?.score?.penalty).toEqual({ home: null, away: null });
+    expect(fixture?.live_phase).toBeNull();
+  });
+  it("keeps only regular-season events for league competitions", async () => {
+    const results = ["regular-season", "group", "semi-final", "final"].map((stage, index) => event({
+      id: `league-${index}`,
+      stage,
+      round_number: stage === "regular-season" ? 1 : undefined,
+    }));
+
+    const fixtures = await new BsdAdapter(clientFor(results))
+      .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixtures).toHaveLength(1);
+    expect(fixtures[0]?.league?.round).toBe("01");
+  });
+
+  it("keeps group and knockout stages for cup competitions and maps the final stage", async () => {
+    const results = ["regular-season", "group", "semi-final", "final"].map((stage, index) => event({
+      id: `cup-${index}`,
+      league_id: 39,
+      stage,
+      round_number: stage === "regular-season" ? 1 : undefined,
+      status: "finished",
+    }));
+
+    const fixtures = await new BsdAdapter(clientFor(results))
+      .fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixtures).toHaveLength(4);
+    expect(fixtures.map((fixture) => fixture.league?.round)).toEqual(["01", "group", "semi-final", "final"]);
+    const finalFixture = fixtures.find((fixture) => fixture.league?.round === "final")!;
+    const normalized = normalizeFixture(finalFixture, undefined, undefined, "2026_2027");
+    expect(normalized.entityFailed).toBe(false);
+    expect(normalized.fixture.round).toBe("final");
+    expect(normalized.fixture.roundId).toBe("final");
+    expect(deriveMatchStage(normalized.fixture.round)).toBe("final");
+  });
+
+  it("preserves provider stage as round_stage alongside the numeric round", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "finished",
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.round_stage).toBe("final");
+    expect(fixture?.league?.round).toBe("07");
+
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.entityFailed).toBe(false);
+    expect(normalized.fixture.round).toBe("07");
+    expect(normalized.fixture.stage).toBe("final");
+  });
+
+  it("accepts underscore knockout stage spellings for cups", async () => {
+    const fixtures = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "semi_final",
+      round_number: undefined,
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixtures).toHaveLength(1);
+    expect(fixtures[0]?.league?.round).toBe("semi_final");
+  });
+
+  it("allows early cup rounds, play-offs, and empty stage while filtering friendlies (CR-V03-06)", async () => {
+    const stages: Array<string | null | undefined> = [
+      "1st-round",
+      "2nd-round",
+      "3rd-round",
+      "4th-round",
+      "5th-round",
+      "round-of-32",
+      "round-of-64",
+      "round-of-128",
+      "preliminary-round",
+      "qualifying",
+      "play-offs",
+      "",
+      null,
+      undefined,
+      "friendly",
+    ];
+    const results = stages.map((stage, index) => event({
+      id: `cup-early-${index}`,
+      league_id: 39,
+      stage,
+      round_number: index + 1,
+      status: "upcoming",
+    }));
+
+    const fixtures = await new BsdAdapter(clientFor(results))
+      .fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixtures).toHaveLength(stages.length - 1);
+    expect(fixtures.map((item) => item.fixture.id)).not.toContain(`cup-early-${stages.length - 1}`);
+  });
+
+  it("allows Champions League league-phase, knockout play-offs, and empty stage while keeping league regular-season strict", async () => {
+    const uclStages = [
+      "qualifying",
+      "play-offs",
+      "league-phase",
+      "knockout-phase-play-offs",
+      "round-of-16",
+      "quarter-final",
+      "semi-final",
+      "final",
+      null,
+      "friendly",
+    ];
+    const uclResults = uclStages.map((stage, index) => event({
+      id: `ucl-${index}`,
+      league_id: 7,
+      stage,
+      round_number: index + 1,
+      status: "upcoming",
+    }));
+
+    const uclFixtures = await new BsdAdapter(clientFor(uclResults))
+      .fetchFixturesByDateRange(UCL, "2026-09-15", "2026-09-15");
+    expect(uclFixtures).toHaveLength(uclStages.length - 1);
+
+    const eplResults = ["regular-season", "play-offs", "group", null].map((stage, index) => event({
+      id: `epl-${index}`,
+      league_id: 1,
+      stage,
+      round_number: 1,
+      status: "upcoming",
+    }));
+    const eplFixtures = await new BsdAdapter(clientFor(eplResults))
+      .fetchFixturesByDateRange(EPL, "2026-09-15", "2026-09-15");
+    expect(eplFixtures.map((item) => item.fixture.id)).toEqual(["epl-0"]);
+  });
+
+  it("queries cross-year season fixtures across both calendar years", async () => {
+    const getJson = vi.fn(async () => ({ count: 0, next: null, results: [] }));
+    await new BsdAdapter({ getJson }).fetchSeasonFixtures({
+      league_id: "premier_league",
+      source_league_ref: "PL",
+      season_ref: "2026",
+      target_season_id: "2026_2027",
+    });
+
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      date_from: "2026-01-01",
+      date_to: "2027-12-31",
+    }));
+  });
+
+  it("derives season bounds from target season when cup season ref is empty", async () => {
+    const getJson = vi.fn(async () => ({ count: 0, next: null, results: [] }));
+    await new BsdAdapter({ getJson }).fetchSeasonFixtures({
+      league_id: "fa_cup",
+      source_league_ref: "39",
+      season_ref: "",
+      target_season_id: "2026_2027",
+    });
+
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      date_from: "2026-01-01",
+      date_to: "2027-12-31",
+    }));
+  });
+
+  it("queries single-year season fixtures within one calendar year", async () => {
+    const getJson = vi.fn(async () => ({ count: 0, next: null, results: [] }));
+    await new BsdAdapter({ getJson }).fetchSeasonFixtures({
+      league_id: "chinese_super_league",
+      source_league_ref: "52",
+      season_ref: "2026",
+      target_season_id: "2026",
+    });
+
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      date_from: "2026-01-01",
+      date_to: "2026-12-31",
+    }));
+  });
+});

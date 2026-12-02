@@ -40,7 +40,7 @@ describe("deploy-preflight 报告渲染", () => {
     });
     expect(report.degraded).toEqual([]);
     expect(report.text).toContain("所有任务的配置间隔都能被调度粒度覆盖");
-    expect(report.text).toContain("OnCalendar=*-*-* *:00/3:00");
+    expect(report.text).toContain("OnCalendar=*-*-* *:*:00");
   });
 });
 
@@ -75,7 +75,7 @@ describe("deploy-preflight main（需要 dist）", () => {
     const code = await main(["--target=vps", "--json"], { FOOTBALL_SYNC_PROFILE: "prod" }, (line) => chunks.push(line));
     const parsed = JSON.parse(chunks.join("\n"));
     expect(code).toBe(0);
-    expect(parsed.tick_minutes).toBe(3);
+    expect(parsed.tick_minutes).toBe(1);
     expect(parsed.degraded_jobs).toEqual([]);
     expect(parsed.rows.find((row) => row.jobType === "live_match")?.effectiveMinutes).toBe(3);
   });

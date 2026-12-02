@@ -1,14 +1,15 @@
 import { AnomalyStatus, AnomalyType, SCHEMA_VERSION } from "../domain/enums.js";
 import { deterministicUuid, newUuid } from "../domain/ids.js";
 import type { Provider } from "../domain/enums.js";
-import type { Anomaly, MatchProviderMapping } from "../domain/types.js";
+import type { Anomaly, Match, MatchProviderMapping } from "../domain/types.js";
 import { activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
-import type { NormalizedFixture } from "../provider/fixture-mapper.js";
+import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
+import type { ApiFootballFixture } from "../provider/types.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
 
-const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi"]);
+const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi", "bsd"]);
 const warnedMissingTeamMappings = new Set<string>();
 
 export function missingTeamMappingAnomalyMatchId(provider: Provider, providerTeamId: string): string {
@@ -36,6 +37,94 @@ const CROSS_SOURCE_KICKOFF_TOLERANCE_MS: Readonly<Record<string, number>> = {
 };
 
 const DEFAULT_CROSS_SOURCE_KICKOFF_TOLERANCE_MS = 30 * 60_000;
+const MAX_CROSS_SOURCE_KICKOFF_DELTA_MS = Math.max(
+  DEFAULT_CROSS_SOURCE_KICKOFF_TOLERANCE_MS,
+  ...Object.values(CROSS_SOURCE_KICKOFF_TOLERANCE_MS),
+);
+
+export interface MatchFixtureObserverRepo {
+  matchProviderMappings: {
+    findByMatchId(matchId: string): Promise<MatchProviderMapping[]>;
+    findByProviderAndExternalId?: NonNullable<AppRepository["matchProviderMappings"]>["findByProviderAndExternalId"];
+    insert?: NonNullable<AppRepository["matchProviderMappings"]>["insert"];
+  };
+  teamProviderMappings?: AppRepository["teamProviderMappings"];
+  matches?: {
+    findBySeason?: AppRepository["matches"]["findBySeason"];
+    findById?: AppRepository["matches"]["findById"];
+  };
+  providerSnapshots?: AppRepository["providerSnapshots"];
+  anomalies?: AppRepository["anomalies"];
+  withTransaction?: AppRepository["withTransaction"];
+}
+
+export interface FindFixtureForMatchParams {
+  repo: MatchFixtureObserverRepo;
+  match: Match;
+  fixtures: readonly ApiFootballFixture[];
+  serverNow: Date;
+  expectedProvider?: Provider;
+  providerLeagueRefs?: ProviderLeagueRefs;
+}
+
+function fixtureMatchesMapping(raw: ApiFootballFixture, mapping: MatchProviderMapping): boolean {
+  return String(raw.fixture?.id) === mapping.provider_match_id
+    && (raw.provider ?? "api_football") === mapping.provider;
+}
+
+/**
+ * 公共跨源 fixture 匹配：先按既有 match_provider_mappings 精确命中；
+ * 未命中且仓储具备 team_provider_mappings 等端口时，复用 ensureCrossSourceMatchMapping 回退对齐并回写映射。
+ */
+export async function findFixtureForMatch(
+  params: FindFixtureForMatchParams,
+): Promise<ApiFootballFixture | undefined> {
+  const { repo, match, fixtures, serverNow, expectedProvider, providerLeagueRefs } = params;
+  const allMappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+  const mappings = expectedProvider === undefined
+    ? allMappings
+    : allMappings.filter((mapping) => mapping.provider === expectedProvider);
+  const exact = fixtures.find((item) => mappings.some((mapping) => fixtureMatchesMapping(item, mapping)));
+  if (exact !== undefined) return exact;
+
+  const mappingPort = repo.matchProviderMappings;
+  if (
+    repo.teamProviderMappings === undefined ||
+    repo.matches?.findBySeason === undefined ||
+    mappingPort.findByProviderAndExternalId === undefined ||
+    mappingPort.insert === undefined
+  ) {
+    return undefined;
+  }
+
+  const crossRepo = repo as AppRepository;
+  const candidateIds = new Set([match.match_id]);
+  for (const raw of fixtures) {
+    if (expectedProvider !== undefined && (raw.provider ?? "api_football") !== expectedProvider) {
+      continue;
+    }
+    const normalized = normalizeFixture(raw, providerLeagueRefs, serverNow, match.season_id);
+    if (normalized.entityFailed || normalized.fixture.kickoffAt === null) continue;
+    if (
+      Math.abs(match.kickoff_at.getTime() - normalized.fixture.kickoffAt.getTime()) >
+      MAX_CROSS_SOURCE_KICKOFF_DELTA_MS
+    ) {
+      continue;
+    }
+    const crossMatch = await ensureCrossSourceMatchMapping(
+      crossRepo,
+      normalized.fixture,
+      serverNow,
+      candidateIds,
+      providerLeagueRefs,
+      match.season_id,
+    );
+    if (crossMatch.match_id === match.match_id) {
+      return raw;
+    }
+  }
+  return undefined;
+}
 
 export async function ensureCrossSourceMatchMapping(
   repo: AppRepository,

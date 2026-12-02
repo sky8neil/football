@@ -28,6 +28,7 @@ const QUOTA_RESET_HEADERS = [
   "x-ratelimit-reset",
   "x-requestcounter-reset",
   "retry-after",
+  "x-ratelimit-month-reset",
 ] as const;
 
 export interface FetchProviderHttpClientOptions {
@@ -53,6 +54,8 @@ export interface ProviderResponseMetadata {
   rate_limit_limit: string | null;
   rate_limit_remaining: string | null;
   rate_limit_reset: string | null;
+  rate_limit_month_remaining?: string | null;
+  rate_limit_month_reset?: string | null;
   etag: string | null;
 }
 
@@ -96,7 +99,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
 
     if (status === 429) {
       const details = await readQuotaDetails(response);
-      throw new ProviderQuotaExceededError(details.reset_at ?? readQuotaResetAt(response), details.code);
+      throw new ProviderQuotaExceededError(readQuotaResetAt(response, details.reset_at), details.code);
     }
     if (status < 200 || status >= 300) {
       throw new ProviderHttpError(status, httpErrorMessage(status, response.statusText), await readProviderErrorCode(response));
@@ -155,6 +158,8 @@ function responseMetadata(response: Response): ProviderResponseMetadata {
     rate_limit_limit: response.headers.get("x-ratelimit-limit"),
     rate_limit_remaining: response.headers.get("x-ratelimit-remaining"),
     rate_limit_reset: response.headers.get("x-ratelimit-reset"),
+    rate_limit_month_remaining: response.headers.get("x-ratelimit-month-remaining"),
+    rate_limit_month_reset: response.headers.get("x-ratelimit-month-reset"),
     etag: response.headers.get("etag"),
   };
 }
@@ -250,7 +255,19 @@ function isAbortOrTimeout(err: Error): boolean {
   return err.name === "AbortError" || err.name === "TimeoutError";
 }
 
-function readQuotaResetAt(response: Response): Date | null {
+function readQuotaResetAt(response: Response, bodyResetAt: Date | null = null): Date | null {
+  const monthResetRaw = response.headers.get("x-ratelimit-month-reset");
+  const monthReset = monthResetRaw === null ? null : parseResetHeader("x-ratelimit-month-reset", monthResetRaw);
+  if (monthReset !== null) {
+    return monthReset;
+  }
+  const monthRemaining = response.headers.get("x-ratelimit-month-remaining")?.trim();
+  if (monthRemaining === "0") {
+    return null;
+  }
+  if (bodyResetAt !== null) {
+    return bodyResetAt;
+  }
   for (const name of QUOTA_RESET_HEADERS) {
     const raw = response.headers.get(name);
     if (raw === null) {
@@ -264,7 +281,7 @@ function readQuotaResetAt(response: Response): Date | null {
   return null;
 }
 
-function parseResetHeader(name: string, raw: string): Date | null {
+export function parseResetHeader(name: string, raw: string): Date | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return null;

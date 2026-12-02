@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   FIXED_CONFIG_V1,
   SUPPORTED_LEAGUES,
+  childCupLeagueIds,
   findSupportedLeagueById,
   isSupportedLeagueId,
   windowSeasonIds,
@@ -66,6 +67,15 @@ export interface MatchListItem {
   match_status: MatchStatusValue;
   regular_home_score: number | null;
   regular_away_score: number | null;
+  competition_name: string;
+  is_cup: boolean;
+  live_phase: Match["live_phase"] | null;
+  display_minute: number | null;
+  stoppage_time: number | null;
+  extra_home_score: number | null;
+  extra_away_score: number | null;
+  penalty_home_score: number | null;
+  penalty_away_score: number | null;
   can_predict: boolean;
   can_predict_reason: CanPredictReason | null;
   settlement_status: PublicSettlementStatus;
@@ -373,6 +383,15 @@ function toItem(
     match_status: match.match_status,
     regular_home_score: match.regular_home_score,
     regular_away_score: match.regular_away_score,
+    competition_name: findSupportedLeagueById(match.league_id)?.name ?? match.league_id,
+    is_cup: findSupportedLeagueById(match.league_id)?.is_cup ?? false,
+    live_phase: match.live_phase ?? null,
+    display_minute: match.display_minute ?? null,
+    stoppage_time: match.stoppage_time ?? null,
+    extra_home_score: match.extra_home_score,
+    extra_away_score: match.extra_away_score,
+    penalty_home_score: match.penalty_home_score,
+    penalty_away_score: match.penalty_away_score,
     can_predict: canPredict,
     can_predict_reason: reason,
     settlement_status: toPublicSettlementStatus(match.settlement_status),
@@ -407,7 +426,16 @@ export class MatchQueryService {
     }
 
     const targetLeague = window.league_id === null ? undefined : findSupportedLeagueById(window.league_id);
-    const leaguesToQuery = targetLeague !== undefined ? [targetLeague] : SUPPORTED_LEAGUES;
+    const childCupLeagues = window.league_id === null
+      ? []
+      : childCupLeagueIds(window.league_id).flatMap((leagueId) => {
+          const league = findSupportedLeagueById(leagueId);
+          return league === undefined ? [] : [league];
+        });
+    const leaguesToQuery = targetLeague !== undefined ? [targetLeague, ...childCupLeagues] : SUPPORTED_LEAGUES;
+    const allowedLeagueIds: Set<string> | null = window.league_id === null
+      ? null
+      : new Set([window.league_id, ...childCupLeagueIds(window.league_id)]);
     const seasonIds = [
       ...new Set(leaguesToQuery.flatMap((row) => windowSeasonIds(row, window.from, window.to))),
     ];
@@ -426,7 +454,7 @@ export class MatchQueryService {
     const matches = loadedMatches
       .filter((match) => match.superseded_by == null)
       .filter((match) => findSupportedLeagueById(match.league_id) !== undefined)
-      .filter((match) => window.league_id === null || match.league_id === window.league_id)
+      .filter((match) => allowedLeagueIds === null || allowedLeagueIds.has(match.league_id))
       .filter((match) => window.status === null || match.match_status === window.status)
       .filter((match) => match.kickoff_at.getTime() >= window.from.getTime())
       .filter((match) => match.kickoff_at.getTime() < window.to.getTime())

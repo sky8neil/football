@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { LEVEL_ELIGIBLE_LEAGUES, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { InMemoryRateLimiter } from "../api/v1/rate-limit.js";
 import { MatchQueryService } from "../application/match-query.js";
 import { SessionService } from "../application/session.js";
@@ -37,7 +38,10 @@ describe("league summary gateway routes", () => {
     const { request } = harness();
     const response = await request("/v1/leagues/status");
     expect(response.status).toBe(200);
-    expect((response.body as { data: { items: unknown[] } }).data.items).toHaveLength(7);
+    const items = (response.body as { data: { items: Array<{ league_id: string }> } }).data.items;
+    expect(items).toHaveLength(7);
+    expect(items.map((item) => item.league_id)).toEqual(LEVEL_ELIGIBLE_LEAGUES.map((league) => league.league_id));
+    expect(SUPPORTED_LEAGUES.filter((league) => league.is_cup).every((league) => !items.some((item) => item.league_id === league.league_id))).toBe(true);
     expect(await request("/v1/leagues/status", { foo: "1" })).toMatchObject({ status: 422, body: { code: "VALIDATION_ERROR" } });
   });
 });

@@ -4,6 +4,7 @@
  * 只建模第 31 节允许读取的只读数据：赛程（fixtures）、球队（teams）、round、status。
  * 明确不建模 odds / bookmaker / bet 等博彩字段（31.1）。
  */
+import type { MatchLivePhase } from "../domain/enums.js";
 
 export interface ApiFootballFixtureStatus {
   short: string;
@@ -34,6 +35,8 @@ export interface ApiFootballFixture {
     /** unix 秒时间戳 */
     timestamp: number;
     status: ApiFootballFixtureStatus;
+    /** 独立保留 provider 原始阶段（如 bsd 的 "final"），不随数字轮次丢失。 */
+    round_stage?: string | null;
   };
   league: {
     id: number | string;
@@ -52,6 +55,9 @@ export interface ApiFootballFixture {
     extratime?: ApiFootballScorePeriod;
     penalty?: ApiFootballScorePeriod;
   };
+  live_phase?: MatchLivePhase | null;
+  display_minute?: number | null;
+  stoppage_time?: number | null;
 }
 
 export interface ApiFootballTeam {

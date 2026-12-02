@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { PeriodType, RankingBoard, SyncJobType } from "../domain/enums.js";
+import { MatchLivePhase, PeriodType, Provider, RankingBoard, SCHEMA_VERSION, SettlementStatus, SyncJobType } from "../domain/enums.js";
 import { conflictError } from "../domain/errors.js";
-import { defaultLevelState, type RankingEntry, type User, type UserSeasonStats } from "../domain/types.js";
+import { defaultLevelState, type Match, type RankingEntry, type User, type UserSeasonStats } from "../domain/types.js";
 import { InMemorySchedulerStateStore } from "../infrastructure/cloudbase-scheduler-state.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
+import { makeApiFixture } from "../provider/fixture-factory.js";
+import { ProviderRegistry } from "../provider/registry.js";
+import { loadProviderSources } from "../provider/sources.js";
+import type { ApiFootballFixture } from "../provider/types.js";
 import { BoardSnapshotService } from "../application/board-snapshot.js";
 import { PeriodFinalizeService } from "../application/period-finalize-service.js";
 import { rankingPeriodLockKey } from "../application/settlement-item-application-service.js";
@@ -17,6 +21,7 @@ import {
   UNWIRED_PERIODIC_TASKS,
   WIRED_PERIODIC_TASKS,
   planScheduledJobs,
+  planDuePeriodicJobs,
   planDueProviderJobs,
   runDuePeriodicJobs,
   runDueProviderJobs,
@@ -1897,5 +1902,793 @@ describe("wired board_snapshot_season_final event", () => {
     });
     expect(leagueSeasonsRun).toHaveBeenCalledTimes(2);
     expect(afterIntervalRes.leagueSeasons).toEqual({ seasons_checked: 6, completed: 0, reopened: 0 });
+  });
+
+  it("F22 runs league_seasons for a due champion retry even when the hourly cycle is not due", async () => {
+    const repo = new InMemoryRepository();
+    const schedulerState = new InMemorySchedulerStateStore();
+    await repo.leagueSeasons.insert({
+      schema_version: 1,
+      league_id: "chinese_super_league",
+      season_id: "2026",
+      format: { kind: "double_round_robin", team_count: 16, round_count: 30 },
+      schedule_status: "locked",
+      completion_status: "completed",
+      completion_confirmed_at: NOW,
+      reopened_at: null,
+      reopen_count: 0,
+      ended_at: NOW,
+      manual_override: null,
+      champion_status: "polling",
+      champion_source: "wikidata",
+      champion_next_poll_at: new Date(NOW.getTime() + 10 * 60_000),
+      champion_poll_attempts: 1,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await schedulerState.upsertPeriodicJobCycle({
+      job_type: LEAGUE_SEASONS_CYCLE_KEY,
+      completed_cycle_at: NOW,
+      updated_at: NOW,
+    });
+    const runtime = runtimeStub({ repo, schedulerState });
+    const atNine = await planDuePeriodicJobs({ runtime, serverNow: new Date(NOW.getTime() + 9 * 60_000) });
+    expect(atNine.find((row) => row.task === LEAGUE_SEASONS_CYCLE_KEY)).toEqual({
+      task: LEAGUE_SEASONS_CYCLE_KEY,
+      action: "skip",
+      reason: "interval_not_due",
+    });
+    const atTen = await planDuePeriodicJobs({ runtime, serverNow: new Date(NOW.getTime() + 10 * 60_000) });
+    expect(atTen.find((row) => row.task === LEAGUE_SEASONS_CYCLE_KEY)).toEqual({
+      task: LEAGUE_SEASONS_CYCLE_KEY,
+      action: "run",
+      reason: "champion_poll_due",
+    });
+  });
+
+  it("F30 realtime tick 在冠军复查到期时只跑 league_seasons 维护", async () => {
+    const repo = new InMemoryRepository();
+    await repo.leagueSeasons.insert({
+      schema_version: 1,
+      league_id: "chinese_super_league",
+      season_id: "2026",
+      format: { kind: "double_round_robin", team_count: 16, round_count: 30 },
+      schedule_status: "locked",
+      completion_status: "completed",
+      completion_confirmed_at: NOW,
+      reopened_at: null,
+      reopen_count: 0,
+      ended_at: NOW,
+      manual_override: null,
+      champion_status: "polling",
+      champion_source: "wikidata",
+      champion_next_poll_at: NOW,
+      champion_poll_attempts: 1,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const leagueSeasonsRun = vi.fn(async () => ({ seasons_checked: 1, completed: 0, reopened: 0 }));
+    const periodFinalize = vi.fn();
+    const dailyConsistencyRun = vi.fn();
+    const runtime = runtimeStub({
+      repo,
+      leagueSeasons: { run: leagueSeasonsRun },
+      periodFinalize: { finalize: periodFinalize },
+      dailyConsistency: { run: dailyConsistencyRun },
+    });
+
+    const result = await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+
+    expect(leagueSeasonsRun).toHaveBeenCalledTimes(1);
+    expect(result.leagueSeasons).toEqual({ seasons_checked: 1, completed: 0, reopened: 0 });
+    expect(periodFinalize).not.toHaveBeenCalled();
+    expect(dailyConsistencyRun).not.toHaveBeenCalled();
+    expect(result.errors).toEqual([]);
+  });
+
+  it("F30 realtime tick 在冠军复查未到期时不跑 league_seasons", async () => {
+    const repo = new InMemoryRepository();
+    const leagueSeasonsRun = vi.fn(async () => ({ seasons_checked: 0, completed: 0, reopened: 0 }));
+    const runtime = runtimeStub({
+      repo,
+      leagueSeasons: { run: leagueSeasonsRun },
+    });
+
+    const result = await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+
+    expect(leagueSeasonsRun).not.toHaveBeenCalled();
+    expect(result.leagueSeasons).toBeNull();
+    expect(result.errors).toEqual([]);
+  });
+});
+
+describe("runScheduledJobs BSD 完场冻结终态", () => {
+  function freezeReadyBsdMatch(matchId: string, regular: [number, number]): Match {
+    const seenAt = new Date(NOW.getTime() - 6 * 60_000);
+    return {
+      schema_version: 1,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+      home_team_id: "00000000-0000-4000-8000-000000000302",
+      away_team_id: "00000000-0000-4000-8000-000000000303",
+      kickoff_at: new Date("2026-08-08T06:00:00.000Z"),
+      kickoff_confirmed: true,
+      prediction_deadline_at: null,
+      prediction_closed_at: null,
+      period_anchor_at: null,
+      match_status: "live",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      next_poll_at: new Date(NOW.getTime() - 60_000),
+      recheck_at: new Date(NOW.getTime() + 60 * 60_000),
+      recheck_status: "pending",
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: null,
+      finish_first_seen_at: seenAt,
+      finish_first_snapshot: {
+        provider: "bsd",
+        home_score: regular[0],
+        away_score: regular[1],
+        seen_at: new Date(seenAt.getTime()),
+      },
+      settled_at: null,
+      created_at: new Date(NOW.getTime() - 86_400_000),
+      updated_at: new Date(NOW.getTime() - 86_400_000),
+    } as Match;
+  }
+
+  function bsdFinishedFixture(
+    livePhase: MatchLivePhase,
+    regular: [number, number],
+    extra?: [number, number],
+    penalty?: [number, number],
+  ): ApiFootballFixture {
+    return {
+      ...makeApiFixture({
+        fixtureId: 1200001,
+        statusShort: "FT",
+        fulltimeHome: regular[0],
+        fulltimeAway: regular[1],
+        extratimeHome: extra?.[0] ?? null,
+        extratimeAway: extra?.[1] ?? null,
+        penaltyHome: penalty?.[0] ?? null,
+        penaltyAway: penalty?.[1] ?? null,
+      }),
+      provider: "bsd",
+      live_phase: livePhase,
+    };
+  }
+
+  async function runScheduledFreeze(match: Match, fixture: ApiFootballFixture) {
+    const repo = new InMemoryRepository();
+    await repo.matches.insert(match);
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: match.match_id,
+      provider: "bsd",
+      provider_match_id: String(fixture.fixture.id),
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const client = {
+      getFixtures: vi.fn(async () => [fixture]),
+      getFixturesFromSource: vi.fn(async () => []),
+      getResultComparisonSources: vi.fn(() => []),
+    };
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "football_test",
+      repo,
+      log: vi.fn(),
+      providerSources: {
+        sources: [],
+        sync_leagues: new Set<string>(),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+        asClient: () => client,
+      },
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as ApplicationRuntime;
+
+    const result = await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+    return {
+      result,
+      stored: await repo.matches.findById(match.match_id),
+      latest: await repo.matchResults.findLatestByMatch(match.match_id),
+    };
+  }
+
+  it("BSD pen_ft + status FT 冻结为 PEN 并保留加时/点球比分与 90 分钟常规比分", async () => {
+    const match = freezeReadyBsdMatch("00000000-0000-4000-8000-000000000701", [1, 1]);
+    const { result, stored, latest } = await runScheduledFreeze(
+      match,
+      bsdFinishedFixture(MatchLivePhase.PenFt, [1, 1], [1, 1], [4, 3]),
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(result.providerData.due_match_poll).toMatchObject({ bucket: "ran", due: 1, updated: 1 });
+    expect(stored).toMatchObject({
+      match_status: "finished",
+      regular_home_score: 1,
+      regular_away_score: 1,
+      extra_home_score: 1,
+      extra_away_score: 1,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+      live_phase: "pen_ft",
+    });
+    expect(latest).toMatchObject({
+      regular_home_score: 1,
+      regular_away_score: 1,
+      provider_status: "PEN",
+    });
+  });
+
+  it("BSD aet + status FT 冻结为 AET", async () => {
+    const match = freezeReadyBsdMatch("00000000-0000-4000-8000-000000000702", [2, 2]);
+    const { result, stored, latest } = await runScheduledFreeze(
+      match,
+      bsdFinishedFixture(MatchLivePhase.Aet, [2, 2], [1, 0]),
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(stored).toMatchObject({
+      match_status: "finished",
+      regular_home_score: 2,
+      regular_away_score: 2,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      live_phase: "aet",
+    });
+    expect(latest).toMatchObject({
+      regular_home_score: 2,
+      regular_away_score: 2,
+      provider_status: "AET",
+    });
+  });
+
+  it("BSD 普通 ft + status FT 仍冻结为 FT", async () => {
+    const match = freezeReadyBsdMatch("00000000-0000-4000-8000-000000000703", [2, 1]);
+    const { result, stored, latest } = await runScheduledFreeze(
+      match,
+      bsdFinishedFixture(MatchLivePhase.Ft, [2, 1]),
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(stored).toMatchObject({
+      match_status: "finished",
+      regular_home_score: 2,
+      regular_away_score: 1,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      live_phase: "ft",
+    });
+    expect(latest).toMatchObject({
+      regular_home_score: 2,
+      regular_away_score: 1,
+      provider_status: "FT",
+    });
+  });
+});
+
+describe("runScheduledJobs 端到端 1 小时复查接线 (CR-V03-01)", () => {
+  function recheckDueMatch(matchId: string): Match {
+    return {
+      schema_version: 1,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+      home_team_id: "00000000-0000-4000-8000-000000000302",
+      away_team_id: "00000000-0000-4000-8000-000000000303",
+      kickoff_at: new Date("2026-08-08T06:00:00.000Z"),
+      kickoff_confirmed: true,
+      prediction_deadline_at: new Date("2026-08-08T05:50:00.000Z"),
+      prediction_closed_at: new Date("2026-08-08T05:50:00.000Z"),
+      period_anchor_at: new Date("2026-08-08T06:00:00.000Z"),
+      match_status: "finished",
+      settlement_status: "settled",
+      regular_home_score: 2,
+      regular_away_score: 1,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      next_poll_at: NOW,
+      recheck_at: NOW,
+      recheck_status: "pending",
+      result_provider_used: "5dollar",
+      result_provider: "5dollar",
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: "provider",
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: new Date("2026-08-08T08:00:00.000Z"),
+      settled_at: new Date("2026-08-08T08:05:00.000Z"),
+      created_at: new Date("2026-08-01T00:00:00.000Z"),
+      updated_at: new Date("2026-08-08T08:05:00.000Z"),
+    } as Match;
+  }
+
+  async function runRecheckWith5d(matchId: string, homeScore: number, awayScore: number) {
+    const repo = new InMemoryRepository();
+    const match = recheckDueMatch(matchId);
+    await repo.matches.insert(match);
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: match.match_id,
+      provider: "5dollar",
+      provider_match_id: "1200099",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    let requestCount = 0;
+    const fetchImpl: typeof fetch = async () => {
+      requestCount += 1;
+      return new Response(JSON.stringify({
+        data: [{
+          id: 1200099,
+          league: { id: "4160026622", name: "Premier League" },
+          teams: { home: { id: 10, name: "Home" }, away: { id: 11, name: "Away" } },
+          goals: { home: homeScore, away: awayScore },
+          status: "finished",
+          status_code: "full",
+          kickoff_utc: "2026-08-08T06:00:00.000Z",
+          round: 1,
+        }],
+        pagination: { has_more: false },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "football_test",
+      repo,
+      log: vi.fn(),
+      providerSources: {
+        sources: [],
+        sync_leagues: new Set<string>(),
+        sync_profile: "test",
+      },
+      providerRegistry: registry,
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as ApplicationRuntime;
+
+    const first = await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+    const second = await runScheduledJobs({
+      runtime,
+      serverNow: new Date(NOW.getTime() + 60_000),
+      mode: "realtime",
+    });
+    return {
+      first,
+      second,
+      requestCount,
+      stored: await repo.matches.findById(match.match_id),
+      reviews: await repo.resultReviews.findByMatchId(match.match_id),
+    };
+  }
+
+  it("通过真实 ProviderRegistry.getPrimaryResultSource 触发 5d 复查并标记 passed 且清空 next_poll_at", async () => {
+    const { first, second, requestCount, stored, reviews } = await runRecheckWith5d(
+      "00000000-0000-4000-8000-000000000801",
+      2,
+      1,
+    );
+
+    expect(first.errors).toEqual([]);
+    expect(first.providerData.due_match_poll).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      recheck: { checked: 1, passed: 1, changed: 0, errors: [] },
+    });
+    expect(stored).toMatchObject({
+      recheck_status: "passed",
+      next_poll_at: null,
+    });
+    expect(reviews).toEqual([]);
+    expect(requestCount).toBe(1);
+    expect(second.providerData.due_match_poll).toMatchObject({ bucket: "ran", due: 0 });
+  });
+
+  it("1 小时复查比分变更时写入 changed 与复查记录且不再重复轮询", async () => {
+    const { first, second, requestCount, stored, reviews } = await runRecheckWith5d(
+      "00000000-0000-4000-8000-000000000802",
+      3,
+      1,
+    );
+
+    expect(first.errors).toEqual([]);
+    expect(first.providerData.due_match_poll).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      recheck: { checked: 1, passed: 0, changed: 1, errors: [] },
+    });
+    expect(stored).toMatchObject({
+      recheck_status: "changed",
+      next_poll_at: null,
+    });
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      kind: "one_hour_recheck_changed",
+      observed_score: { home: 3, away: 1, provider: "5dollar", status: "finished" },
+    });
+    expect(requestCount).toBe(1);
+    expect(second.providerData.due_match_poll).toMatchObject({ bucket: "ran", due: 0 });
+  });
+});
+
+describe("runScheduledJobs 跨源回退匹配 + 5分钟确认 + 当轮立即结算 (CR-V03-07/09)", () => {
+  it("仅存 bsd 建档映射的新赛程在 5d 首查自动补写映射、5 分钟确认写 result_provider_used 与 primary.raw 并当轮完成结算", async () => {
+    const repo = new InMemoryRepository();
+    const kickoff = new Date("2026-08-08T14:00:00.000Z");
+    const t0 = new Date("2026-08-08T16:00:00.000Z");
+    const t5 = new Date(t0.getTime() + 5 * 60_000);
+    const matchId = "00000000-0000-4000-8000-000000000811";
+    const homeTeamId = "00000000-0000-4000-8000-000000000812";
+    const awayTeamId = "00000000-0000-4000-8000-000000000813";
+    await repo.matches.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+      home_team_id: homeTeamId,
+      away_team_id: awayTeamId,
+      kickoff_at: kickoff,
+      kickoff_confirmed: true,
+      prediction_deadline_at: new Date(kickoff.getTime() - 600_000),
+      prediction_closed_at: new Date(kickoff.getTime() - 600_000),
+      period_anchor_at: kickoff,
+      match_status: "live",
+      settlement_status: SettlementStatus.Pending,
+      regular_home_score: null,
+      regular_away_score: null,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      next_poll_at: new Date(t0.getTime() - 60_000),
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: null,
+      settled_at: null,
+      created_at: new Date("2026-08-01T00:00:00.000Z"),
+      updated_at: new Date("2026-08-01T00:00:00.000Z"),
+    } as Match);
+    await repo.matchProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      provider: Provider.Bsd,
+      provider_match_id: "900811",
+      created_at: t0,
+      updated_at: t0,
+    });
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: homeTeamId,
+      provider: Provider.FiveDollar,
+      provider_team_id: "5d-812",
+      created_at: t0,
+      updated_at: t0,
+    });
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: awayTeamId,
+      provider: Provider.FiveDollar,
+      provider_team_id: "5d-813",
+      created_at: t0,
+      updated_at: t0,
+    });
+
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d,of,bsd",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_PROVIDER_KEY_OF: "of-key-only",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+    });
+    const requests: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(url);
+      if (url.includes("5dollarfootballapi")) {
+        return new Response(JSON.stringify({
+          data: [{
+            id: 550811,
+            league: { id: "4160026622", name: "Premier League" },
+            teams: { home: { id: "5d-812", name: "Home" }, away: { id: "5d-813", name: "Away" } },
+            goals: { home: 2, away: 1 },
+            status: "finished",
+            status_code: "full",
+            kickoff_utc: kickoff.toISOString(),
+            round: 1,
+          }],
+          pagination: { has_more: false },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("bzzoiro")) {
+        return new Response(JSON.stringify({
+          count: 1,
+          next: null,
+          results: [{
+            id: 900811,
+            league_id: 1,
+            stage: "regular-season",
+            event_date: kickoff.toISOString(),
+            round_number: 1,
+            home_team_id: 10,
+            away_team_id: 11,
+            home_team: "Home",
+            away_team: "Away",
+            home_score: 3,
+            away_score: 1,
+            status: "finished",
+          }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected request to ${url}`);
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "football_test",
+      repo,
+      log: vi.fn(),
+      providerSources: {
+        sources: [],
+        sync_leagues: new Set<string>(),
+        sync_profile: "test",
+      },
+      providerRegistry: registry,
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as ApplicationRuntime;
+
+    const first = await runScheduledJobs({ runtime, serverNow: t0, mode: "realtime" });
+    expect(first.errors).toEqual([]);
+    expect(first.settlements).toEqual([]);
+    expect((await repo.matches.findById(matchId))?.finish_first_snapshot).toMatchObject({
+      provider: "5dollar",
+      home_score: 2,
+      away_score: 1,
+    });
+    expect(await repo.matchProviderMappings.findByMatchId(matchId)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: "5dollar", provider_match_id: "550811" }),
+      ]),
+    );
+
+    const second = await runScheduledJobs({ runtime, serverNow: t5, mode: "realtime" });
+    expect(second.errors).toEqual([]);
+    // runSettlementTimer 已移到 pollDueMatches 之后，因此在同一 tick 内立即检索到冻结后的待结算比赛
+    expect(second.settlements).toEqual([
+      {
+        match_id: matchId,
+        outcome: { kind: "not_started", code: "SETTLEMENT_NOT_READY" },
+      },
+    ]);
+    expect(await repo.matches.findById(matchId)).toMatchObject({
+      match_status: "finished",
+      settlement_status: SettlementStatus.Waiting,
+      result_version: 1,
+      settled_result_version: 0,
+      result_provider: "5dollar",
+      result_provider_used: "5dollar",
+      regular_home_score: 2,
+      regular_away_score: 1,
+      finish_detected_at: t5,
+    });
+    const reviews = await repo.resultReviews.findByMatchId(matchId);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      kind: "second_confirm_mismatch",
+      frozen_score: { home: 2, away: 1, provider: "5dollar", frozen_at: t5 },
+      observed_score: { home: 3, away: 1, provider: "bsd", status: "finished", observed_at: t5 },
+    });
+    expect(reviews[0]?.raw_payloads.primary).toMatchObject({ provider: "5dollar", fixture: { id: 550811 } });
+    expect(reviews[0]?.raw_payloads.secondary).toMatchObject({ provider: "bsd", fixture: { id: 900811 } });
+    expect(requests.some((url) => url.includes("openfootapi"))).toBe(false);
+
+    // 满足 MVP §13.2 finish_detected_at + 10m 冷却后直接完成结算
+    const t15 = new Date(t5.getTime() + 10 * 60_000);
+    const third = await runScheduledJobs({ runtime, serverNow: t15, mode: "realtime" });
+    expect(third.errors).toEqual([]);
+    expect(third.settlements).toHaveLength(1);
+    expect(await repo.matches.findById(matchId)).toMatchObject({
+      settlement_status: SettlementStatus.Settled,
+      settled_result_version: 1,
+    });
+  });
+
+  it("五大联赛走 bsd 兜底冻结时，二次确认反向比对主源 5d 而非 bsd 自比，且满足冷却条件时当轮直接 Settled (CR-V03-09)", async () => {
+    const repo = new InMemoryRepository();
+    const kickoff = new Date("2026-08-08T14:00:00.000Z");
+    const t0 = new Date("2026-08-08T16:00:00.000Z");
+    const t5 = new Date(t0.getTime() + 5 * 60_000);
+    const t15 = new Date(t0.getTime() + 15 * 60_000);
+    const matchId = "00000000-0000-4000-8000-000000000812";
+    await repo.matches.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+      home_team_id: "00000000-0000-4000-8000-000000000814",
+      away_team_id: "00000000-0000-4000-8000-000000000815",
+      kickoff_at: kickoff,
+      kickoff_confirmed: true,
+      prediction_deadline_at: new Date(kickoff.getTime() - 600_000),
+      prediction_closed_at: new Date(kickoff.getTime() - 600_000),
+      period_anchor_at: kickoff,
+      match_status: "live",
+      settlement_status: SettlementStatus.Pending,
+      regular_home_score: null,
+      regular_away_score: null,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      next_poll_at: new Date(t15.getTime() - 60_000),
+      finish_first_seen_at: t0,
+      finish_first_snapshot: {
+        provider: "bsd",
+        home_score: 1,
+        away_score: 0,
+        seen_at: t0,
+      },
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: t5,
+      settled_at: null,
+      created_at: new Date("2026-08-01T00:00:00.000Z"),
+      updated_at: new Date("2026-08-01T00:00:00.000Z"),
+    } as Match);
+    await repo.matchProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      provider: Provider.Bsd,
+      provider_match_id: "900812",
+      created_at: t0,
+      updated_at: t0,
+    });
+    await repo.matchProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      provider: Provider.FiveDollar,
+      provider_match_id: "550812",
+      created_at: t0,
+      updated_at: t0,
+    });
+
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d,of,bsd",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_PROVIDER_KEY_OF: "of-key-only",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+    });
+    let fiveDCall = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("5dollarfootballapi")) {
+        fiveDCall += 1;
+        // 首次主源到期观察返回空（触发 bsd 兜底）；随后的反向二次确认返回 2:0（与 bsd 1:0 差异入库）
+        const data = fiveDCall === 1 ? [] : [{
+          id: 550812,
+          league: { id: "4160026622", name: "Premier League" },
+          teams: { home: { id: "10", name: "Home" }, away: { id: "11", name: "Away" } },
+          goals: { home: 2, away: 0 },
+          status: "finished",
+          status_code: "full",
+          kickoff_utc: kickoff.toISOString(),
+          round: 1,
+        }];
+        return new Response(JSON.stringify({ data, pagination: { has_more: false } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({
+        count: 1,
+        next: null,
+        results: [{
+          id: 900812,
+          league_id: 1,
+          stage: "regular-season",
+          event_date: kickoff.toISOString(),
+          round_number: 1,
+          home_team_id: 10,
+          away_team_id: 11,
+          home_team: "Home",
+          away_team: "Away",
+          home_score: 1,
+          away_score: 0,
+          status: "finished",
+        }],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "football_test",
+      repo,
+      log: vi.fn(),
+      providerSources: {
+        sources: [],
+        sync_leagues: new Set<string>(),
+        sync_profile: "test",
+      },
+      providerRegistry: registry,
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as ApplicationRuntime;
+
+    const res = await runScheduledJobs({ runtime, serverNow: t15, mode: "realtime" });
+    expect(res.errors).toEqual([]);
+    expect(res.settlements).toHaveLength(1);
+    expect(res.settlements[0]?.outcome).toMatchObject({ kind: "started" });
+    expect(await repo.matches.findById(matchId)).toMatchObject({
+      result_provider: "bsd",
+      result_provider_used: "bsd",
+      settlement_status: SettlementStatus.Settled,
+      settled_result_version: 1,
+      regular_home_score: 1,
+      regular_away_score: 0,
+    });
+    const reviews = await repo.resultReviews.findByMatchId(matchId);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      kind: "second_confirm_mismatch",
+      frozen_score: { home: 1, away: 0, provider: "bsd" },
+      observed_score: { home: 2, away: 0, provider: "5dollar" },
+    });
+    expect(reviews[0]?.raw_payloads.primary).toMatchObject({ provider: "bsd", fixture: { id: 900812 } });
+    expect(reviews[0]?.raw_payloads.secondary).toMatchObject({ provider: "5dollar", fixture: { id: 550812 } });
   });
 });

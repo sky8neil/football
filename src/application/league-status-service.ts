@@ -3,8 +3,8 @@ import {
   leagueSeasonFormat,
   nextLeagueSeasonId,
   previousLeagueSeasonId,
+  LEVEL_ELIGIBLE_LEAGUES,
   SUMMARY_UPCOMING_WINDOW_DAYS,
-  SUPPORTED_LEAGUES,
   type SupportedLeague,
 } from "../domain/config.js";
 import { SCHEMA_VERSION } from "../domain/enums.js";
@@ -129,7 +129,7 @@ export class LeagueStatusService {
         return cloneStatusItems(await this.inFlight.promise);
       }
       const promise = Promise.all(
-        SUPPORTED_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)),
+        LEVEL_ELIGIBLE_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)),
       );
       this.inFlight = { serverNowMs, promise };
       try {
@@ -142,6 +142,6 @@ export class LeagueStatusService {
         }
       }
     }
-    return Promise.all(SUPPORTED_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)));
+    return Promise.all(LEVEL_ELIGIBLE_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)));
   }
 }

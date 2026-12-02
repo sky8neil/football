@@ -1,0 +1,141 @@
+import { MatchStatus } from "../domain/enums.js";
+import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
+import type { Match } from "../domain/types.js";
+import {
+  computeNextPollAt,
+  isExtraOrPenaltyLivePhase,
+  isLivePollObservation,
+  type MatchPollObservation,
+  type MatchPollScheduleChange,
+} from "./match-poll-scheduler.js";
+
+const FINISH_RECHECK_MS = 60 * 60_000;
+
+export interface MatchPollApplyRepository {
+  matches: {
+    update(match: Match): Promise<void>;
+    patchFields?(matchId: string, fields: Partial<Match>): Promise<void>;
+  };
+}
+
+export interface MatchPollFreezeInput {
+  match: Match;
+  snapshot: { provider: string; home_score: number; away_score: number };
+  observation?: MatchPollObservation | null;
+  now: Date;
+}
+
+export type MatchPollFreeze = (input: MatchPollFreezeInput) => Promise<Match>;
+
+export async function applyMatchPollSchedule(
+  repo: MatchPollApplyRepository,
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+  freeze: MatchPollFreeze,
+): Promise<MatchPollScheduleChange> {
+  const change = computeNextPollAt(match, observed, now);
+  const fields: Partial<Match> = {};
+
+  if ("next_poll_at" in change) fields.next_poll_at = change.next_poll_at;
+  if ("halftime_first_seen_at" in change) {
+    fields.halftime_first_seen_at = change.halftime_first_seen_at;
+  }
+  if ("finish_first_seen_at" in change) {
+    fields.finish_first_seen_at = change.finish_first_seen_at;
+  }
+  if ("finish_first_snapshot" in change) {
+    fields.finish_first_snapshot = change.finish_first_snapshot;
+  }
+
+  if (change.finish_confirmation === "ready_to_freeze") {
+    const snapshot = match.finish_first_snapshot;
+    if (snapshot != null) {
+      const latest = await freeze({ match, snapshot, observation: observed, now });
+      const recheckAt = new Date(now.getTime() + FINISH_RECHECK_MS);
+      fields.recheck_at = recheckAt;
+      fields.next_poll_at = recheckAt;
+      fields.recheck_status = "pending";
+      fields.updated_at = now;
+      if (repo.matches.patchFields !== undefined) {
+        await repo.matches.patchFields(match.match_id, fields);
+      } else {
+        await repo.matches.update({ ...latest, ...fields, updated_at: now });
+      }
+      return change;
+    }
+  }
+
+  if (
+    observed !== null &&
+    change.needs_bsd_fallback === undefined &&
+    observed.primary_failure == null &&
+    (match.match_status === MatchStatus.Scheduled || match.match_status === MatchStatus.Live) &&
+    isLivePollObservation(observed)
+  ) {
+    applyLivePollFields(match, observed, now, fields);
+  }
+
+  if (Object.keys(fields).length === 0) return change;
+
+  fields.updated_at = now;
+  if (repo.matches.patchFields !== undefined) {
+    await repo.matches.patchFields(match.match_id, fields);
+  } else {
+    await repo.matches.update({
+      ...match,
+      ...fields,
+    });
+  }
+  return change;
+}
+
+function applyLivePollFields(
+  match: Match,
+  observed: MatchPollObservation,
+  now: Date,
+  fields: Partial<Match>,
+): void {
+  if (match.match_status !== MatchStatus.Live) {
+    fields.match_status = MatchStatus.Live;
+  }
+  const closedAt = decidePredictionClosedAt(
+    {
+      prediction_closed_at: match.prediction_closed_at ?? null,
+      prediction_deadline_at: match.prediction_deadline_at ?? null,
+      match_status: match.match_status,
+    },
+    MatchStatus.Live,
+    now,
+  );
+  if (closedAt !== null) {
+    fields.prediction_closed_at = closedAt;
+  }
+  if ((match.period_anchor_at ?? null) === null && match.kickoff_at instanceof Date) {
+    fields.period_anchor_at = match.kickoff_at;
+  }
+  if (observed.live_phase !== undefined && observed.live_phase !== match.live_phase) {
+    fields.live_phase = observed.live_phase;
+  }
+  if (observed.display_minute !== undefined && observed.display_minute !== match.display_minute) {
+    fields.display_minute = observed.display_minute;
+  }
+  if (observed.stoppage_time !== undefined && observed.stoppage_time !== match.stoppage_time) {
+    fields.stoppage_time = observed.stoppage_time;
+  }
+  const effectivePhase = observed.live_phase !== undefined ? observed.live_phase : (match.live_phase ?? null);
+  if (!isExtraOrPenaltyLivePhase(effectivePhase, observed.status_code)) return;
+
+  if (typeof observed.extra_home_score === "number" && observed.extra_home_score !== (match.extra_home_score ?? null)) {
+    fields.extra_home_score = observed.extra_home_score;
+  }
+  if (typeof observed.extra_away_score === "number" && observed.extra_away_score !== (match.extra_away_score ?? null)) {
+    fields.extra_away_score = observed.extra_away_score;
+  }
+  if (typeof observed.penalty_home_score === "number" && observed.penalty_home_score !== (match.penalty_home_score ?? null)) {
+    fields.penalty_home_score = observed.penalty_home_score;
+  }
+  if (typeof observed.penalty_away_score === "number" && observed.penalty_away_score !== (match.penalty_away_score ?? null)) {
+    fields.penalty_away_score = observed.penalty_away_score;
+  }
+}

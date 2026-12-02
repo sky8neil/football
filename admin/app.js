@@ -23,9 +23,114 @@ let cachedTeams = [];
 let anomaliesRequestSerial = 0;
 let teamsRequestSerial = 0;
 let seasonsRequestSerial = 0;
+let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
 let loadedMatchId = null;
+
+const REVIEW_KIND_TEXT = {
+  second_confirm_mismatch: "5 分钟交叉校验不一致",
+  one_hour_recheck_changed: "结算 1 小时后比分变动",
+};
+
+const PHASE_STATE_TEXT = {
+  open: "进行中",
+  playoff_pending: "附加赛待定",
+  completed: "已收官",
+};
+
+const CHAMPION_STATUS_TEXT = {
+  none: "未设置",
+  polling: "轮询中",
+  confirmed: "已自动确认",
+  needs_review: "待人工复核",
+};
+
+function formatScorePair(score) {
+  if (!score || score.home == null || score.away == null) return "—";
+  return `${score.home} : ${score.away}`;
+}
+
+function formatReviewCreatedAt(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("zh-CN", {
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatChampionStatus(item) {
+  if (item.champion_status === "confirmed") {
+    if (item.champion_source === "manual") return "已人工确认";
+    if (item.champion_source === "wikidata") return "已自动确认 · Wikidata";
+    return "已确认";
+  }
+  const base = CHAMPION_STATUS_TEXT[item.champion_status] ?? item.champion_status ?? "—";
+  if (item.champion_source === "wikidata") return `${base} · Wikidata`;
+  if (item.champion_source === "manual") return `${base} · 人工`;
+  return base;
+}
+
+function makeSubCell(primaryText, subText, primaryClass = "") {
+  const td = document.createElement("td");
+  const main = document.createElement("div");
+  if (primaryClass) main.className = primaryClass;
+  main.textContent = primaryText;
+  td.appendChild(main);
+  if (subText) {
+    const sub = document.createElement("div");
+    sub.className = "cell-sub";
+    sub.textContent = subText;
+    td.appendChild(sub);
+  }
+  return td;
+}
+
+function formatReviewScoreInfo(score, timeKey, includeStatus) {
+  const main = formatScorePair(score);
+  const parts = [];
+  if (score?.provider) parts.push(score.provider);
+  if (includeStatus && score?.status) parts.push(`状态:${score.status}`);
+  if (score?.[timeKey]) parts.push(formatReviewCreatedAt(score[timeKey]));
+  return { main, sub: parts.join(" · ") };
+}
+
+function formatReviewMatchLabel(item) {
+  const shortId = String(item.match_id ?? "").slice(0, 8);
+  const home = item.match_summary?.home_team_name;
+  const away = item.match_summary?.away_team_name;
+  if (home && away) {
+    return { main: `${home} vs ${away}`, sub: shortId };
+  }
+  return { main: shortId || "—", sub: "" };
+}
+
+function openReviewDetail(item) {
+  el("review-detail-title").textContent = `复查详情与原始报文 ${String(item.review_id ?? "").slice(0, 8)}`;
+  const matchLabel = formatReviewMatchLabel(item);
+  const frozenInfo = formatReviewScoreInfo(item.frozen_score, "frozen_at", false);
+  const observedInfo = formatReviewScoreInfo(item.observed_score, "observed_at", true);
+  const lines = [
+    `对阵: ${matchLabel.main}${item.match_id ? ` (match_id=${item.match_id})` : ""}`,
+    `赛事: ${item.league_id ?? "—"} ${item.season_id ?? ""}`.trim(),
+    `类型: ${REVIEW_KIND_TEXT[item.kind] ?? item.kind ?? "—"}`,
+    `冻结比分: ${frozenInfo.main}${frozenInfo.sub ? ` (${frozenInfo.sub})` : ""}`,
+    `复查比分: ${observedInfo.main}${observedInfo.sub ? ` (${observedInfo.sub})` : ""}`,
+  ];
+  if (item.status === "resolved") {
+    lines.push(`关闭说明: ${item.resolution ?? "—"} (${formatReviewCreatedAt(item.resolved_at)})`);
+  }
+  el("review-detail-meta").textContent = lines.join(" | ");
+  el("review-detail-json").textContent =
+    item.raw_payloads !== undefined ? JSON.stringify(item.raw_payloads, null, 2) : "暂无原始报文数据";
+  setVisible(el("review-detail-card"), true);
+}
 
 function invalidateLoadedMatch() {
   matchLoadSerial += 1;
@@ -134,6 +239,7 @@ function switchTab(tab) {
     setVisible(panel, panel.id === `tab-${tab}`);
   });
   if (tab === "anomalies") void loadAnomalies();
+  if (tab === "reviews") void loadResultReviews();
   if (tab === "teams") void loadTeams();
   if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
@@ -350,6 +456,107 @@ async function loadTeams() {
   }
 }
 
+async function loadResultReviews() {
+  const requestSerial = ++reviewsRequestSerial;
+  try {
+    const data = await api.listResultReviews({
+      status: el("reviews-status-filter").value,
+      kind: el("reviews-kind-filter").value,
+    });
+    if (requestSerial !== reviewsRequestSerial) return;
+    const items = Array.isArray(data?.items) ? data.items : [];
+
+    const tbody = el("reviews-tbody");
+    tbody.textContent = "";
+
+    if (items.length === 0) {
+      const tr = document.createElement("tr");
+      const td = makeCell("暂无复查记录");
+      td.colSpan = 9;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const item of items) {
+      const tr = document.createElement("tr");
+      tr.appendChild(makeCell(REVIEW_KIND_TEXT[item.kind] ?? item.kind ?? "—"));
+
+      const matchLabel = formatReviewMatchLabel(item);
+      const matchTd = makeSubCell(matchLabel.main, matchLabel.sub, matchLabel.sub ? "" : "mono");
+      matchTd.title = String(item.match_id ?? "");
+      tr.appendChild(matchTd);
+
+      tr.appendChild(makeCell(item.league_id ?? "—", "mono"));
+
+      const frozenInfo = formatReviewScoreInfo(item.frozen_score, "frozen_at", false);
+      tr.appendChild(makeSubCell(frozenInfo.main, frozenInfo.sub, "mono"));
+
+      const observedInfo = formatReviewScoreInfo(item.observed_score, "observed_at", true);
+      tr.appendChild(makeSubCell(observedInfo.main, observedInfo.sub, "mono"));
+
+      const statusTd = document.createElement("td");
+      if (item.status === "open") {
+        statusTd.appendChild(makeBadge("待处理", "warn badge-open"));
+      } else if (item.status === "resolved") {
+        statusTd.appendChild(makeBadge("已关闭", "ok badge-ok"));
+      } else {
+        statusTd.textContent = item.status ?? "—";
+      }
+      tr.appendChild(statusTd);
+
+      tr.appendChild(makeCell(formatReviewCreatedAt(item.created_at)));
+
+      const opTd = document.createElement("td");
+      if (item.status === "resolved") {
+        opTd.textContent = "—";
+      } else {
+        const fixBtn = document.createElement("button");
+        fixBtn.type = "button";
+        fixBtn.className = "btn btn-secondary btn-sm";
+        fixBtn.textContent = "去修正赛果";
+        fixBtn.addEventListener("click", () => {
+          el("rc-match-id").value = item.match_id;
+          el("retry-match-id").value = item.match_id;
+          invalidateLoadedMatch();
+          resetMatchPreview();
+          switchTab("settlement");
+        });
+        opTd.appendChild(fixBtn);
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "btn btn-secondary btn-sm";
+        closeBtn.textContent = "确认无误并关闭";
+        closeBtn.addEventListener("click", () => {
+          el("review-editor-title").textContent = `确认关闭复查 ${String(item.review_id ?? "").slice(0, 8)}`;
+          el("review-edit-id").value = item.review_id ?? "";
+          el("review-edit-reason").value = "";
+          setVisible(el("review-editor-card"), true);
+        });
+        opTd.appendChild(closeBtn);
+      }
+      tr.appendChild(opTd);
+
+      const rawTd = document.createElement("td");
+      const detailBtn = document.createElement("button");
+      detailBtn.type = "button";
+      detailBtn.className = "btn btn-secondary btn-sm";
+      detailBtn.textContent = "查看原始报文";
+      detailBtn.addEventListener("click", () => {
+        openReviewDetail(item);
+      });
+      rawTd.appendChild(detailBtn);
+      tr.appendChild(rawTd);
+
+      tbody.appendChild(tr);
+    }
+  } catch (err) {
+    if (requestSerial !== reviewsRequestSerial) return;
+    showToast(formatApiError(err), "error");
+  }
+}
+
 async function loadLeagueSeasons() {
   const requestSerial = ++seasonsRequestSerial;
   try {
@@ -365,7 +572,7 @@ async function loadLeagueSeasons() {
     if (items.length === 0) {
       const tr = document.createElement("tr");
       const td = makeCell("暂无赛季记录");
-      td.colSpan = 7;
+      td.colSpan = 9;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -389,6 +596,9 @@ async function loadLeagueSeasons() {
         statusTd.appendChild(makeBadge("人工收官", "badge-blocking"));
       }
       tr.appendChild(statusTd);
+
+      tr.appendChild(makeCell(PHASE_STATE_TEXT[item.season_phase_state] ?? item.season_phase_state ?? "—"));
+      tr.appendChild(makeCell(formatChampionStatus(item)));
 
       tr.appendChild(makeCell(item.champion_team_name ?? "—"));
       tr.appendChild(makeCell(item.updated_at ? formatIsoDate(item.updated_at) : "未入库"));
@@ -704,6 +914,34 @@ function bindEvents() {
       });
       showToast(`映射操作完成：${res.status}（审计 ${res.audit_id}）`);
       await loadTeams();
+    } catch (err) {
+      showToast(formatApiError(err), "error");
+    }
+  });
+
+  // Result reviews
+  for (const filterId of ["reviews-status-filter", "reviews-kind-filter"]) {
+    el(filterId).addEventListener("change", () => void loadResultReviews());
+  }
+  el("reviews-refresh-btn").addEventListener("click", () => void loadResultReviews());
+  el("review-editor-close").addEventListener("click", () => {
+    setVisible(el("review-editor-card"), false);
+  });
+  el("review-detail-close").addEventListener("click", () => {
+    setVisible(el("review-detail-card"), false);
+  });
+  el("review-editor-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const reviewId = el("review-edit-id").value.trim();
+    if (!reviewId) return showToast("请先选择要关闭的复查记录", "error");
+    const reason = el("review-edit-reason").value;
+    const reasonErr = validateReason(reason);
+    if (reasonErr) return showToast(reasonErr, "error");
+    try {
+      const res = await api.resolveResultReview(reviewId, { reason: reason.trim() });
+      setVisible(el("review-editor-card"), false);
+      showToast(`已关闭复查 ${res.review_id ?? reviewId}`);
+      await loadResultReviews();
     } catch (err) {
       showToast(formatApiError(err), "error");
     }

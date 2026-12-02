@@ -81,6 +81,8 @@ export interface ApiFootballFixturesQuery {
   dateTo?: string;
   fixtureId?: string;
   leagueId: string;
+  /** 内部联赛 id，用于精确路由；缺省时按 leagueId 回退。 */
+  leagueKey?: string;
   season: string;
   round?: string;
   jobType?: SyncJobType;
@@ -90,6 +92,8 @@ export interface ApiFootballFixturesQuery {
 export interface ApiFootballSeasonFixturesQuery {
   seasonId?: string;
   leagueId: string;
+  /** 内部联赛 id，用于精确路由；缺省时按 leagueId 回退。 */
+  leagueKey?: string;
   season: string;
   jobType?: SyncJobType;
   serverNow?: Date;
@@ -98,6 +102,8 @@ export interface ApiFootballSeasonFixturesQuery {
 export interface ApiFootballTeamQuery {
   seasonId?: string;
   leagueId: string;
+  /** 内部联赛 id，用于精确路由；缺省时按 leagueId 回退。 */
+  leagueKey?: string;
   season: string;
   jobType?: SyncJobType;
   serverNow?: Date;

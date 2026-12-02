@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildProviderLeagueRefs, seasonStartYear } from "../domain/config.js";
+import { buildProviderLeagueRefs, findSupportedLeagueById, seasonStartYear } from "../domain/config.js";
 import { AnomalyType } from "../domain/enums.js";
+import { deriveMatchStage } from "../domain/match-stage.js";
 import { makeApiFixture } from "./fixture-factory.js";
 import { normalizeFixture } from "./fixture-mapper.js";
 import type { ApiFootballFixture } from "./types.js";
@@ -84,8 +85,8 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     }
   });
 
-  it("ET/AET/PEN -> UNEXPECTED_PROVIDER_STATUS blocking；即使带 fulltime 也不抽取", () => {
-    for (const raw of ["ET", "AET", "PEN", "P", "BT", "XYZ"]) {
+  it("BT/未知状态 -> UNEXPECTED_PROVIDER_STATUS blocking；即使带 fulltime 也不抽取", () => {
+    for (const raw of ["BT", "XYZ"]) {
       const result = normalizeFixture(
         makeApiFixture({ statusShort: raw, fulltimeHome: 3, fulltimeAway: 2 }),
       );
@@ -289,6 +290,47 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     );
   });
 
+  it("ET/P -> live，不抽取正式比分", () => {
+    for (const raw of ["ET", "P"]) {
+      const result = normalizeFixture(
+        makeApiFixture({ statusShort: raw, fulltimeHome: 3, fulltimeAway: 2 }),
+      );
+      expect(result.fixture.status).toEqual({ kind: "live" });
+      expect(result.fixture.fulltime).toBeNull();
+      expect(result.entityFailed).toBe(false);
+    }
+  });
+
+  it("AET 用 90 分钟 fulltime 出赛果，extratime 记加时净增", () => {
+    const result = normalizeFixture(
+      makeApiFixture({
+        statusShort: "AET",
+        fulltimeHome: 2,
+        fulltimeAway: 2,
+        extratimeHome: 1,
+        extratimeAway: 0,
+      }),
+    );
+    expect(result.fixture.fulltime).toEqual({ home: 2, away: 2 });
+    expect(result.fixture.extraScore).toEqual({ home: 1, away: 0 });
+    expect(result.entityFailed).toBe(false);
+  });
+
+  it("PEN 用 90 分钟 fulltime 出赛果，并记录点球大战比分", () => {
+    const result = normalizeFixture(
+      makeApiFixture({
+        statusShort: "PEN",
+        fulltimeHome: 1,
+        fulltimeAway: 1,
+        penaltyHome: 4,
+        penaltyAway: 3,
+      }),
+    );
+    expect(result.fixture.fulltime).toEqual({ home: 1, away: 1 });
+    expect(result.fixture.penaltyScore).toEqual({ home: 4, away: 3 });
+    expect(result.entityFailed).toBe(false);
+  });
+
   it("1H -> live，不抽取比分", () => {
     const result = normalizeFixture(
       makeApiFixture({ statusShort: "1H", fulltimeHome: 1, fulltimeAway: 0 }),
@@ -324,6 +366,61 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     expect(result.anomalies).toEqual([]);
   });
 
+  it("六项杯赛按轮次文本生成稳定 round_id，不再受 round_max=0 限制", () => {
+    const cups = [
+      "fa_cup",
+      "efl_cup",
+      "copa_del_rey",
+      "coppa_italia",
+      "dfb_pokal",
+      "coupe_de_france",
+    ] as const;
+    const rounds = [
+      ["01", "01", null],
+      ["Group Stage - 1", "group-stage-1", "group"],
+      ["Final", "final", "final"],
+    ] as const;
+
+    for (const cupId of cups) {
+      const leagueId = Number(findSupportedLeagueById(cupId)!.provider_refs.bsd);
+      for (const [round, roundId, stage] of rounds) {
+        const result = normalizeFixture(
+          {
+            ...makeApiFixture({ leagueId, season: "2026", round }),
+            provider: "bsd" as const,
+          },
+          undefined,
+          undefined,
+          "2026_2027",
+        );
+
+        expect(result.entityFailed, `${cupId} ${round}`).toBe(false);
+        expect(result.anomalies, `${cupId} ${round}`).toEqual([]);
+        expect(result.fixture.round).toBe(round);
+        expect(result.fixture.roundId).toBe(roundId);
+        expect(deriveMatchStage(result.fixture.round)).toBe(stage);
+      }
+    }
+  });
+
+  it("bsd round_stage 优先于数字轮次推导 stage，round 保留原始文本", () => {
+    const fixture = {
+      ...makeApiFixture({
+        leagueId: Number(findSupportedLeagueById("fa_cup")!.provider_refs.bsd),
+        season: "2026",
+        round: "07",
+      }),
+      provider: "bsd" as const,
+    };
+    fixture.fixture.round_stage = "final";
+
+    const result = normalizeFixture(fixture, undefined, undefined, "2026_2027");
+
+    expect(result.entityFailed).toBe(false);
+    expect(result.fixture.round).toBe("07");
+    expect(result.fixture.stage).toBe("final");
+  });
+
   it("5dollar 开球时间超出赛季窗口 6 个月缓冲时只记录非阻塞诊断", () => {
     const fixture = {
       ...makeApiFixture({
@@ -348,5 +445,43 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
         },
       },
     );
+  });
+
+  it("5dollar 从 status.short/elapsed 推导直播阶段与分钟", () => {
+    function fiveDollar(status: { short: string; elapsed?: number }): ApiFootballFixture {
+      const fixture = makeApiFixture({ leagueId: 4160026622, season: "2026" });
+      return {
+        ...fixture,
+        provider: "5dollar",
+        fixture: {
+          ...fixture.fixture,
+          status,
+        },
+      };
+    }
+
+    const firstHalf = normalizeFixture(fiveDollar({ short: "LIVE", elapsed: 38 }));
+    expect(firstHalf.fixture.livePhase).toBe("first_half");
+    expect(firstHalf.fixture.displayMinute).toBe(38);
+
+    const halftime = normalizeFixture(fiveDollar({ short: "HT" }));
+    expect(halftime.fixture.livePhase).toBe("halftime");
+    expect(halftime.fixture.displayMinute).toBeNull();
+
+    const secondHalf = normalizeFixture(fiveDollar({ short: "LIVE", elapsed: 72 }));
+    expect(secondHalf.fixture.livePhase).toBe("second_half");
+    expect(secondHalf.fixture.displayMinute).toBe(72);
+
+    const explicit = normalizeFixture({
+      ...fiveDollar({ short: "LIVE", elapsed: 38 }),
+      live_phase: "second_half",
+      display_minute: 66,
+    });
+    expect(explicit.fixture.livePhase).toBe("second_half");
+    expect(explicit.fixture.displayMinute).toBe(66);
+
+    const finished = normalizeFixture(fiveDollar({ short: "FT" }));
+    expect(finished.fixture.livePhase).toBeNull();
+    expect(finished.fixture.displayMinute).toBeNull();
   });
 });

@@ -10,7 +10,7 @@ import { OpenFootAdapter } from "./openfoot-adapter.js";
 import { SportApiAdapter } from "./sportapi-adapter.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
 import type { ProviderResponseMetadata } from "./transport.js";
-import { FetchProviderHttpClient } from "./transport.js";
+import { FetchProviderHttpClient, parseResetHeader } from "./transport.js";
 import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob } from "./budget.js";
 import { KeyPool, InMemoryProviderKeyStateStore, type ProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore, type ProviderLeagueState, type ProviderLeagueStateStore } from "./league-state.js";
@@ -23,6 +23,7 @@ export interface ProviderRegistryClient {
   getTeams(query: ApiFootballTeamQuery): Promise<readonly ApiFootballTeam[]>;
   getFixturesFromSource(sourceId: ProviderSourceId, query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
   getResultComparisonSources(leagueId: string): readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[];
+  getPrimaryResultSource?(leagueId: string): ProviderSourceId | null;
   recordComparisonSkipped(sourceId: ProviderSourceId, leagueId: string, error: unknown): void;
   orderLeagues?(leagueIds: readonly string[], jobType: ProviderBudgetJob, now: Date): Promise<string[]>;
 }
@@ -74,7 +75,10 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     const firstKey = this.selectedKeyId;
     try {
       const response = await this.request(firstKey, path, query, headers);
-      await this.pool.markSuccess(firstKey, this.context?.serverNow ?? new Date());
+      const now = this.context?.serverNow ?? new Date();
+      if (!await this.enforceSpMonthQuota(firstKey, response, now)) {
+        await this.pool.markSuccess(firstKey, now);
+      }
       return response;
     } catch (error) {
       if (!(error instanceof ProviderDataError)) {
@@ -95,7 +99,10 @@ class PooledProviderHttpClient implements ProviderHttpClient {
       this.log?.({ event: "provider_key_failover", source_id: this.source.source_id, from_key_id: firstKey, to_key_id: secondKey, status: retryMetaStatus });
       try {
         const response = await this.request(secondKey, path, query, headers);
-        await this.pool.markSuccess(secondKey, this.context?.serverNow ?? new Date());
+        const retryNow = this.context?.serverNow ?? new Date();
+        if (!await this.enforceSpMonthQuota(secondKey, response, retryNow)) {
+          await this.pool.markSuccess(secondKey, retryNow);
+        }
         return response;
       } catch (retryError) {
         if (!(retryError instanceof ProviderDataError)) {
@@ -112,6 +119,23 @@ class PooledProviderHttpClient implements ProviderHttpClient {
         throw retryError;
       }
     }
+  }
+
+  private async enforceSpMonthQuota(keyId: string, response: ProviderHttpResponse, now: Date): Promise<boolean> {
+    if (this.source.source_id !== "sp") return false;
+    const raw = response.headers.get("x-ratelimit-month-remaining");
+    if (raw === null || !Number.isFinite(Number(raw)) || Number(raw) > 0) return false;
+    const header = response.headers.get("x-ratelimit-month-reset");
+    const resetAt = parseResetHeader("x-ratelimit-month-reset", header ?? "") ?? monthStartAfter(now);
+    await this.pool.markFailure(keyId, 429, "month_remaining_0", now, resetAt);
+    this.log?.({
+      event: "provider_source_month_exhausted",
+      source_id: "sp",
+      key_id: keyId,
+      disabled_until: resetAt.toISOString(),
+      month_remaining: Number(raw),
+    });
+    return true;
   }
 
   private async request(keyId: string, path: string, query: Record<string, string>, headers?: Record<string, string>): Promise<ProviderHttpResponse> {
@@ -189,6 +213,8 @@ export class ProviderRegistry {
   private readonly minimumGapMs: number;
   private readonly leagueStateStore: ProviderLeagueStateStore;
   private liveRequestCache: { key: string; value: Promise<readonly ApiFootballFixture[]> } | null = null;
+  private windowRequestCache = new Map<string, Promise<{ fixtures: readonly ApiFootballFixture[]; request_count: number }>>();
+  private windowRequestCacheAt: number | null = null;
   /** RP06：按轮（tick）缓存联赛状态，仅在 beginTickCache()..endTickCache() 之间生效。 */
   private tickStateCache: Map<string, ProviderLeagueState | null> | null = null;
   /** 按轮记录已失败或配额耗尽的源，防止同一 tick 内后续联赛被节流键阻断降级。 */
@@ -390,12 +416,21 @@ export class ProviderRegistry {
     return rows;
   }
 
+  private resolveLeague(key: { leagueId: string; leagueKey?: string }) {
+    const byKey = key.leagueKey === undefined
+      ? undefined
+      : SUPPORTED_LEAGUES.find((row) => row.league_id === key.leagueKey);
+    return byKey
+      ?? SUPPORTED_LEAGUES.find((row) => row.league_id === key.leagueId)
+      ?? SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === key.leagueId);
+  }
+
   asClient(): ProviderRegistryClient {
     return {
       getFixtures: (query) => this.fetchQuery(query),
       getSeasonFixtures: (query) => this.fetchQuery(query, undefined, true),
       getTeams: async (query) => {
-        const league = SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === query.leagueId);
+        const league = this.resolveLeague(query);
         if (!league) return this.legacyClient?.getTeams(query) ?? [];
         const entry = this.primaryEntry(league.league_id, "schedule");
         if (entry === null || entry === undefined) return this.legacyClient?.getTeams(query) ?? [];
@@ -406,7 +441,7 @@ export class ProviderRegistry {
         return this.withRequest(entry.source.source_id, jobType, now, () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, now)), league.league_id);
       },
       getFixturesFromSource: async (sourceId, query) => {
-        const league = SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === query.leagueId);
+        const league = this.resolveLeague(query);
         if (!league || !this.source(sourceId)) return [];
         return this.fetchQuery(query, sourceId);
       },
@@ -415,6 +450,7 @@ export class ProviderRegistry {
           ? [{ sourceId: entry.source.source_id, role: entry.roles.result }] : [])
         .sort((left, right) => Number(left.role === "fallback") - Number(right.role === "fallback") ||
           Number(right.sourceId === "5d") - Number(left.sourceId === "5d")),
+      getPrimaryResultSource: (leagueId) => this.primaryEntry(leagueId, "result")?.source.source_id ?? null,
       recordComparisonSkipped: (sourceId, leagueId, error) => this.log?.({
         event: "provider_comparison_skipped", diag_code: "DIAG_PROVIDER_FALLBACK_ACTIVE",
         source_id: sourceId, league_id: leagueId,
@@ -429,7 +465,7 @@ export class ProviderRegistry {
     explicitSourceId?: ProviderSourceId,
     season = false,
   ): Promise<readonly ApiFootballFixture[]> {
-    const league = SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === query.leagueId);
+    const league = this.resolveLeague(query);
     if (league === undefined) return [];
     const jobType = asBudgetJob(query.jobType);
     const now = query.serverNow ?? new Date();
@@ -483,9 +519,17 @@ export class ProviderRegistry {
         if (this.liveRequestCache?.key !== cacheKey) {
           if (!this.liveRequestDue(selected.source.source_id, now)) return [];
           const liveAdapter = selected.adapter as FiveDollarAdapter;
+          const windowStart = new Date(now.getTime() - 6 * 3_600_000);
+          const windowEnd = new Date(now.getTime() + 18 * 3_600_000);
           this.liveRequestCache = {
             key: cacheKey,
-            value: this.withRequest(selected.source.source_id, jobType, now, () => liveAdapter.fetchLiveFixtures(callOptions), league.league_id),
+            value: this.withRequest(
+              selected.source.source_id,
+              jobType,
+              now,
+              async () => (await liveAdapter.fetchMergedWindowFixtures(windowStart, windowEnd, callOptions)).fixtures,
+              league.league_id,
+            ),
           };
         }
         let allLive: readonly ApiFootballFixture[];
@@ -502,6 +546,52 @@ export class ProviderRegistry {
           at: now,
         });
         primaryFixtures = allLive.filter((fixture) => String(fixture.league.id) === selected.league.source_league_ref);
+        if (this.budget) await this.budget.recordLeagueRequest(selected.source.source_id, league.league_id, now);
+      } else if (
+        jobType === SyncJobType.PostFinishVerify &&
+        selected.source.source_id === "5d" &&
+        !season &&
+        "dateFrom" in query &&
+        query.dateFrom !== undefined &&
+        query.dateTo !== undefined
+      ) {
+        const dayMs = 86_400_000;
+        const maxShards = 3;
+        const firstDay = new Date(`${query.dateFrom}T00:00:00.000Z`).getTime();
+        const lastDay = new Date(`${query.dateTo}T00:00:00.000Z`).getTime();
+        const shardStarts: Date[] = [];
+        for (let start = firstDay; start <= lastDay && shardStarts.length < maxShards; start += dayMs) {
+          shardStarts.push(new Date(start));
+        }
+        if (shardStarts.length === 0) shardStarts.push(new Date(firstDay));
+        if (this.windowRequestCacheAt !== now.getTime()) {
+          this.windowRequestCache.clear();
+          this.windowRequestCacheAt = now.getTime();
+        }
+        const shardResults = await Promise.all(shardStarts.map(async (shardStart) => {
+          const shardEnd = new Date(shardStart.getTime() + dayMs);
+          const cacheKey = `${jobType}:${now.getTime()}:${shardStart.toISOString()}`;
+          let pendingWindow = this.windowRequestCache.get(cacheKey);
+          if (pendingWindow === undefined) {
+            pendingWindow = this.withRequest("5d", jobType, now, () => (selected.adapter as FiveDollarAdapter).fetchMergedWindowFixtures(shardStart, shardEnd, callOptions), league.league_id);
+            this.windowRequestCache.set(cacheKey, pendingWindow);
+          }
+          try {
+            return await pendingWindow;
+          } catch (error) {
+            if (this.windowRequestCache.get(cacheKey) === pendingWindow) this.windowRequestCache.delete(cacheKey);
+            throw error;
+          }
+        }));
+        primaryFixtures = shardResults
+          .flatMap((merged) => merged.fixtures)
+          .filter((fixture) => String(fixture.league.id) === selected.league.source_league_ref);
+        this.pendingLeagueSuccess.set(`${selected.source.source_id}|${league.league_id}|${jobType}`, {
+          sourceId: selected.source.source_id,
+          leagueId: league.league_id,
+          jobType,
+          at: now,
+        });
         if (this.budget) await this.budget.recordLeagueRequest(selected.source.source_id, league.league_id, now);
       } else {
         primaryFixtures = await this.withRequest(selected.source.source_id, jobType, now, fetch, league.league_id);
@@ -905,19 +995,24 @@ function nextMinute(now: Date): Date {
   return next;
 }
 
+function monthStartAfter(now: Date): Date {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+}
+
 function quotaResetAt(sourceId: ProviderSourceId, now: Date, error: ProviderQuotaExceededError): Date {
+  if (sourceId === "sp") {
+    const monthReset = monthStartAfter(now);
+    return error.resetAt && error.resetAt.getTime() > monthReset.getTime()
+      ? error.resetAt
+      : monthReset;
+  }
   if (error.resetAt) return error.resetAt;
   if (sourceId === "bsd" && error.providerCode === "taster_exhausted") {
     const midnight = new Date(now);
     midnight.setUTCHours(24, 0, 0, 0);
     return midnight;
   }
-  if (sourceId === "sp") {
-    const midnight = new Date(now);
-    midnight.setUTCHours(24, 0, 0, 0);
-    return midnight;
-  }
-  if (sourceId === "of") return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  if (sourceId === "of") return monthStartAfter(now);
   return nextMinute(now);
 }
 

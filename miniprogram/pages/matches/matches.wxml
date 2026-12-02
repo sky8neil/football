@@ -50,6 +50,7 @@
         <view class="bug {{item.bugClass}}"><text class="bug-score">{{item.scoreText}}</text><text class="bug-sub">{{item.scoreSub}}</text></view>
         <view class="team away"><image class="crest" src="{{item.awayLogo}}" mode="aspectFit"></image><view class="team-copy"><text class="team-name">{{item.awayNameZh}}</text><text class="team-role">客队</text></view></view>
       </view>
+      <view wx:if="{{item.scoreLine}}" class="score-line">{{item.scoreLine}}</view>
       <view class="foot"><text class="pred">{{item.predText}}</text><button wx:if="{{item.showPredict}}" class="cta" data-match-id="{{item.match_id}}" catchtap="onPredictTap">去预测 <text>→</text></button><view wx:elif="{{item.chipText}}" class="chip {{item.chipClass}}">{{item.chipText}}</view></view>
 
       <view wx:if="{{item.editorVisible}}" class="pred-wrap" catchtap="stopCardTap">

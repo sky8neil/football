@@ -1,5 +1,6 @@
 import {
   AnomalyType,
+  MatchLivePhase,
   MatchStatus,
   ResultSource,
   SCHEMA_VERSION,
@@ -23,6 +24,8 @@ export interface ProviderResultFixture {
   status: { kind: string };
   fulltime: { home: number; away: number } | null;
   rawStatus: string | null;
+  extraScore?: { home: number | null; away: number | null } | null;
+  penaltyScore?: { home: number | null; away: number | null } | null;
   resultProvider?: Provider;
   comparedProviders?: Provider[];
 }
@@ -162,6 +165,52 @@ async function resolveInvalidFinalScoreAnomaly(
   );
 }
 
+async function resolveProviderResultConflictAnomaly(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: ProviderResultFixture,
+  serverNow: Date,
+): Promise<void> {
+  await persistAnomalyInTransaction(
+    tx,
+    match.match_id,
+    AnomalyType.ProviderResultConflict,
+    {
+      open: false,
+      blocking: true,
+      resolve: {
+        resolution: "provider_result_adopted",
+        resolvedAt: serverNow,
+      },
+    },
+    providerScoreDetails(fixture, match),
+    serverNow,
+  );
+}
+
+async function resolveProviderResultPendingAnomaly(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: ProviderResultFixture,
+  serverNow: Date,
+): Promise<void> {
+  await persistAnomalyInTransaction(
+    tx,
+    match.match_id,
+    AnomalyType.ProviderResultPending,
+    {
+      open: false,
+      blocking: false,
+      resolve: {
+        resolution: "provider_result_adopted",
+        resolvedAt: serverNow,
+      },
+    },
+    providerScoreDetails(fixture, match),
+    serverNow,
+  );
+}
+
 function requireMatchPatchPorts(matches: UnitOfWork["matches"]): {
   findByIdForUpdate: (matchId: string) => Promise<Match | null>;
   patchFields: (matchId: string, fields: Partial<Match>) => Promise<void>;
@@ -196,16 +245,27 @@ function providerResultFields(
   fixture: ProviderResultFixture,
   serverNow: Date,
 ): Partial<Match> {
+  const resolvedProvider = fixture.resultProvider ?? (fixture.provider as Provider | undefined) ?? null;
   const fields: Partial<Match> = {
     match_status: MatchStatus.Finished,
     regular_home_score: result.regular_home_score,
     regular_away_score: result.regular_away_score,
     result_version: result.result_version,
     result_source: ResultSource.Provider,
-    result_provider: fixture.resultProvider ?? (fixture.provider as Provider | undefined) ?? null,
+    result_provider: resolvedProvider,
+    result_provider_used: resolvedProvider,
     compared_providers: fixture.comparedProviders ?? [(fixture.provider as Provider | undefined) ?? "api_football"],
+    display_minute: null,
+    stoppage_time: null,
     updated_at: serverNow,
   };
+  if (typeof fixture.extraScore?.home === "number") fields.extra_home_score = fixture.extraScore.home;
+  if (typeof fixture.extraScore?.away === "number") fields.extra_away_score = fixture.extraScore.away;
+  if (typeof fixture.penaltyScore?.home === "number") fields.penalty_home_score = fixture.penaltyScore.home;
+  if (typeof fixture.penaltyScore?.away === "number") fields.penalty_away_score = fixture.penaltyScore.away;
+  if (fixture.rawStatus === "FT") fields.live_phase = MatchLivePhase.Ft;
+  else if (fixture.rawStatus === "AET") fields.live_phase = MatchLivePhase.Aet;
+  else if (fixture.rawStatus === "PEN") fields.live_phase = MatchLivePhase.PenFt;
   if (match.period_anchor_at === null) fields.period_anchor_at = match.kickoff_at;
   if (match.prediction_closed_at === null) fields.prediction_closed_at = serverNow;
   if (match.finish_detected_at === null) fields.finish_detected_at = serverNow;
@@ -250,7 +310,7 @@ export class ProviderResultSyncService {
       requireProviderPorts(tx);
       if (
         fixture.status.kind !== "finished" ||
-        fixture.rawStatus !== "FT" ||
+        (fixture.rawStatus !== "FT" && fixture.rawStatus !== "AET" && fixture.rawStatus !== "PEN") ||
         fixture.fulltime === null
       ) {
         throw internalError("Provider 赛果同步只接受 mapper 已验证的 FT regular score");
@@ -370,6 +430,8 @@ export class ProviderResultSyncService {
         payload,
         serverNow,
       );
+      await resolveProviderResultConflictAnomaly(tx, match, fixture, serverNow);
+      await resolveProviderResultPendingAnomaly(tx, match, fixture, serverNow);
 
       return {
         kind: "applied",

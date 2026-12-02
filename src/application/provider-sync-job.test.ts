@@ -1,7 +1,7 @@
 import { singleBatch } from "./provider-sync-test-batch.js";
 import { describe, expect, it, vi } from "vitest";
 import { FIXED_CONFIG_V1 } from "../domain/config.js";
-import { MatchStatus, Provider, SettlementStatus, SyncJobStatus, SyncJobType } from "../domain/enums.js";
+import { MatchLivePhase, MatchStatus, Provider, SettlementStatus, SyncJobStatus, SyncJobType } from "../domain/enums.js";
 import { validationError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
 import type { Match, SyncLog } from "../domain/types.js";
@@ -18,6 +18,8 @@ import type { ApiFootballFixture } from "../provider/types.js";
 import { applyJitter } from "../sync/config.js";
 import { planDueProviderJobs, runDueProviderJobs } from "../runtime/scheduled-jobs.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderResultSyncService } from "./provider-result-sync.js";
+import { pollDueMatches } from "./due-match-poll-run.js";
 import {
   ProviderFixtureSyncJobService,
   type ProviderFixtureBatchItem,
@@ -112,6 +114,39 @@ function makeDeferredLog(overrides: Partial<SyncLog> = {}): SyncLog {
   };
 }
 
+async function confirmDueFinishes(repo: InMemoryRepository, serverNow: Date) {
+  return pollDueMatches({
+    repo,
+    serverNow,
+    observe: async (match) => {
+      const snapshot = match.finish_first_snapshot;
+      if (snapshot == null) return null;
+      return {
+        live_phase: MatchLivePhase.Ft,
+        match_status: MatchStatus.Finished,
+        provider: snapshot.provider,
+        regular_home_score: snapshot.home_score,
+        regular_away_score: snapshot.away_score,
+      };
+    },
+    freeze: async ({ match, snapshot, now }) => {
+      const mappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+      const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+      if (mapping === undefined) return match;
+      await new ProviderResultSyncService(repo).applyFinishedFixture({
+        provider: snapshot.provider as Provider,
+        providerMatchId: mapping.provider_match_id,
+        status: { kind: "finished" },
+        fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+        rawStatus: "FT",
+        resultProvider: snapshot.provider as Provider,
+        comparedProviders: [snapshot.provider as Provider],
+      }, { reason: "test_due_match_poll_freeze" }, now);
+      return (await repo.matches.findById(match.match_id)) ?? match;
+    },
+  });
+}
+
 describe("ProviderFixtureSyncJobService", () => {
   it("恢复任务在锁内再次检查延期任务的一小时间隔", async () => {
     const repo = new InMemoryRepository();
@@ -196,7 +231,7 @@ describe("ProviderFixtureSyncJobService", () => {
     const first = makeMatch();
     const second = makeMatch();
     await seedMatch(repo, first, "1100001");
-    await seedMatch(repo, second, "1100002", "football_data");
+    await seedMatch(repo, second, "1100002", Provider.FiveDollar);
     const syncLogs = recordingSyncLogs();
     const load = vi.fn(async (serverNow: Date) => {
       expect(serverNow).toBe(NOW);
@@ -206,8 +241,8 @@ describe("ProviderFixtureSyncJobService", () => {
         fulltimeHome: 2,
         fulltimeAway: 1,
       });
-      authoritativeFixture.provider = "football_data";
-      authoritativeFixture.league.id = "PL";
+      authoritativeFixture.provider = Provider.FiveDollar;
+      authoritativeFixture.league.id = "4160026622";
       return [
         item(makeApiFixture({ fixtureId: 1100001, statusShort: "TBD" })),
         item(authoritativeFixture),
@@ -224,7 +259,7 @@ describe("ProviderFixtureSyncJobService", () => {
       kind: "completed",
       job_type: SyncJobType.FutureSchedule,
       items_read: 2,
-      items_changed: 2,
+      items_changed: 1,
       items_failed: 0,
     });
     expect(load).toHaveBeenCalledTimes(1);
@@ -241,13 +276,14 @@ describe("ProviderFixtureSyncJobService", () => {
       job_type: SyncJobType.FutureSchedule,
       status: "success",
       items_read: 2,
-      items_changed: 2,
+      items_changed: 1,
       items_failed: 0,
       finished_at: NOW,
     }));
     expect(await repo.matches.findById(second.match_id)).toMatchObject({
-      match_status: MatchStatus.Finished,
-      result_version: 1,
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+      finish_first_snapshot: { provider: Provider.FiveDollar, home_score: 2, away_score: 1 },
     });
   });
 
@@ -539,14 +575,14 @@ describe("ProviderFixtureSyncJobService", () => {
     const scheduled = makeMatch();
     const result = makeMatch();
     await seedMatch(repo, scheduled, "1200001");
-    await seedMatch(repo, result, "1200002", "football_data");
+    await seedMatch(repo, result, "1200002", Provider.FiveDollar);
     const incompleteResult = makeApiFixture({
       fixtureId: 1200002,
       statusShort: "FT",
       fulltimeHome: null,
     });
-    incompleteResult.provider = "football_data";
-    incompleteResult.league.id = "PL";
+    incompleteResult.provider = Provider.FiveDollar;
+    incompleteResult.league.id = "4160026622";
     const loadIncomplete = async () => [
       item(makeApiFixture({ fixtureId: 1200001, statusShort: "TBD" })),
       item(incompleteResult),
@@ -588,7 +624,7 @@ describe("ProviderFixtureSyncJobService", () => {
       kickoff_confirmed: false,
     });
     await expect(repo.matches.findById(result.match_id)).resolves.toMatchObject({
-      match_status: MatchStatus.Finished,
+      match_status: MatchStatus.Scheduled,
       regular_home_score: null,
       regular_away_score: null,
       result_version: 0,
@@ -600,8 +636,8 @@ describe("ProviderFixtureSyncJobService", () => {
       fulltimeHome: 2,
       fulltimeAway: 1,
     });
-    correctedResult.provider = "football_data";
-    correctedResult.league.id = "PL";
+    correctedResult.provider = Provider.FiveDollar;
+    correctedResult.league.id = "4160026622";
     const loadCorrected = async () => [
       item(makeApiFixture({ fixtureId: 1200001, statusShort: "TBD" })),
       item(correctedResult),
@@ -612,8 +648,17 @@ describe("ProviderFixtureSyncJobService", () => {
     ).resolves.toMatchObject({
       kind: "completed",
       items_read: 2,
+      items_changed: 0,
       items_failed: 0,
     });
+    await expect(repo.matches.findById(result.match_id)).resolves.toMatchObject({
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      next_poll_at: new Date(nextTick.getTime() + 5 * 60_000),
+    });
+
+    await confirmDueFinishes(repo, new Date(nextTick.getTime() + 5 * 60_000));
     await expect(repo.matches.findById(result.match_id)).resolves.toMatchObject({
       regular_home_score: 2,
       regular_away_score: 1,
@@ -624,7 +669,7 @@ describe("ProviderFixtureSyncJobService", () => {
       service.run(
         SyncJobType.FutureSchedule,
         singleBatch(loadCorrected),
-        new Date(NOW.getTime() + 120_000),
+        new Date(NOW.getTime() + 10 * 60_000),
       ),
     ).resolves.toMatchObject({
       kind: "completed",

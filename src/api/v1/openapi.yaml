@@ -1186,13 +1186,13 @@ paths:
           required: false
           schema:
             type: string
-            enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season]
+            enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season, resolve_result_review]
         - name: target_type
           in: query
           required: false
           schema:
             type: string
-            enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season]
+            enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season, result_review]
         - name: target_id
           in: query
           required: false
@@ -1415,6 +1415,84 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/result-reviews:
+    get:
+      tags: [admin]
+      summary: 查询赛果复查与双源差异记录
+      x-requires-trusted-openid: true
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, resolved]
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [second_confirm_mismatch, one_hour_recheck_changed]
+      responses:
+        '200':
+          description: 赛果复查列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminResultReviewsEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/result-reviews/{review_id}/resolve:
+    post:
+      tags: [admin]
+      summary: 人工确认赛果复查无误并关闭（含审计）
+      x-requires-trusted-openid: true
+      parameters:
+        - name: review_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminResolveResultReviewRequest'
+      responses:
+        '200':
+          description: 复查记录已关闭
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminResolveResultReviewEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
         '422':
@@ -1747,6 +1825,25 @@ components:
     MatchStatus:
       type: string
       enum: [scheduled, live, finished, postponed, cancelled, abandoned]
+    MatchLivePhase:
+      type: [string, 'null']
+      enum:
+        - pre_match
+        - first_half
+        - first_half_stoppage
+        - halftime
+        - second_half
+        - second_half_stoppage
+        - et_first_half
+        - et_first_half_stoppage
+        - et_halftime
+        - et_second_half
+        - et_second_half_stoppage
+        - penalties
+        - ft
+        - aet
+        - pen_ft
+        - null
     SettlementStatus:
       type: string
       enum: [pending, waiting, settling, settled, correcting, failed, voided]
@@ -1758,7 +1855,20 @@ components:
       enum: [provider, admin]
     LeagueId:
       type: string
-      enum: [premier_league, la_liga, serie_a, bundesliga, ligue_1, chinese_super_league, champions_league]
+      enum:
+        - premier_league
+        - la_liga
+        - serie_a
+        - bundesliga
+        - ligue_1
+        - chinese_super_league
+        - champions_league
+        - fa_cup
+        - efl_cup
+        - copa_del_rey
+        - coppa_italia
+        - dfb_pokal
+        - coupe_de_france
     MatchScore:
       type: integer
       enum: [0, 3, 12]
@@ -1813,31 +1923,54 @@ components:
           type: string
           format: date-time
         prediction_deadline_at:
-          type: string
+          type: [string, 'null']
           format: date-time
-          nullable: true
         prediction_closed_at:
-          type: string
+          type: [string, 'null']
           format: date-time
-          nullable: true
         match_status:
           $ref: '#/components/schemas/MatchStatus'
         regular_home_score:
-          type: integer
+          type: [integer, 'null']
           minimum: 0
           maximum: 99
-          nullable: true
         regular_away_score:
-          type: integer
+          type: [integer, 'null']
           minimum: 0
           maximum: 99
-          nullable: true
+        competition_name:
+          type: string
+        is_cup:
+          type: boolean
+        live_phase:
+          $ref: '#/components/schemas/MatchLivePhase'
+        display_minute:
+          type: [integer, 'null']
+          minimum: 0
+        stoppage_time:
+          type: [integer, 'null']
+          minimum: 0
+        extra_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        extra_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        penalty_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        penalty_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
         can_predict:
           type: boolean
         can_predict_reason:
-          type: string
-          enum: [AUTH_REQUIRED, USER_DELETED, ALREADY_SUBMITTED, KICKOFF_UNCONFIRMED, NOT_SCHEDULED, CLOSED]
-          nullable: true
+          type: [string, 'null']
+          enum: [AUTH_REQUIRED, USER_DELETED, ALREADY_SUBMITTED, KICKOFF_UNCONFIRMED, NOT_SCHEDULED, CLOSED, null]
         settlement_status:
           type: string
           enum: [not_ready, waiting, settling, settled, correcting, voided]
@@ -1919,38 +2052,61 @@ components:
           type: string
           format: date-time
         prediction_deadline_at:
-          type: string
+          type: [string, 'null']
           format: date-time
-          nullable: true
         prediction_closed_at:
-          type: string
+          type: [string, 'null']
           format: date-time
-          nullable: true
         match_status:
           $ref: '#/components/schemas/MatchStatus'
         regular_home_score:
-          type: integer
+          type: [integer, 'null']
           minimum: 0
           maximum: 99
-          nullable: true
         regular_away_score:
-          type: integer
+          type: [integer, 'null']
           minimum: 0
           maximum: 99
-          nullable: true
+        competition_name:
+          type: string
+        is_cup:
+          type: boolean
+        live_phase:
+          $ref: '#/components/schemas/MatchLivePhase'
+        display_minute:
+          type: [integer, 'null']
+          minimum: 0
+        stoppage_time:
+          type: [integer, 'null']
+          minimum: 0
+        extra_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        extra_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        penalty_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        penalty_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
         can_predict:
           type: boolean
         can_predict_reason:
-          type: string
-          enum: [AUTH_REQUIRED, USER_DELETED, ALREADY_SUBMITTED, KICKOFF_UNCONFIRMED, NOT_SCHEDULED, CLOSED]
-          nullable: true
+          type: [string, 'null']
+          enum: [AUTH_REQUIRED, USER_DELETED, ALREADY_SUBMITTED, KICKOFF_UNCONFIRMED, NOT_SCHEDULED, CLOSED, null]
         settlement_status:
           type: string
           enum: [not_ready, waiting, settling, settled, correcting, voided]
         my_prediction:
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/MyMatchPrediction'
-          nullable: true
+            - type: 'null'
         is_prediction_closed:
           type: boolean
     MatchDetailEnvelope:
@@ -3535,10 +3691,10 @@ components:
           format: uuid
         action:
           type: string
-          enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season]
+          enum: [result_correction, retry_settlement, rebuild_user_stats, rebuild_rankings, grant_admin, resolve_anomaly, update_team, upsert_team_mapping, update_league_season, resolve_result_review]
         target_type:
           type: string
-          enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season]
+          enum: [match, settlement, user, ranking_period, admin, anomaly, team, team_provider_mapping, league_season, result_review]
         target_id:
           type: string
         old_value:
@@ -3737,7 +3893,7 @@ components:
     AdminLeagueSeasonItem:
       type: object
       additionalProperties: false
-      required: [league_id, league_name, season_id, schedule_status, completion_status, manual_override, champion_team_name, ended_at, updated_at, persisted]
+      required: [league_id, league_name, season_id, schedule_status, completion_status, manual_override, champion_team_name, season_phase_state, champion_status, champion_source, champion_next_poll_at, ended_at, updated_at, persisted]
       properties:
         league_id: { $ref: '#/components/schemas/LeagueId' }
         league_name: { type: string }
@@ -3745,13 +3901,16 @@ components:
         schedule_status: { type: string, enum: [uninitialized, partial, locked] }
         completion_status: { type: string, enum: [open, completed] }
         manual_override:
-          type: object
-          nullable: true
+          type: [object, 'null']
           properties:
             confirmed_by: { type: string }
             confirmed_at: { type: string, format: date-time }
             evidence: { type: string }
         champion_team_name: { type: [string, 'null'] }
+        season_phase_state: { type: string, enum: [open, playoff_pending, completed] }
+        champion_status: { type: string, enum: [none, polling, confirmed, needs_review] }
+        champion_source: { type: [string, 'null'], enum: [wikidata, manual, null] }
+        champion_next_poll_at: { type: [string, 'null'], format: date-time }
         ended_at: { type: [string, 'null'], format: date-time }
         updated_at: { type: [string, 'null'], format: date-time }
         persisted: { type: boolean }
@@ -3793,23 +3952,123 @@ components:
         data:
           type: object
           additionalProperties: false
-          required: [league_id, season_id, schedule_status, completion_status, manual_override, champion_team_name, ended_at, updated_at, audit_id]
+          required: [league_id, season_id, schedule_status, completion_status, manual_override, champion_team_name, season_phase_state, champion_status, champion_source, champion_next_poll_at, ended_at, updated_at, audit_id]
           properties:
             league_id: { $ref: '#/components/schemas/LeagueId' }
             season_id: { type: string }
             schedule_status: { type: string, enum: [uninitialized, partial, locked] }
             completion_status: { type: string, enum: [open, completed] }
             manual_override:
-              type: object
-              nullable: true
+              type: [object, 'null']
               properties:
                 confirmed_by: { type: string }
                 confirmed_at: { type: string, format: date-time }
                 evidence: { type: string }
             champion_team_name: { type: [string, 'null'] }
+            season_phase_state: { type: string, enum: [open, playoff_pending, completed] }
+            champion_status: { type: string, enum: [none, polling, confirmed, needs_review] }
+            champion_source: { type: [string, 'null'], enum: [wikidata, manual, null] }
+            champion_next_poll_at: { type: [string, 'null'], format: date-time }
             ended_at: { type: [string, 'null'], format: date-time }
             updated_at: { type: string, format: date-time }
             audit_id: { type: string, format: uuid }
+        request_id:
+          type: string
+    AdminResultReviewMatchSummary:
+      type: object
+      additionalProperties: false
+      required: [home_team_name, away_team_name, kickoff_at]
+      properties:
+        home_team_name: { type: string }
+        away_team_name: { type: string }
+        kickoff_at: { type: [string, 'null'], format: date-time }
+    AdminResultReviewScoreFrozen:
+      type: object
+      additionalProperties: false
+      required: [home, away, frozen_at, provider]
+      properties:
+        home: { type: integer }
+        away: { type: integer }
+        frozen_at: { type: string, format: date-time }
+        provider: { type: string }
+    AdminResultReviewScoreObserved:
+      type: object
+      additionalProperties: false
+      required: [home, away, status, observed_at, provider]
+      properties:
+        home: { type: [integer, 'null'] }
+        away: { type: [integer, 'null'] }
+        status: { type: string }
+        observed_at: { type: string, format: date-time }
+        provider: { type: string }
+    AdminResultReviewItem:
+      type: object
+      additionalProperties: false
+      required: [review_id, kind, match_id, league_id, season_id, frozen_score, observed_score, raw_payloads, status, resolved_by, resolved_at, resolution, created_at]
+      properties:
+        review_id: { type: string, format: uuid }
+        kind: { type: string, enum: [second_confirm_mismatch, one_hour_recheck_changed] }
+        match_id: { type: string, format: uuid }
+        match_summary:
+          $ref: '#/components/schemas/AdminResultReviewMatchSummary'
+        league_id: { $ref: '#/components/schemas/LeagueId' }
+        season_id: { type: string }
+        frozen_score:
+          $ref: '#/components/schemas/AdminResultReviewScoreFrozen'
+        observed_score:
+          $ref: '#/components/schemas/AdminResultReviewScoreObserved'
+        raw_payloads:
+          type: object
+          additionalProperties: true
+          properties:
+            primary: {}
+            secondary: {}
+        status: { type: string, enum: [open, resolved] }
+        resolved_by: { type: [string, 'null'] }
+        resolved_at: { type: [string, 'null'], format: date-time }
+        resolution: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+    AdminResultReviewsEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [items]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminResultReviewItem'
+        request_id:
+          type: string
+    AdminResolveResultReviewRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AdminResolveResultReviewData:
+      type: object
+      additionalProperties: false
+      required: [review_id, status, resolved_at, resolution]
+      properties:
+        review_id: { type: string, format: uuid }
+        status: { type: string, enum: [resolved] }
+        resolved_at: { type: string, format: date-time }
+        resolution: { type: string }
+    AdminResolveResultReviewEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminResolveResultReviewData'
         request_id:
           type: string
     AdminMatchDetailTeam:
@@ -3933,8 +4192,7 @@ components:
       required: [next_cursor, has_more]
       properties:
         next_cursor:
-          type: string
-          nullable: true
+          type: [string, 'null']
         has_more:
           type: boolean
     PagedData:

@@ -33,10 +33,10 @@ describe("部署目标解析", () => {
 });
 
 describe("调度粒度与真实刷新频率", () => {
-  it("默认 tick：VPS 3 分钟，CloudBase 15 分钟", () => {
-    expect(SCHEDULER_TICK_MINUTES).toEqual({ vps: 3, cloudbase: 15 });
+  it("默认 tick：VPS 1 分钟，CloudBase 15 分钟", () => {
+    expect(SCHEDULER_TICK_MINUTES).toEqual({ vps: 1, cloudbase: 15 });
     expect(DEPLOY_TARGETS).toEqual(["vps", "cloudbase"]);
-    expect(schedulerTickMinutes("vps")).toBe(3);
+    expect(schedulerTickMinutes("vps")).toBe(1);
     expect(schedulerTickMinutes("cloudbase")).toBe(15);
   });
 

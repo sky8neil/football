@@ -1482,4 +1482,83 @@ describe("matches page gateway workflows", () => {
     expect(freshCard.uiState).toBe("collapsed");
     expect(freshCard.predText).toBe("");
   });
+
+  it("[CR-V03-14] 首页卡片展示加时/点球完场状态与 scoreLine，且不覆盖正常终场或异常态", () => {
+    const { page } = loadPage();
+    page.setData({ selectedLeague: "fa_cup", selectedDate: "2026-09-01" });
+
+    const aetCard = page.decorateItem({
+      ...match("match-aet"),
+      league_id: "fa_cup",
+      competition_name: "足总杯",
+      match_status: "finished",
+      live_phase: "aet",
+      regular_home_score: 2,
+      regular_away_score: 2,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      can_predict: false,
+      can_predict_reason: "CLOSED",
+    });
+    expect(aetCard.stateText).toBe("加时完场");
+    expect(aetCard.scoreText).toBe("2 : 2");
+    expect(aetCard.scoreLine).toBe("90分钟 2 : 2 · 加时 3 : 2");
+
+    const penCard = page.decorateItem({
+      ...match("match-pen"),
+      league_id: "champions_league",
+      competition_name: "欧冠",
+      match_status: "finished",
+      live_phase: "pen_ft",
+      regular_home_score: 1,
+      regular_away_score: 1,
+      extra_home_score: 0,
+      extra_away_score: 0,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+      can_predict: false,
+      can_predict_reason: "CLOSED",
+    });
+    expect(penCard.stateText).toBe("点球完场");
+    expect(penCard.scoreLine).toBe("90分钟 1 : 1 · 加时 1 : 1 · 点球 4 : 3");
+
+    const ftCard = page.decorateItem({
+      ...match("match-ft"),
+      match_status: "finished",
+      live_phase: "ft",
+      regular_home_score: 2,
+      regular_away_score: 0,
+      can_predict: false,
+      can_predict_reason: "CLOSED",
+    });
+    expect(ftCard.stateText).toBe("已结束");
+    expect(ftCard.scoreLine).toBeNull();
+
+    const liveCard = page.decorateItem({
+      ...match("match-live"),
+      match_status: "live",
+      live_phase: "first_half_stoppage",
+      display_minute: 45,
+      stoppage_time: 2,
+      regular_home_score: 1,
+      regular_away_score: 0,
+      can_predict: false,
+      can_predict_reason: "CLOSED",
+    });
+    expect(liveCard.stateText).toBe("上半场 45'+2");
+
+    const postponedCard = page.decorateItem({
+      ...match("match-pp"),
+      match_status: "postponed",
+      live_phase: "pre_match",
+      can_predict: false,
+      can_predict_reason: "CLOSED",
+    });
+    expect(postponedCard.stateText).toBe("延期");
+
+    const wxml = readFileSync(MATCHES_WXML, "utf8");
+    expect(wxml).toContain("{{item.scoreLine}}");
+  });
 });

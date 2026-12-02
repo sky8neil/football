@@ -12,7 +12,7 @@ import { internalError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
 import { validateMatchTransition } from "../domain/match-state-machine.js";
 import type { ProviderSnapshot } from "../domain/types.js";
-import { activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
+import { SUPPORTED_LEAGUES, activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { normalizeFixture, type MapperAnomaly, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
@@ -614,6 +614,44 @@ export class ProviderFixtureSyncService {
     if (!matchMapping) return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
     const match = await resolveEffectiveMatch(this.repo, matchMapping.match_id);
     if (!match) return { kind: "failed", match_id: matchMapping.match_id, anomaly_types: [AnomalyType.ProviderDataInvalid] };
+    if (provider === Provider.SportApi && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
+      // sp 的 home_score/away_score 是 120 分钟总分，不能当作 90 分钟常规比分。
+      // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待 BSD 恢复或人工核实。
+      const hasRegularScore = match.regular_home_score !== null && match.regular_away_score !== null;
+      await this.persistResultAdoptionAnomaly(
+        match.match_id,
+        AnomalyType.ProviderResultPending,
+        false,
+        {
+          reason: "sportapi_extra_time_score_not_regular",
+          raw_status: fixture.rawStatus,
+          provider_score: { home: fixture.fulltime?.home ?? null, away: fixture.fulltime?.away ?? null },
+          regular_score: hasRegularScore
+            ? { home: match.regular_home_score, away: match.regular_away_score }
+            : null,
+        },
+        serverNow,
+      );
+      return { kind: "pending", match_id: match.match_id, anomaly_types: [AnomalyType.ProviderResultPending] };
+    }
+    if (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN") {
+      const league = SUPPORTED_LEAGUES.find((row) => row.league_id === match.league_id);
+      const knockoutAllowed = league?.is_cup === true || match.league_id === "champions_league";
+      if (!knockoutAllowed) {
+        await this.persistResultAdoptionAnomaly(
+          match.match_id,
+          AnomalyType.UnexpectedProviderStatus,
+          true, // 阻塞：联赛出现加时/点球比分是数据异常
+          { reason: "league_extra_time_status", raw_status: fixture.rawStatus, league_id: match.league_id },
+          serverNow,
+        );
+        return {
+          kind: "failed",
+          match_id: match.match_id,
+          anomaly_types: [AnomalyType.UnexpectedProviderStatus],
+        };
+      }
+    }
     if (match.result_source === ResultSource.Admin) {
       // 管理员人工终果优先：不打开阻塞性 ProviderResultConflict，直接收敛为非阻塞 ADMIN_PROVIDER_RESULT_CONFLICT（或一致 unchanged）。
       await this.resolveResultAdoptionAnomaly(match.match_id, serverNow);
@@ -621,6 +659,15 @@ export class ProviderFixtureSyncService {
     }
     const observation = toResultObservation(fixture, provider, serverNow);
     await this.persistResultObservation(match.match_id, fixture.providerMatchId, observation, serverNow);
+    if (match.result_version > 0 || match.recheck_status != null) {
+      await this.resolveResultAdoptionAnomaly(match.match_id, serverNow);
+      return {
+        kind: "unchanged",
+        match_id: match.match_id,
+        result_version: match.result_version,
+        settlement_status: match.settlement_status,
+      };
+    }
     const snapshots = await this.repo.providerSnapshots?.findByEntity("match", match.match_id) ?? [];
     const observations = snapshots.flatMap((snapshot) => {
       const parsed = parseProviderResultObservation(snapshot.payload.provider_result_observation);
@@ -648,18 +695,40 @@ export class ProviderFixtureSyncService {
           }
         });
       }
+      if (match.result_version === 0 && match.recheck_status == null) {
+        await this.persistResultAdoptionAnomaly(match.match_id, AnomalyType.ProviderResultPending, false, {
+          reason: "second_confirm_mismatch",
+          compared_providers: observations.map((item) => item.provider),
+        }, serverNow);
+        return { kind: "pending", match_id: match.match_id, anomaly_types: [AnomalyType.ProviderResultPending] };
+      }
       await this.persistResultAdoptionAnomaly(match.match_id, AnomalyType.ProviderResultConflict, true, {
         reason: decision.reason,
         compared_providers: observations.map((item) => item.provider),
       }, serverNow);
       return { kind: "conflict", match_id: match.match_id, result_version: match.result_version, anomaly_type: AnomalyType.ProviderResultConflict };
     }
-    await this.resolveResultAdoptionAnomaly(match.match_id, serverNow);
-    return this.resultSync.applyFinishedFixture({
-      ...fixture,
-      resultProvider: decision.provider,
-      comparedProviders: decision.compared_providers,
-    }, payload, serverNow);
+    if (match.result_version === 0 && match.finish_first_snapshot == null) {
+      await this.repo.withTransaction(async (tx) => {
+        const patchFields = tx.matches.patchFields;
+        if (patchFields === undefined) {
+          throw internalError("applyAdoptableResult 缺少 matches 局部更新端口");
+        }
+        await patchFields(match.match_id, {
+          finish_first_seen_at: serverNow,
+          finish_first_snapshot: {
+            provider: decision.provider,
+            home_score: decision.score.home,
+            away_score: decision.score.away,
+            seen_at: serverNow,
+          },
+          next_poll_at: new Date(serverNow.getTime() + 5 * 60_000),
+          updated_at: serverNow,
+        });
+      });
+      return { kind: "pending", match_id: match.match_id, anomaly_types: [] };
+    }
+    return { kind: "pending", match_id: match.match_id, anomaly_types: [] };
   }
 
   private async persistResultObservation(

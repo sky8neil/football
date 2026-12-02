@@ -20,7 +20,13 @@ export function decideProviderResultAdoption(
   _kickoffAt?: Date,
   _now?: Date,
 ): ProviderResultAdoptionDecision {
-  if (observations.some((entry) => entry.status === "unknown" || /^(AWARDED|UNKNOWN|UNRESOLVED|AET|PEN)$/i.test(entry.raw_status ?? ""))) {
+  const league = findSupportedLeagueById(leagueId);
+  const isCupOrChampionsLeague = league?.is_cup === true || leagueId === "champions_league";
+  if (observations.some((entry) =>
+    entry.status === "unknown" ||
+    /^(AWARDED|UNKNOWN|UNRESOLVED)$/i.test(entry.raw_status ?? "") ||
+    (!isCupOrChampionsLeague && /^(AET|PEN)$/i.test(entry.raw_status ?? ""))
+  )) {
     return { kind: "anomaly", reason: "unknown_status" };
   }
 
@@ -38,8 +44,8 @@ export function decideProviderResultAdoption(
     return { kind: "anomaly", reason: "score_conflict" };
   }
 
-  const league = findSupportedLeagueById(leagueId);
-  const authority: Provider = league?.league_id === "chinese_super_league" ? "bsd" : "football_data";
+  const authority: Provider =
+    isCupOrChampionsLeague || league?.league_id === "chinese_super_league" ? "bsd" : "5dollar";
   const authoritative = finished.find((entry) => entry.provider === authority);
   if (authoritative?.score) {
     return { kind: "adopt", provider: authority, compared_providers: finished.map((entry) => entry.provider), score: authoritative.score };

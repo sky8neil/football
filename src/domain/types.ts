@@ -16,6 +16,7 @@ import type {
   LeagueId,
   LevelHistoryReason,
   LevelScope,
+  MatchLivePhase,
   MatchScoreValue,
   MatchStatus,
   PeriodType,
@@ -34,6 +35,7 @@ import type {
   UserGender,
   UserStatus,
 } from "./enums.js";
+import type { MatchStage } from "./match-stage.js";
 
 export interface BaseDoc {
   schema_version: number;
@@ -63,6 +65,13 @@ export interface LeagueSeason extends BaseDoc {
   ended_at: Date | null;
   manual_override: LeagueSeasonOverride | null;
   champion_team_name?: string | null;
+  season_phase_state?: "open" | "playoff_pending" | "completed";
+  champion_status?: "none" | "polling" | "confirmed" | "needs_review";
+  champion_source?: "wikidata" | "manual" | null;
+  champion_wikidata_qid?: string | null;
+  champion_poll_started_at?: Date | null;
+  champion_next_poll_at?: Date | null;
+  champion_poll_attempts?: number;
   created_at: Date;
   updated_at: Date;
 }
@@ -195,6 +204,13 @@ export interface ProviderReconcileTodo extends BaseDoc {
   updated_at: Date;
 }
 
+export interface MatchFinishFirstSnapshot {
+  provider: string;
+  home_score: number;
+  away_score: number;
+  seen_at: Date;
+}
+
 export interface Match extends BaseDoc {
   match_id: string;
   canonical_match_id: string;
@@ -202,6 +218,10 @@ export interface Match extends BaseDoc {
   league_id: LeagueId;
   season_id: string;
   round_id: string;
+  /** provider 原始轮次名（如 "Final"、"Regular Season - 14"），用于杯赛阶段判定与展示。 */
+  round_name?: string | null;
+  /** 从 round_name 推导的阶段；联赛常规轮次为 null。 */
+  stage?: MatchStage | null;
   home_team_id: string;
   away_team_id: string;
   kickoff_at: Date;
@@ -217,6 +237,16 @@ export interface Match extends BaseDoc {
   extra_away_score: number | null;
   penalty_home_score: number | null;
   penalty_away_score: number | null;
+  live_phase?: MatchLivePhase | null;
+  display_minute?: number | null;
+  stoppage_time?: number | null;
+  next_poll_at?: Date | null;
+  halftime_first_seen_at?: Date | null;
+  finish_first_seen_at?: Date | null;
+  finish_first_snapshot?: MatchFinishFirstSnapshot | null;
+  recheck_at?: Date | null;
+  recheck_status?: "pending" | "passed" | "changed" | null;
+  result_provider_used?: string | null;
   result_version: number;
   settled_result_version: number;
   result_source: ResultSource | null;
@@ -248,6 +278,46 @@ export interface MatchResult extends BaseDoc {
   provider_status: string | null;
   admin_id: string | null;
   reason: string | null;
+  created_at: Date;
+}
+
+export type ResultReviewKind = "second_confirm_mismatch" | "one_hour_recheck_changed";
+
+export type ResultReviewStatus = "open" | "resolved";
+
+export interface ResultReviewFrozenScore {
+  home: number;
+  away: number;
+  frozen_at: Date;
+  provider: string;
+}
+
+export interface ResultReviewObservedScore {
+  home: number | null;
+  away: number | null;
+  status: string;
+  observed_at: Date;
+  provider: string;
+}
+
+export interface ResultReviewRawPayloads {
+  primary?: unknown;
+  secondary?: unknown;
+}
+
+export interface ResultReview extends BaseDoc {
+  review_id: string;
+  kind: ResultReviewKind;
+  match_id: string;
+  league_id: string;
+  season_id: string;
+  frozen_score: ResultReviewFrozenScore;
+  observed_score: ResultReviewObservedScore;
+  raw_payloads: ResultReviewRawPayloads;
+  status: ResultReviewStatus;
+  resolved_by: string | null;
+  resolved_at: Date | null;
+  resolution: string | null;
   created_at: Date;
 }
 

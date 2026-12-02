@@ -18,6 +18,7 @@ import type {
   ProviderSnapshot,
   ProviderReconcileTodo,
   RankingEntry,
+  ResultReview,
   SettlementDoc,
   SettlementItem,
   SeasonTeam,
@@ -99,6 +100,7 @@ import {
   type ProviderSnapshotRepository,
   type ProviderReconcileTodoRepository,
   type RankingRepository,
+  type ResultReviewRepository,
   type SettlementItemRepository,
   type SettlementRepository,
   type SeasonTeamRepository,
@@ -165,6 +167,34 @@ function compareDateAsc<T>(field: keyof T): (left: T, right: T) => number {
   };
 }
 
+function compareMatchIdAsc(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function isDueByNextPollAt(match: Match, nowMs: number): boolean {
+  if (match.superseded_by != null) return false;
+  if (match.next_poll_at instanceof Date && match.next_poll_at.getTime() <= nowMs) return true;
+  if (match.next_poll_at != null) return false;
+  if (match.match_status !== MatchStatus.Scheduled && match.match_status !== MatchStatus.Live) return false;
+  return match.kickoff_at instanceof Date && match.kickoff_at.getTime() <= nowMs;
+}
+
+function compareDueByNextPollAt(left: Match, right: Match): number {
+  const leftPoll = left.next_poll_at instanceof Date ? left.next_poll_at.getTime() : null;
+  const rightPoll = right.next_poll_at instanceof Date ? right.next_poll_at.getTime() : null;
+  if (leftPoll !== null && rightPoll !== null) {
+    if (leftPoll !== rightPoll) return leftPoll - rightPoll;
+    return compareMatchIdAsc(left.match_id, right.match_id);
+  }
+  if (leftPoll !== null) return -1;
+  if (rightPoll !== null) return 1;
+  const leftKickoff = left.kickoff_at instanceof Date ? left.kickoff_at.getTime() : Number.POSITIVE_INFINITY;
+  const rightKickoff = right.kickoff_at instanceof Date ? right.kickoff_at.getTime() : Number.POSITIVE_INFINITY;
+  if (leftKickoff !== rightKickoff) return leftKickoff - rightKickoff;
+  return compareMatchIdAsc(left.match_id, right.match_id);
+}
+
 function assertSchemaVersionOne(doc: EntityDoc): void {
   if (doc.schema_version !== SCHEMA_VERSION) {
     throw internalError("schema_version 必须为 1");
@@ -197,6 +227,7 @@ export class CloudBaseAppRepository implements AppRepository {
   readonly admins: AdminRepository;
   readonly adminAuditLogs: AdminAuditLogRepository;
   readonly anomalies: AnomalyRepository;
+  readonly resultReviews: ResultReviewRepository;
   readonly syncLogs: SyncLogRepository;
   readonly matches: MatchRepository;
   readonly predictions: PredictionRepository;
@@ -221,6 +252,19 @@ export class CloudBaseAppRepository implements AppRepository {
     this.leagueSeasons = {
       findByKey: async (leagueId, seasonId) => this.one<LeagueSeason>("league_seasons", { league_id: leagueId, season_id: seasonId }),
       findByLeague: async (leagueId) => this.where<LeagueSeason>("league_seasons", { league_id: leagueId }),
+      findChampionPollDue: async (now) => {
+        const filter: Record<string, unknown> = { completion_status: "completed" };
+        const nextPollRange = this.db.lteFilter?.("champion_next_poll_at", now);
+        if (nextPollRange !== undefined) Object.assign(filter, nextPollRange);
+        const rows = await this.where<LeagueSeason>("league_seasons", filter);
+        return rows.filter((season) => (
+          season.champion_status !== "confirmed" &&
+          season.champion_status !== "needs_review" &&
+          season.champion_source !== "manual" &&
+          season.champion_next_poll_at instanceof Date &&
+          season.champion_next_poll_at.getTime() <= now.getTime()
+        ));
+      },
       insert: async (season) => this.add("league_seasons", compositeId(season.league_id, season.season_id), season),
       update: async (season) => this.update("league_seasons", compositeId(season.league_id, season.season_id), season),
     };
@@ -383,6 +427,35 @@ export class CloudBaseAppRepository implements AppRepository {
       insert: async (anomaly) => this.add("anomalies", anomaly.anomaly_id, anomaly),
       update: async (anomaly) => this.update("anomalies", anomaly.anomaly_id, anomaly),
     };
+    this.resultReviews = {
+      findById: async (reviewId) => this.byId<ResultReview>("result_reviews", reviewId),
+      findByIdForUpdate: async (reviewId) => this.byIdForUpdate<ResultReview>("result_reviews", reviewId),
+      list: async (query) => this.where<ResultReview>(
+        "result_reviews",
+        {
+          ...(query.status === null ? {} : { status: query.status }),
+          ...(query.kind === null ? {} : { kind: query.kind }),
+        },
+        {
+          order_bys: [
+            { field: "created_at", direction: "desc" },
+            { field: "review_id", direction: "desc" },
+          ],
+        },
+      ),
+      findByMatchId: async (matchId) => this.where<ResultReview>(
+        "result_reviews",
+        { match_id: matchId },
+        {
+          order_bys: [
+            { field: "created_at", direction: "desc" },
+            { field: "review_id", direction: "desc" },
+          ],
+        },
+      ),
+      insert: async (review) => this.add("result_reviews", review.review_id, review),
+      update: async (review) => this.update("result_reviews", review.review_id, review),
+    };
     this.syncLogs = {
       insert: async (log) => this.add("sync_logs", log.sync_job_id, log),
       update: async (log) => this.update("sync_logs", log.sync_job_id, log),
@@ -515,6 +588,7 @@ export class CloudBaseAppRepository implements AppRepository {
       findSettlementTodos: async (query) => this.findSettlementTodos(query),
       findSettlementFallbackPage: async (query) => this.findSettlementFallbackPage(query),
       findActiveWindow: async (query) => this.findActiveWindow(query),
+      findDueByNextPollAt: async (now) => this.findDueByNextPollAt(now),
       insert: async (match) => {
         assertMatchResultVersionInvariants(match);
         if (match.superseded_by !== null) {
@@ -1118,6 +1192,34 @@ export class CloudBaseAppRepository implements AppRepository {
       }
     }
     return selectActiveWindow(collected.values(), query);
+  }
+
+  private async findDueByNextPollAt(now: Date): Promise<Match[]> {
+    const range = this.db.lteFilter?.("next_poll_at", now);
+    const rows = range === undefined
+      ? await this.where<Match>("matches", {})
+      : await this.where<Match>("matches", range);
+    // 范围条件下推匹配不到缺失 next_poll_at；开球已到的 scheduled/live 另查，轮询写回后收敛。
+    const legacy = range === undefined ? [] : await this.findMatchesMissingNextPollAt(now);
+    const nowMs = now.getTime();
+    const seen = new Set<string>();
+    const merged: Match[] = [];
+    for (const match of [...rows, ...legacy]) {
+      if (seen.has(match.match_id)) continue;
+      seen.add(match.match_id);
+      merged.push(match);
+    }
+    return merged.filter((match) => isDueByNextPollAt(match, nowMs)).sort(compareDueByNextPollAt);
+  }
+
+  private async findMatchesMissingNextPollAt(now: Date): Promise<Match[]> {
+    const kickoffRange = this.db.lteFilter?.("kickoff_at", now);
+    const groups = await Promise.all([MatchStatus.Scheduled, MatchStatus.Live].map(async (status) => {
+      const filter: Record<string, unknown> = { match_status: status };
+      if (kickoffRange !== undefined) Object.assign(filter, kickoffRange);
+      return this.where<Match>("matches", filter);
+    }));
+    return groups.flat();
   }
 
   /**

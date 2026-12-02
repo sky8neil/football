@@ -30,6 +30,10 @@ export interface AdminLeagueSeasonItem {
     evidence: string;
   } | null;
   champion_team_name: string | null;
+  season_phase_state: LeagueSeason["season_phase_state"] | "open";
+  champion_status: LeagueSeason["champion_status"] | "none";
+  champion_source: LeagueSeason["champion_source"] | null;
+  champion_next_poll_at: string | null;
   ended_at: string | null;
   updated_at: string | null;
   persisted: boolean;
@@ -142,6 +146,12 @@ function presentLeagueSeason(
         }
       : null,
     champion_team_name: season.champion_team_name ?? null,
+    season_phase_state: season.season_phase_state ?? (season.completion_status === "completed" ? "completed" : "open"),
+    champion_status: season.champion_status ?? "none",
+    champion_source: season.champion_source ?? null,
+    champion_next_poll_at: season.champion_next_poll_at instanceof Date
+      ? season.champion_next_poll_at.toISOString()
+      : null,
     ended_at: season.ended_at ? season.ended_at.toISOString() : null,
     updated_at: persisted ? season.updated_at.toISOString() : null,
     persisted,
@@ -257,10 +267,30 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
 
       const next: LeagueSeason = {
         ...base,
-        champion_team_name: hasChampionTeamName ? (nextChampion ?? null) : (base.champion_team_name ?? null),
         updated_at: serverNow,
       };
 
+      if (hasChampionTeamName) {
+        if (nextChampion != null) {
+          next.champion_team_name = nextChampion;
+          next.champion_source = "manual";
+          next.champion_status = "confirmed";
+          next.champion_wikidata_qid =
+            existing?.champion_team_name === nextChampion
+              ? (existing.champion_wikidata_qid ?? null)
+              : null;
+          next.champion_next_poll_at = null;
+          next.champion_poll_started_at = null;
+        } else {
+          next.champion_team_name = null;
+          next.champion_source = null;
+          next.champion_status = "none";
+          next.champion_wikidata_qid = null;
+          next.champion_next_poll_at = null;
+        }
+      }
+
+      const finalDecidesSeason = league.is_cup === true || league.league_id === "champions_league";
       if (hasManualCompleted) {
         if (input.manual_completed === true) {
           next.manual_override = {
@@ -269,6 +299,7 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
             evidence: reason,
           };
           next.completion_status = "completed";
+          next.season_phase_state = "completed";
           next.completion_confirmed_at = base.completion_confirmed_at ?? serverNow;
           next.ended_at = base.ended_at ?? computeSeasonEndedAt(matches);
         } else {
@@ -280,16 +311,28 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
               matches,
               previous: base,
               now: serverNow,
+              final_decides_season: finalDecidesSeason,
             });
             next.schedule_status = evaluated.schedule_status;
             next.completion_status = evaluated.completion_status;
+            next.season_phase_state = evaluated.season_phase_state;
             next.completion_confirmed_at = evaluated.completion_confirmed_at;
             next.reopened_at = evaluated.reopened_at;
             next.reopen_count = evaluated.reopen_count;
             next.ended_at = evaluated.completion_status === "completed" ? computeSeasonEndedAt(matches) : null;
           } else {
             next.completion_status = "open";
+            next.season_phase_state = "open";
             next.ended_at = null;
+          }
+          if (!hasChampionTeamName && next.completion_status === "open" && next.champion_source !== "manual") {
+            next.champion_status = "none";
+            next.champion_team_name = null;
+            next.champion_source = null;
+            next.champion_wikidata_qid = null;
+            next.champion_poll_started_at = null;
+            next.champion_next_poll_at = null;
+            next.champion_poll_attempts = 0;
           }
         }
       } else if (existing === null && tx.seasonTeams !== undefined) {
@@ -299,9 +342,11 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
           matches,
           previous: null,
           now: serverNow,
+          final_decides_season: finalDecidesSeason,
         });
         next.schedule_status = evaluated.schedule_status;
         next.completion_status = evaluated.completion_status;
+        next.season_phase_state = evaluated.season_phase_state;
         next.completion_confirmed_at = evaluated.completion_confirmed_at;
         next.ended_at = evaluated.completion_status === "completed" ? computeSeasonEndedAt(matches) : null;
       }
@@ -309,8 +354,17 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
       if (existing !== null) {
         const overrideChanged = Boolean(existing.manual_override) !== Boolean(next.manual_override);
         const statusChanged = existing.completion_status !== next.completion_status;
+        const phaseStateChanged =
+          (existing.season_phase_state ?? (existing.completion_status === "completed" ? "completed" : "open")) !==
+          (next.season_phase_state ?? (next.completion_status === "completed" ? "completed" : "open"));
         const championChanged = (existing.champion_team_name ?? null) !== (next.champion_team_name ?? null);
-        if (!overrideChanged && !statusChanged && !championChanged) {
+        const championSourceChanged = (existing.champion_source ?? null) !== (next.champion_source ?? null);
+        const championStatusChanged = (existing.champion_status ?? "none") !== (next.champion_status ?? "none");
+        const championPollChanged =
+          (existing.champion_next_poll_at?.getTime() ?? null) !== (next.champion_next_poll_at?.getTime() ?? null) ||
+          (existing.champion_poll_started_at?.getTime() ?? null) !== (next.champion_poll_started_at?.getTime() ?? null);
+        if (!overrideChanged && !statusChanged && !phaseStateChanged && !championChanged &&
+          !championSourceChanged && !championStatusChanged && !championPollChanged) {
           throw conflictError("LEAGUE_SEASON_UNCHANGED", "赛季状态与冠军信息未发生变化", {
             league_id: league.league_id,
             season_id: normalizedSeasonId,

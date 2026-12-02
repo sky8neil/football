@@ -3,7 +3,10 @@ import {
   activeSeasonIds,
   activeProviderSeasonRef,
   activeLeagueSeason,
+  childCupLeagueIds,
   deriveSeasonId,
+  findSupportedLeagueById,
+  findSupportedLeagueByProviderId,
   FIXED_CONFIG_V1,
   LEVEL_ELIGIBLE_LEAGUES,
   leagueSeasonBounds,
@@ -48,9 +51,10 @@ describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
     expect(FIXED_CONFIG_V1.LEVEL_FIRST_EVAL_AS_OF).toBeNull();
   });
 
-  it("SUPPORTED_LEAGUES 封闭七联赛（含欧冠），与 LEVEL_ELIGIBLE_LEAGUES 同源", () => {
-    expect(SUPPORTED_LEAGUES).toHaveLength(7);
-    expect(LEVEL_ELIGIBLE_LEAGUES).toBe(SUPPORTED_LEAGUES);
+  it("SUPPORTED_LEAGUES 为七联赛加六杯赛，LEVEL_ELIGIBLE_LEAGUES 只含非杯赛联赛", () => {
+    expect(SUPPORTED_LEAGUES).toHaveLength(13);
+    expect(LEVEL_ELIGIBLE_LEAGUES).toHaveLength(7);
+    expect(LEVEL_ELIGIBLE_LEAGUES.every((row) => !row.is_cup)).toBe(true);
     expect(SUPPORTED_LEAGUES.map((row) => row.league_id)).toEqual([
       "premier_league",
       "la_liga",
@@ -59,6 +63,12 @@ describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
       "ligue_1",
       "chinese_super_league",
       "champions_league",
+      "fa_cup",
+      "efl_cup",
+      "copa_del_rey",
+      "coppa_italia",
+      "dfb_pokal",
+      "coupe_de_france",
     ]);
     expect(SUPPORTED_LEAGUES[0]).toMatchObject({
       api_football_league_id: "39",
@@ -99,6 +109,23 @@ describe("S0 固定配置 v2（规范 §3 / §1.4）", () => {
   it("登记大家怎么选的门槛与百分比粒度", () => {
     expect(FIXED_CONFIG_V1.CROWD_MIN_PREDICTIONS).toBe(20);
     expect(FIXED_CONFIG_V1.CROWD_GRANULARITY_PERCENT).toBe(5);
+  });
+});
+
+describe("Phase 1 数据源编号（v0.3beta §3.1）", () => {
+  it("中超 5d 编号与 BSD 五大联赛、欧冠、中超编号可反查", () => {
+    expect(findSupportedLeagueById("chinese_super_league")!.provider_refs["5d"]).toBe("627772670");
+    expect(findSupportedLeagueByProviderId("627772670", "5dollar")?.league_id).toBe("chinese_super_league");
+    expect(findSupportedLeagueById("premier_league")!.provider_refs.bsd).toBe("1");
+    expect(findSupportedLeagueById("la_liga")!.provider_refs.bsd).toBe("3");
+    expect(findSupportedLeagueById("serie_a")!.provider_refs.bsd).toBe("4");
+    expect(findSupportedLeagueById("bundesliga")!.provider_refs.bsd).toBe("5");
+    expect(findSupportedLeagueById("ligue_1")!.provider_refs.bsd).toBe("6");
+    expect(findSupportedLeagueById("champions_league")!.provider_refs.bsd).toBe("7");
+    expect(findSupportedLeagueById("chinese_super_league")!.provider_refs.bsd).toBe("52");
+    expect(findSupportedLeagueByProviderId("1", "bsd")?.league_id).toBe("premier_league");
+    expect(findSupportedLeagueByProviderId("7", "bsd")?.league_id).toBe("champions_league");
+    expect(findSupportedLeagueByProviderId("52", "bsd")?.league_id).toBe("chinese_super_league");
   });
 });
 
@@ -160,7 +187,7 @@ describe("赛季自动推导", () => {
   it("2026-11-15 推导值与所有联赛当前静态赛季字段一致", () => {
     const now = new Date("2026-11-15T00:00:00.000Z");
 
-    for (const league of SUPPORTED_LEAGUES) {
+    for (const league of LEVEL_ELIGIBLE_LEAGUES) {
       const active = activeLeagueSeason(league, now);
       expect(active).toEqual({
         season_id: league.season_id,
@@ -174,8 +201,8 @@ describe("赛季自动推导", () => {
 
   it("换季后推导 2027/28 跨年赛季与 2027 自然年赛季", () => {
     const now = new Date("2027-07-02T00:00:00.000Z");
-    const crossYearLeagues = SUPPORTED_LEAGUES.filter((league) => league.season_id.includes("_"));
-    const naturalYearLeagues = SUPPORTED_LEAGUES.filter((league) => !league.season_id.includes("_"));
+    const crossYearLeagues = LEVEL_ELIGIBLE_LEAGUES.filter((league) => league.season_id.includes("_"));
+    const naturalYearLeagues = LEVEL_ELIGIBLE_LEAGUES.filter((league) => !league.season_id.includes("_"));
 
     for (const league of crossYearLeagues) {
       expect(activeLeagueSeason(league, now).season_id).toBe("2027_2028");
@@ -219,5 +246,29 @@ describe("赛季自动推导", () => {
     expect(seasonStartYear("2026_2027")).toBe(2026);
     expect(seasonStartYear("2026")).toBe(2026);
     expect(seasonStartYear("abc")).toBeNull();
+  });
+});
+
+describe("杯赛归属", () => {
+  it("childCupLeagueIds 返回父联赛下的杯赛", () => {
+    expect(childCupLeagueIds("premier_league")).toEqual(["fa_cup", "efl_cup"]);
+    expect(childCupLeagueIds("la_liga")).toEqual(["copa_del_rey"]);
+    expect(childCupLeagueIds("bundesliga")).toEqual(["dfb_pokal"]);
+    expect(childCupLeagueIds("chinese_super_league")).toEqual([]);
+  });
+
+  it("LEVEL_ELIGIBLE_LEAGUES 不含杯赛", () => {
+    expect(LEVEL_ELIGIBLE_LEAGUES.some((league) => league.is_cup)).toBe(false);
+  });
+
+  it("杯赛 parent_league_id 指向存在的非杯赛联赛", () => {
+    const nonCupIds = new Set(
+      SUPPORTED_LEAGUES.filter((league) => !league.is_cup).map((league) => league.league_id),
+    );
+    for (const league of SUPPORTED_LEAGUES) {
+      if (!league.is_cup) continue;
+      expect(league.parent_league_id).not.toBeNull();
+      expect(nonCupIds.has(league.parent_league_id!)).toBe(true);
+    }
   });
 });

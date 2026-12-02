@@ -1192,3 +1192,305 @@ describe("ProviderStatusSyncService", () => {
     ]);
   });
 });
+
+describe("applyLiveFixture live phase", () => {
+  it("写入 livePhase、displayMinute、stoppageTime，相同值不变，补时变化再写入", async () => {
+    const { repo } = await setup();
+    const service = new ProviderStatusSyncService(repo);
+    const fixture = makeFixture({
+      livePhase: "second_half_stoppage",
+      displayMinute: 90,
+      stoppageTime: 3,
+    });
+
+    await expect(service.applyLiveFixture(fixture, {}, FIRST_NOW)).resolves.toMatchObject({
+      kind: "applied",
+    });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      live_phase: "second_half_stoppage",
+      display_minute: 90,
+      stoppage_time: 3,
+    });
+
+    await expect(service.applyLiveFixture(fixture, {}, SECOND_NOW)).resolves.toMatchObject({
+      kind: "unchanged",
+    });
+
+    await expect(
+      service.applyLiveFixture(
+        makeFixture({
+          livePhase: "second_half_stoppage",
+          displayMinute: 90,
+          stoppageTime: 4,
+        }),
+        {},
+        SECOND_NOW,
+      ),
+    ).resolves.toMatchObject({ kind: "applied" });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      stoppage_time: 4,
+    });
+  });
+
+  it("这三个字段为 undefined 时保留库里原值", async () => {
+    const { repo } = await setup();
+    const service = new ProviderStatusSyncService(repo);
+
+    await service.applyLiveFixture(
+      makeFixture({
+        livePhase: "second_half_stoppage",
+        displayMinute: 90,
+        stoppageTime: 3,
+      }),
+      {},
+      FIRST_NOW,
+    );
+    await expect(
+      service.applyLiveFixture(makeFixture(), {}, SECOND_NOW),
+    ).resolves.toMatchObject({ kind: "unchanged" });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      live_phase: "second_half_stoppage",
+      display_minute: 90,
+      stoppage_time: 3,
+    });
+  });
+
+  it("加时与点球进行中写入 extraScore 与 penaltyScore，相同值走 unchanged，常规半场不写", async () => {
+    const { repo } = await setup();
+    const service = new ProviderStatusSyncService(repo);
+
+    await expect(
+      service.applyLiveFixture(
+        makeFixture({
+          rawStatus: "1H",
+          livePhase: "first_half",
+          displayMinute: 20,
+          extraScore: { home: 9, away: 9 },
+        }),
+        {},
+        FIRST_NOW,
+      ),
+    ).resolves.toMatchObject({ kind: "applied" });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+    });
+
+    const etFixture = makeFixture({
+      rawStatus: "ET",
+      livePhase: "et_first_half",
+      displayMinute: 98,
+      extraScore: { home: 1, away: 0 },
+    });
+    await expect(service.applyLiveFixture(etFixture, {}, SECOND_NOW)).resolves.toMatchObject({
+      kind: "applied",
+    });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      live_phase: "et_first_half",
+      display_minute: 98,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      penalty_home_score: null,
+      penalty_away_score: null,
+    });
+    await expect(service.applyLiveFixture(etFixture, {}, SECOND_NOW)).resolves.toMatchObject({
+      kind: "unchanged",
+    });
+
+    await expect(
+      service.applyLiveFixture(
+        makeFixture({
+          rawStatus: "P",
+          livePhase: "penalties",
+          displayMinute: null,
+          extraScore: { home: 1, away: 1 },
+          penaltyScore: { home: 4, away: 3 },
+        }),
+        {},
+        new Date(SECOND_NOW.getTime() + 60_000),
+      ),
+    ).resolves.toMatchObject({ kind: "applied" });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      live_phase: "penalties",
+      extra_home_score: 1,
+      extra_away_score: 1,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+      result_version: 0,
+    });
+  });
+});
+
+describe("F35 scheduled 开球变化重算 next_poll_at", () => {
+  it("开球提前后 next_poll_at 跟随新开球 − 3 分钟并可被 due 查询取到", async () => {
+    const originalKickoff = new Date("2026-12-02T12:00:00.000Z");
+    const { repo } = await setup(makeMatch({
+      kickoff_at: originalKickoff,
+      prediction_deadline_at: new Date("2026-12-02T11:50:00.000Z"),
+      next_poll_at: new Date("2026-12-02T11:57:00.000Z"),
+    }));
+    const newKickoff = new Date("2026-12-01T20:00:00.000Z");
+    const serverNow = new Date("2026-12-01T19:00:00.000Z");
+
+    await expect(
+      new ProviderStatusSyncService(repo).applyScheduledFixture(
+        makeFixture({
+          kickoffAt: newKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        {},
+        serverNow,
+      ),
+    ).resolves.toMatchObject({ kind: "applied" });
+
+    const updated = await repo.matches.findById(MATCH_ID);
+    expect(updated).toMatchObject({
+      kickoff_at: newKickoff,
+      next_poll_at: new Date("2026-12-01T19:57:00.000Z"),
+    });
+    const due = await repo.matches.findDueByNextPollAt(new Date("2026-12-01T19:58:00.000Z"));
+    expect(due.map((match) => match.match_id)).toContain(MATCH_ID);
+  });
+
+  it("开球推迟后 next_poll_at 顺延到新开球 − 3 分钟", async () => {
+    const { repo } = await setup(makeMatch({
+      kickoff_at: new Date("2026-12-02T12:00:00.000Z"),
+      prediction_deadline_at: new Date("2026-12-02T11:50:00.000Z"),
+      next_poll_at: new Date("2026-12-02T11:57:00.000Z"),
+    }));
+    const newKickoff = new Date("2026-12-03T20:00:00.000Z");
+
+    await expect(
+      new ProviderStatusSyncService(repo).applyScheduledFixture(
+        makeFixture({
+          kickoffAt: newKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        {},
+        new Date("2026-12-02T10:00:00.000Z"),
+      ),
+    ).resolves.toMatchObject({ kind: "applied" });
+
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      kickoff_at: newKickoff,
+      next_poll_at: new Date("2026-12-03T19:57:00.000Z"),
+    });
+  });
+
+  it("开球未变化时 next_poll_at 保持不变", async () => {
+    const kickoff = new Date("2026-12-02T12:00:00.000Z");
+    const nextPollAt = new Date("2026-12-02T11:57:00.000Z");
+    const { repo } = await setup(makeMatch({
+      kickoff_at: kickoff,
+      prediction_deadline_at: new Date("2026-12-02T11:50:00.000Z"),
+      next_poll_at: nextPollAt,
+    }));
+
+    await expect(
+      new ProviderStatusSyncService(repo).applyScheduledFixture(
+        makeFixture({
+          kickoffAt: kickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        {},
+        new Date("2026-12-02T10:00:00.000Z"),
+      ),
+    ).resolves.toMatchObject({ kind: "unchanged" });
+
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({ next_poll_at: nextPollAt });
+  });
+
+  it("postponed -> scheduled 且开球提前时按新开球重算 next_poll_at 并可被 due 查询取到", async () => {
+    const { repo } = await setup(makeMatch({
+      match_status: MatchStatus.Postponed,
+      kickoff_at: new Date("2026-09-10T12:00:00.000Z"),
+      prediction_deadline_at: new Date("2026-09-10T11:50:00.000Z"),
+      next_poll_at: new Date("2026-09-10T11:57:00.000Z"),
+      live_phase: null,
+    }));
+    const newKickoff = new Date("2026-09-09T12:00:00.000Z");
+    const serverNow = new Date("2026-09-09T10:00:00.000Z");
+
+    await expect(
+      new ProviderStatusSyncService(repo).applyScheduledFixture(
+        makeFixture({
+          kickoffAt: newKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        {},
+        serverNow,
+      ),
+    ).resolves.toEqual({
+      kind: "applied",
+      match_id: MATCH_ID,
+      match_status: MatchStatus.Scheduled,
+    });
+
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      kickoff_at: newKickoff,
+      next_poll_at: new Date("2026-09-09T11:57:00.000Z"),
+      match_status: MatchStatus.Scheduled,
+    });
+    const due = await repo.matches.findDueByNextPollAt(new Date("2026-09-09T11:57:00.000Z"));
+    expect(due.map((match) => match.match_id)).toContain(MATCH_ID);
+  });
+
+  it("postponed -> scheduled 且开球时间未变时仍重算 next_poll_at", async () => {
+    const newKickoff = new Date("2026-09-10T12:00:00.000Z");
+    const { repo } = await setup(makeMatch({
+      match_status: MatchStatus.Postponed,
+      kickoff_at: newKickoff,
+      prediction_deadline_at: new Date("2026-09-10T11:50:00.000Z"),
+      next_poll_at: null,
+    }));
+
+    await expect(
+      new ProviderStatusSyncService(repo).applyScheduledFixture(
+        makeFixture({
+          kickoffAt: newKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        {},
+        new Date("2026-09-09T10:00:00.000Z"),
+      ),
+    ).resolves.toMatchObject({ kind: "applied", match_status: MatchStatus.Scheduled });
+
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      next_poll_at: new Date("2026-09-10T11:57:00.000Z"),
+      match_status: MatchStatus.Scheduled,
+    });
+  });
+
+  it("postponed / cancelled / abandoned 落库清空 next_poll_at 并从到期查询移除", async () => {
+    const duePoll = new Date("2026-08-09T00:57:00.000Z");
+    const queryAt = new Date("2026-08-09T01:00:00.000Z");
+
+    for (const [label, run] of [
+      ["postponed", (svc: ProviderStatusSyncService) => svc.applyPostponedFixture(makePostponedFixture(), {}, FIRST_NOW)],
+      ["cancelled", (svc: ProviderStatusSyncService) => svc.applyCancelledFixture(makeCancelledFixture(), {}, FIRST_NOW)],
+      ["abandoned", (svc: ProviderStatusSyncService) => svc.applyAbandonedFixture(makeAbandonedFixture(), {}, FIRST_NOW)],
+    ] as const) {
+      const { repo } = await setup(makeMatch({ next_poll_at: duePoll }));
+      expect((await repo.matches.findDueByNextPollAt(queryAt)).map((m) => m.match_id), label).toEqual([MATCH_ID]);
+
+      await expect(run(new ProviderStatusSyncService(repo))).resolves.toMatchObject({ kind: "applied" });
+      expect((await repo.matches.findById(MATCH_ID))?.next_poll_at, label).toBeNull();
+      expect(await repo.matches.findDueByNextPollAt(queryAt), label).toEqual([]);
+    }
+
+    // 遗留脏 next_poll_at 的同态也能被收敛清空
+    const { repo: dirtyRepo } = await setup(makeMatch({ match_status: MatchStatus.Postponed, next_poll_at: duePoll }));
+    await expect(
+      new ProviderStatusSyncService(dirtyRepo).applyPostponedFixture(makePostponedFixture(), {}, FIRST_NOW),
+    ).resolves.toMatchObject({ kind: "applied", match_status: MatchStatus.Postponed });
+    expect((await dirtyRepo.matches.findById(MATCH_ID))?.next_poll_at).toBeNull();
+    expect(await dirtyRepo.matches.findDueByNextPollAt(queryAt)).toEqual([]);
+  });
+});

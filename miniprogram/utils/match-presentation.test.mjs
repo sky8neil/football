@@ -92,3 +92,69 @@ describe("formatShanghaiDate", () => {
     expect(formatShanghaiDate("not-a-date")).toBe("");
   });
 });
+
+const { formatLiveLabel, formatScoreLine } = presentation;
+
+describe("formatLiveLabel", () => {
+  it("formats the first half at minute 38", () => {
+    expect(formatLiveLabel({ live_phase: "first_half", display_minute: 38 })).toBe("上半场 38'");
+  });
+
+  it("formats first-half stoppage as 45 plus added time", () => {
+    expect(formatLiveLabel({
+      live_phase: "first_half_stoppage",
+      display_minute: 45,
+      stoppage_time: 3,
+    })).toBe("上半场 45'+3");
+  });
+
+  it("formats halftime", () => {
+    expect(formatLiveLabel({ live_phase: "halftime" })).toBe("中场休息");
+  });
+
+  it("formats the first extra-time half", () => {
+    expect(formatLiveLabel({ live_phase: "et_first_half", display_minute: 98 })).toBe("加时上 98'");
+  });
+
+  it("formats a penalty shootout", () => {
+    expect(formatLiveLabel({ live_phase: "penalties" })).toBe("点球大战");
+  });
+
+  it("formats a finish after extra time", () => {
+    expect(formatLiveLabel({ live_phase: "aet" })).toBe("加时完场");
+  });
+
+  it("returns null when live_phase is missing", () => {
+    expect(formatLiveLabel({})).toBeNull();
+    expect(formatLiveLabel({ live_phase: null })).toBeNull();
+  });
+});
+
+describe("formatScoreLine", () => {
+  it("adds extra-time net goals onto the regular score and appends penalties", () => {
+    expect(formatScoreLine({
+      regular_home_score: 2,
+      regular_away_score: 2,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+    })).toBe("90分钟 2 : 2 · 加时 3 : 2 · 点球 4 : 3");
+  });
+
+  it("returns null when only the regular score is present", () => {
+    expect(formatScoreLine({
+      regular_home_score: 2,
+      regular_away_score: 2,
+    })).toBeNull();
+  });
+
+  it("returns null when the regular score is missing", () => {
+    expect(formatScoreLine({
+      extra_home_score: 1,
+      extra_away_score: 0,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+    })).toBeNull();
+  });
+});

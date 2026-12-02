@@ -152,7 +152,7 @@ function fixtureMatchesTargetSeason(fixture: ApiFootballFixture, seasonId: strin
 
 async function loadFixturesForSupportedLeagues(
   client: { orderLeagues?: (leagueIds: readonly string[], jobType: SyncJobType, now: Date) => Promise<string[]> },
-  load: (leagueId: string, season: string, jobType: SyncJobType, serverNow: Date, seasonId?: string) => Promise<readonly ApiFootballFixture[]>,
+  load: (leagueId: string, leagueKey: string, season: string, jobType: SyncJobType, serverNow: Date, seasonId?: string) => Promise<readonly ApiFootballFixture[]>,
   jobType: SyncJobType,
   serverNow: Date,
   leagueIds?: readonly string[],
@@ -184,6 +184,7 @@ async function loadFixturesForSupportedLeagues(
         const effectiveSeasonId = entry.seasonId ?? activeLeagueSeason(league, serverNow).season_id;
         const rows = await load(
           league.api_football_league_id,
+          league.league_id,
           entry.seasonId?.split("_")[0] ?? activeLeagueSeason(league, serverNow).api_football_season,
           jobType,
           serverNow,
@@ -244,10 +245,11 @@ export function createFutureScheduleLoader(
     );
     const fixtures = await loadFixturesForSupportedLeagues(
       client,
-      (leagueId, season, jobType, now, seasonId) => client.getFixtures({
+      (leagueId, leagueKey, season, jobType, now, seasonId) => client.getFixtures({
         dateFrom: formatUtcDate(serverNow),
         dateTo: formatUtcDate(dateTo),
         leagueId,
+        leagueKey,
         season,
         ...(seasonId === undefined ? {} : { seasonId }),
         jobType,
@@ -284,10 +286,11 @@ export function createNearMatchLoader(
     const latestKickoff = new Date(serverNow.getTime() + window.latest * HOUR_MS);
     const fixtures = await loadFixturesForSupportedLeagues(
       client,
-      (leagueId, season, jobType, now) => client.getFixtures({
+      (leagueId, leagueKey, season, jobType, now) => client.getFixtures({
         dateFrom: formatUtcDate(earliestKickoff),
         dateTo: formatUtcDate(latestKickoff),
         leagueId,
+        leagueKey,
         season,
         jobType,
         serverNow: now,
@@ -327,10 +330,11 @@ export function createLiveMatchLoader(
     );
     const fixtures = await loadFixturesForSupportedLeagues(
       client,
-      (leagueId, season, jobType, now) => client.getFixtures({
+      (leagueId, leagueKey, season, jobType, now) => client.getFixtures({
         dateFrom: formatUtcDate(serverNow),
         dateTo: formatUtcDate(latestKickoff),
         leagueId,
+        leagueKey,
         season,
         jobType,
         serverNow: now,
@@ -362,7 +366,7 @@ export function createFullScheduleVerifyLoader(
     assertValidDate(serverNow);
     const fixtures = await loadFixturesForSupportedLeagues(
       client,
-      (leagueId, season, jobType, now, seasonId) => client.getSeasonFixtures({ leagueId, season, jobType, serverNow: now, ...(seasonId === undefined ? {} : { seasonId }) }),
+      (leagueId, leagueKey, season, jobType, now, seasonId) => client.getSeasonFixtures({ leagueId, leagueKey, season, jobType, serverNow: now, ...(seasonId === undefined ? {} : { seasonId }) }),
       SyncJobType.FullScheduleVerify,
       serverNow,
       leagueIds,

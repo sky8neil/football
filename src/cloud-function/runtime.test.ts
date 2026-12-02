@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { LEVEL_ELIGIBLE_LEAGUES } from "../domain/config.js";
 import { SyncJobType } from "../domain/enums.js";
 import { defaultLevelState } from "../domain/types.js";
 import { COLLECTION_DEFINITIONS } from "../schema/collections.js";
@@ -114,7 +115,9 @@ describe("Cloud Function league routes", () => {
     const runtime = createCloudFunctionRuntime({ env: ENV, db: fakeDatabase().db, sdkVersion: "4.0.2", nodeVersion: "v24", log: vi.fn() });
     const status = await runtime({ method: "GET", path: "/v1/leagues/status" }, {});
     expect(status.result.status).toBe(200);
-    expect((status.result.body as { data: { items: unknown[] } }).data.items).toHaveLength(7);
+    const statusItems = (status.result.body as { data: { items: Array<{ league_id: string }> } }).data.items;
+    expect(statusItems).toHaveLength(7);
+    expect(statusItems.map((item) => item.league_id)).toEqual(LEVEL_ELIGIBLE_LEAGUES.map((league) => league.league_id));
     const init = await runtime({ method: "POST", path: "/v1/session/init", body: { nickname: "Player" } }, { OPENID: "openid" });
     expect(init.result.status).toBe(201);
     const summary = await runtime({ method: "GET", path: "/v1/predictions/summary", query: { league_id: "chinese_super_league" } }, { OPENID: "openid" });

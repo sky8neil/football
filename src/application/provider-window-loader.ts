@@ -181,6 +181,7 @@ export async function loadActiveWindowFixtures(
           dateFrom: new Date(earliestKickoffMs).toISOString().slice(0, 10),
           dateTo: new Date(latestKickoffMs).toISOString().slice(0, 10),
           leagueId: league.api_football_league_id,
+          leagueKey: league.league_id,
           season: seasonId.split("_")[0]!,
           seasonId,
           jobType,
@@ -251,6 +252,7 @@ export async function* loadPostFinishBatches(
           try {
             const rows = await client.getFixturesFromSource(source.sourceId, {
               dateFrom: date, dateTo: date, leagueId: league.api_football_league_id,
+              leagueKey: league.league_id,
               season: seasonId.split("_")[0]!, seasonId,
               jobType: "post_finish_verify", serverNow,
             });

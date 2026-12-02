@@ -28,6 +28,10 @@ import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
 import { getAdminLeagueSeasons, patchAdminLeagueSeason } from "../api/v1/admin-league-seasons.js";
 import { getAdminTeams, patchAdminTeam, postAdminTeamMapping } from "../api/v1/admin-teams.js";
 import {
+  getAdminResultReviews,
+  postAdminResolveResultReview,
+} from "../api/v1/admin-result-reviews.js";
+import {
   createGroup,
   dissolveGroup,
   getGroup,
@@ -57,6 +61,7 @@ import { AdminAnomaliesService } from "../application/admin-anomalies.js";
 import { AdminAuditLogsService } from "../application/admin-audit-logs.js";
 import { AdminMatchDetailService } from "../application/admin-match-detail.js";
 import { AdminResolveAnomalyService } from "../application/admin-resolve-anomaly.js";
+import { AdminResultReviewsService } from "../application/admin-result-reviews.js";
 import { AdminResultCorrectionService } from "../application/admin-result-correction.js";
 import { AdminRetrySettlementService } from "../application/admin-retry-settlement.js";
 import { AdminRebuildUserStatsService } from "../application/admin-rebuild-user-stats.js";
@@ -286,6 +291,7 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/auth/me": ["GET"],
   "/v1/admin/auth/logout": ["POST"],
   "/v1/admin/anomalies": ["GET"],
+  "/v1/admin/result-reviews": ["GET"],
   "/v1/admin/audit-logs": ["GET"],
   "/v1/admin/teams": ["GET"],
   "/v1/admin/rebuild/rankings": ["POST"],
@@ -318,6 +324,9 @@ function allowedMethods(path: string): readonly string[] | null {
     return ["GET"];
   }
   if (/^\/v1\/admin\/anomalies\/[^/]+\/resolve$/.test(path)) {
+    return ["POST"];
+  }
+  if (/^\/v1\/admin\/result-reviews\/[^/]+\/resolve$/.test(path)) {
     return ["POST"];
   }
   if (/^\/v1\/admin\/teams\/[^/]+\/mappings$/.test(path)) {
@@ -869,6 +878,38 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/result-reviews") {
+      const result = await getAdminResultReviews(new AdminResultReviewsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+      });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    const resolveResultReviewId = path.match(
+      /^\/v1\/admin\/result-reviews\/([^/]+)\/resolve$/,
+    )?.[1];
+    if (method === "POST" && resolveResultReviewId !== undefined) {
+      const result = await postAdminResolveResultReview(
+        new AdminResultReviewsService(input.repo),
+        {
+          trusted_openid: trustedOpenid,
+          review_id: resolveResultReviewId,
+          query: input.query,
+          body: input.body,
+          server_now: input.server_now,
+          request_id: requestId,
+          rate_limiter: input.rate_limiter,
+        },
+      );
       logGateway(requestId, path, result.status, undefined);
       return result;
     }

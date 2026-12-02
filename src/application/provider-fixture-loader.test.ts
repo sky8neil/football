@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SUPPORTED_LEAGUES } from "../domain/config.js";
+import { activeLeagueSeason, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SyncJobType } from "../domain/enums.js";
 import { makeApiFixture } from "../provider/fixture-factory.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
@@ -31,7 +31,8 @@ function expectSixLeagueCalls(
     SUPPORTED_LEAGUES.map((row) => ({
       ...extra,
       leagueId: row.api_football_league_id,
-      season: row.api_football_season,
+      leagueKey: row.league_id,
+      season: activeLeagueSeason(row, NOW).api_football_season,
     })),
   );
 }

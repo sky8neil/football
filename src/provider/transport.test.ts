@@ -8,7 +8,7 @@ import {
   ProviderHttpError,
   ProviderQuotaExceededError,
 } from "./http.js";
-import { FetchProviderHttpClient } from "./transport.js";
+import { FetchProviderHttpClient, type ProviderResponseMetadata } from "./transport.js";
 import type { ApiFootballFixture } from "./types.js";
 
 const TEST_API_KEY = "test-api-key-not-real";
@@ -339,5 +339,63 @@ describe("FetchProviderHttpClient", () => {
     expect(url.searchParams.get("league")).toBe("39");
     expect(url.searchParams.get("season")).toBe("2026");
     expect(url.searchParams.get("timezone")).toBe("UTC");
+  });
+
+  it("采集 x-ratelimit-month-remaining 与 x-ratelimit-month-reset", async () => {
+    const resetUnix = 1_798_848_000;
+    let metadata: ProviderResponseMetadata | undefined;
+    const { fetchImpl } = createRecordingFetch(() => jsonResponse(200, { ok: true }, {
+      "x-ratelimit-month-remaining": "0",
+      "x-ratelimit-month-reset": String(resetUnix),
+    }));
+    const client = new FetchProviderHttpClient({
+      apiKey: TEST_API_KEY,
+      fetchImpl,
+      onResponse: (value) => {
+        metadata = value;
+      },
+    });
+
+    await client.getJson("fixtures", {});
+
+    expect(metadata?.rate_limit_month_remaining).toBe("0");
+    expect(metadata?.rate_limit_month_reset).toBe(String(resetUnix));
+  });
+
+  it("429 同时带短周期限流头与 x-ratelimit-month-reset 时优先取月重置时间 (CR-V03-12)", async () => {
+    const monthResetUnix = 1_798_848_000;
+    const { fetchImpl } = createRecordingFetch(() =>
+      new Response(JSON.stringify({ message: "Please wait 30 seconds" }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": "60",
+          "x-ratelimit-reset": "60",
+          "x-ratelimit-requests-reset": String(Math.floor(Date.now() / 1000) + 60),
+          "x-ratelimit-month-remaining": "0",
+          "x-ratelimit-month-reset": String(monthResetUnix),
+        },
+      }),
+    );
+
+    const err = await createClient(fetchImpl).getJson("fixtures", {}).catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((err as ProviderQuotaExceededError).resetAt?.getTime()).toBe(monthResetUnix * 1000);
+  });
+
+  it("429 带 x-ratelimit-month-remaining=0 但无月重置头时不被 retry-after 覆盖 (CR-V03-12)", async () => {
+    const { fetchImpl } = createRecordingFetch(() =>
+      new Response("quota", {
+        status: 429,
+        headers: {
+          "retry-after": "60",
+          "x-ratelimit-month-remaining": "0",
+        },
+      }),
+    );
+
+    const err = await createClient(fetchImpl).getJson("fixtures", {}).catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((err as ProviderQuotaExceededError).resetAt).toBeNull();
   });
 });

@@ -7,7 +7,8 @@
  * 真正生效的频率是两者的**较大者**。
  *
  * 两种部署目标的默认粒度：
- * - `vps`（本机 systemd timer）：**3 分钟**，`live_match` 的 3 分钟间隔可以真正生效；
+ * - `vps`（本机 systemd timer）：**1 分钟**。每个任务仍按各自的 `intervalMinutes` 节流，
+ *   分钟级唤醒让到期比赛轮询能按时触发；`live_match` 的 3 分钟间隔可以真正生效；
  * - `cloudbase`（腾讯云云函数定时器）：**15 分钟**，这是平台的最小粒度，
  *   `live_match` 的 3 分钟配置在云上会退化为 15 分钟——不是配置写错，是平台限制。
  *
@@ -21,7 +22,7 @@ export type DeployTarget = "vps" | "cloudbase";
 
 /** 调度器自身的最小唤醒粒度（分钟）。 */
 export const SCHEDULER_TICK_MINUTES: Readonly<Record<DeployTarget, number>> = {
-  vps: 3,
+  vps: 1,
   cloudbase: 15,
 };
 

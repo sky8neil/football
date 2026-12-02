@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { COLLECTION_DEFINITIONS } from "./collections.js";
 import { QUERY_INDEXES, UNIQUE_INDEXES, type IndexDef } from "./indexes.js";
 
 function keyOf(index: IndexDef): string {
@@ -336,5 +337,37 @@ describe("第 22 节数据库索引定义", () => {
       expect(keyPatterns.has(pattern), `duplicate index key pattern: ${pattern}`).toBe(false);
       keyPatterns.add(pattern);
     }
+  });
+
+  it("result_reviews 索引 review_id 唯一、(status, created_at desc) 与 match_id，且字段在集合顶层", () => {
+    expect(UNIQUE_INDEXES.filter((item) => item.collection === "result_reviews")).toEqual([
+      {
+        collection: "result_reviews",
+        name: "uk_result_reviews_review_id",
+        fields: ["review_id"],
+        unique: true,
+      },
+    ]);
+    expect(QUERY_INDEXES.filter((item) => item.collection === "result_reviews")).toEqual([
+      {
+        collection: "result_reviews",
+        name: "ix_result_reviews_status_created",
+        fields: ["status", "created_at:desc"],
+        unique: false,
+      },
+      {
+        collection: "result_reviews",
+        name: "ix_result_reviews_match",
+        fields: ["match_id"],
+        unique: false,
+      },
+    ]);
+    const fields = COLLECTION_DEFINITIONS.find((item) => item.collection === "result_reviews")?.fields;
+    expect(fields?.review_id).toMatchObject({ type: "string", unique: true });
+    expect(fields?.status?.type).toBe("string");
+    expect(fields?.created_at?.type).toBe("date");
+    expect(fields?.match_id?.type).toBe("string");
+    expect(fields?.frozen_score?.fields?.frozen_at?.type).toBe("date");
+    expect(fields?.observed_score?.fields?.observed_at?.type).toBe("date");
   });
 });

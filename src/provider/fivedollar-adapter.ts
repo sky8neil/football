@@ -29,6 +29,13 @@ function mappedStatus(status: unknown, statusCode: unknown): string {
   }
 }
 
+function elapsedMinute(statusCode: unknown): number | undefined {
+  const value = typeof statusCode === "number"
+    ? statusCode
+    : typeof statusCode === "string" && /^\d+$/.test(statusCode) ? Number(statusCode) : undefined;
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function resolveSeason(
   row: Record<string, unknown>,
   sourceLeague: Record<string, unknown> | null,
@@ -73,10 +80,11 @@ function mapFixture(
     : Number.isFinite(Date.parse(kickoff)) ? Math.floor(Date.parse(kickoff) / 1000) : 0;
   const id = asIdentifier(row.id) ?? "";
   const sourceLeagueId = String(asIdentifier(sourceLeague?.id) ?? league.source_league_ref);
+  const elapsed = elapsedMinute(row.status_code);
   return {
     provider: "5dollar",
     ...(league.season_ref === "" && row.season == null && sourceLeague?.season == null ? { season_inferred: true } : {}),
-    fixture: { id, date: kickoff, timestamp, status: { short: mappedStatus(row.status, row.status_code) } },
+    fixture: { id, date: kickoff, timestamp, status: { short: mappedStatus(row.status, row.status_code), ...(elapsed === undefined ? {} : { elapsed }) } },
     league: {
       id: sourceLeagueId,
       ...(asText(sourceLeague?.name) ? { name: asText(sourceLeague?.name)! } : {}),
@@ -143,6 +151,23 @@ export class FiveDollarAdapter implements ProviderAdapter {
     return results.filter((fixture) => String(fixture.league.id) === league.source_league_ref);
   }
 
+  async fetchMergedWindowFixtures(
+    windowStart: Date,
+    windowEnd: Date,
+    options?: ProviderAdapterCallOptions,
+  ): Promise<{ fixtures: readonly ApiFootballFixture[]; request_count: number }> {
+    const span = windowEnd.getTime() - windowStart.getTime();
+    if (!(span <= 86_400_000)) throw new ProviderDataError("invalid_time_window");
+    const usage = { request_count: 0 };
+    const league: ProviderAdapterLeague = { league_id: "", source_league_ref: "", season_ref: "" };
+    const fixtures = await this.fetchPages("fixtures", {
+      start_time: String(Math.floor(windowStart.getTime() / 1000)),
+      end_time: String(Math.floor(windowEnd.getTime() / 1000)),
+    }, league, options, usage);
+    return { fixtures, request_count: usage.request_count };
+  }
+
+  /** @deprecated 生产路由已禁用 status=live，改用 fetchMergedWindowFixtures。 */
   async fetchLiveFixtures(options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
     const cacheKey = options?.serverNow ? options.serverNow.toISOString().slice(0, 16) : new Date().toISOString().slice(0, 16);
     if (this.liveCacheKey === cacheKey && this.liveCache !== null) return this.liveCache;
@@ -168,6 +193,7 @@ export class FiveDollarAdapter implements ProviderAdapter {
     query: Record<string, string>,
     league: ProviderAdapterLeague,
     options?: ProviderAdapterCallOptions,
+    usage?: { request_count: number },
   ): Promise<ApiFootballFixture[]> {
     const MAX_PAGES = 100;
     const output: ApiFootballFixture[] = [];
@@ -184,6 +210,7 @@ export class FiveDollarAdapter implements ProviderAdapter {
       }
       visitedCursors.add(cursorKey);
       await options?.beforeRequest?.();
+      if (usage) usage.request_count += 1;
       const body = await this.http.getJson(fixturePath(path), { ...query, page: cursorKey, per_page: "100" });
       const parsed = parseData(body);
       output.push(...parsed.rows.map((row) => mapFixture(row, league, this.providerLeagueRefs, options?.serverNow)));

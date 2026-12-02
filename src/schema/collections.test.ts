@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
+import { MatchLivePhase } from "../domain/enums.js";
 import { COLLECTION_DEFINITIONS } from "./collections.js";
+
+const MATCH_LIVE_PHASES = [
+  "pre_match",
+  "first_half",
+  "first_half_stoppage",
+  "halftime",
+  "second_half",
+  "second_half_stoppage",
+  "et_first_half",
+  "et_first_half_stoppage",
+  "et_halftime",
+  "et_second_half",
+  "et_second_half_stoppage",
+  "penalties",
+  "ft",
+  "aet",
+  "pen_ft",
+] as const;
 
 function collection(name: string) {
   const found = COLLECTION_DEFINITIONS.find((item) => item.collection === name);
@@ -52,17 +71,23 @@ describe("S0 Collection schema（规范 §21）", () => {
     expect(fields.season_points).toMatchObject({ type: "int", nullable: true });
   });
 
-  it("teams.league_id 与 matches.league_id 为六联赛封闭枚举", () => {
-    const six = [
+  it("teams.league_id 与 matches.league_id 为联赛加杯赛封闭枚举", () => {
+    const leagues = [
       "premier_league",
       "la_liga",
       "serie_a",
       "bundesliga",
       "ligue_1",
       "chinese_super_league",
+      "fa_cup",
+      "efl_cup",
+      "copa_del_rey",
+      "coppa_italia",
+      "dfb_pokal",
+      "coupe_de_france",
     ];
-    expect(collection("teams").fields.league_id?.enum).toEqual(six);
-    expect(collection("matches").fields.league_id?.enum).toEqual(six);
+    expect(collection("teams").fields.league_id?.enum).toEqual(leagues);
+    expect(collection("matches").fields.league_id?.enum).toEqual(leagues);
     expect(collection("matches").fields.league_id?.immutable).toBe(true);
     expect(collection("matches").fields.season_id?.immutable).toBe(true);
     expect(collection("matches").fields.season_id?.default).toBeUndefined();
@@ -138,6 +163,104 @@ describe("S0 Collection schema（规范 §21）", () => {
       "board_snapshot_season",
       "board_snapshot_season_final",
     ]);
+  });
+
+  it("matches 保留 6 态并增加可选调度、阶段与完赛快照字段", () => {
+    const fields = collection("matches").fields;
+    expect(fields.match_status?.enum).toEqual([
+      "scheduled",
+      "live",
+      "finished",
+      "postponed",
+      "cancelled",
+      "abandoned",
+    ]);
+    expect(Object.values(MatchLivePhase)).toEqual([...MATCH_LIVE_PHASES]);
+    expect(fields.live_phase).toMatchObject({
+      type: "string",
+      nullable: true,
+      enum: [...MATCH_LIVE_PHASES],
+    });
+    expect(fields.live_phase?.required).not.toBe(true);
+    expect(fields.display_minute).toMatchObject({ type: "int", nullable: true });
+    expect(fields.display_minute?.required).not.toBe(true);
+    expect(fields.stoppage_time).toMatchObject({ type: "int", nullable: true });
+    expect(fields.stoppage_time?.required).not.toBe(true);
+    expect(fields.next_poll_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.next_poll_at?.required).not.toBe(true);
+    expect(fields.halftime_first_seen_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.finish_first_seen_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.finish_first_snapshot).toMatchObject({ type: "object", nullable: true });
+    expect(fields.finish_first_snapshot?.required).not.toBe(true);
+    expect(fields.finish_first_snapshot?.fields?.provider).toMatchObject({
+      type: "string",
+      required: true,
+    });
+    expect(fields.finish_first_snapshot?.fields?.home_score).toMatchObject({
+      type: "int",
+      required: true,
+    });
+    expect(fields.finish_first_snapshot?.fields?.away_score).toMatchObject({
+      type: "int",
+      required: true,
+    });
+    expect(fields.finish_first_snapshot?.fields?.seen_at).toMatchObject({
+      type: "date",
+      required: true,
+    });
+    expect(fields.recheck_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.recheck_at?.required).not.toBe(true);
+    expect(fields.recheck_status).toMatchObject({
+      type: "string",
+      nullable: true,
+      enum: ["pending", "passed", "changed"],
+    });
+    expect(fields.recheck_status?.required).not.toBe(true);
+    expect(fields.result_provider_used).toMatchObject({ type: "string", nullable: true });
+    expect(fields.result_provider_used?.required).not.toBe(true);
+    expect(fields.extra_home_score).toMatchObject({ type: "int", nullable: true });
+    expect(fields.extra_away_score).toMatchObject({ type: "int", nullable: true });
+    expect(fields.penalty_home_score).toMatchObject({ type: "int", nullable: true });
+    expect(fields.penalty_away_score).toMatchObject({ type: "int", nullable: true });
+    expect(String(fields.extra_home_score?.note ?? "")).toMatch(/加时净增/);
+    expect(String(fields.extra_away_score?.note ?? "")).toMatch(/加时净增/);
+  });
+
+  it("league_seasons 增加可选封冠状态与轮询日期，旧必填字段不变", () => {
+    const fields = collection("league_seasons").fields;
+    expect(fields.completion_status).toMatchObject({
+      type: "string",
+      required: true,
+      enum: ["open", "completed"],
+    });
+    expect(fields.season_phase_state).toMatchObject({
+      type: "string",
+      enum: ["open", "playoff_pending", "completed"],
+    });
+    expect(fields.season_phase_state?.required).not.toBe(true);
+    expect(fields.season_phase_state?.nullable).not.toBe(true);
+    expect(fields.champion_status).toMatchObject({
+      type: "string",
+      enum: ["none", "polling", "confirmed", "needs_review"],
+    });
+    expect(fields.champion_status?.required).not.toBe(true);
+    expect(fields.champion_status?.nullable).not.toBe(true);
+    expect(fields.champion_source).toMatchObject({
+      type: "string",
+      nullable: true,
+      enum: ["wikidata", "manual"],
+    });
+    expect(fields.champion_source?.required).not.toBe(true);
+    expect(fields.champion_wikidata_qid).toMatchObject({ type: "string", nullable: true });
+    expect(fields.champion_wikidata_qid?.required).not.toBe(true);
+    expect(fields.champion_poll_started_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.champion_poll_started_at?.required).not.toBe(true);
+    expect(fields.champion_next_poll_at).toMatchObject({ type: "date", nullable: true });
+    expect(fields.champion_next_poll_at?.required).not.toBe(true);
+    expect(fields.champion_poll_attempts).toMatchObject({ type: "int" });
+    expect(fields.champion_poll_attempts?.required).not.toBe(true);
+    expect(fields.champion_poll_attempts?.nullable).not.toBe(true);
+    expect(fields.ended_at).toMatchObject({ type: "date", required: true, nullable: true });
   });
 
   it("scheduler_state 覆盖结算兜底游标与周期任务完成点", () => {

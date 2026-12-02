@@ -101,7 +101,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "PL",
-      bsd: null,
+      bsd: "1",
       "5d": "4160026622",
       of: "comp_premier_league_eng",
       sp: null,
@@ -115,6 +115,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 38,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "la_liga",
@@ -127,7 +129,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "PD",
-      bsd: null,
+      bsd: "3",
       "5d": "4212821298",
       of: "comp_laliga_es",
       sp: null,
@@ -141,6 +143,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 38,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "serie_a",
@@ -153,7 +157,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "SA",
-      bsd: null,
+      bsd: "4",
       "5d": "3405541143",
       of: "comp_serie_a_it",
       sp: null,
@@ -167,6 +171,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 38,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "bundesliga",
@@ -179,7 +185,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "BL1",
-      bsd: null,
+      bsd: "5",
       "5d": "686337048",
       of: "comp_bundesliga_de",
       sp: null,
@@ -193,6 +199,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 34,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "ligue_1",
@@ -205,7 +213,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "FL1",
-      bsd: null,
+      bsd: "6",
       "5d": "3614399544",
       of: "comp_ligue_1_fr",
       sp: null,
@@ -219,6 +227,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 34,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "chinese_super_league",
@@ -232,7 +242,7 @@ export const SUPPORTED_LEAGUES = [
     provider_refs: {
       fd: null,
       bsd: "52",
-      "5d": null,
+      "5d": "627772670",
       of: "comp_chinese_super_league_chn",
       sp: "85",
     },
@@ -245,6 +255,8 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026",
     round_max: 30,
+    is_cup: false,
+    parent_league_id: null,
   },
   {
     league_id: "champions_league",
@@ -257,7 +269,7 @@ export const SUPPORTED_LEAGUES = [
     source_season_ref: "2026",
     provider_refs: {
       fd: "CL",
-      bsd: null,
+      bsd: "7",
       "5d": null,
       of: null,
       sp: null,
@@ -271,16 +283,189 @@ export const SUPPORTED_LEAGUES = [
     },
     season_id: "2026_2027",
     round_max: 17,
+    is_cup: false,
+    parent_league_id: null,
+  },
+  {
+    league_id: "fa_cup",
+    name: "足总杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "39",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "39",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "premier_league",
+  },
+  {
+    league_id: "efl_cup",
+    name: "联赛杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "40",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "40",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "premier_league",
+  },
+  {
+    league_id: "copa_del_rey",
+    name: "国王杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "41",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "41",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "la_liga",
+  },
+  {
+    league_id: "coppa_italia",
+    name: "意大利杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "42",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "42",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "serie_a",
+  },
+  {
+    league_id: "dfb_pokal",
+    name: "德国杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "43",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "43",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "bundesliga",
+  },
+  {
+    league_id: "coupe_de_france",
+    name: "法国杯",
+    provider: "football_data",
+    api_football_league_id: "0",
+    api_football_season: null,
+    provider_source_id: "bsd",
+    source_league_ref: "44",
+    source_season_ref: null,
+    provider_refs: {
+      fd: null,
+      bsd: "44",
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    provider_season_refs: {
+      fd: null,
+      bsd: null,
+      "5d": null,
+      of: null,
+      sp: null,
+    },
+    season_id: "2026_2027",
+    round_max: 0,
+    is_cup: true,
+    parent_league_id: "ligue_1",
   },
 ] as const;
 
-export const LEVEL_ELIGIBLE_LEAGUES = SUPPORTED_LEAGUES;
+export const LEVEL_ELIGIBLE_LEAGUES = SUPPORTED_LEAGUES.filter((league) => !league.is_cup);
 
 export function leagueSeasonFormat(league: SupportedLeague): {
   kind: "double_round_robin" | "single_round_robin" | "custom";
   round_count: number;
   team_count: number;
 } {
+  if (league.is_cup) {
+    return { kind: "custom", round_count: 0, team_count: 0 };
+  }
   if (league.league_id === "champions_league") {
     return { kind: "custom", round_count: league.round_max, team_count: 36 };
   }
@@ -289,6 +474,10 @@ export function leagueSeasonFormat(league: SupportedLeague): {
     round_count: league.round_max,
     team_count: league.round_max / 2 + 1,
   };
+}
+
+export function childCupLeagueIds(leagueId: string): string[] {
+  return SUPPORTED_LEAGUES.filter((league) => league.is_cup && league.parent_league_id === leagueId).map((league) => league.league_id);
 }
 
 export type SupportedLeague = (typeof SUPPORTED_LEAGUES)[number];
@@ -365,7 +554,7 @@ export function providerSeasonRef(
   league: SupportedLeague,
   sourceId: ProviderLeagueSourceId,
 ): string {
-  return league.provider_season_refs[sourceId] ?? league.source_season_ref;
+  return league.provider_season_refs[sourceId] ?? league.source_season_ref ?? "";
 }
 
 /** 解析赛季标识的起始年；无法解析返回 null。 */
@@ -380,7 +569,7 @@ export function seasonStartYear(seasonId: string): number | null {
 export function targetProviderSeasonRef(league: SupportedLeague, sourceId: ProviderLeagueSourceId, seasonId: string): string {
   const year = seasonStartYear(seasonId);
   if (year === null) throw new Error(`invalid season_id: ${seasonId}`);
-  if (seasonId === league.season_id) return league.provider_season_refs[sourceId] ?? league.source_season_ref;
+  if (seasonId === league.season_id) return league.provider_season_refs[sourceId] ?? league.source_season_ref ?? "";
   if (/^\d{4}_\d{4}$/.test(seasonId) && sourceId === "of" && league.provider_season_refs.of !== null) {
     return `${year}/${String(year + 1).slice(-2)}`;
   }
@@ -433,8 +622,8 @@ export function activeLeagueSeason(league: SupportedLeague, now: Date): LeagueSe
   if ((!crossYear && !naturalYear) || !Number.isFinite(now.getTime())) {
     return {
       season_id: league.season_id,
-      api_football_season: league.api_football_season,
-      source_season_ref: league.source_season_ref,
+      api_football_season: league.api_football_season ?? "",
+      source_season_ref: league.source_season_ref ?? "",
       provider_season_refs: { ...league.provider_season_refs },
     };
   }

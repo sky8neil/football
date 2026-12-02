@@ -4,7 +4,7 @@ const authService = require("../../services/auth.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { crowdPlan, crowdCard } = require("../../utils/crowd-view-model.js");
 const { COPY } = require("../../utils/crowd-copy.js");
-const { formatRound, formatKickoff } = require("../../utils/match-presentation.js");
+const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine } = require("../../utils/match-presentation.js");
 
 function currentLoginGeneration() {
   if (!authService || typeof authService.getLoginGeneration !== "function") return 0;
@@ -406,7 +406,7 @@ Page({
     const scoreCaption = SCORE_CAPTION[match.match_status] || "开球时间";
     const kickoffText = formatKickoff(match.kickoff_at);
     const roundText = formatRound(match.round_id, match.league_id);
-    const leagueName = LEAGUE_NAMES[match.league_id] || "";
+    const leagueName = match.competition_name || LEAGUE_NAMES[match.league_id] || match.league_id || "";
     const leagueLogo = LEAGUE_LOGOS[match.league_id] || "";
     const leagueRoundText = leagueName && roundText
       ? `${leagueName} · ${roundText}`
@@ -453,6 +453,12 @@ Page({
       this.prefillApplied = true;
       this.prefillScores = null;
     }
+    let statusText = STATUS_TEXT[match.match_status] || match.match_status;
+    const liveLabel =
+      match.match_status === "live" || match.match_status === "finished"
+        ? formatLiveLabel(match)
+        : null;
+    if (liveLabel) statusText = liveLabel;
     this.setData({
       state: "ready",
       match,
@@ -508,7 +514,9 @@ Page({
       // 截止时间必须格式化后再上屏：云端返回的是 ISO 字符串，
       // 直接在 WXML 里插值会把 2026-11-06T19:50:00.000Z 原样显示给用户。
       deadlineText: formatKickoff(match.prediction_deadline_at),
-      statusText: STATUS_TEXT[match.match_status] || match.match_status,
+      statusText,
+      liveLabel,
+      scoreLine: formatScoreLine(match),
       homeScore: nextHomeScore,
       awayScore: nextAwayScore,
       derivedResultText: derivedResult(nextHomeScore, nextAwayScore),

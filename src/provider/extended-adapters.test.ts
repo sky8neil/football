@@ -171,6 +171,90 @@ describe("FiveDollarAdapter", () => {
       .rejects.toThrow(/DIAG_PROVIDER_PAGINATION.*reason=max_pages/);
     expect(calls).toBe(100);
   });
+
+  it("paginates one merged window without status=live and returns request_count", async () => {
+    const windowStart = new Date("2026-10-12T12:00:00.000Z");
+    const windowEnd = new Date(windowStart.getTime() + 86_400_000);
+    const responses = [
+      { data: [fiveDollarRow(1, EPL.source_league_ref)], pagination: { has_more: true } },
+      { data: [fiveDollarRow(2, LA_LIGA.source_league_ref)], pagination: { has_more: false } },
+    ];
+    const { client, calls } = mockHttp(() => responses.shift());
+    const beforeRequest = vi.fn(async () => undefined);
+    const result = await new FiveDollarAdapter(client).fetchMergedWindowFixtures(windowStart, windowEnd, {
+      jobType: "live_match", serverNow: NOW, beforeRequest,
+    });
+
+    expect(result.request_count).toBe(2);
+    expect(result.fixtures.map((fixture) => fixture.fixture.id)).toEqual([1, 2]);
+    expect(calls.map(({ query }) => query.page)).toEqual(["1", "2"]);
+    for (const call of calls) {
+      expect(call.path).toBe("fixtures");
+      expect(call.query.start_time).toBe(String(Math.floor(windowStart.getTime() / 1000)));
+      expect(call.query.end_time).toBe(String(Math.floor(windowEnd.getTime() / 1000)));
+      expect(call.query.status).toBeUndefined();
+      expect(call.query.per_page).toBe("100");
+    }
+    expect(beforeRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a merged window longer than 24 hours before requesting", async () => {
+    const windowStart = new Date("2026-10-12T12:00:00.000Z");
+    const windowEnd = new Date(windowStart.getTime() + 86_400_000 + 1);
+    const { client, calls } = mockHttp(() => ({ data: [], pagination: { has_more: false } }));
+    await expect(new FiveDollarAdapter(client).fetchMergedWindowFixtures(windowStart, windowEnd, {
+      jobType: "live_match", serverNow: NOW,
+    })).rejects.toThrow(/invalid_time_window/);
+    expect(calls).toEqual([]);
+  });
+
+  it("keeps league id, status, and score across leagues from one merged window", async () => {
+    const windowStart = new Date("2026-10-12T12:00:00.000Z");
+    const windowEnd = new Date(windowStart.getTime() + 3_600_000);
+    const { client, calls } = mockHttp(() => ({
+      data: [
+        fiveDollarRow(1, EPL.source_league_ref),
+        { ...fiveDollarRow(2, LA_LIGA.source_league_ref), status: "in_play", status_code: "23", goals: { home: 0, away: 1 } },
+      ],
+      pagination: { has_more: false },
+    }));
+    const result = await new FiveDollarAdapter(client).fetchMergedWindowFixtures(windowStart, windowEnd, {
+      jobType: "live_match", serverNow: NOW,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.path).toBe("fixtures");
+    expect(calls[0]?.query.status).toBeUndefined();
+    expect(result.request_count).toBe(1);
+    expect(result.fixtures[0]).toMatchObject({
+      league: { id: EPL.source_league_ref },
+      fixture: { id: 1, status: { short: "FT" } },
+      score: { fulltime: { home: 2, away: 1 } },
+    });
+    expect(result.fixtures[1]).toMatchObject({
+      league: { id: LA_LIGA.source_league_ref },
+      fixture: { id: 2, status: { short: "LIVE" } },
+      score: { fulltime: { home: 0, away: 1 } },
+    });
+  });
+
+  it("maps a numeric status_code onto elapsed and keeps half and full status", async () => {
+    const { client } = mockHttp(() => ({
+      data: [
+        { ...fiveDollarRow(11), status: "in_play", status_code: "23" },
+        { ...fiveDollarRow(12), status: "live", status_code: "half" },
+        fiveDollarRow(13),
+      ],
+      pagination: { has_more: false },
+    }));
+    const fixtures = await new FiveDollarAdapter(client).fetchLiveFixtures({ jobType: "live_match", serverNow: NOW });
+
+    expect(fixtures.map((fixture) => fixture.fixture.status)).toEqual([
+      { short: "LIVE", elapsed: 23 },
+      { short: "HT" },
+      { short: "FT" },
+    ]);
+  });
 });
 
 describe("OpenFootAdapter", () => {

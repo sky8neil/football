@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { MVP_SEASON, SUPPORTED_LEAGUES } from "../domain/config.js";
 import {
+  AnomalyType,
+  MatchLivePhase,
   MatchStatus,
   Provider,
   SettlementStatus,
@@ -15,6 +17,8 @@ import { makeApiFixture } from "../provider/fixture-factory.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { ProviderPostFinishVerifyService } from "./provider-post-finish.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderResultSyncService } from "./provider-result-sync.js";
+import { pollDueMatches } from "./due-match-poll-run.js";
 
 const NOW = new Date("2026-08-10T12:34:56.000Z");
 const KICKOFF_OVER_24_HOURS_AGO = new Date("2026-08-10T10:00:00.000Z");
@@ -22,6 +26,7 @@ const KICKOFF_OVER_24_HOURS_AGO = new Date("2026-08-10T10:00:00.000Z");
 async function seedMappedMatch(
   repo: InMemoryRepository,
   providerMatchId: string,
+  provider: Provider = Provider.FootballData,
 ): Promise<void> {
   const homeTeamId = newUuid();
   const awayTeamId = newUuid();
@@ -91,56 +96,97 @@ async function seedMappedMatch(
   await repo.matchProviderMappings.insert({
     schema_version: 1,
     match_id: match.match_id,
-    provider: Provider.FootballData,
+    provider,
     provider_match_id: providerMatchId,
     created_at: NOW,
     updated_at: NOW,
   });
 }
 
+async function confirmDueFinishes(repo: InMemoryRepository, serverNow: Date) {
+  return pollDueMatches({
+    repo,
+    serverNow,
+    observe: async (match) => {
+      const snapshot = match.finish_first_snapshot;
+      if (snapshot == null) return null;
+      return {
+        live_phase: MatchLivePhase.Ft,
+        match_status: MatchStatus.Finished,
+        provider: snapshot.provider,
+        regular_home_score: snapshot.home_score,
+        regular_away_score: snapshot.away_score,
+      };
+    },
+    freeze: async ({ match, snapshot, now }) => {
+      const mappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+      const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+      if (mapping === undefined) return match;
+      await new ProviderResultSyncService(repo).applyFinishedFixture({
+        provider: snapshot.provider as Provider,
+        providerMatchId: mapping.provider_match_id,
+        status: { kind: "finished" },
+        fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+        rawStatus: "FT",
+        resultProvider: snapshot.provider as Provider,
+        comparedProviders: [snapshot.provider as Provider],
+      }, { reason: "test_due_match_poll_freeze" }, now);
+      return (await repo.matches.findById(match.match_id)) ?? match;
+    },
+  });
+}
+
 describe("ProviderPostFinishVerifyService", () => {
-  it("副源 apply 一致后立即停止请求后续副源", async () => {
+  it("首次完赛观察只写 next_poll_at，5 分钟确认后才冻结并拒绝再改比分", async () => {
     const repo = new InMemoryRepository();
-    await seedMappedMatch(repo, "1200049");
-    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(Provider.FootballData, "1200049");
-    await repo.matchProviderMappings.insert({
-      schema_version: 1, match_id: mapping!.match_id, provider: Provider.FiveDollar,
-      provider_match_id: "1200050", created_at: NOW, updated_at: NOW,
-    });
-    const makeFixture = (id: number, provider: typeof Provider.FootballData | typeof Provider.FiveDollar) => {
-      const fixture = makeApiFixture({ fixtureId: id, statusShort: "FT", date: KICKOFF_OVER_24_HOURS_AGO.toISOString(), timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000 });
-      fixture.provider = provider;
-      fixture.league.id = provider === Provider.FiveDollar ? "4160026622" : "PL";
+    await seedMappedMatch(repo, "1200049", Provider.FiveDollar);
+    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(Provider.FiveDollar, "1200049");
+    const makeFixture = (id: number) => {
+      const fixture = makeApiFixture({
+        fixtureId: id, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1,
+        date: KICKOFF_OVER_24_HOURS_AGO.toISOString(), timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
+      });
+      fixture.provider = Provider.FiveDollar;
+      fixture.league.id = "4160026622";
       return fixture;
     };
-    const getFixturesFromSource = vi.fn(async (source: string, query: { dateFrom?: string }) =>
-      source === "5d" && query.dateFrom === "2026-08-10" ? [makeFixture(1200050, Provider.FiveDollar)] : []);
+    const getFixturesFromSource = vi.fn(async () => []);
     const service = new ProviderPostFinishVerifyService(repo, {
       getTeams: vi.fn(async () => []),
-      getFixtures: vi.fn(async () => [makeFixture(1200049, Provider.FootballData)]),
+      getFixtures: vi.fn(async () => [makeFixture(1200049)]),
       getFixturesFromSource,
-      getResultComparisonSources: () => [
-        { sourceId: "5d", role: "secondary" }, { sourceId: "of", role: "secondary" },
-      ],
+      getResultComparisonSources: () => [{ sourceId: "of", role: "secondary" }],
     });
     const outcome = await service.run(NOW);
-    expect(outcome).toMatchObject({ kind: "completed", fixtures: { items_read: 2, items_failed: 0 } });
-    expect(getFixturesFromSource.mock.calls.map(([source, query]) => [source, query.dateFrom])).toEqual([
-      ["5d", "2026-08-10"], ["5d", "2026-08-11"],
-    ]);
-    expect((await repo.matches.findById(mapping!.match_id))?.compared_providers).toEqual([Provider.FootballData, Provider.FiveDollar]);
-    const corrected = makeFixture(1200049, Provider.FootballData);
-    corrected.score!.fulltime!.home = 3;
-    const conflict = await new ProviderFixtureSyncService(repo).applyFixture(corrected, { fixture: corrected }, new Date(NOW.getTime() + 60_000));
-    expect(conflict).toMatchObject({ kind: "conflict", result_version: 1 });
+    expect(outcome).toMatchObject({ kind: "completed", fixtures: { items_read: 1, items_changed: 0, items_failed: 0 } });
     expect(await repo.matches.findById(mapping!.match_id)).toMatchObject({
-      result_version: 1, regular_home_score: 2, compared_providers: [],
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+      finish_first_snapshot: { provider: Provider.FiveDollar, home_score: 2, away_score: 1 },
     });
+
+    await confirmDueFinishes(repo, new Date(NOW.getTime() + 5 * 60_000));
+    expect(await repo.matches.findById(mapping!.match_id)).toMatchObject({
+      result_version: 1, regular_home_score: 2, regular_away_score: 1,
+    });
+
+    const corrected = makeFixture(1200049);
+    corrected.score!.fulltime!.home = 3;
+    const frozen = await new ProviderFixtureSyncService(repo).applyFixture(
+      corrected, { fixture: corrected }, new Date(NOW.getTime() + 10 * 60_000),
+    );
+    expect(frozen).toMatchObject({ kind: "unchanged" });
+    expect(await repo.matches.findById(mapping!.match_id)).toMatchObject({
+      result_version: 1, regular_home_score: 2, compared_providers: [Provider.FiveDollar],
+    });
+    expect(
+      await repo.anomalies.findByKey(`${mapping!.match_id}:DIAG_PROVIDER_RESULT_PENDING`),
+    ).toBeNull();
   });
 
   it("串联固定赛季球队 mapping、post_finish_verify loader 与 fixture 同步", async () => {
     const repo = new InMemoryRepository();
-    await seedMappedMatch(repo, "1200041");
+    await seedMappedMatch(repo, "1200041", Provider.FiveDollar);
     const fixture = makeApiFixture({
       fixtureId: 1200041,
       statusShort: "FT",
@@ -148,8 +194,8 @@ describe("ProviderPostFinishVerifyService", () => {
       timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
       round: "Regular Season - 1",
     });
-    fixture.provider = Provider.FootballData;
-    fixture.league.id = "PL";
+    fixture.provider = Provider.FiveDollar;
+    fixture.league.id = "4160026622";
     const getTeams = vi.fn(async (query: {
       leagueId: string;
       season: string;
@@ -190,15 +236,20 @@ describe("ProviderPostFinishVerifyService", () => {
         kind: "completed",
         job_type: SyncJobType.PostFinishVerify,
         items_read: 1,
-        items_changed: 1,
+        items_changed: 0,
         items_failed: 0,
       },
     });
     const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
-      Provider.FootballData,
+      Provider.FiveDollar,
       "1200041",
     );
     expect(mapping).not.toBeNull();
+    await expect(repo.matches.findById(mapping!.match_id)).resolves.toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+    await confirmDueFinishes(repo, new Date(NOW.getTime() + 5 * 60_000));
     await expect(repo.matches.findById(mapping!.match_id)).resolves.toMatchObject({
       match_status: MatchStatus.Finished,
       settlement_status: SettlementStatus.Waiting,
@@ -289,9 +340,9 @@ describe("ProviderPostFinishVerifyService", () => {
 
   it("highFrequencyUntilFirstSettlement 下 finished+waiting 场次仍进入批次", async () => {
     const repo = new InMemoryRepository();
-    await seedMappedMatch(repo, "1200043");
+    await seedMappedMatch(repo, "1200043", Provider.FiveDollar);
     const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
-      Provider.FootballData,
+      Provider.FiveDollar,
       "1200043",
     );
     const match = await repo.matches.findById(mapping!.match_id);
@@ -308,8 +359,8 @@ describe("ProviderPostFinishVerifyService", () => {
       timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
       round: "Regular Season - 1",
     });
-    fixture.provider = Provider.FootballData;
-    fixture.league.id = "PL";
+    fixture.provider = Provider.FiveDollar;
+    fixture.league.id = "4160026622";
     const getTeams = vi.fn(async () => []);
     const getFixtures = vi.fn(async () => [fixture]);
 
@@ -324,10 +375,15 @@ describe("ProviderPostFinishVerifyService", () => {
         kind: "completed",
         job_type: SyncJobType.PostFinishVerify,
         items_read: 1,
-        items_changed: 1,
+        items_changed: 0,
         items_failed: 0,
       },
     });
+    await expect(repo.matches.findById(mapping!.match_id)).resolves.toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+    await confirmDueFinishes(repo, new Date(NOW.getTime() + 5 * 60_000));
     await expect(repo.matches.findById(mapping!.match_id)).resolves.toMatchObject({
       match_status: MatchStatus.Finished,
       settlement_status: SettlementStatus.Waiting,
@@ -412,27 +468,36 @@ describe("ProviderPostFinishVerifyService", () => {
       schema_version: 1, match_id: matchId, provider: Provider.FiveDollar,
       provider_match_id: "1200061", created_at: NOW, updated_at: NOW,
     });
-    const fdFt = makeApiFixture({
-      fixtureId: 1200060, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1,
+    const fiveDFt = makeApiFixture({
+      fixtureId: 1200061, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1,
       date: KICKOFF_OVER_24_HOURS_AGO.toISOString(), timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
     });
-    fdFt.provider = Provider.FootballData;
-    fdFt.league.id = "PL";
-    const fiveDLive = makeApiFixture({
-      fixtureId: 1200061, statusShort: "1H",
+    fiveDFt.provider = Provider.FiveDollar;
+    fiveDFt.league.id = "4160026622";
+    const fdLive = makeApiFixture({
+      fixtureId: 1200060, statusShort: "1H",
       date: KICKOFF_OVER_24_HOURS_AGO.toISOString(), timestamp: KICKOFF_OVER_24_HOURS_AGO.getTime() / 1000,
     });
-    fiveDLive.provider = Provider.FiveDollar;
-    fiveDLive.league.id = "4160026622";
+    fdLive.provider = Provider.FootballData;
+    fdLive.league.id = "PL";
 
     const service = new ProviderPostFinishVerifyService(repo, {
       getTeams: vi.fn(async () => []),
-      getFixtures: vi.fn(async () => [fdFt]),
-      getFixturesFromSource: vi.fn(async () => [fiveDLive]),
-      getResultComparisonSources: () => [{ sourceId: "5d", role: "secondary" }],
+      getFixtures: vi.fn(async () => [fiveDFt]),
+      getFixturesFromSource: vi.fn(async () => [fdLive]),
+      getResultComparisonSources: () => [{ sourceId: "fd", role: "secondary" }],
     });
     const outcome = await service.run(NOW);
     expect(outcome).toMatchObject({ kind: "completed", fixtures: { items_failed: 0 } });
+    expect(await repo.matches.findById(matchId)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+    await expect(
+      repo.anomalies.findByKey(`${matchId}:${AnomalyType.ProviderStateConflict}`),
+    ).resolves.toBeNull();
+
+    await confirmDueFinishes(repo, new Date(NOW.getTime() + 5 * 60_000));
     expect(await repo.matches.findById(matchId)).toMatchObject({
       match_status: MatchStatus.Finished,
       settlement_status: SettlementStatus.Waiting,
@@ -440,14 +505,16 @@ describe("ProviderPostFinishVerifyService", () => {
       regular_home_score: 2,
       regular_away_score: 1,
     });
-    expect(await repo.anomalies.findOpenBlockingByMatch(matchId)).toEqual([]);
+    await expect(
+      repo.anomalies.findByKey(`${matchId}:${AnomalyType.ProviderStateConflict}`),
+    ).resolves.toBeNull();
   });
 
   it("00:00 UTC 错过时由持久化状态在当日 00:03 UTC 补跑超 24h 每日兜底且同日不重复跑，defer 后次轮继续补跑 (A-S3-09)", async () => {
     const repo = new InMemoryRepository();
     const schedulerState = new InMemorySchedulerStateStore();
-    await seedMappedMatch(repo, "1200070");
-    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(Provider.FootballData, "1200070");
+    await seedMappedMatch(repo, "1200070", Provider.FiveDollar);
+    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(Provider.FiveDollar, "1200070");
     const match = (await repo.matches.findById(mapping!.match_id))!;
     // seedMappedMatch 使用 KICKOFF_OVER_24_HOURS_AGO (2026-08-10T10:00Z)；以 2026-08-12 为超 24h 日
     const missedTick = new Date("2026-08-12T00:03:00.000Z");
@@ -457,8 +524,8 @@ describe("ProviderPostFinishVerifyService", () => {
       fixtureId: 1200070, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1,
       date: match.kickoff_at.toISOString(), timestamp: match.kickoff_at.getTime() / 1000,
     });
-    ft.provider = Provider.FootballData;
-    ft.league.id = "PL";
+    ft.provider = Provider.FiveDollar;
+    ft.league.id = "4160026622";
 
     // 若首个补跑轮次发生网络 defer，则不能写入完成态；待下轮成功后再推进。
     let shouldFail = true;
@@ -481,11 +548,15 @@ describe("ProviderPostFinishVerifyService", () => {
     shouldFail = false;
     await expect(service.run(new Date("2026-08-12T00:05:00.000Z"))).resolves.toMatchObject({
       kind: "completed",
-      fixtures: { items_read: 1, items_changed: 1 },
+      fixtures: { items_read: 1, items_changed: 0 },
     });
     expect(getFixtures).toHaveBeenCalledTimes(2);
     expect((await schedulerState.getPeriodicJobCycle(POST_FINISH_DAILY_FALLBACK_STATE_ID))?.completed_cycle_at.toISOString())
       .toBe("2026-08-12T00:05:00.000Z");
+    expect(await repo.matches.findById(match.match_id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-08-12T00:10:00.000Z"),
+    });
 
     // 同一 UTC 日内后续轮次不再重复扫描超 24h 比赛
     await expect(service.run(laterSameDay)).resolves.toMatchObject({
@@ -493,6 +564,14 @@ describe("ProviderPostFinishVerifyService", () => {
       fixtures: { items_read: 0 },
     });
     expect(getFixtures).toHaveBeenCalledTimes(2);
+
+    // 5 分钟到期确认后才写入账本
+    await confirmDueFinishes(repo, new Date("2026-08-12T00:10:00.000Z"));
+    expect(await repo.matches.findById(match.match_id)).toMatchObject({
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
 
     // 把 match 重设为 Waiting 模拟次日仍待结算：次日 00:04 UTC 应自动再次触发每日兜底
     const updated = (await repo.matches.findById(match.match_id))!;

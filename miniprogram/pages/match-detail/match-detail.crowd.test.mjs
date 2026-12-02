@@ -673,4 +673,56 @@ describe("match detail crowd card", () => {
     );
     expect(retryPage.page.data.formError).toBe("");
   });
+
+  it("[CR-V03-14] postponed/cancelled/abandoned 不被残留 live_phase 覆盖为未开赛", () => {
+    const { page } = loadPage();
+    page.data.matchId = "match-1";
+
+    for (const [status, expectedLabel] of [
+      ["postponed", "延期"],
+      ["cancelled", "取消"],
+      ["abandoned", "腰斩"],
+    ]) {
+      page.applyMatch({
+        match_id: "match-1",
+        match_status: status,
+        live_phase: "pre_match",
+        can_predict_reason: "CLOSED",
+        home_team: {},
+        away_team: {},
+      });
+      expect(page.data.statusText).toBe(expectedLabel);
+    }
+
+    page.applyMatch({
+      match_id: "match-1",
+      match_status: "live",
+      live_phase: "penalties",
+      regular_home_score: 1,
+      regular_away_score: 1,
+      extra_home_score: 0,
+      extra_away_score: 0,
+      penalty_home_score: 2,
+      penalty_away_score: 2,
+      can_predict_reason: "CLOSED",
+      home_team: {},
+      away_team: {},
+    });
+    expect(page.data.statusText).toBe("点球大战");
+    expect(page.data.scoreLine).toBe("90分钟 1 : 1 · 加时 1 : 1 · 点球 2 : 2");
+
+    page.applyMatch({
+      match_id: "match-1",
+      match_status: "finished",
+      live_phase: "aet",
+      regular_home_score: 2,
+      regular_away_score: 2,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      can_predict_reason: "CLOSED",
+      home_team: {},
+      away_team: {},
+    });
+    expect(page.data.statusText).toBe("加时完场");
+  });
 });

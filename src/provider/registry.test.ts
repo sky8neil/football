@@ -1,10 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SyncJobType } from "../domain/enums.js";
+import type { Match, MatchProviderMapping } from "../domain/types.js";
+import { createDueMatchObserver } from "../application/due-match-observer.js";
 import { InMemoryProviderUsageStore, ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError } from "./budget.js";
 import { InMemoryProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore } from "./league-state.js";
+import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
-import { loadProviderSources } from "./sources.js";
+import { loadProviderSources as loadProviderSourcesBase, type ProviderSourcesConfig } from "./sources.js";
+
+function loadProviderSources(env: Record<string, string | undefined>): ProviderSourcesConfig {
+  const config = loadProviderSourcesBase(env);
+  return {
+    ...config,
+    sources: config.sources.map((source) => source.source_id === "fd"
+      ? { ...source, leagues: source.leagues.map((league) => ({
+          ...league,
+          roles: { schedule: "primary", kickoff: "primary", live: "secondary", result: "primary", reconcile: "reconcile" },
+        })) }
+      : source),
+  };
+}
 import { ProviderRegistry } from "./registry.js";
 
 function createResultComparisonRegistry() {
@@ -57,10 +73,10 @@ describe("ProviderRegistry", () => {
     const log = vi.fn();
     const client = new ProviderRegistry({ config, log }).asClient();
     expect(client.getResultComparisonSources("premier_league")).toEqual([
-      { sourceId: "5d", role: "secondary" }, { sourceId: "of", role: "secondary" },
+      { sourceId: "of", role: "secondary" }, { sourceId: "bsd", role: "secondary" },
     ]);
     expect(client.getResultComparisonSources("chinese_super_league")).toEqual([
-      { sourceId: "of", role: "secondary" }, { sourceId: "sp", role: "fallback" },
+      { sourceId: "5d", role: "secondary" }, { sourceId: "of", role: "secondary" }, { sourceId: "sp", role: "fallback" },
     ]);
     client.recordComparisonSkipped("of", "chinese_super_league", new ProviderBudgetDeniedError("day_limit"));
     expect(log).toHaveBeenCalledWith({
@@ -479,6 +495,72 @@ describe("ProviderRegistry", () => {
     ).resolves.toMatchObject({ last_success_at: now });
   });
 
+  it("5d LiveMatch 改用 24 小时合并窗口（不带 status=live），保留 tick 内缓存与分联赛分发 (CR-V03-04)", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const requests: URL[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(new URL(rawUrl));
+      return new Response(JSON.stringify({
+        data: [
+          {
+            id: 9001,
+            league: { id: "4160026622", name: "Premier League" },
+            teams: { home: { id: 1, name: "Home" }, away: { id: 2, name: "Away" } },
+            goals: { home: 2, away: 1 },
+            status: "finished",
+            status_code: "full",
+            kickoff_utc: "2026-10-11T09:00:00.000Z",
+            round: 1,
+          },
+          {
+            id: 9002,
+            league: { id: "4212821298", name: "La Liga" },
+            teams: { home: { id: 3, name: "Home 2" }, away: { id: 4, name: "Away 2" } },
+            goals: { home: 0, away: 0 },
+            status: "in_play",
+            status_code: "23",
+            kickoff_utc: "2026-10-11T11:30:00.000Z",
+            round: 1,
+          },
+        ],
+        pagination: { has_more: false },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const mergedSpy = vi.spyOn(FiveDollarAdapter.prototype, "fetchMergedWindowFixtures");
+    const liveSpy = vi.spyOn(FiveDollarAdapter.prototype, "fetchLiveFixtures");
+    const client = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 }).asClient();
+    const query = (leagueId: string, serverNow = now) => ({
+      leagueId,
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-11",
+      jobType: SyncJobType.LiveMatch,
+      serverNow,
+    });
+
+    const epl = await client.getFixtures(query("39"));
+    const laLiga = await client.getFixtures(query("140"));
+
+    expect(epl.map((f) => f.fixture.id)).toEqual([9001]);
+    expect(laLiga.map((f) => f.fixture.id)).toEqual([9002]);
+    expect(mergedSpy).toHaveBeenCalledTimes(1);
+    expect(liveSpy).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.searchParams.get("status")).toBeNull();
+    expect(requests[0]!.searchParams.get("start_time")).toBe(String(Math.floor((now.getTime() - 6 * 3_600_000) / 1000)));
+    expect(requests[0]!.searchParams.get("end_time")).toBe(String(Math.floor((now.getTime() + 18 * 3_600_000) / 1000)));
+
+    await client.getFixtures(query("39", new Date(now.getTime() + 5 * 60_000)));
+    expect(mergedSpy).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveLength(2);
+  });
+
   it("isolates live_match cooldown per league for fd when 5d is not configured", async () => {
     const config = loadProviderSources({
       FOOTBALL_PROVIDER_SOURCES: "fd",
@@ -752,4 +834,353 @@ describe("ProviderRegistry", () => {
     expect(usedTokens).toHaveLength(1);
     expect((await keyStateStore.get("fd#2"))?.network_errors).toBe(0);
   });
+
+  it("sp 429 且无 reset 头时冷却到次月 1 日", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "sp",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const serverNow = new Date("2026-12-15T10:00:00Z");
+    const fetchImpl: typeof fetch = async () => new Response("quota", { status: 429 });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.asClient().getFixturesFromSource("sp", {
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    })).rejects.toMatchObject({ status: 429 });
+
+    expect((await keyStateStore.get("sp#1"))?.cooldown_until?.toISOString()).toBe("2027-01-01T00:00:00.000Z");
+  });
+
+  it("sp 429 带 x-ratelimit-month-reset 时冷却到响应头时间", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "sp",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const resetUnix = 1_798_848_000;
+    const fetchImpl: typeof fetch = async () => new Response("quota", {
+      status: 429,
+      headers: { "x-ratelimit-month-reset": String(resetUnix) },
+    });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.asClient().getFixturesFromSource("sp", {
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: new Date("2026-12-15T10:00:00Z"),
+    })).rejects.toMatchObject({ status: 429 });
+
+    expect((await keyStateStore.get("sp#1"))?.cooldown_until?.toISOString()).toBe("2027-01-02T00:00:00.000Z");
+  });
+
+  it("sp 429 同时带短周期 retry-after 与 x-ratelimit-month-reset 时仍按月底熔断 (CR-V03-12)", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "sp",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const monthResetUnix = 1_798_848_000;
+    const serverNow = new Date("2026-12-15T10:00:00Z");
+    const fetchImpl: typeof fetch = async () => new Response("quota", {
+      status: 429,
+      headers: {
+        "retry-after": "60",
+        "x-ratelimit-reset": "60",
+        "x-ratelimit-month-remaining": "0",
+        "x-ratelimit-month-reset": String(monthResetUnix),
+      },
+    });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.asClient().getFixturesFromSource("sp", {
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    })).rejects.toMatchObject({ status: 429 });
+
+    expect((await keyStateStore.get("sp#1"))?.cooldown_until?.toISOString()).toBe("2027-01-02T00:00:00.000Z");
+  });
+
+  it("sp 429 仅带短周期 retry-after 无月重置头时至少熔断到次月 1 日 (CR-V03-12)", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "sp",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const serverNow = new Date("2026-12-15T10:00:00Z");
+    const fetchImpl: typeof fetch = async () => new Response("quota", {
+      status: 429,
+      headers: { "retry-after": "60" },
+    });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.asClient().getFixturesFromSource("sp", {
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    })).rejects.toMatchObject({ status: 429 });
+
+    expect((await keyStateStore.get("sp#1"))?.cooldown_until?.toISOString()).toBe("2027-01-01T00:00:00.000Z");
+  });
+
+  it("sp 200 且月额剩余为 0 时仍返回数据并冷却到次月", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "sp",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const log = vi.fn();
+    const serverNow = new Date("2026-12-15T10:00:00Z");
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({
+      data: [{
+        id: 9001,
+        league_id: "85",
+        kickoff_utc: "2026-12-15T12:00:00Z",
+        status: "FT",
+        home_team: "Home",
+        away_team: "Away",
+        home_id: 10,
+        away_id: 20,
+        home_score: 2,
+        away_score: 1,
+        season: "2026",
+      }],
+    }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-ratelimit-month-remaining": "0",
+      },
+    });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, log, minimumGapMs: 0 });
+
+    const fixtures = await registry.asClient().getFixturesFromSource("sp", {
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    });
+
+    expect(fixtures).toMatchObject([{ provider: "sportapi", fixture: { id: 9001 } }]);
+    expect((await keyStateStore.get("sp#1"))?.cooldown_until?.toISOString()).toBe("2027-01-01T00:00:00.000Z");
+    expect(log).toHaveBeenCalledWith({
+      event: "provider_source_month_exhausted",
+      source_id: "sp",
+      key_id: "sp#1",
+      disabled_until: "2027-01-01T00:00:00.000Z",
+      month_remaining: 0,
+    });
+  });
+
+  it("5d 429 仍冷却到下一分钟", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+    });
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const serverNow = new Date("2026-12-15T10:00:00Z");
+    const fetchImpl: typeof fetch = async () => new Response("quota", { status: 429 });
+    const registry = new ProviderRegistry({ config, keyStateStore, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.asClient().getFixturesFromSource("5d", {
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-12-15",
+      dateTo: "2026-12-15",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    })).rejects.toMatchObject({ status: 429 });
+
+    expect((await keyStateStore.get("5d#1"))?.cooldown_until?.toISOString()).toBe("2026-12-15T10:01:00.000Z");
+  });
+  it("到期轮询以 PostFinishVerify 查询 5d 日期区间且不带 status=live", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    const requests: URL[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(new URL(rawUrl));
+      return new Response(JSON.stringify({ data: [], pagination: { has_more: false } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const observe = createDueMatchObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async () => [{
+            match_id: "00000000-0000-4000-8000-000000000901",
+            provider: "5dollar",
+            provider_match_id: "9001",
+          } as MatchProviderMapping],
+        },
+      },
+      client: new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 }).asClient(),
+      serverNow: new Date("2026-10-11T12:00:00.000Z"),
+    });
+
+    await observe({
+      match_id: "00000000-0000-4000-8000-000000000901",
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      kickoff_at: new Date("2026-10-11T11:00:00.000Z"),
+    } as Match);
+
+    expect(requests.length).toBeGreaterThan(0);
+    for (const url of requests) {
+      expect(url.searchParams.get("status")).toBeNull();
+      expect(url.searchParams.has("start_time")).toBe(true);
+      expect(url.searchParams.has("end_time")).toBe(true);
+    }
+  });
+
+  it("到期轮询 PostFinishVerify 用 5d 合并窗口且同 tick 只请求一次、下个 tick 重新请求", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    let requestCount = 0;
+    const fetchImpl: typeof fetch = async () => {
+      requestCount += 1;
+      return new Response(JSON.stringify({
+        data: [
+          {
+            id: 9001,
+            league: { id: "4160026622", name: "Premier League" },
+            teams: { home: { id: 1, name: "Home" }, away: { id: 2, name: "Away" } },
+            goals: { home: 1, away: 0 },
+            status: "finished",
+            status_code: "FT",
+            kickoff_utc: "2026-10-11T11:00:00.000Z",
+            round: 1,
+          },
+          {
+            id: 9002,
+            league: { id: "4212821298", name: "La Liga" },
+            teams: { home: { id: 3, name: "Home 2" }, away: { id: 4, name: "Away 2" } },
+            goals: { home: 0, away: 0 },
+            status: "finished",
+            status_code: "FT",
+            kickoff_utc: "2026-10-11T11:30:00.000Z",
+            round: 1,
+          },
+        ],
+        pagination: { has_more: false },
+      }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const merged = vi.spyOn(FiveDollarAdapter.prototype, "fetchMergedWindowFixtures");
+    const byRange = vi.spyOn(FiveDollarAdapter.prototype, "fetchFixturesByDateRange");
+    const client = registry.asClient();
+    const query = (leagueId: string, serverNow: Date) => ({
+      leagueId,
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-11",
+      jobType: SyncJobType.PostFinishVerify,
+      serverNow,
+    });
+
+    const epl = await client.getFixtures(query("39", now));
+    const laLiga = await client.getFixtures(query("140", now));
+
+    expect(epl.map((item) => item.fixture.id)).toEqual([9001]);
+    expect(laLiga.map((item) => item.fixture.id)).toEqual([9002]);
+    expect(merged).toHaveBeenCalledTimes(1);
+    expect(byRange).not.toHaveBeenCalled();
+    expect(requestCount).toBe(1);
+    expect(merged.mock.calls[0]![0].toISOString()).toBe("2026-10-11T00:00:00.000Z");
+    expect(merged.mock.calls[0]![1].toISOString()).toBe("2026-10-12T00:00:00.000Z");
+
+    await client.getFixtures(query("39", new Date(now.getTime() + 60_000)));
+    expect(merged).toHaveBeenCalledTimes(2);
+    expect(requestCount).toBe(2);
+  });
+
+  it("PostFinishVerify 多日窗口按天分片，每个分片不超过 24 小时且覆盖目标日期", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    const now = new Date("2026-10-13T12:00:00.000Z");
+    const fetchImpl: typeof fetch = async () => new Response(
+      JSON.stringify({ data: [], pagination: { has_more: false } }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const merged = vi.spyOn(FiveDollarAdapter.prototype, "fetchMergedWindowFixtures")
+      .mockResolvedValue({ fixtures: [], request_count: 0 });
+    const client = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 }).asClient();
+
+    await client.getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-10-10",
+      dateTo: "2026-10-12",
+      jobType: SyncJobType.PostFinishVerify,
+      serverNow: now,
+    });
+
+    const windows = merged.mock.calls.map(([start, end]): [string, string] => [start.toISOString(), end.toISOString()]);
+    expect(windows).toEqual([
+      ["2026-10-10T00:00:00.000Z", "2026-10-11T00:00:00.000Z"],
+      ["2026-10-11T00:00:00.000Z", "2026-10-12T00:00:00.000Z"],
+      ["2026-10-12T00:00:00.000Z", "2026-10-13T00:00:00.000Z"],
+    ]);
+    for (const [start, end] of windows) {
+      expect(Date.parse(end) - Date.parse(start)).toBeLessThanOrEqual(86_400_000);
+    }
+  });
+
+  it("杯赛查询按内部联赛 id 路由到各自的 BSD 联赛", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const requests: URL[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(new URL(rawUrl));
+      return new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const client = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 }).asClient();
+
+    await client.getSeasonFixtures({ leagueId: "0", leagueKey: "efl_cup", season: "2026", seasonId: "2026_2027" });
+    expect(requests[0]?.searchParams.get("league_id")).toBe("40");
+
+    await client.getSeasonFixtures({ leagueId: "0", leagueKey: "coupe_de_france", season: "2026", seasonId: "2026_2027" });
+    expect(requests[1]?.searchParams.get("league_id")).toBe("44");
+
+    await client.getSeasonFixtures({ leagueId: "39", season: "2026", seasonId: "2026_2027" });
+    expect(requests[2]?.searchParams.get("league_id")).toBe("1");
+  });
+
 });

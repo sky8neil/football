@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SUPPORTED_LEAGUES } from "../domain/config.js";
+import { LEVEL_ELIGIBLE_LEAGUES } from "../domain/config.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { LeagueStatusService } from "./league-status-service.js";
 import { match, now, season } from "./league-summary-fixtures.test-helper.js";
@@ -7,7 +7,7 @@ import { match, now, season } from "./league-summary-fixtures.test-helper.js";
 describe("LeagueStatusService", () => {
   it("returns six leagues in configured order and an empty break", async () => {
     const result = await new LeagueStatusService(new InMemoryRepository()).list(now);
-    expect(result.map((item) => item.league_id)).toEqual(SUPPORTED_LEAGUES.map((league) => league.league_id));
+    expect(result.map((item) => item.league_id)).toEqual(LEVEL_ELIGIBLE_LEAGUES.map((league) => league.league_id));
     expect(result[0]).toMatchObject({ phase: "break", active_season_id: null, next_matchday: null });
   });
   it("selects live matches and ignores superseded records", async () => {

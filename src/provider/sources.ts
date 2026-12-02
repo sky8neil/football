@@ -5,7 +5,19 @@ import { ProviderDataError } from "./http.js";
 export type ProviderSourceId = "fd" | "bsd" | "5d" | "of" | "sp";
 export type ProviderAdapterId = "football_data" | "bsd" | "fivedollar" | "openfoot" | "sportapi";
 export type ProviderAuthScheme = "raw" | "token" | "bearer";
-export type ProviderRole = "primary" | "secondary" | "fallback" | "reconcile" | "historical" | "disabled";
+export type ProviderRole = "primary" | "secondary" | "fallback" | "reconcile" | "historical" | "disabled" | "archive_only";
+
+export const PROVIDER_BY_SOURCE_ID: Readonly<Record<ProviderSourceId, Provider>> = {
+  fd: Provider.FootballData,
+  bsd: Provider.Bsd,
+  "5d": Provider.FiveDollar,
+  of: Provider.OpenFoot,
+  sp: Provider.SportApi,
+};
+
+export function providerForSourceId(sourceId: ProviderSourceId): Provider {
+  return PROVIDER_BY_SOURCE_ID[sourceId];
+}
 
 export interface ProviderSourceKey {
   key_id: string;
@@ -75,12 +87,12 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
     url_env: "FOOTBALL_PROVIDER_URL_FD", auth: { header: "X-Auth-Token", scheme: "raw" },
     per_minute: 6, daily_test: 600, daily_prod: 3000, day_boundary: "local",
     default_leagues: [
-      league("fd", "premier_league", "primary", "primary", "secondary", "primary", "reconcile"),
-      league("fd", "la_liga", "primary", "primary", "secondary", "primary", "reconcile"),
-      league("fd", "serie_a", "primary", "primary", "secondary", "primary", "reconcile"),
-      league("fd", "bundesliga", "primary", "primary", "secondary", "primary", "reconcile"),
-      league("fd", "ligue_1", "primary", "primary", "secondary", "primary", "reconcile"),
-      league("fd", "champions_league", "primary", "primary", "primary", "primary", "reconcile"),
+      league("fd", "premier_league", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
+      league("fd", "la_liga", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
+      league("fd", "serie_a", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
+      league("fd", "bundesliga", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
+      league("fd", "ligue_1", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
+      league("fd", "champions_league", "archive_only", "archive_only", "archive_only", "archive_only", "archive_only"),
     ],
   },
   bsd: {
@@ -88,19 +100,34 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
     base_url: "https://sports.bzzoiro.com/api/v2", key_envs: ["FOOTBALL_PROVIDER_KEY_BSD"],
     url_env: "FOOTBALL_PROVIDER_URL_BSD", auth: { header: "Authorization", scheme: "token" },
     per_minute: 30, daily_test: 1500, daily_prod: 5000, day_boundary: "utc",
-    default_leagues: [league("bsd", "chinese_super_league", "primary", "primary", "primary", "primary", "disabled")],
+    default_leagues: [
+      league("bsd", "premier_league", "primary", "disabled", "disabled", "secondary", "reconcile"),
+      league("bsd", "la_liga", "primary", "disabled", "disabled", "secondary", "reconcile"),
+      league("bsd", "serie_a", "primary", "disabled", "disabled", "secondary", "reconcile"),
+      league("bsd", "bundesliga", "primary", "disabled", "disabled", "secondary", "reconcile"),
+      league("bsd", "ligue_1", "primary", "disabled", "disabled", "secondary", "reconcile"),
+      league("bsd", "champions_league", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "chinese_super_league", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "fa_cup", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "efl_cup", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "copa_del_rey", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "coppa_italia", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "dfb_pokal", "primary", "primary", "primary", "primary", "disabled"),
+      league("bsd", "coupe_de_france", "primary", "primary", "primary", "primary", "disabled"),
+    ],
   },
   "5d": {
     source_id: "5d", provider: Provider.FiveDollar, adapter: "fivedollar",
     base_url: "https://api.5dollarfootballapi.com/v1", key_envs: ["FOOTBALL_PROVIDER_KEY_5D"],
     url_env: "FOOTBALL_PROVIDER_URL_5D", auth: { header: "Authorization", scheme: "bearer" },
-    per_minute: 4, daily_test: 0, daily_prod: 0, hourly_test: 12, hourly_prod: 40, day_boundary: "utc",
+    per_minute: 15, daily_test: 0, daily_prod: 0, hourly_test: 12, hourly_prod: 280, day_boundary: "utc",
     default_leagues: [
-      league("5d", "premier_league", "disabled", "disabled", "primary", "secondary", "disabled"),
-      league("5d", "la_liga", "disabled", "disabled", "primary", "secondary", "disabled"),
-      league("5d", "serie_a", "disabled", "disabled", "primary", "secondary", "disabled"),
-      league("5d", "bundesliga", "disabled", "disabled", "primary", "secondary", "disabled"),
-      league("5d", "ligue_1", "disabled", "disabled", "primary", "secondary", "disabled"),
+      league("5d", "premier_league", "disabled", "primary", "primary", "primary", "disabled"),
+      league("5d", "la_liga", "disabled", "primary", "primary", "primary", "disabled"),
+      league("5d", "serie_a", "disabled", "primary", "primary", "primary", "disabled"),
+      league("5d", "bundesliga", "disabled", "primary", "primary", "primary", "disabled"),
+      league("5d", "ligue_1", "disabled", "primary", "primary", "primary", "disabled"),
+      league("5d", "chinese_super_league", "disabled", "disabled", "disabled", "secondary", "reconcile"),
     ],
   },
   of: {
@@ -122,6 +149,7 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
     base_url: "https://sportapi.ai/api", key_envs: ["FOOTBALL_PROVIDER_KEY_SP"],
     url_env: "FOOTBALL_PROVIDER_URL_SP", auth: { header: "X-Api-Key", scheme: "raw" },
     per_minute: 10, daily_test: 100, daily_prod: 400, day_boundary: "utc",
+    // sp 杯赛兜底待 provider refs 确认。
     default_leagues: [league("sp", "chinese_super_league", "disabled", "disabled", "fallback", "fallback", "reconcile")],
   },
 };
@@ -178,8 +206,14 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
       .split(",").map((value) => value.trim())
       .filter((value): value is SupportedLeagueId => [
         "premier_league", "la_liga", "serie_a", "bundesliga", "ligue_1", "chinese_super_league", "champions_league",
+        "fa_cup", "efl_cup", "copa_del_rey", "coppa_italia", "dfb_pokal", "coupe_de_france",
       ].includes(value)),
   );
+  for (const league of SUPPORTED_LEAGUES) {
+    if (league.is_cup === true && league.parent_league_id !== null && requestedLeagueIds.has(league.parent_league_id)) {
+      requestedLeagueIds.add(league.league_id);
+    }
+  }
 
   const sources = enabled.map((sourceId): ProviderSource => {
     const defaults = DEFINITIONS[sourceId];

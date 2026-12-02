@@ -1,0 +1,384 @@
+import {
+  MatchLivePhase,
+  MatchStatus,
+  type MatchLivePhase as MatchLivePhaseName,
+  type MatchStatus as MatchStatusName,
+} from "../domain/enums.js";
+import type { MatchFinishFirstSnapshot } from "../domain/types.js";
+
+const MINUTE_MS = 60_000;
+const PRE_MATCH_LEAD_MS = 3 * MINUTE_MS;
+const NOT_STARTED_GAP_MS = 3 * MINUTE_MS;
+const LIVE_GAP_MS = MINUTE_MS;
+const HALFTIME_WAIT_MS = 12 * MINUTE_MS;
+const HALFTIME_FOLLOWUP_MS = 3 * MINUTE_MS;
+const FINISH_CONFIRM_MS = 5 * MINUTE_MS;
+const REGULAR_SCORE_MIN = 0;
+const REGULAR_SCORE_MAX = 99;
+
+export type MatchFinishConfirmation = "waiting" | "ready_to_freeze";
+
+export type MatchPrimarySourceFailure =
+  | "http_error"
+  | "rate_limited"
+  | "not_found"
+  | "unknown_status"
+  | "missing_score";
+
+export interface MatchPollScheduleState {
+  kickoff_at: Date;
+  match_status: MatchStatusName;
+  live_phase?: MatchLivePhaseName | null;
+  next_poll_at?: Date | null;
+  halftime_first_seen_at?: Date | null;
+  finish_first_seen_at?: Date | null;
+  finish_first_snapshot?: MatchFinishFirstSnapshot | null;
+}
+
+export interface MatchPollObservation {
+  live_phase?: MatchLivePhaseName | null;
+  display_minute?: number | null;
+  stoppage_time?: number | null;
+  status_code?: string | null;
+  match_status?: MatchStatusName | null;
+  provider?: string | null;
+  regular_home_score?: number | null;
+  regular_away_score?: number | null;
+  extra_home_score?: number | null;
+  extra_away_score?: number | null;
+  penalty_home_score?: number | null;
+  penalty_away_score?: number | null;
+  primary_failure?: MatchPrimarySourceFailure | null;
+  fallback_source?: boolean | null;
+  raw?: unknown;
+}
+
+const EXTRA_OR_PENALTY_LIVE_PHASES: ReadonlySet<MatchLivePhaseName> = new Set([
+  MatchLivePhase.EtFirstHalf,
+  MatchLivePhase.EtFirstHalfStoppage,
+  MatchLivePhase.EtHalftime,
+  MatchLivePhase.EtSecondHalf,
+  MatchLivePhase.EtSecondHalfStoppage,
+  MatchLivePhase.Penalties,
+]);
+
+const LIVE_STATUS_CODES: ReadonlySet<string> = new Set([
+  "1h",
+  "ht",
+  "half",
+  "2h",
+  "et",
+  "p",
+  "live",
+  "int",
+  "susp",
+]);
+
+export function isExtraOrPenaltyLivePhase(
+  phase: MatchLivePhaseName | null | undefined,
+  statusCode?: string | null,
+): boolean {
+  if (phase != null) return EXTRA_OR_PENALTY_LIVE_PHASES.has(phase);
+  if (typeof statusCode !== "string") return false;
+  return /^(et|extratime|p|pen|pens|penalties)$/i.test(statusCode.trim());
+}
+
+export function isLivePollObservation(observed: MatchPollObservation | null): boolean {
+  if (observed == null) return false;
+  if (observed.match_status != null) return observed.match_status === MatchStatus.Live;
+  const phaseKind = kindFromPhase(observed.live_phase);
+  if (phaseKind !== null) return phaseKind === "in_play" || phaseKind === "halftime";
+  if (typeof observed.status_code === "string") {
+    return LIVE_STATUS_CODES.has(observed.status_code.trim().toLowerCase());
+  }
+  return false;
+}
+
+export interface MatchPollScheduleChange {
+  next_poll_at?: Date | null;
+  halftime_first_seen_at?: Date;
+  finish_first_seen_at?: Date;
+  finish_first_snapshot?: MatchFinishFirstSnapshot;
+  finish_confirmation?: MatchFinishConfirmation;
+  needs_bsd_fallback?: MatchPrimarySourceFailure;
+}
+
+type PhaseKind = "not_started" | "in_play" | "halftime" | "finished" | "defer";
+
+export function computeNextPollAt(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+  now: Date,
+): MatchPollScheduleChange {
+  const failure = finishFallbackFailure(match, observed);
+  if (failure !== null) return { needs_bsd_fallback: failure };
+  const kind = resolveKind(match, observed);
+  if (kind === "defer") return match.next_poll_at != null ? { next_poll_at: null } : {};
+  if (kind === "finished") return scheduleFinishConfirmation(match, observed, now);
+  if (kind === "halftime") return scheduleHalftime(match, now);
+  if (kind === "in_play") return { next_poll_at: addMs(now, LIVE_GAP_MS) };
+  return scheduleNotStarted(match, observed, now);
+}
+
+function scheduleNotStarted(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+  now: Date,
+): MatchPollScheduleChange {
+  const earliest = match.kickoff_at.getTime() - PRE_MATCH_LEAD_MS;
+  if (now.getTime() < earliest) return { next_poll_at: new Date(earliest) };
+  if (observed === null) return { next_poll_at: new Date(now.getTime()) };
+  return { next_poll_at: addMs(now, NOT_STARTED_GAP_MS) };
+}
+
+function scheduleHalftime(match: MatchPollScheduleState, now: Date): MatchPollScheduleChange {
+  const firstSeen = timeOf(match.halftime_first_seen_at);
+  if (firstSeen === null) {
+    return {
+      next_poll_at: addMs(now, HALFTIME_WAIT_MS),
+      halftime_first_seen_at: new Date(now.getTime()),
+    };
+  }
+  const waitUntil = firstSeen + HALFTIME_WAIT_MS;
+  if (now.getTime() < waitUntil) return { next_poll_at: new Date(waitUntil) };
+  const scheduled = timeOf(match.next_poll_at);
+  if (scheduled === null || scheduled <= waitUntil) {
+    return { next_poll_at: addMs(now, HALFTIME_FOLLOWUP_MS) };
+  }
+  return { next_poll_at: addMs(now, LIVE_GAP_MS) };
+}
+
+function scheduleFinishConfirmation(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+  now: Date,
+): MatchPollScheduleChange {
+  const provider = normalizeProvider(observed?.provider);
+  const home = observed?.regular_home_score;
+  const away = observed?.regular_away_score;
+  if (provider === null || !isValidRegularScore(home) || !isValidRegularScore(away)) return {};
+
+  const current = readFinishSnapshot(match);
+  if (current !== null && provider !== current.provider) {
+    if (observed?.fallback_source === true) {
+      return beginFinishWait(provider, home, away, now);
+    }
+    const dueAt = current.anchor_ms + FINISH_CONFIRM_MS;
+    if (home !== current.home_score || away !== current.away_score) {
+      return beginFinishWait(provider, home, away, now);
+    }
+    if (now.getTime() < dueAt) {
+      return { next_poll_at: new Date(dueAt), finish_confirmation: "waiting" };
+    }
+    return { finish_confirmation: "ready_to_freeze" };
+  }
+  if (
+    current === null ||
+    home !== current.home_score ||
+    away !== current.away_score
+  ) {
+    return beginFinishWait(provider, home, away, now);
+  }
+
+  const dueAt = current.anchor_ms + FINISH_CONFIRM_MS;
+  if (now.getTime() < dueAt) {
+    return { next_poll_at: new Date(dueAt), finish_confirmation: "waiting" };
+  }
+  return { finish_confirmation: "ready_to_freeze" };
+}
+
+function finishFallbackFailure(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+): MatchPrimarySourceFailure | null {
+  if (observed == null || observed.fallback_source === true) return null;
+  const explicit = readPrimaryFailure(observed.primary_failure);
+  if (explicit !== null) return explicit;
+  if (!inFinishConfirmation(match, observed)) return null;
+  return finishedObservationMissingScore(observed) ? "missing_score" : null;
+}
+
+function inFinishConfirmation(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+): boolean {
+  if (match.finish_first_snapshot != null || match.finish_first_seen_at != null) return true;
+  if (match.match_status === MatchStatus.Finished) return true;
+  return observedKind(observed) === "finished";
+}
+
+function finishedObservationMissingScore(observed: MatchPollObservation): boolean {
+  if (observedKind(observed) !== "finished") return false;
+  const home = observed.regular_home_score;
+  const away = observed.regular_away_score;
+  if (isValidRegularScore(home) && isValidRegularScore(away)) return false;
+  return home == null || away == null;
+}
+
+function readPrimaryFailure(
+  value: MatchPrimarySourceFailure | null | undefined,
+): MatchPrimarySourceFailure | null {
+  if (
+    value === "http_error" ||
+    value === "rate_limited" ||
+    value === "not_found" ||
+    value === "unknown_status" ||
+    value === "missing_score"
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function observedKind(observed: MatchPollObservation | null): PhaseKind | null {
+  if (observed == null) return null;
+  return kindFromPhase(observed.live_phase)
+    ?? kindFromStatusCode(observed.status_code)
+    ?? kindFromMatchStatus(observed.match_status);
+}
+
+function beginFinishWait(
+  provider: string,
+  home: number,
+  away: number,
+  now: Date,
+): MatchPollScheduleChange {
+  const seenAt = new Date(now.getTime());
+  return {
+    next_poll_at: addMs(now, FINISH_CONFIRM_MS),
+    finish_first_seen_at: seenAt,
+    finish_first_snapshot: {
+      provider,
+      home_score: home,
+      away_score: away,
+      seen_at: new Date(seenAt.getTime()),
+    },
+    finish_confirmation: "waiting",
+  };
+}
+
+function readFinishSnapshot(
+  match: MatchPollScheduleState,
+): { provider: string; home_score: number; away_score: number; anchor_ms: number } | null {
+  const snapshot = match.finish_first_snapshot;
+  if (snapshot == null) return null;
+  const provider = normalizeProvider(snapshot.provider);
+  const anchor = timeOf(match.finish_first_seen_at) ?? timeOf(snapshot.seen_at);
+  if (
+    provider === null ||
+    !isValidRegularScore(snapshot.home_score) ||
+    !isValidRegularScore(snapshot.away_score) ||
+    anchor === null
+  ) {
+    return null;
+  }
+  return {
+    provider,
+    home_score: snapshot.home_score,
+    away_score: snapshot.away_score,
+    anchor_ms: anchor,
+  };
+}
+
+function normalizeProvider(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const provider = value.trim();
+  return provider.length === 0 ? null : provider;
+}
+
+function isValidRegularScore(value: number | null | undefined): value is number {
+  return typeof value === "number"
+    && Number.isInteger(value)
+    && value >= REGULAR_SCORE_MIN
+    && value <= REGULAR_SCORE_MAX;
+}
+
+function resolveKind(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+): PhaseKind {
+  if (observed !== null) {
+    const observedKind = kindFromPhase(observed.live_phase)
+      ?? kindFromStatusCode(observed.status_code)
+      ?? kindFromMatchStatus(observed.match_status);
+    if (observedKind !== null) return observedKind;
+  }
+  return kindFromPhase(match.live_phase)
+    ?? kindFromMatchStatus(match.match_status)
+    ?? "not_started";
+}
+
+function kindFromPhase(phase: MatchLivePhaseName | null | undefined): PhaseKind | null {
+  if (phase == null) return null;
+  switch (phase) {
+    case MatchLivePhase.PreMatch:
+      return "not_started";
+    case MatchLivePhase.Halftime:
+      return "halftime";
+    case MatchLivePhase.Ft:
+    case MatchLivePhase.Aet:
+    case MatchLivePhase.PenFt:
+      return "finished";
+    case MatchLivePhase.FirstHalf:
+    case MatchLivePhase.FirstHalfStoppage:
+    case MatchLivePhase.SecondHalf:
+    case MatchLivePhase.SecondHalfStoppage:
+    case MatchLivePhase.EtFirstHalf:
+    case MatchLivePhase.EtFirstHalfStoppage:
+    case MatchLivePhase.EtHalftime:
+    case MatchLivePhase.EtSecondHalf:
+    case MatchLivePhase.EtSecondHalfStoppage:
+    case MatchLivePhase.Penalties:
+      return "in_play";
+    default: {
+      const unreachable: never = phase;
+      return unreachable;
+    }
+  }
+}
+
+function kindFromStatusCode(statusCode: string | null | undefined): PhaseKind | null {
+  if (statusCode == null) return null;
+  const normalized = statusCode.trim().toLowerCase();
+  if (normalized === "half" || normalized === "ht") return "halftime";
+  if (
+    normalized === "full" ||
+    normalized === "ft" ||
+    normalized === "aet" ||
+    normalized === "pen_ft" ||
+    normalized === "finished"
+  ) {
+    return "finished";
+  }
+  return null;
+}
+
+function kindFromMatchStatus(status: MatchStatusName | null | undefined): PhaseKind | null {
+  if (status == null) return null;
+  switch (status) {
+    case MatchStatus.Scheduled:
+      return "not_started";
+    case MatchStatus.Live:
+      return "in_play";
+    case MatchStatus.Finished:
+      return "finished";
+    case MatchStatus.Postponed:
+    case MatchStatus.Cancelled:
+    case MatchStatus.Abandoned:
+      return "defer";
+    default: {
+      const unreachable: never = status;
+      return unreachable;
+    }
+  }
+}
+
+function addMs(date: Date, ms: number): Date {
+  return new Date(date.getTime() + ms);
+}
+
+function timeOf(value: Date | null | undefined): number | null {
+  if (!(value instanceof Date)) return null;
+  const time = value.getTime();
+  return Number.isFinite(time) ? time : null;
+}

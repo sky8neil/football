@@ -40,10 +40,12 @@ describe("Provider status 映射（规范 31.3）", () => {
     expect(mapProviderStatus("FT")).toEqual({ kind: "finished" });
   });
 
-  it("ET / BT / P / AET / PEN -> unexpected（MVP 英超不应出现）", () => {
-    for (const raw of ["ET", "BT", "P", "AET", "PEN"]) {
-      expect(mapProviderStatus(raw)).toEqual({ kind: "unexpected", raw });
-    }
+  it("ET / P -> live；AET / PEN -> finished；BT -> unexpected", () => {
+    expect(mapProviderStatus("ET")).toEqual({ kind: "live" });
+    expect(mapProviderStatus("P")).toEqual({ kind: "live" });
+    expect(mapProviderStatus("AET")).toEqual({ kind: "finished" });
+    expect(mapProviderStatus("PEN")).toEqual({ kind: "finished" });
+    expect(mapProviderStatus("BT")).toEqual({ kind: "unexpected", raw: "BT" });
   });
 
   it("未知状态 -> unexpected 并保留原始值", () => {

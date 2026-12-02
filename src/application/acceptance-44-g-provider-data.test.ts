@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   AnomalyStatus,
   AnomalyType,
+  MatchLivePhase,
   MatchStatus,
   Provider,
   ResultSource,
@@ -23,6 +24,9 @@ import type { ApiFootballFixture } from "../provider/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { decideFirstSettlement } from "./first-settlement.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderResultSyncService } from "./provider-result-sync.js";
+import { pollDueMatches } from "./due-match-poll-run.js";
+import { runSettlementTimer } from "./settlement-timer.js";
 import { defaultLevelState } from "../domain/types.js";
 
 const MATCH_ID = "00000000-0000-4000-8000-000000000043";
@@ -176,7 +180,11 @@ function makeFixture(options: {
       status: { short: options.status },
     },
     league: {
-      id: options.provider === Provider.FootballData ? "PL" : 39,
+      id: options.provider === Provider.FootballData
+        ? "PL"
+        : options.provider === Provider.FiveDollar
+          ? "4160026622"
+          : 39,
       season: 2026,
       round: "Regular Season - 1",
     },
@@ -220,21 +228,68 @@ async function setup(
   };
 }
 
+async function confirmDueFinishes(repo: InMemoryRepository, serverNow: Date) {
+  return pollDueMatches({
+    repo,
+    serverNow,
+    observe: async (match) => {
+      const snapshot = match.finish_first_snapshot;
+      if (snapshot == null) return null;
+      return {
+        live_phase: MatchLivePhase.Ft,
+        match_status: MatchStatus.Finished,
+        provider: snapshot.provider,
+        regular_home_score: snapshot.home_score,
+        regular_away_score: snapshot.away_score,
+      };
+    },
+    freeze: async ({ match, snapshot, now }) => {
+      const mappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+      const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+      if (mapping === undefined) return match;
+      await new ProviderResultSyncService(repo).applyFinishedFixture({
+        provider: snapshot.provider as Provider,
+        providerMatchId: mapping.provider_match_id,
+        status: { kind: "finished" },
+        fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+        rawStatus: "FT",
+        resultProvider: snapshot.provider as Provider,
+        comparedProviders: [snapshot.provider as Provider],
+      }, { reason: "test_due_match_poll_freeze" }, now);
+      return (await repo.matches.findById(match.match_id)) ?? match;
+    },
+  });
+}
+
 describe("G. Provider 数据（规范 44-G）", () => {
-  it("G43 FT + fulltime 合法比分可以创建 result v1", async () => {
-    const { repo, service } = await setup(makeMatch(), { resultProvider: Provider.FootballData });
+  it("G43 FT + fulltime 合法比分首次观察只写等待快照，5 分钟确认后创建 result v1", async () => {
+    const { repo, service } = await setup(makeMatch(), { resultProvider: Provider.FiveDollar });
     const outcome = await service.applyFixture(
-      makeFixture({ status: "FT", fulltime: { home: 2, away: 1 }, provider: Provider.FootballData }),
+      makeFixture({ status: "FT", fulltime: { home: 2, away: 1 }, provider: Provider.FiveDollar }),
       { case: "G43" },
       NOW,
     );
 
     expect(outcome).toMatchObject({
-      kind: "applied",
+      kind: "pending",
       match_id: MATCH_ID,
-      result_version: 1,
-      settlement_status: SettlementStatus.Waiting,
     });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      result_version: 0,
+      regular_home_score: null,
+      regular_away_score: null,
+      finish_first_snapshot: {
+        provider: Provider.FiveDollar,
+        home_score: 2,
+        away_score: 1,
+      },
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+    await expect(repo.matchResults.findLatestByMatch(MATCH_ID)).resolves.toBeNull();
+
+    const confirmAt = new Date(NOW.getTime() + 5 * 60_000);
+    await confirmDueFinishes(repo, confirmAt);
+
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
       match_status: MatchStatus.Finished,
       settlement_status: SettlementStatus.Waiting,
@@ -604,5 +659,52 @@ describe("G. Provider 数据（规范 44-G）", () => {
     await expect(
       repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.TeamChangeAfterPrediction}`),
     ).resolves.toBeNull();
+  });
+
+  it("G43-integration 首次观察 -> 5 分钟确认 -> 账本 v1 -> 结算任务首次结算成功", async () => {
+    const match = makeMatch({
+      prediction_closed_at: KICKOFF,
+      period_anchor_at: KICKOFF,
+    });
+    const { repo, service } = await setup(match, { resultProvider: Provider.FiveDollar });
+    const user = makeUser();
+    await repo.users.insert(user);
+    await repo.predictions.insert(makePrediction(user.user_id));
+
+    const outcome = await service.applyFixture(
+      makeFixture({ status: "FT", fulltime: { home: 2, away: 1 }, provider: Provider.FiveDollar }),
+      { case: "G43-integration-observe" },
+      NOW,
+    );
+    expect(outcome).toMatchObject({ kind: "pending", match_id: MATCH_ID });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+
+    const confirmAt = new Date(NOW.getTime() + 5 * 60_000);
+    const confirmation = await confirmDueFinishes(repo, confirmAt);
+    expect(confirmation.errors).toEqual([]);
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Waiting,
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+    await expect(repo.matchResults.findByMatchAndVersion(MATCH_ID, 1)).resolves.toMatchObject({
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+
+    const settlementAt = new Date(confirmAt.getTime() + 10 * 60_000);
+    const settlementOutcomes = await runSettlementTimer(repo, settlementAt);
+    expect(settlementOutcomes).toHaveLength(1);
+    expect(settlementOutcomes[0]?.outcome).toMatchObject({ kind: "started" });
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      settlement_status: SettlementStatus.Settled,
+      settled_result_version: 1,
+    });
   });
 });

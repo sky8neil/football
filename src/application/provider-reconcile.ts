@@ -143,6 +143,7 @@ export class ProviderReconcileService {
           dateFrom: day,
           dateTo: day,
           leagueId: league.api_football_league_id,
+          leagueKey: league.league_id,
           season,
           seasonId: first.season_id,
           jobType: SyncJobType.ProviderReconcile,

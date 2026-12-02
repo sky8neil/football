@@ -1,4 +1,4 @@
-import { PeriodType, RankingBoard, SyncJobType } from "../domain/enums.js";
+import { PeriodType, RankingBoard, SyncJobType, type Provider } from "../domain/enums.js";
 import { DomainError } from "../domain/errors.js";
 import { FIXED_CONFIG_V1 } from "../domain/config.js";
 import { newUuid } from "../domain/ids.js";
@@ -8,6 +8,11 @@ import { startJobLockRenewal, type ProviderFixtureFailureDiagnostic } from "../a
 import type { ProviderReconcileService } from "../application/provider-reconcile.js";
 import type { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
 import { runSettlementTimer, type SettlementTimerOutcome } from "../application/settlement-timer.js";
+import { createDueMatchFallbackObserver, createDueMatchObserver } from "../application/due-match-observer.js";
+import { createOneHourRecheckObserver } from "../application/one-hour-recheck-run.js";
+import { createSecondaryScoreObserver } from "../application/secondary-score-observer.js";
+import { pollDueMatches } from "../application/due-match-poll-run.js";
+import { ProviderResultSyncService } from "../application/provider-result-sync.js";
 import { ProviderSyncDispatcher, type ProviderSyncJobType, type ProviderSyncOutcome } from "../application/provider-sync-dispatcher.js";
 import { DAILY_CONSISTENCY_MISMATCH_CODE } from "../application/daily-consistency-service.js";
 import { listDueWeekPeriodKeys } from "../application/period-finalize.js";
@@ -103,6 +108,23 @@ export function isProviderSyncJobType(value: unknown): value is ProviderSyncJobT
     value === SyncJobType.PostFinishVerify;
 }
 
+function normalizeFinishRawStatus(
+  statusCode: string | null | undefined,
+): "FT" | "AET" | "PEN" {
+  const normalized = typeof statusCode === "string" ? statusCode.trim().toUpperCase() : "";
+  if (normalized === "PEN" || normalized === "PENS") return "PEN";
+  if (normalized === "AET") return "AET";
+  return "FT";
+}
+
+function finishRawStatus(
+  observation: { live_phase?: string | null; status_code?: string | null } | null | undefined,
+): "FT" | "AET" | "PEN" {
+  if (observation?.live_phase === "pen_ft") return "PEN";
+  if (observation?.live_phase === "aet") return "AET";
+  return normalizeFinishRawStatus(observation?.status_code);
+}
+
 export interface RunDueProviderJobsInput {
   cloudDb: CloudBaseDb;
   /** 资源命名空间：底层适配器收的是物理集合名，这里必须自己拼前缀。 */
@@ -119,7 +141,7 @@ export interface RunDueProviderJobsInput {
 }
 
 export type DueJobDecision =
-  | { task: string; action: "run"; reason: "due"; league_id?: string; due_period_keys?: string[]; due_level_season_ids?: string[]; as_of?: string }
+  | { task: string; action: "run"; reason: "due" | "champion_poll_due"; league_id?: string; due_period_keys?: string[]; due_level_season_ids?: string[]; as_of?: string }
   | { task: string; action: "skip"; reason: string };
 
 const PROVIDER_SYNC_JOBS: ProviderSyncJobType[] = [
@@ -403,10 +425,20 @@ export async function planDuePeriodicJobs(input: {
       input.serverNow,
       LEAGUE_SEASONS_INTERVAL_MS,
     );
+    let championPollDue = false;
+    if (input.runtime.repo.leagueSeasons?.findChampionPollDue !== undefined) {
+      try {
+        championPollDue = (await input.runtime.repo.leagueSeasons.findChampionPollDue(input.serverNow)).length > 0;
+      } catch {
+        championPollDue = false;
+      }
+    }
     decisions.push(
-      leagueSeasonsSkip !== undefined
-        ? { task: LEAGUE_SEASONS_CYCLE_KEY, action: "skip", reason: leagueSeasonsSkip }
-        : { task: LEAGUE_SEASONS_CYCLE_KEY, action: "run", reason: "due" },
+      championPollDue
+        ? { task: LEAGUE_SEASONS_CYCLE_KEY, action: "run", reason: "champion_poll_due" }
+        : leagueSeasonsSkip !== undefined
+          ? { task: LEAGUE_SEASONS_CYCLE_KEY, action: "skip", reason: leagueSeasonsSkip }
+          : { task: LEAGUE_SEASONS_CYCLE_KEY, action: "run", reason: "due" },
     );
   }
   if (input.runtime.maintenanceCleanup !== undefined) {
@@ -1084,9 +1116,120 @@ export async function runScheduledJobs(input: {
         providerData = { outcome: "failed", jobs_run: [], skipped: [], errors };
       }
       try {
+        let providerClient: ReturnType<ProviderRegistry["asClient"]> | undefined;
+        const getClient = () => providerClient ?? (providerClient = runtime.providerRegistry.asClient());
+        const matchProviderMappings = runtime.repo.matchProviderMappings ?? {
+          findByMatchId: async () => [],
+        };
+        const observerRepo = runtime.repo.matchProviderMappings !== undefined
+          ? {
+              matchProviderMappings: runtime.repo.matchProviderMappings,
+              teamProviderMappings: runtime.repo.teamProviderMappings,
+              matches: runtime.repo.matches,
+              providerSnapshots: runtime.repo.providerSnapshots,
+              anomalies: runtime.repo.anomalies,
+              ...(runtime.repo.withTransaction === undefined
+                ? {}
+                : { withTransaction: runtime.repo.withTransaction.bind(runtime.repo) }),
+            }
+          : { matchProviderMappings };
+        const dueMatchPoll = await pollDueMatches({
+          repo: runtime.repo,
+          observe: createDueMatchObserver({
+            repo: observerRepo,
+            client: {
+              getFixtures: (query) => getClient().getFixtures(query),
+            },
+            serverNow,
+            log: runtime.log,
+          }),
+          freeze: async ({ match, snapshot, observation, now }) => {
+            const mappings = await matchProviderMappings.findByMatchId(match.match_id);
+            const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+            if (mapping === undefined) return match;
+            const sameSource = observation?.provider === snapshot.provider;
+            const rawStatus = finishRawStatus(observation);
+            await new ProviderResultSyncService(runtime.repo).applyFinishedFixture({
+              provider: mapping.provider,
+              providerMatchId: mapping.provider_match_id,
+              status: { kind: "finished" },
+              fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+              extraScore: sameSource ? {
+                home: observation?.extra_home_score ?? null,
+                away: observation?.extra_away_score ?? null,
+              } : null,
+              penaltyScore: sameSource ? {
+                home: observation?.penalty_home_score ?? null,
+                away: observation?.penalty_away_score ?? null,
+              } : null,
+              rawStatus,
+              resultProvider: snapshot.provider as Provider,
+              comparedProviders: [snapshot.provider as Provider],
+            }, { reason: "due_match_poll_freeze" }, now);
+            return (await runtime.repo.matches.findById(match.match_id)) ?? match;
+          },
+          observeFallback: createDueMatchFallbackObserver({
+            repo: observerRepo,
+            client: {
+              getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+              getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
+              getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
+            },
+            serverNow,
+            log: runtime.log,
+          }) ?? undefined,
+          oneHourRecheck: {
+            repo: runtime.repo,
+            observe: createOneHourRecheckObserver({
+              repo: observerRepo,
+              client: {
+                getFixtures: (query) => getClient().getFixtures(query),
+                getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+                getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
+                getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
+              },
+              serverNow,
+              log: runtime.log,
+            }),
+          },
+          secondConfirm: {
+            observeSecondary: createSecondaryScoreObserver({
+              repo: observerRepo,
+              client: {
+                getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+                getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
+                getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
+              },
+              serverNow,
+              log: runtime.log,
+            }),
+            repo: { resultReviews: runtime.repo.resultReviews },
+          },
+          serverNow,
+          log: runtime.log,
+        });
+        providerData = { ...providerData, due_match_poll: dueMatchPoll };
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
         settlements = await runSettlementTimer(runtime.repo, serverNow, runtime.settlementTimerOptions);
       } catch (error) {
         errors.push(error);
+      }
+      if (mode === "realtime" && runtime.leagueSeasons !== undefined) {
+        try {
+          const leagueSeasonsRepo = runtime.repo.leagueSeasons;
+          const championPollDue = leagueSeasonsRepo?.findChampionPollDue === undefined
+            ? false
+            : (await leagueSeasonsRepo.findChampionPollDue(serverNow)).length > 0;
+          if (championPollDue) {
+            const outcome = await runLeagueSeasonsMaintenanceJob(runtime, serverNow);
+            leagueSeasons = outcome.outcome;
+          }
+        } catch (error) {
+          errors.push(error);
+        }
       }
     }
     if (runPeriodic) {

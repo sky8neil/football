@@ -871,4 +871,47 @@ describe("MatchQueryService", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it("指定联赛时自动带出挂在该联赛下的杯赛，且标记 is_cup 与中文赛事名", async () => {
+    const repo = await seedRepository();
+    await repo.matches.insert(makeMatch(MATCH_A, new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "premier_league",
+      season_id: "2026_2027",
+    }));
+    await repo.matches.insert(makeMatch(MATCH_B, new Date("2026-08-09T14:00:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+    }));
+    await repo.matches.insert(makeMatch(MATCH_C, new Date("2026-08-09T15:00:00.000Z"), {
+      league_id: "la_liga",
+      season_id: "2026_2027",
+    }));
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+    const query = {
+      from: null,
+      to: null,
+      status: null,
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    };
+
+    const premier = await service.list({ ...query, league_id: "premier_league" });
+    expect(premier.items).toHaveLength(2);
+    expect(premier.items.map((item) => item.league_id).sort()).toEqual(["fa_cup", "premier_league"]);
+    expect(premier.items.find((item) => item.league_id === "fa_cup")).toMatchObject({
+      is_cup: true,
+      competition_name: "足总杯",
+    });
+    expect(premier.items.find((item) => item.league_id === "premier_league")).toMatchObject({
+      is_cup: false,
+      competition_name: "英超",
+    });
+
+    const laLiga = await service.list({ ...query, league_id: "la_liga" });
+    expect(laLiga.items).toHaveLength(1);
+    expect(laLiga.items[0]?.league_id).toBe("la_liga");
+    expect(laLiga.items.map((item) => item.league_id)).not.toContain("fa_cup");
+  });
 });

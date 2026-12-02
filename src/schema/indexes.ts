@@ -43,6 +43,12 @@ export const UNIQUE_INDEXES: readonly IndexDef[] = [
     unique: true,
   },
   {
+    collection: "result_reviews",
+    name: "uk_result_reviews_review_id",
+    fields: ["review_id"],
+    unique: true,
+  },
+  {
     collection: "predictions",
     name: "uk_user_match",
     fields: ["user_id", "match_id"],
@@ -191,6 +197,18 @@ export const QUERY_INDEXES: readonly IndexDef[] = [
     collection: "scheduler_state",
     name: "ix_scheduler_state_updated",
     fields: ["updated_at"],
+    unique: false,
+  },
+  {
+    collection: "result_reviews",
+    name: "ix_result_reviews_status_created",
+    fields: ["status", "created_at:desc"],
+    unique: false,
+  },
+  {
+    collection: "result_reviews",
+    name: "ix_result_reviews_match",
+    fields: ["match_id"],
     unique: false,
   },
   {

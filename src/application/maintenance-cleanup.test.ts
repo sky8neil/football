@@ -328,4 +328,27 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
     expect(res.deleted.provider_snapshots).toBe(0);
     expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))).toHaveLength(eventTypes.length);
   });
+
+  it("只清理超过 15 天的 football_data 快照，其他 provider_snapshots 保留", async () => {
+    const cutoff = new Date(
+      NOW.getTime() - MAINTENANCE_CLEANUP_DEFAULTS.footballDataSnapshotsRetentionDays * DAY_MS,
+    );
+    const { db, store } = makeCleanupFakeDb({
+      provider_snapshots: [
+        { _id: "fd-just-past", provider: "football_data", created_at: new Date(cutoff.getTime() - 1) },
+        { _id: "fd-exact", provider: "football_data", created_at: cutoff },
+        { _id: "fd-14d", provider: "football_data", created_at: new Date(NOW.getTime() - 14 * DAY_MS) },
+        { _id: "bsd-40d", provider: "bsd", created_at: new Date(NOW.getTime() - 40 * DAY_MS) },
+        { _id: "no-provider-40d", created_at: new Date(NOW.getTime() - 40 * DAY_MS) },
+      ],
+    });
+    const res = await new MaintenanceCleanupService({ db, namespace: NS }).run(NOW);
+    expect(res.deleted.provider_snapshots).toBe(1);
+    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((r) => r._id)).toEqual([
+      "fd-exact",
+      "fd-14d",
+      "bsd-40d",
+      "no-provider-40d",
+    ]);
+  });
 });

@@ -132,6 +132,7 @@ export class ProviderTeamSyncService {
         try {
           const providerTeams = await this.client.getTeams({
             leagueId: league.api_football_league_id,
+            leagueKey: league.league_id,
             season: req.seasonId.split("_")[0]!,
             ...(req.passSeasonId ? { seasonId: req.seasonId } : {}),
             jobType,

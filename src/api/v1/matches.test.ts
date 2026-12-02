@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import Ajv from "ajv";
+import YAML from "yaml";
+import { MatchLivePhase, MatchStatus, SCHEMA_VERSION, SettlementStatus } from "../../domain/enums.js";
 import { MatchQueryService } from "../../application/match-query.js";
 import { InMemoryRepository } from "../../infrastructure/repositories.js";
 import { getMatch, getMatches, validateMatchesQuery } from "./matches.js";
@@ -197,5 +200,108 @@ describe("GET /v1/matches", () => {
       code: "RATE_LIMITED",
     });
     expect(get).toHaveBeenCalledTimes(120);
+  });
+
+  it("按 OpenAPI 校验列表与详情响应中的杯赛、细分阶段及加时点球字段 (CR-V03-16)", async () => {
+    const repo = new InMemoryRepository();
+    const homeTeamId = "00000000-0000-4000-8000-000000000101";
+    const awayTeamId = "00000000-0000-4000-8000-000000000102";
+    const matchId = "00000000-0000-4000-8000-000000000201";
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: homeTeamId,
+      league_id: "premier_league",
+      name: "Arsenal",
+      name_zh: "阿森纳",
+      short_name: "ARS",
+      primary_color: null,
+      secondary_color: null,
+      status: "active",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: awayTeamId,
+      league_id: "premier_league",
+      name: "Chelsea",
+      name_zh: "切尔西",
+      short_name: "CHE",
+      primary_color: null,
+      secondary_color: null,
+      status: "active",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const kickoff = new Date("2026-08-09T10:00:00.000Z");
+    await repo.matches.insert({
+      schema_version: SCHEMA_VERSION,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      round_id: "final",
+      home_team_id: homeTeamId,
+      away_team_id: awayTeamId,
+      kickoff_at: kickoff,
+      kickoff_confirmed: true,
+      prediction_deadline_at: new Date(kickoff.getTime() - 600_000),
+      prediction_closed_at: new Date(kickoff.getTime() - 600_000),
+      period_anchor_at: kickoff,
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      regular_home_score: 1,
+      regular_away_score: 1,
+      extra_home_score: 1,
+      extra_away_score: 1,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+      live_phase: MatchLivePhase.PenFt,
+      display_minute: 120,
+      stoppage_time: null,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: "provider",
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: NOW,
+      settled_at: NOW,
+      created_at: kickoff,
+      updated_at: NOW,
+    });
+
+    const service = new MatchQueryService(repo, "secret");
+    const listRes = await getMatches(service, {
+      public_source: "gateway-openapi-check",
+      query: { from: FROM, to: TO, league_id: "fa_cup" },
+      server_now: NOW,
+      authenticated_user_id: null,
+      request_id: "req-openapi-matches-list",
+    });
+    const detailRes = await getMatch(service, {
+      public_source: "gateway-openapi-check",
+      match_id: matchId,
+      server_now: NOW,
+      authenticated_user_id: null,
+      request_id: "req-openapi-matches-detail",
+    });
+
+    const spec = YAML.parse(await readFile(new URL("./openapi.yaml", import.meta.url), "utf8")) as {
+      components: { schemas: Record<string, unknown> };
+    };
+    const ajv = new Ajv({ nullable: false, allErrors: true });
+    ajv.addSchema({ $id: "https://football.local/openapi.json", components: spec.components });
+    const validateList = ajv.compile({ $ref: "https://football.local/openapi.json#/components/schemas/MatchesEnvelope" });
+    const validateDetail = ajv.compile({ $ref: "https://football.local/openapi.json#/components/schemas/MatchDetailEnvelope" });
+
+    expect(validateList(listRes.body), JSON.stringify(validateList.errors)).toBe(true);
+    expect(validateDetail(detailRes.body), JSON.stringify(validateDetail.errors)).toBe(true);
+    expect(listRes.body.data.items[0]).toMatchObject({
+      competition_name: "足总杯",
+      is_cup: true,
+      live_phase: "pen_ft",
+      extra_home_score: 1,
+      penalty_home_score: 4,
+    });
   });
 });

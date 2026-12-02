@@ -13,6 +13,7 @@ import type { Match, ProviderSnapshot, Team, TeamProviderMapping } from "../doma
 import type { ApiFootballFixture } from "../provider/types.js";
 import { InMemoryRepository, type AppRepository, type UnitOfWork } from "../infrastructure/repositories.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderResultSyncService } from "./provider-result-sync.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 
 const NOW = new Date("2026-08-09T00:00:00.000Z");
@@ -52,6 +53,16 @@ function makeMatch(overrides: Partial<Match> = {}): Match {
     updated_at: NOW,
     ...overrides,
   };
+}
+
+function makeSportApiFinishedFixture(
+  providerMatchId: string,
+  status: "FT" | "AET" | "PEN",
+  score: { home: number; away: number },
+): ApiFootballFixture {
+  const fixture = makeFixture(providerMatchId, status, score, Provider.SportApi);
+  fixture.league.id = "85";
+  return fixture;
 }
 
 function makeFixture(
@@ -344,7 +355,7 @@ describe("ProviderFixtureSyncService", () => {
     },
   );
 
-  it("主赛程源首次发现已结束 fixture 时建档并走既有权威赛果采纳", async () => {
+  it("主赛程源首次发现已结束 fixture 时建档但不采信 football_data 单源赛果", async () => {
     const repo = new InMemoryRepository();
     const teams = await seedTeams(repo, Provider.FootballData);
     const fixture = makeFixture(
@@ -361,9 +372,8 @@ describe("ProviderFixtureSyncService", () => {
     );
 
     expect(outcome).toMatchObject({
-      kind: "applied",
-      result_version: 1,
-      settlement_status: SettlementStatus.Waiting,
+      kind: "pending",
+      anomaly_types: [AnomalyType.ProviderResultPending],
     });
     const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
       Provider.FootballData,
@@ -374,18 +384,11 @@ describe("ProviderFixtureSyncService", () => {
     await expect(repo.matches.findById(mapping!.match_id)).resolves.toMatchObject({
       home_team_id: teams.home_team_id,
       away_team_id: teams.away_team_id,
-      match_status: MatchStatus.Finished,
-      settlement_status: SettlementStatus.Waiting,
-      regular_home_score: 2,
-      regular_away_score: 1,
-      result_version: 1,
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
     });
-    await expect(
-      repo.matchResults.findByMatchAndVersion(mapping!.match_id, 1),
-    ).resolves.toMatchObject({
-      regular_home_score: 2,
-      regular_away_score: 1,
-    });
+    await expect(repo.matchResults.findLatestByMatch(mapping!.match_id)).resolves.toBeNull();
   });
 
   it("首次发现并重复输入同一已结束 fixture 时复用原 match_id 且不重复结算", async () => {
@@ -406,16 +409,15 @@ describe("ProviderFixtureSyncService", () => {
       new Date(NOW.getTime() + 60_000),
     );
 
+    expect(first).toMatchObject({ kind: "pending", anomaly_types: [AnomalyType.ProviderResultPending] });
     expect(second).toMatchObject({
-      kind: "unchanged",
+      kind: "pending",
       match_id: first.match_id,
-      result_version: 1,
+      anomaly_types: [AnomalyType.ProviderResultPending],
     });
     expect(first.match_id).toBeTruthy();
     await expect(repo.matches.findBySeason("2026_2027")).resolves.toHaveLength(1);
-    await expect(
-      repo.matchResults.findByMatchAndVersion(first.match_id!, 2),
-    ).resolves.toBeNull();
+    await expect(repo.matchResults.findLatestByMatch(first.match_id!)).resolves.toBeNull();
   });
 
   it("次要源首次出现不复制比赛，仍按既有比赛匹配失败处理", async () => {
@@ -545,57 +547,71 @@ describe("ProviderFixtureSyncService", () => {
     });
   });
 
-  it("将 FT + fulltime 交给赛果同步并追加 result v1", async () => {
+  it("将首次合法 FT 交给赛果同步时只进入 5 分钟二次确认而不写账本", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch();
-    await seedMatch(repo, match, "1100002", Provider.FootballData);
+    await seedMatch(repo, match, "1100002", Provider.FiveDollar);
+    const fixture = makeFixture("1100002", "FT", { home: 2, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
 
     const result = await new ProviderFixtureSyncService(repo).applyFixture(
-      makeFixture("1100002", "FT", { home: 2, away: 1 }, Provider.FootballData),
+      fixture,
       { fixture: { id: 1100002 }, score: { fulltime: { home: 2, away: 1 } } },
       NOW,
     );
 
     expect(result).toMatchObject({
-      kind: "applied",
+      kind: "pending",
       match_id: match.match_id,
-      result_version: 1,
+      anomaly_types: [],
     });
-    expect(await repo.matchResults.findByMatchAndVersion(match.match_id, 1)).toMatchObject({
-      regular_home_score: 2,
-      regular_away_score: 1,
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      finish_first_seen_at: NOW,
+      finish_first_snapshot: {
+        provider: Provider.FiveDollar,
+        home_score: 2,
+        away_score: 1,
+        seen_at: NOW,
+      },
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+      result_version: 0,
     });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
   });
 
   it("业务判断和 Provider 事实写入只使用注入的 server_now", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch();
-    await seedMatch(repo, match, "1100008", Provider.FootballData);
+    await seedMatch(repo, match, "1100008", Provider.FiveDollar);
+    const fixture = makeFixture("1100008", "FT", { home: 2, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
     const serverNow = new Date("2026-08-09T00:07:00.000Z");
 
     vi.useFakeTimers({ now: new Date("2026-08-10T12:00:00.000Z") });
     try {
       await expect(
         new ProviderFixtureSyncService(repo).applyFixture(
-          makeFixture("1100008", "FT", { home: 2, away: 1 }, Provider.FootballData),
+          fixture,
           { fixture: { id: 1100008 }, score: { fulltime: { home: 2, away: 1 } } },
           serverNow,
         ),
-      ).resolves.toMatchObject({ kind: "applied", match_id: match.match_id });
+      ).resolves.toMatchObject({ kind: "pending", match_id: match.match_id });
 
       await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
-        prediction_closed_at: serverNow,
-        finish_detected_at: serverNow,
+        finish_first_seen_at: serverNow,
+        finish_first_snapshot: {
+          provider: Provider.FiveDollar,
+          home_score: 2,
+          away_score: 1,
+          seen_at: serverNow,
+        },
+        next_poll_at: new Date(serverNow.getTime() + 5 * 60_000),
         updated_at: serverNow,
       });
-      await expect(repo.matchResults.findByMatchAndVersion(match.match_id, 1)).resolves.toMatchObject({
-        created_at: serverNow,
-      });
-      await expect(repo.providerSnapshots.findByEntity("match", match.match_id)).resolves.toEqual([
-        expect.objectContaining({ created_at: serverNow }),
-        expect.objectContaining({ created_at: serverNow }),
-        expect.objectContaining({ created_at: serverNow }),
-      ]);
+      await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
+      expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).not.toEqual([]);
+      expect((await repo.providerSnapshots.findByEntity("match", match.match_id))
+        .every((snapshot) => snapshot.created_at.getTime() === serverNow.getTime())).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -861,12 +877,13 @@ describe("ProviderFixtureSyncService", () => {
     });
   });
 
-  it("无分 finished 后合法 FT 到达：写分、进入 waiting 并 resolve 两规则", async () => {
+  it("无分 finished 后合法 FT 到达：进入二次确认但不直接写账本", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch();
-    await seedMatch(repo, match, "1100102", Provider.FootballData);
+    await seedMatch(repo, match, "1100102", Provider.FiveDollar);
     const service = new ProviderFixtureSyncService(repo);
-    const invalidFixture = makeFixture("1100102", "FT", { home: null, away: 1 }, Provider.FootballData);
+    const invalidFixture = makeFixture("1100102", "FT", { home: null, away: 1 }, Provider.FiveDollar);
+    invalidFixture.league.id = "4160026622";
     const invalidPayload = { fixture: { id: 1100102 }, score: { fulltime: { home: null, away: 1 } } };
 
     await service.applyFixture(invalidFixture, invalidPayload, NOW);
@@ -876,38 +893,42 @@ describe("ProviderFixtureSyncService", () => {
       invalidPayload,
       new Date(NOW.getTime() + 21 * 60 * 1000),
     );
-    await expect(
-      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.FinishedNoScore}`),
-    ).resolves.toMatchObject({ status: AnomalyStatus.Open, blocking: true });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+    });
 
     const legalAt = new Date(NOW.getTime() + 25 * 60 * 1000);
+    const legalFixture = makeFixture("1100102", "FT", { home: 2, away: 1 }, Provider.FiveDollar);
+    legalFixture.league.id = "4160026622";
     await expect(
       service.applyFixture(
-        makeFixture("1100102", "FT", { home: 2, away: 1 }, Provider.FootballData),
+        legalFixture,
         { fixture: { id: 1100102 }, score: { fulltime: { home: 2, away: 1 } } },
         legalAt,
       ),
-    ).resolves.toMatchObject({ kind: "applied", match_id: match.match_id, result_version: 1 });
+    ).resolves.toMatchObject({ kind: "pending", match_id: match.match_id, anomaly_types: [] });
 
     await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
-      match_status: MatchStatus.Finished,
-      settlement_status: SettlementStatus.Waiting,
-      regular_home_score: 2,
-      regular_away_score: 1,
-      result_version: 1,
-      finish_detected_at: NOW,
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      finish_first_seen_at: legalAt,
+      finish_first_snapshot: {
+        provider: Provider.FiveDollar,
+        home_score: 2,
+        away_score: 1,
+        seen_at: legalAt,
+      },
+      next_poll_at: new Date(legalAt.getTime() + 5 * 60_000),
     });
-    await expect(
-      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.FinishedNoScore}`),
-    ).resolves.toMatchObject({ status: AnomalyStatus.Resolved });
-    await expect(
-      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`),
-    ).resolves.toMatchObject({ status: AnomalyStatus.Resolved });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
   });
-  it("采纳权威赛果后 resolve 遗留的 PROVIDER_RESULT_PENDING 异常", async () => {
+  it("首次赛果二次确认阶段不 resolve 遗留的 PROVIDER_RESULT_PENDING 异常", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch();
-    await seedMatch(repo, match, "1100400", Provider.FootballData);
+    await seedMatch(repo, match, "1100400", Provider.FiveDollar);
     const anomalyKey = `${match.match_id}:${AnomalyType.ProviderResultPending}`;
 
     // 模拟"非权威单源等待"阶段留下的异常：open + 非阻塞
@@ -926,18 +947,20 @@ describe("ProviderFixtureSyncService", () => {
     });
 
     const service = new ProviderFixtureSyncService(repo);
+    const fixture = makeFixture("1100400", "FT", { home: 3, away: 0 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
     await expect(
       service.applyFixture(
-        makeFixture("1100400", "FT", { home: 3, away: 0 }, Provider.FootballData),
+        fixture,
         { fixture: { id: 1100400 }, score: { fulltime: { home: 3, away: 0 } } },
         NOW,
       ),
-    ).resolves.toMatchObject({ kind: "applied", result_version: 1 });
+    ).resolves.toMatchObject({ kind: "pending", match_id: match.match_id, anomaly_types: [] });
 
     await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
-      status: AnomalyStatus.Resolved,
-      resolution: "provider_result_adopted",
+      status: AnomalyStatus.Open,
     });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
   });
 
   it("首次无分 FT 的 settlement_status 变化必须经过既有 transition repository 入口", async () => {
@@ -993,14 +1016,14 @@ describe("ProviderFixtureSyncService", () => {
     });
   });
 
-  it("PostgreSQL JSONB 往返反序列化（observed_at 为 ISO 字符串）时仍能采纳完场赛果", async () => {
+  it("PostgreSQL JSONB 往返反序列化（observed_at 为 ISO 字符串）时仍能进入完场二次确认", async () => {
     const repo = new InMemoryRepository();
-    const teams = await seedTeams(repo, Provider.FootballData);
+    const teams = await seedTeams(repo, Provider.FiveDollar);
     const match = makeMatch({
       home_team_id: teams.home_team_id,
       away_team_id: teams.away_team_id,
     });
-    await seedMatch(repo, match, "1100202", Provider.FootballData);
+    await seedMatch(repo, match, "1100202", Provider.FiveDollar);
     const origFindByEntity = repo.providerSnapshots.findByEntity.bind(repo.providerSnapshots);
     repo.providerSnapshots.findByEntity = async (entityType, entityId) => {
       const rows = await origFindByEntity(entityType, entityId);
@@ -1010,16 +1033,27 @@ describe("ProviderFixtureSyncService", () => {
       }));
     };
 
+    const fixture = makeFixture("1100202", "FT", { home: 3, away: 0 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
     const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
-      makeFixture("1100202", "FT", { home: 3, away: 0 }, Provider.FootballData),
+      fixture,
       { fixture: { id: 1100202 }, score: { fulltime: { home: 3, away: 0 } } },
       NOW,
     );
 
     expect(outcome).toMatchObject({
-      kind: "applied",
+      kind: "pending",
       match_id: match.match_id,
-      result_version: 1,
+      anomaly_types: [],
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      finish_first_snapshot: {
+        provider: Provider.FiveDollar,
+        home_score: 3,
+        away_score: 0,
+        seen_at: NOW,
+      },
+      result_version: 0,
     });
   });
 
@@ -1224,5 +1258,384 @@ describe("ProviderFixtureSyncService", () => {
     expect(ops).toContain(`patch:${match.match_id}`);
     expect(ops).not.toContain("update");
     expect((await repo.matches.findById(match.match_id))?.compared_providers).toEqual([]);
+  });
+
+  it.each([
+    ["已有 result_version", { result_version: 1, settled_result_version: 0, result_source: ResultSource.Provider }],
+    ["recheck_status 待复查", { result_version: 0, recheck_status: "pending" as const }],
+  ])("已冻结比赛收到改分不打开 ProviderResultPending、关闭遗留 pending 并返回 unchanged：%s", async (_label, overrides) => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: NOW,
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 0,
+      ...overrides,
+    });
+    await seedMatch(repo, match, "7200100", Provider.FiveDollar);
+    await repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderResultPending,
+        { open: true, blocking: false },
+        { reason: "waiting" },
+        NOW,
+      );
+    });
+    if (match.result_version > 0) {
+      await repo.matchResults.insert({
+        schema_version: 1,
+        match_id: match.match_id,
+        result_version: match.result_version,
+        regular_home_score: 2,
+        regular_away_score: 0,
+        source: ResultSource.Provider,
+        provider_source: Provider.FiveDollar,
+        compared_providers: [Provider.FiveDollar],
+        provider_status: "FT",
+        admin_id: null,
+        reason: null,
+        created_at: NOW,
+      });
+    }
+
+    const fixture = makeFixture("7200100", "FT", { home: 3, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      fixture,
+      { fixture: { id: 7200100 }, score: { fulltime: { home: 3, away: 1 } } },
+      NOW,
+    );
+
+    expect(outcome).toEqual({
+      kind: "unchanged",
+      match_id: match.match_id,
+      result_version: match.result_version,
+      settlement_status: SettlementStatus.Waiting,
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      result_version: match.result_version,
+      regular_home_score: 2,
+      regular_away_score: 0,
+    });
+    if (match.result_version > 0) {
+      await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toMatchObject({
+        result_version: match.result_version,
+        regular_home_score: 2,
+        regular_away_score: 0,
+      });
+    } else {
+      await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
+    }
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Resolved,
+      blocking: false,
+      resolution: "provider_result_adopted",
+      resolved_at: NOW,
+    });
+  });
+
+  it("未冻结比赛双源比分不一致时记录非阻塞 second_confirm_mismatch，不打开 ProviderResultConflict", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch();
+    await seedMatch(repo, match, "7200400", Provider.FiveDollar);
+    await repo.providerSnapshots.insert({
+      schema_version: 1,
+      snapshot_id: newUuid(),
+      provider: Provider.FootballData,
+      entity_type: "match",
+      entity_id: match.match_id,
+      provider_entity_id: "7200400",
+      event_type: "result_observed",
+      payload: {
+        provider_result_observation: {
+          provider: Provider.FootballData,
+          status: "finished",
+          score: { home: 3, away: 1 },
+          raw_status: "FT",
+          observed_at: NOW.toISOString(),
+        },
+      },
+      created_at: NOW,
+    });
+
+    const fixture = makeFixture("7200400", "FT", { home: 2, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      fixture,
+      { fixture: { id: 7200400 }, score: { fulltime: { home: 2, away: 1 } } },
+      NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "pending",
+      match_id: match.match_id,
+      anomaly_types: [AnomalyType.ProviderResultPending],
+    });
+    expect(await repo.anomalies.findOpenBlockingByMatch(match.match_id)).toEqual([]);
+    expect(
+      await repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultConflict}`),
+    ).toBeNull();
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+      blocking: false,
+      details: {
+        reason: "second_confirm_mismatch",
+        compared_providers: [Provider.FootballData, Provider.FiveDollar],
+      },
+    });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
+  });
+
+  it("已冻结比赛收到不一致双源观察不打开阻塞 ProviderResultConflict 也不打开 ProviderResultPending", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: NOW,
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 0,
+      result_version: 1,
+      result_source: ResultSource.Provider,
+    });
+    await seedMatch(repo, match, "7200300", Provider.FiveDollar);
+    await repo.matchResults.insert({
+      schema_version: 1,
+      match_id: match.match_id,
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 0,
+      source: ResultSource.Provider,
+      provider_source: Provider.FiveDollar,
+      compared_providers: [Provider.FiveDollar],
+      provider_status: "FT",
+      admin_id: null,
+      reason: null,
+      created_at: NOW,
+    });
+    await repo.providerSnapshots.insert({
+      schema_version: 1,
+      snapshot_id: newUuid(),
+      provider: Provider.FootballData,
+      entity_type: "match",
+      entity_id: match.match_id,
+      provider_entity_id: "7200300",
+      event_type: "result_observed",
+      payload: {
+        provider_result_observation: {
+          provider: Provider.FootballData,
+          status: "finished",
+          score: { home: 0, away: 0 },
+          raw_status: "FT",
+          observed_at: NOW.toISOString(),
+        },
+      },
+      created_at: NOW,
+    });
+
+    const fixture = makeFixture("7200300", "FT", { home: 3, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      fixture,
+      { fixture: { id: 7200300 }, score: { fulltime: { home: 3, away: 1 } } },
+      NOW,
+    );
+
+    expect(outcome).toEqual({
+      kind: "unchanged",
+      match_id: match.match_id,
+      result_version: 1,
+      settlement_status: SettlementStatus.Waiting,
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 0,
+    });
+    expect(await repo.anomalies.findOpenBlockingByMatch(match.match_id)).toEqual([]);
+    expect(
+      await repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultConflict}`),
+    ).toBeNull();
+    expect(
+      await repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).toBeNull();
+  });
+
+  it("result_source 为 Admin 时仍走 applyFinishedFixture", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: NOW,
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 2,
+      regular_away_score: 0,
+      result_version: 1,
+      result_source: ResultSource.Admin,
+    });
+    await seedMatch(repo, match, "7200200", Provider.FiveDollar);
+    await repo.matchResults.insert({
+      schema_version: 1,
+      match_id: match.match_id,
+      result_version: 1,
+      regular_home_score: 2,
+      regular_away_score: 0,
+      source: ResultSource.Admin,
+      provider_status: null,
+      admin_id: "admin-1",
+      reason: "official",
+      created_at: NOW,
+    });
+    const fixture = makeFixture("7200200", "FT", { home: 1, away: 0 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+    const spy = vi.spyOn(ProviderResultSyncService.prototype, "applyFinishedFixture");
+    try {
+      await new ProviderFixtureSyncService(repo).applyFixture(fixture, { fixture }, NOW);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("sp AET 已有常规比分时不覆盖 90 分钟比分，并记非阻塞 DIAG_PROVIDER_RESULT_PENDING", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({ regular_home_score: 2, regular_away_score: 1 });
+    await seedMatch(repo, match, "7100001", Provider.SportApi);
+
+    const result = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeSportApiFinishedFixture("7100001", "AET", { home: 3, away: 2 }),
+      {},
+      NOW,
+    );
+
+    expect(result).toMatchObject({
+      kind: "pending",
+      match_id: match.match_id,
+      anomaly_types: [AnomalyType.ProviderResultPending],
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      regular_home_score: 2,
+      regular_away_score: 1,
+      result_version: 0,
+      updated_at: NOW,
+    });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      type: AnomalyType.ProviderResultPending,
+      blocking: false,
+      status: AnomalyStatus.Open,
+      details: {
+        reason: "sportapi_extra_time_score_not_regular",
+        raw_status: "AET",
+        provider_score: { home: 3, away: 2 },
+        regular_score: { home: 2, away: 1 },
+      },
+    });
+    expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ event_type: "result_observed" })]),
+    );
+  });
+
+  it("sp PEN 无常规比分时不写比赛，异常 regular_score 为 null", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch();
+    await seedMatch(repo, match, "7100002", Provider.SportApi);
+
+    const result = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeSportApiFinishedFixture("7100002", "PEN", { home: 2, away: 2 }),
+      {},
+      NOW,
+    );
+
+    expect(result).toMatchObject({
+      kind: "pending",
+      match_id: match.match_id,
+      anomaly_types: [AnomalyType.ProviderResultPending],
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      match_status: MatchStatus.Scheduled,
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      result_source: null,
+      updated_at: NOW,
+    });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      type: AnomalyType.ProviderResultPending,
+      blocking: false,
+      details: {
+        reason: "sportapi_extra_time_score_not_regular",
+        raw_status: "PEN",
+        provider_score: { home: 2, away: 2 },
+        regular_score: null,
+      },
+    });
+    expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ event_type: "result_observed" })]),
+    );
+  });
+
+  it("sp FT 与主源一致时进入二次确认而不直接写账本", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch();
+    await seedMatch(repo, match, "7100003", Provider.SportApi);
+    // 英超主源是 5dollar。先有一致的 FT 观测时，sp 的 FT 会进入二次确认。
+    await repo.providerSnapshots.insert({
+      schema_version: 1,
+      snapshot_id: newUuid(),
+      provider: Provider.FiveDollar,
+      entity_type: "match",
+      entity_id: match.match_id,
+      provider_entity_id: "5d-7100003",
+      event_type: "result_observed",
+      payload: {
+        provider_result_observation: {
+          provider: Provider.FiveDollar,
+          status: "finished",
+          score: { home: 2, away: 1 },
+          raw_status: "FT",
+          observed_at: NOW,
+        },
+      },
+      created_at: NOW,
+    });
+
+    const result = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeSportApiFinishedFixture("7100003", "FT", { home: 2, away: 1 }),
+      {},
+      NOW,
+    );
+
+    expect(result).toMatchObject({
+      kind: "pending",
+      match_id: match.match_id,
+      anomaly_types: [],
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      finish_first_snapshot: {
+        provider: Provider.FiveDollar,
+        home_score: 2,
+        away_score: 1,
+        seen_at: NOW,
+      },
+      next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
+    });
+    await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
   });
 });

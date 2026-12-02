@@ -8,6 +8,7 @@ import {
 } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
+import { deriveMatchStage } from "../domain/match-stage.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
 import { computePredictionDeadline } from "../domain/time.js";
 import type { Match, ProviderSnapshot } from "../domain/types.js";
@@ -90,10 +91,14 @@ function buildMatch(
     league_id: league.league_id,
     season_id: seasonId ?? activeLeagueSeason(league, serverNow).season_id,
     round_id: fixture.roundId,
+    round_name: fixture.round,
+    stage: fixture.stage ?? deriveMatchStage(fixture.round),
     home_team_id: homeTeamId,
     away_team_id: awayTeamId,
     kickoff_at: fixture.kickoffAt,
     kickoff_confirmed: fixture.kickoffConfirmed,
+    // 到期比赛轮询的入口：开球前 3 分钟进入单场轮询窗口。
+    next_poll_at: fixture.kickoffAt === null ? null : new Date(fixture.kickoffAt.getTime() - 3 * 60_000),
     prediction_deadline_at: predictionDeadlineAt,
     prediction_closed_at: predictionClosedAt,
     period_anchor_at: null,
@@ -284,7 +289,11 @@ export class ProviderScheduleSyncService {
             ? lockedCandidates.find((item) => item.match_id === previousId) ?? null
             : await findMatchForUpdate(previousId);
           if (lockedPrev !== null && lockedPrev.superseded_by === candidate.match_id) {
-            await patchMatchFields(previousId, { superseded_by: match.match_id, updated_at: serverNow });
+            await patchMatchFields(previousId, {
+              superseded_by: match.match_id,
+              next_poll_at: null,
+              updated_at: serverNow,
+            });
           }
         }
         await patchMatchFields(candidate.match_id, {
@@ -292,6 +301,7 @@ export class ProviderScheduleSyncService {
             ? { prediction_closed_at: inheritedClosedAt }
             : {}),
           superseded_by: match.match_id,
+          next_poll_at: null,
           updated_at: serverNow,
         });
       }

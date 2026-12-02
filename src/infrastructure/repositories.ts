@@ -9,6 +9,7 @@
  * - job_locks UNIQUE(lock_key)，lease 过期可接管
  * - match_results immutable 且 UNIQUE(match_id, result_version)，result_version 只允许
  *   严格递增写入（旧版本不可覆盖账本）
+ * - result_reviews UNIQUE(review_id)（uk_result_reviews_review_id）
  * - settlements UNIQUE(match_id, result_version, rule_version)
  * - settlement_items UNIQUE(settlement_id, prediction_id)
  *
@@ -67,6 +68,9 @@ import type {
   MatchProviderMapping,
   MatchResult,
   Prediction,
+  ResultReview,
+  ResultReviewKind,
+  ResultReviewStatus,
   ProviderSnapshot,
   ProviderReconcileTodo,
   RankingEntry,
@@ -435,6 +439,7 @@ export interface MatchRepository {
   findSettlementFallbackPage(query: SettlementTodoQuery): Promise<Match[]>;
   /** RP09：按比赛窗口在数据库侧筛选候选，避免整赛季读入内存。 */
   findActiveWindow(query: ActiveWindowQuery): Promise<Match[]>;
+  findDueByNextPollAt(now: Date): Promise<Match[]>;
   insert(match: Match): Promise<void>;
   update(match: Match): Promise<void>;
   /** 事务内按 match_id 行锁读取。事务外必须拒绝；缺失返回 null。 */
@@ -522,6 +527,21 @@ export interface MatchResultRepository {
    * 该 match 现有最大版本（旧版本抛 StaleResultVersionError）。
    */
   insert(matchResult: MatchResult): Promise<void>;
+}
+
+export interface ResultReviewListQuery {
+  status: ResultReviewStatus | null;
+  kind: ResultReviewKind | null;
+}
+
+/** 赛果复查单据：按 review_id 读写；列表与按比赛查询均按 created_at 倒序。 */
+export interface ResultReviewRepository {
+  findById(reviewId: string): Promise<ResultReview | null>;
+  findByIdForUpdate(reviewId: string): Promise<ResultReview | null>;
+  list(query: ResultReviewListQuery): Promise<ResultReview[]>;
+  findByMatchId(matchId: string): Promise<ResultReview[]>;
+  insert(review: ResultReview): Promise<void>;
+  update(review: ResultReview): Promise<void>;
 }
 
 /** 结算单账本：UNIQUE(match_id, result_version, rule_version)，状态/phase 基础读写。 */
@@ -704,6 +724,8 @@ export interface UnitOfWork {
   matches: MatchRepository;
   predictions: PredictionRepository;
   matchResults: MatchResultRepository;
+  /** 旧适配器未实现时，赛果复查必须 fail closed。 */
+  resultReviews?: ResultReviewRepository;
   settlements: SettlementRepository;
   settlementItems: SettlementItemRepository;
   unlocks: UnlockRepository;
@@ -726,6 +748,7 @@ export interface UnitOfWork {
 export interface LeagueSeasonRepository {
   findByKey(leagueId: string, seasonId: string): Promise<LeagueSeason | null>;
   findByLeague(leagueId: string): Promise<LeagueSeason[]>;
+  findChampionPollDue(now: Date): Promise<LeagueSeason[]>;
   insert(season: LeagueSeason): Promise<void>;
   update(season: LeagueSeason): Promise<void>;
 }
@@ -770,6 +793,7 @@ interface InMemoryStore {
   predictionsByUserCanonicalMatch: Map<string, Prediction>;
   predictionsByUserKey: Map<string, Prediction>;
   matchResultsByKey: Map<string, MatchResult>;
+  resultReviewsById: Map<string, ResultReview>;
   settlementsById: Map<string, SettlementDoc>;
   settlementsByKey: Map<string, SettlementDoc>;
   settlementItemsByKey: Map<string, SettlementItem>;
@@ -809,6 +833,7 @@ function createStore(): InMemoryStore {
     predictionsByUserCanonicalMatch: new Map(),
     predictionsByUserKey: new Map(),
     matchResultsByKey: new Map(),
+    resultReviewsById: new Map(),
     settlementsById: new Map(),
     settlementsByKey: new Map(),
     settlementItemsByKey: new Map(),
@@ -877,6 +902,41 @@ function groupMemberKey(groupId: string, userId: string): string {
   return `${groupId}\u0000${userId}`;
 }
 
+function compareResultReviewCreatedDesc(left: ResultReview, right: ResultReview): number {
+  const byCreated = right.created_at.getTime() - left.created_at.getTime();
+  if (byCreated !== 0) return byCreated;
+  if (left.review_id === right.review_id) return 0;
+  return left.review_id < right.review_id ? 1 : -1;
+}
+
+function compareMatchIdAsc(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function isDueByNextPollAt(match: Match, nowMs: number): boolean {
+  if (match.superseded_by != null) return false;
+  if (match.next_poll_at instanceof Date && match.next_poll_at.getTime() <= nowMs) return true;
+  if (match.next_poll_at != null) return false;
+  if (match.match_status !== MatchStatus.Scheduled && match.match_status !== MatchStatus.Live) return false;
+  return match.kickoff_at instanceof Date && match.kickoff_at.getTime() <= nowMs;
+}
+
+function compareDueByNextPollAt(left: Match, right: Match): number {
+  const leftPoll = left.next_poll_at instanceof Date ? left.next_poll_at.getTime() : null;
+  const rightPoll = right.next_poll_at instanceof Date ? right.next_poll_at.getTime() : null;
+  if (leftPoll !== null && rightPoll !== null) {
+    if (leftPoll !== rightPoll) return leftPoll - rightPoll;
+    return compareMatchIdAsc(left.match_id, right.match_id);
+  }
+  if (leftPoll !== null) return -1;
+  if (rightPoll !== null) return 1;
+  const leftKickoff = left.kickoff_at instanceof Date ? left.kickoff_at.getTime() : Number.POSITIVE_INFINITY;
+  const rightKickoff = right.kickoff_at instanceof Date ? right.kickoff_at.getTime() : Number.POSITIVE_INFINITY;
+  if (leftKickoff !== rightKickoff) return leftKickoff - rightKickoff;
+  return compareMatchIdAsc(left.match_id, right.match_id);
+}
+
 function rankingKey(
   periodType: RankingEntry["period_type"],
   periodKey: string,
@@ -908,6 +968,14 @@ export class InMemoryRepository implements AppRepository {
     return {
       findByKey: async (leagueId, seasonId) => store.get(`${leagueId}|${seasonId}`) ?? null,
       findByLeague: async (leagueId) => [...store.values()].filter((season) => season.league_id === leagueId),
+      findChampionPollDue: async (now) => [...store.values()].filter((season) => (
+        season.completion_status === "completed" &&
+        season.champion_status !== "confirmed" &&
+        season.champion_status !== "needs_review" &&
+        season.champion_source !== "manual" &&
+        season.champion_next_poll_at instanceof Date &&
+        season.champion_next_poll_at.getTime() <= now.getTime()
+      )),
       insert: async (season) => {
         const key = `${season.league_id}|${season.season_id}`;
         if (store.has(key)) throw new UniqueConstraintError("league_seasons", "uk_league_seasons_league_season", { league_id: season.league_id, season_id: season.season_id });
@@ -1136,6 +1204,7 @@ export class InMemoryRepository implements AppRepository {
       findSettlementTodos: (query) => self.findSettlementTodos(query),
       findSettlementFallbackPage: (query) => self.findSettlementFallbackPage(query),
       findActiveWindow: (query) => self.findActiveWindow(query),
+      findDueByNextPollAt: (now) => self.findDueByNextPollAt(now),
       insert: (match) => self.insertMatch(match),
       update: (match) => self.updateMatch(match),
       findByIdForUpdate: (matchId) => self.findMatchByIdForUpdate(matchId),
@@ -1210,6 +1279,18 @@ export class InMemoryRepository implements AppRepository {
         self.findMatchResultByKey(matchId, resultVersion),
       findLatestByMatch: async (matchId) => self.findLatestMatchResult(matchId),
       insert: (matchResult) => self.insertMatchResult(matchResult),
+    };
+  }
+
+  get resultReviews(): ResultReviewRepository {
+    const self = this;
+    return {
+      findById: (reviewId) => self.findResultReviewById(reviewId),
+      findByIdForUpdate: (reviewId) => self.findResultReviewByIdForUpdate(reviewId),
+      list: (query) => self.listResultReviews(query),
+      findByMatchId: (matchId) => self.findResultReviewsByMatchId(matchId),
+      insert: (review) => self.insertResultReview(review),
+      update: (review) => self.updateResultReview(review),
     };
   }
 
@@ -1858,6 +1939,13 @@ export class InMemoryRepository implements AppRepository {
     return selectActiveWindow(this.store.matchesById.values(), query);
   }
 
+  private async findDueByNextPollAt(now: Date): Promise<Match[]> {
+    const nowMs = now.getTime();
+    return [...this.store.matchesById.values()]
+      .filter((match) => isDueByNextPollAt(match, nowMs))
+      .sort(compareDueByNextPollAt);
+  }
+
   private async insertMatch(match: Match): Promise<void> {
     if (this.store.matchesById.has(match.match_id)) {
       throw new UniqueConstraintError("matches", "pk_match", { match_id: match.match_id });
@@ -2192,6 +2280,58 @@ export class InMemoryRepository implements AppRepository {
       if (this.store.matchResultsByKey.get(key) === matchResult) {
         this.store.matchResultsByKey.delete(key);
       }
+    });
+  }
+
+  // ---- result_reviews ----
+
+  private async findResultReviewById(reviewId: string): Promise<ResultReview | null> {
+    return this.store.resultReviewsById.get(reviewId) ?? null;
+  }
+
+  private async findResultReviewByIdForUpdate(reviewId: string): Promise<ResultReview | null> {
+    this.requireLockTransaction();
+    return this.findResultReviewById(reviewId);
+  }
+
+  private async listResultReviews(query: ResultReviewListQuery): Promise<ResultReview[]> {
+    return [...this.store.resultReviewsById.values()]
+      .filter((review) => query.status === null || review.status === query.status)
+      .filter((review) => query.kind === null || review.kind === query.kind)
+      .sort(compareResultReviewCreatedDesc);
+  }
+
+  private async findResultReviewsByMatchId(matchId: string): Promise<ResultReview[]> {
+    return [...this.store.resultReviewsById.values()]
+      .filter((review) => review.match_id === matchId)
+      .sort(compareResultReviewCreatedDesc);
+  }
+
+  private async insertResultReview(review: ResultReview): Promise<void> {
+    assertSchemaVersion(review.schema_version);
+    if (this.store.resultReviewsById.has(review.review_id)) {
+      throw new UniqueConstraintError("result_reviews", "uk_result_reviews_review_id", {
+        review_id: review.review_id,
+      });
+    }
+    this.store.resultReviewsById.set(review.review_id, review);
+    this.logUndo(() => {
+      if (this.store.resultReviewsById.get(review.review_id) === review) {
+        this.store.resultReviewsById.delete(review.review_id);
+      }
+    });
+  }
+
+  private async updateResultReview(review: ResultReview): Promise<void> {
+    assertSchemaVersion(review.schema_version);
+    const old = this.store.resultReviewsById.get(review.review_id);
+    if (old === undefined) {
+      throw new DocumentNotFoundError("result_reviews", review.review_id);
+    }
+    this.store.resultReviewsById.set(review.review_id, review);
+    this.logUndo(() => {
+      if (this.store.resultReviewsById.get(review.review_id) !== review) return;
+      this.store.resultReviewsById.set(review.review_id, old);
     });
   }
 

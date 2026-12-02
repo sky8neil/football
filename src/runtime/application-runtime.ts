@@ -18,6 +18,7 @@ import { ProviderPostFinishVerifyService } from "../application/provider-post-fi
 import { ProviderReconcileService } from "../application/provider-reconcile.js";
 import { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
 import { ProviderSyncDispatcher } from "../application/provider-sync-dispatcher.js";
+import { fetchWikidataChampion, resolveChampionSelection } from "../provider/wikidata-champion-client.js";
 import type { SettlementTimerOptions } from "../application/settlement-timer.js";
 import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SyncJobType } from "../domain/enums.js";
@@ -142,6 +143,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     ...(input.authSessions === undefined ? {} : { authSessions: input.authSessions }),
     log: logger,
   });
+  const leagueStatusService = new LeagueStatusService(input.repo);
   return {
     db: input.db,
     namespace: input.namespace,
@@ -152,7 +154,19 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     providerRegistry,
     providerDispatcher,
     providerReconcile,
-    leagueSeasons: new LeagueSeasonMaintenanceService(input.repo, logger),
+    leagueSeasons: new LeagueSeasonMaintenanceService(
+      input.repo,
+      logger,
+      async (leagueId, seasonId) => {
+        const champion = await fetchWikidataChampion({ league_id: leagueId, season_id: seasonId });
+        const teamsRepo = input.repo.teams;
+        const localTeams = teamsRepo === undefined || teamsRepo.findAll === undefined ? [] : await teamsRepo.findAll();
+        return resolveChampionSelection(champion.candidates, localTeams);
+      },
+      () => {
+        leagueStatusService.invalidate();
+      },
+    ),
     providerStaleRecovery,
     schedulerState,
     levelFirstEvalAsOf,
@@ -167,7 +181,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     services: {
       session: new SessionService(input.repo),
       matches: new MatchQueryService(input.repo, input.matchCursorSecret),
-      league_status: new LeagueStatusService(input.repo),
+      league_status: leagueStatusService,
     },
   };
 }

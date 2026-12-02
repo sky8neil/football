@@ -265,6 +265,8 @@ describe("ProviderResultSyncService", () => {
       regular_away_score: 1,
       result_version: 1,
       result_source: ResultSource.Provider,
+      result_provider: null,
+      result_provider_used: null,
       prediction_closed_at: NOW,
       finish_detected_at: NOW,
     });
@@ -338,6 +340,52 @@ describe("ProviderResultSyncService", () => {
       blocking: true,
       resolved_at: NOW,
       resolution: "provider_valid_final_score",
+    });
+  });
+
+  it("写入新账本后 resolve 遗留的 PROVIDER_RESULT_CONFLICT anomaly", async () => {
+    const repo = await setup(
+      {
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Waiting,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        result_version: 1,
+        result_source: ResultSource.Provider,
+        finish_detected_at: NOW,
+      },
+      makeResult(),
+    );
+    await repo.anomalies.insert({
+      schema_version: 1,
+      anomaly_id: newUuid(),
+      anomaly_key: `${MATCH_ID}:${AnomalyType.ProviderResultConflict}`,
+      match_id: MATCH_ID,
+      type: AnomalyType.ProviderResultConflict,
+      blocking: true,
+      status: AnomalyStatus.Open,
+      first_seen_at: new Date(NOW.getTime() - 60_000),
+      last_seen_at: new Date(NOW.getTime() - 60_000),
+      occurrence_count: 1,
+      details: {},
+      resolved_at: null,
+      resolution: null,
+    });
+
+    const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(
+      makeFixture({ fulltime: { home: 3, away: 1 } }),
+      {},
+      NOW,
+    );
+
+    expect(outcome).toMatchObject({ kind: "applied", result_version: 2 });
+    await expect(
+      repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderResultConflict}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Resolved,
+      blocking: true,
+      resolved_at: NOW,
+      resolution: "provider_result_adopted",
     });
   });
 
@@ -494,16 +542,21 @@ describe("ProviderResultSyncService", () => {
     expect(watched.calls).not.toContain("update");
     expect(Object.keys(watched.patches[0] ?? {}).sort()).toEqual([
       "compared_providers",
+      "display_minute",
       "finish_detected_at",
+      "live_phase",
       "match_status",
       "prediction_closed_at",
       "regular_away_score",
       "regular_home_score",
       "result_provider",
+      "result_provider_used",
       "result_source",
       "result_version",
+      "stoppage_time",
       "updated_at",
     ]);
+    expect(watched.patches[0]?.result_provider_used).toBeNull();
   });
 
   it("已结算赛果变化不覆写 settled_at 与 settled_result_version", async () => {
@@ -606,5 +659,92 @@ describe("ProviderResultSyncService", () => {
       "compared_providers",
       "updated_at",
     ]);
+  });
+
+  it("AET 写入加时净增与 live_phase，结算仍用 90 分钟比分", async () => {
+    const repo = await setup();
+    const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(
+      makeFixture({
+        rawStatus: "AET",
+        fulltime: { home: 2, away: 2 },
+        extraScore: { home: 1, away: 0 },
+      }),
+      {},
+      NOW,
+    );
+
+    expect(outcome).toMatchObject({ kind: "applied" });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      regular_home_score: 2,
+      regular_away_score: 2,
+      extra_home_score: 1,
+      extra_away_score: 0,
+      live_phase: "aet",
+    });
+  });
+
+  it("PEN 写入点球比分与 live_phase，常规比分保持 90 分钟", async () => {
+    const repo = await setup();
+    const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(
+      makeFixture({
+        rawStatus: "PEN",
+        fulltime: { home: 1, away: 1 },
+        extraScore: { home: 0, away: 0 },
+        penaltyScore: { home: 4, away: 3 },
+      }),
+      {},
+      NOW,
+    );
+
+    expect(outcome).toMatchObject({ kind: "applied" });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      regular_home_score: 1,
+      regular_away_score: 1,
+      extra_home_score: 0,
+      extra_away_score: 0,
+      penalty_home_score: 4,
+      penalty_away_score: 3,
+      live_phase: "pen_ft",
+    });
+  });
+
+  it("applyFinishedFixture 同步将有效数据源写入 result_provider 与 result_provider_used (CR-V03-09)", async () => {
+    const repo = await setup();
+    await repo.matchProviderMappings.insert({
+      ...makeProviderMapping(),
+      provider: Provider.FiveDollar,
+    });
+    await new ProviderResultSyncService(repo).applyFinishedFixture(
+      {
+        ...makeFixture({ provider: Provider.FiveDollar }),
+        resultProvider: Provider.Bsd,
+        comparedProviders: [Provider.Bsd],
+      },
+      {},
+      NOW,
+    );
+
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      result_provider: Provider.Bsd,
+      result_provider_used: Provider.Bsd,
+      compared_providers: [Provider.Bsd],
+    });
+
+    const repo2 = await setup();
+    await repo2.matchProviderMappings.insert({
+      ...makeProviderMapping(),
+      provider: Provider.FiveDollar,
+    });
+    await new ProviderResultSyncService(repo2).applyFinishedFixture(
+      makeFixture({
+        provider: Provider.FiveDollar,
+      }),
+      {},
+      NOW,
+    );
+    expect(await repo2.matches.findById(MATCH_ID)).toMatchObject({
+      result_provider: Provider.FiveDollar,
+      result_provider_used: Provider.FiveDollar,
+    });
   });
 });

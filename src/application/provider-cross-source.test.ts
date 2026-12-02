@@ -319,7 +319,7 @@ describe("ensureCrossSourceMatchMapping", () => {
       { provider: "football_data", status: "finished", score: { home: 2, away: 1 }, raw_status: "FT", observed_at: NOW },
       { provider: "5dollar", status: "finished", score: { home: 2, away: 1 }, raw_status: "FT", observed_at: NOW },
     ], NOW, NOW);
-    expect(agreed).toMatchObject({ kind: "adopt", provider: "football_data", score: { home: 2, away: 1 } });
+    expect(agreed).toMatchObject({ kind: "adopt", provider: "5dollar", score: { home: 2, away: 1 } });
 
     const conflicted = decideProviderResultAdoption("premier_league", [
       { provider: "football_data", status: "finished", score: { home: 2, away: 1 }, raw_status: "FT", observed_at: NOW },

@@ -1,0 +1,171 @@
+import { describe, expect, it } from "vitest";
+import {
+  CHAMPION_POLL_INTERVAL_MS,
+  CHAMPION_POLL_TIMEOUT_MS,
+  applyChampionPollResult,
+  planChampionPoll,
+  type ChampionPollState,
+} from "./champion-poll.js";
+
+const NOW = new Date("2026-05-24T12:00:00.000Z");
+
+function completed(
+  overrides: Partial<
+    ChampionPollState & {
+      champion_poll_started_at?: Date | null;
+      champion_poll_attempts?: number;
+    }
+  > = {},
+): ChampionPollState & {
+  champion_poll_started_at?: Date | null;
+  champion_poll_attempts?: number;
+} {
+  return {
+    completion_status: "completed",
+    champion_status: "none",
+    champion_source: null,
+    champion_next_poll_at: null,
+    ...overrides,
+  };
+}
+
+describe("planChampionPoll", () => {
+  it("completion_status 为 open 时不查", () => {
+    expect(
+      planChampionPoll(completed({ completion_status: "open" }), NOW),
+    ).toEqual({ action: "none", reason: "not_completed" });
+  });
+
+  it("champion_source 为 manual 时不查，即使 champion_status 是 none", () => {
+    expect(
+      planChampionPoll(
+        completed({ champion_source: "manual", champion_status: "none" }),
+        NOW,
+      ),
+    ).toEqual({ action: "none", reason: "manual_override" });
+  });
+
+  it("champion_status 为 confirmed 时不查", () => {
+    expect(
+      planChampionPoll(completed({ champion_status: "confirmed" }), NOW),
+    ).toEqual({ action: "none", reason: "confirmed" });
+  });
+
+  it("champion_status 为 needs_review 时不查", () => {
+    expect(
+      planChampionPoll(completed({ champion_status: "needs_review" }), NOW),
+    ).toEqual({ action: "none", reason: "needs_review" });
+  });
+
+  it("champion_next_poll_at 是未来时间时不查", () => {
+    expect(
+      planChampionPoll(
+        completed({
+          champion_status: "polling",
+          champion_next_poll_at: new Date(NOW.getTime() + 1),
+        }),
+        NOW,
+      ),
+    ).toEqual({ action: "none", reason: "not_due" });
+  });
+
+  it("champion_next_poll_at 为 null 时立刻查", () => {
+    expect(
+      planChampionPoll(completed({ champion_next_poll_at: null }), NOW),
+    ).toEqual({ action: "query" });
+  });
+
+  it("champion_next_poll_at 正好等于 now 时查", () => {
+    expect(
+      planChampionPoll(
+        completed({
+          champion_status: "polling",
+          champion_next_poll_at: new Date(NOW.getTime()),
+        }),
+        NOW,
+      ),
+    ).toEqual({ action: "query" });
+  });
+});
+
+describe("applyChampionPollResult", () => {
+  it("拿到队名时 confirmed，写入 wikidata，next_poll_at 为 null", () => {
+    expect(
+      applyChampionPollResult(
+        completed({
+          champion_poll_started_at: new Date("2026-05-24T10:00:00.000Z"),
+          champion_poll_attempts: 4,
+        }),
+        "  Arsenal  ",
+        NOW,
+      ),
+    ).toEqual({
+      champion_status: "confirmed",
+      champion_team_name: "Arsenal",
+      champion_source: "wikidata",
+      champion_next_poll_at: null,
+    });
+  });
+
+  it("传入结构化冠军与 qid 时一并写入 champion_wikidata_qid (CR-V03-11)", () => {
+    expect(
+      applyChampionPollResult(
+        completed(),
+        { team_name: "  阿森纳  ", qid: "Q9617" },
+        NOW,
+      ),
+    ).toEqual({
+      champion_status: "confirmed",
+      champion_team_name: "阿森纳",
+      champion_source: "wikidata",
+      champion_wikidata_qid: "Q9617",
+      champion_next_poll_at: null,
+    });
+  });
+
+  it("第一次失败时 polling，补上 poll_started_at，attempts 为 1", () => {
+    expect(applyChampionPollResult(completed(), null, NOW)).toEqual({
+      champion_status: "polling",
+      champion_poll_started_at: NOW,
+      champion_poll_attempts: 1,
+      champion_next_poll_at: new Date(NOW.getTime() + CHAMPION_POLL_INTERVAL_MS),
+    });
+  });
+
+  it("失败但已有 poll_started_at 且未满 72 小时：保持 started_at，attempts 递增", () => {
+    const started = new Date(NOW.getTime() - 60 * 60 * 1000);
+    expect(
+      applyChampionPollResult(
+        completed({
+          champion_status: "polling",
+          champion_poll_started_at: started,
+          champion_poll_attempts: 3,
+        }),
+        "   ",
+        NOW,
+      ),
+    ).toEqual({
+      champion_status: "polling",
+      champion_poll_attempts: 4,
+      champion_next_poll_at: new Date(NOW.getTime() + CHAMPION_POLL_INTERVAL_MS),
+    });
+  });
+
+  it("失败且已超过 72 小时：needs_review，next_poll_at 为 null", () => {
+    const started = new Date(NOW.getTime() - CHAMPION_POLL_TIMEOUT_MS);
+    expect(
+      applyChampionPollResult(
+        completed({
+          champion_status: "polling",
+          champion_poll_started_at: started,
+          champion_poll_attempts: 8,
+        }),
+        "",
+        NOW,
+      ),
+    ).toEqual({
+      champion_status: "needs_review",
+      champion_next_poll_at: null,
+    });
+  });
+});

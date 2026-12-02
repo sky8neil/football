@@ -17,6 +17,25 @@ export const MatchStatus = {
 } as const;
 export type MatchStatus = (typeof MatchStatus)[keyof typeof MatchStatus];
 
+export const MatchLivePhase = {
+  PreMatch: "pre_match",
+  FirstHalf: "first_half",
+  FirstHalfStoppage: "first_half_stoppage",
+  Halftime: "halftime",
+  SecondHalf: "second_half",
+  SecondHalfStoppage: "second_half_stoppage",
+  EtFirstHalf: "et_first_half",
+  EtFirstHalfStoppage: "et_first_half_stoppage",
+  EtHalftime: "et_halftime",
+  EtSecondHalf: "et_second_half",
+  EtSecondHalfStoppage: "et_second_half_stoppage",
+  Penalties: "penalties",
+  Ft: "ft",
+  Aet: "aet",
+  PenFt: "pen_ft",
+} as const;
+export type MatchLivePhase = (typeof MatchLivePhase)[keyof typeof MatchLivePhase];
+
 export const SettlementStatus = {
   Pending: "pending",
   Waiting: "waiting",
@@ -91,6 +110,12 @@ export const LeagueId = {
   Ligue1: "ligue_1",
   ChineseSuperLeague: "chinese_super_league",
   ChampionsLeague: "champions_league",
+  FaCup: "fa_cup",
+  EflCup: "efl_cup",
+  CopaDelRey: "copa_del_rey",
+  CoppaItalia: "coppa_italia",
+  DfbPokal: "dfb_pokal",
+  CoupeDeFrance: "coupe_de_france",
 } as const;
 export type LeagueId = (typeof LeagueId)[keyof typeof LeagueId];
 
@@ -233,6 +258,7 @@ export const AdminAuditAction = {
   UpdateTeam: "update_team",
   UpsertTeamMapping: "upsert_team_mapping",
   UpdateLeagueSeason: "update_league_season",
+  ResolveResultReview: "resolve_result_review",
 } as const;
 export type AdminAuditAction =
   (typeof AdminAuditAction)[keyof typeof AdminAuditAction];
@@ -247,6 +273,7 @@ export const AdminAuditEntityType = {
   Team: "team",
   TeamProviderMapping: "team_provider_mapping",
   LeagueSeason: "league_season",
+  ResultReview: "result_review",
 } as const;
 export type AdminAuditEntityType =
   (typeof AdminAuditEntityType)[keyof typeof AdminAuditEntityType];
@@ -263,6 +290,7 @@ export const ADMIN_AUDIT_ENTITY_TYPE_BY_ACTION: Readonly<
   [AdminAuditAction.UpdateTeam]: AdminAuditEntityType.Team,
   [AdminAuditAction.UpsertTeamMapping]: AdminAuditEntityType.TeamProviderMapping,
   [AdminAuditAction.UpdateLeagueSeason]: AdminAuditEntityType.LeagueSeason,
+  [AdminAuditAction.ResolveResultReview]: AdminAuditEntityType.ResultReview,
 };
 
 /** 单场计分结果枚举：0 / 3 / 12（规范 9.2）。 */

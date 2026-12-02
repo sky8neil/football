@@ -272,6 +272,7 @@ describe("postgres schema plan §6.1", () => {
       "ix_provider_usage_bucket_start:bucket_start",
       "ix_provider_usage_source_bucket:bucket_start",
       "ix_reconcile_status_kickoff:kickoff_at",
+      "ix_result_reviews_status_created:created_at",
       "ix_scheduler_state_updated:updated_at",
       "ix_settlements_status_updated:updated_at",
       "ix_snapshots_created_at:created_at",

@@ -57,10 +57,10 @@ describe("VPS09 templates match compiled entries", () => {
     expect(jobsUnit).toContain("Type=oneshot");
     expect(jobsUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=5");
     expect(jobsUnit).toContain("TimeoutStartSec=150");
-    expect(jobsTimer).toContain("OnCalendar=*-*-* *:00/3:00");
+    expect(jobsTimer).toContain("OnCalendar=*-*-* *:*:00");
     expect(jobsTimer).toContain("Persistent=true");
     expect(jobsTimer).toContain("Unit=football-jobs.service");
-    expect(jobsTimer).toContain("AccuracySec=10s");
+    expect(jobsTimer).toContain("AccuracySec=5s");
     expect(periodicUnit).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/tick.js --mode=periodic");
     expect(periodicUnit).toContain("Type=oneshot");
     expect(periodicUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=5");

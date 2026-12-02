@@ -124,6 +124,16 @@ export function createAdminApiClient(options = {}) {
       });
     },
 
+    listResultReviews(params = {}) {
+      return request("GET", "/admin/result-reviews", { query: params });
+    },
+
+    resolveResultReview(reviewId, { reason }) {
+      return request("POST", `/admin/result-reviews/${encodeURIComponent(reviewId)}/resolve`, {
+        body: { reason },
+      });
+    },
+
     getMatch(matchId) {
       return request("GET", `/admin/matches/${encodeURIComponent(matchId)}`);
     },

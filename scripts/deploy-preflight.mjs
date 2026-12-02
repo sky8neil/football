@@ -81,7 +81,7 @@ export function buildReport(input) {
   } else {
     lines.push("  ✓ 所有任务的配置间隔都能被调度粒度覆盖，配置值即实际值。");
     lines.push("  ⚠️  提醒：VPS 上请确认 /etc/systemd/system/football-jobs.timer 已按模板");
-    lines.push("      ops/vps/football-jobs.timer 安装（OnCalendar=*-*-* *:00/3:00），");
+    lines.push("      ops/vps/football-jobs.timer 安装（OnCalendar=*-*-* *:*:00），");
     lines.push("      否则代码里的 3 分钟不会生效。");
   }
   lines.push("────────────────────────────────────────────────────────────");

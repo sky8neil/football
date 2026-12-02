@@ -1,7 +1,9 @@
+import { findSupportedLeagueById } from "../domain/config.js";
 import { ProviderDataError } from "./http.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, ProviderHttpClient } from "./adapter.js";
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
-import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
+import { deriveBsdLivePhase } from "./bsd-live-phase.js";
+import type { ApiFootballFixture, ApiFootballScorePeriod, ApiFootballTeam } from "./types.js";
 
 function mapStatus(status: unknown): string {
   switch (status) {
@@ -12,9 +14,9 @@ function mapStatus(status: unknown): string {
     case "cancelled": return "CANC";
     case "postponed": return "PST";
     case "unresolved": return "UNRESOLVED";
-    case "aet":
-    case "extratime":
-    case "penalties": return "AWARDED";
+    case "aet": return "AET";
+    case "extratime": return "ET";
+    case "penalties": return "P";
     default: return typeof status === "string" ? status : "";
   }
 }
@@ -23,8 +25,36 @@ function eventIdentifier(value: unknown): string | number | undefined {
   return asIdentifier(value);
 }
 
+function mapScorePeriod(value: unknown): ApiFootballScorePeriod {
+  const record = asRecord(value);
+  if (record === null) return { home: null, away: null };
+  return {
+    home: typeof record.home === "number" ? record.home : null,
+    away: typeof record.away === "number" ? record.away : null,
+  };
+}
+
 const DEFAULT_BSD_BASE_URL = "https://sports.bzzoiro.com/api/v2";
 const MAX_PAGES = 100;
+const EXCLUDED_KNOCKOUT_STAGES = new Set([
+  "friendly",
+  "friendlies",
+  "club-friendlies",
+  "exhibition",
+]);
+
+function normalizeStage(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+    : "";
+}
+
+function stageAllowed(value: unknown, league: ProviderAdapterLeague): boolean {
+  const stage = normalizeStage(value);
+  const supported = findSupportedLeagueById(league.league_id);
+  const knockoutCompetition = supported?.is_cup === true || league.league_id === "champions_league";
+  return knockoutCompetition ? !EXCLUDED_KNOCKOUT_STAGES.has(stage) : stage === "regular-season";
+}
 
 function nextEventsUrl(value: string, baseUrl: string): string {
   const base = new URL(baseUrl.endsWith("/") ? `${baseUrl}events/` : `${baseUrl}/events/`);
@@ -46,7 +76,57 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
   const homeName = asText(event.home_team);
   const awayName = asText(event.away_team);
   const dateSeason = asIdentifier(event.season) ?? league.season_ref;
-  const status = mapStatus(event.status);
+  const livePeriod = typeof event.period === "string" ? event.period.trim().toLowerCase() : "";
+  const rawStatusLower = String(event.status ?? "").trim().toLowerCase();
+  const penaltyShootout = asRecord(event.penalty_shootout);
+  const hasPenaltyShootout = penaltyShootout !== null
+    && typeof penaltyShootout.home === "number"
+    && typeof penaltyShootout.away === "number";
+  const extraTimeScoreRecord = asRecord(event.extra_time_score);
+  const hasExtraTimeScore = extraTimeScoreRecord !== null
+    && typeof extraTimeScoreRecord.home === "number"
+    && typeof extraTimeScoreRecord.away === "number";
+
+  let status: string;
+  if (rawStatusLower === "finished") {
+    if (hasPenaltyShootout || livePeriod === "pen" || livePeriod === "penalties") {
+      status = "PEN";
+    } else if (livePeriod === "aet" || livePeriod === "extratime" || hasExtraTimeScore) {
+      status = "AET";
+    } else {
+      status = mapStatus(event.status);
+    }
+  } else if (rawStatusLower === "live") {
+    if (livePeriod === "pen" || livePeriod === "penalties" || hasPenaltyShootout) {
+      status = "P";
+    } else if (
+      livePeriod === "et" ||
+      livePeriod === "extratime" ||
+      livePeriod === "aet" ||
+      livePeriod === "et_ht" ||
+      livePeriod === "etht"
+    ) {
+      status = "ET";
+    } else {
+      status = mapStatus(event.status);
+    }
+  } else {
+    status = mapStatus(event.status);
+  }
+
+  const injuryTime = typeof event.injury_time === "number"
+    ? event.injury_time
+    : typeof event.injuryTime === "number"
+      ? event.injuryTime
+      : null;
+  const livePhase = deriveBsdLivePhase({
+    status: String(event.status ?? ""),
+    period: typeof event.period === "string" ? event.period : null,
+    current_minute: typeof event.current_minute === "number" ? event.current_minute : null,
+    injury_time: injuryTime,
+    has_penalty_shootout: hasPenaltyShootout,
+    has_extra_time_score: hasExtraTimeScore,
+  });
   return {
     provider: "bsd",
     fixture: {
@@ -54,6 +134,7 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
       date: kickoff,
       timestamp: Number.isFinite(Date.parse(kickoff)) ? Math.floor(Date.parse(kickoff) / 1000) : 0,
       status: { short: status },
+      round_stage: asText(event.stage) ?? null,
     },
     league: {
       id: asIdentifier(event.league_id) ?? league.source_league_ref,
@@ -61,7 +142,7 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
       season: dateSeason,
       round: typeof event.round_number === "number"
         ? String(event.round_number).padStart(2, "0")
-        : "",
+        : asText(event.round) ?? asText(event.stage) ?? "",
     },
     teams: {
       home: { id: asIdentifier(event.home_team_id) ?? "", ...(homeName ? { name: homeName } : {}) },
@@ -73,7 +154,12 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
         away: typeof event.away_score === "number" ? event.away_score : null,
       },
       halftime: { home: null, away: null },
+      extratime: mapScorePeriod(event.extra_time_score),
+      penalty: mapScorePeriod(event.penalty_shootout),
     },
+    live_phase: livePhase.live_phase,
+    display_minute: livePhase.display_minute,
+    stoppage_time: livePhase.stoppage_time,
   };
 }
 
@@ -92,6 +178,20 @@ function mapTeamsFromFixtures(fixtures: readonly ApiFootballFixture[]): ApiFootb
   return [...teams.values()];
 }
 
+function seasonUtcBounds(league: ProviderAdapterLeague): { from: string; to: string } {
+  const years = (league.target_season_id ?? "")
+    .split("_")
+    .map((part) => part.trim())
+    .filter((part) => /^\d{4}$/.test(part));
+  const trimmedRef = league.season_ref.trim();
+  const start = years[0] ?? (/^\d{4}$/.test(trimmedRef) ? trimmedRef : null);
+  if (start === null) {
+    throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=season_ref");
+  }
+  const end = years[1] ?? start;
+  return { from: `${start}-01-01`, to: `${end}-12-31` };
+}
+
 export class BsdAdapter implements ProviderAdapter {
   readonly sourceId = "bsd" as const;
   readonly provider = "bsd" as const;
@@ -103,7 +203,8 @@ export class BsdAdapter implements ProviderAdapter {
   ) {}
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
-    return this.fetchFixturesByDateRange(league, `${league.season_ref}-01-01`, `${league.season_ref}-12-31`, options);
+    const { from, to } = seasonUtcBounds(league);
+    return this.fetchFixturesByDateRange(league, from, to, options);
   }
 
   async fetchFixturesByDateRange(
@@ -145,7 +246,7 @@ export class BsdAdapter implements ProviderAdapter {
       }
       for (const rawEvent of asArray(response.results)) {
         const event = asRecord(rawEvent);
-        if (event?.stage !== "regular-season") {
+        if (!stageAllowed(event?.stage, league)) {
           this.log?.({ event: "provider_fixture_ignored", source_id: "bsd", reason: "non_regular_stage", stage: event?.stage ?? null });
           continue;
         }

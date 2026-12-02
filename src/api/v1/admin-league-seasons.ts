@@ -1,5 +1,6 @@
 import { findSupportedLeagueById } from "../../domain/config.js";
 import { conflictError, validationError } from "../../domain/errors.js";
+import type { LeagueSeason } from "../../domain/types.js";
 import type {
   AdminLeagueSeasonItem,
   AdminLeagueSeasonsListQuery,
@@ -59,6 +60,10 @@ export interface PatchAdminLeagueSeasonSuccessResponse {
         evidence: string;
       } | null;
       champion_team_name: string | null;
+      season_phase_state: LeagueSeason["season_phase_state"] | "open";
+      champion_status: LeagueSeason["champion_status"] | "none";
+      champion_source: "wikidata" | "manual" | null;
+      champion_next_poll_at: string | null;
       ended_at: string | null;
       updated_at: string;
       audit_id: string;
@@ -195,6 +200,12 @@ export async function patchAdminLeagueSeason(
             }
           : null,
         champion_team_name: season.champion_team_name ?? null,
+        season_phase_state: season.season_phase_state ?? (season.completion_status === "completed" ? "completed" : "open"),
+        champion_status: season.champion_status ?? "none",
+        champion_source: season.champion_source ?? null,
+        champion_next_poll_at: season.champion_next_poll_at instanceof Date
+          ? season.champion_next_poll_at.toISOString()
+          : null,
         ended_at: season.ended_at ? season.ended_at.toISOString() : null,
         updated_at: season.updated_at.toISOString(),
         audit_id: outcome.audit_log.audit_id,

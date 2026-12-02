@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { AdminAuthorizationService } from "./admin.js";
 import { AdminAnomaliesService } from "./admin-anomalies.js";
-import { SUPPORTED_LEAGUES } from "../domain/config.js";
+import { activeLeagueSeason, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { AdminRole, AdminStatus, AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
 import { newUuid } from "../domain/ids.js";
 import type { TeamProviderMapping } from "../domain/types.js";
@@ -57,7 +57,8 @@ describe("ProviderTeamSyncService", () => {
     expect(getTeams.mock.calls.map((call) => call[0])).toEqual(
       SUPPORTED_LEAGUES.map((row) => ({
         leagueId: row.api_football_league_id,
-        season: row.api_football_season,
+        leagueKey: row.league_id,
+        season: activeLeagueSeason(row, NOW).api_football_season,
         jobType: SyncJobType.FutureSchedule,
         serverNow: NOW,
       })),

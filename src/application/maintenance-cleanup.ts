@@ -11,6 +11,7 @@ export const MAINTENANCE_CLEANUP_DEFAULTS = {
   providerUsageLongRetentionDays: 365,
   syncLogsRetentionDays: 60,
   providerSnapshotsRetentionDays: 60,
+  footballDataSnapshotsRetentionDays: 15,
   boardSnapshotsKeepVersions: 24,
   deleteBatchSize: 1000,
   maxBatchesPerTarget: 500,
@@ -81,8 +82,8 @@ const SNAPSHOT_BOARDS: readonly RankingBoard[] = [
 ];
 
 /**
- * 定期数据清理服务（Slice 5.4）：只清理过期会话、短期用量桶、历史运行日志与超量非终榜快照，
- * 绝不删除终榜（is_final=true）、关键观测/错误快照（provider_snapshots）或核心业务账本（users/predictions/matches/settlements 等）。
+ * 定期数据清理服务（Slice 5.4）：只清理过期会话、短期用量桶、历史运行日志、超过 15 天的 football_data 快照与超量非终榜快照，
+ * 其他 provider_snapshots 仍不按时间删除；绝不删除终榜（is_final=true）或核心业务账本（users/predictions/matches/settlements 等）。
  */
 export class MaintenanceCleanupService {
   private readonly batchSize: number;
@@ -163,8 +164,10 @@ export class MaintenanceCleanupService {
       );
       syncLogsDeleted = logs.deleted;
       truncated = truncated || logs.truncated;
-      // provider_snapshots 承载关键发现/改期/状态变化/赛果观测与错误审计证据，禁止按时间整表自动清理。
-      providerSnapshotsDeleted = 0;
+      // 只清理超过 15 天的 football_data 快照，其他 provider_snapshots 仍不按时间删除。
+      const snapshots = await this.cleanupFootballDataSnapshots(db, namespace, serverNow);
+      providerSnapshotsDeleted = snapshots.deleted;
+      truncated = truncated || snapshots.truncated;
       const boards = await this.cleanupBoardSnapshots(db, namespace);
       boardSnapshotsDeleted = boards.deleted;
       truncated = truncated || boards.truncated;
@@ -196,6 +199,22 @@ export class MaintenanceCleanupService {
     const range = beforeFilter(db, dateField, cutoff);
     if (range === undefined) return { deleted: 0, truncated: false };
     return this.deleteInBatches(db, cloudBaseCollectionName(namespace, logicalCollection), range);
+  }
+
+  private async cleanupFootballDataSnapshots(
+    db: CloudBaseDb,
+    namespace: string,
+    serverNow: Date,
+  ): Promise<DeleteBatchResult> {
+    if (db.deleteWhere === undefined) return { deleted: 0, truncated: false };
+    const table = cloudBaseCollectionName(namespace, "provider_snapshots");
+    const cutoff = subtractDays(
+      serverNow,
+      MAINTENANCE_CLEANUP_DEFAULTS.footballDataSnapshotsRetentionDays,
+    );
+    const range = beforeFilter(db, "created_at", cutoff);
+    if (range === undefined) return { deleted: 0, truncated: false };
+    return this.deleteInBatches(db, table, { provider: "football_data", ...range });
   }
 
   private async cleanupProviderUsage(

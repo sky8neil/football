@@ -1,3 +1,4 @@
+import { deriveMatchStage } from "./match-stage.js";
 import type { LeagueSeasonFormat } from "./types.js";
 
 export type LeagueSeasonFormatInput = LeagueSeasonFormat;
@@ -12,6 +13,14 @@ export interface StatusMatchInput {
   match_status: "scheduled" | "live" | "finished" | "postponed" | "cancelled" | "abandoned";
   regular_home_score: number | null;
   regular_away_score: number | null;
+  replaced_by?: string | null;
+  season_deadline_exceeded?: boolean;
+  /** provider 轮次名；决赛判定与 match-stage.ts 的 deriveMatchStage 相同。 */
+  round_name?: string | null;
+  /** 字面量与 match-stage.ts 的 MatchStage 一致，此处不导入该类型。 */
+  stage?: "group" | "round_of_16" | "quarter_final" | "semi_final" | "final" | null;
+  recheck_status?: "pending" | "passed" | "changed" | null;
+  result_source?: "provider" | "admin" | null;
 }
 
 /** Q8 收官终态：仅 cancelled 或已具备非空常规比分的 finished 场次允许计入收官，abandoned/无比分 finished 不收官。 */
@@ -25,10 +34,25 @@ export function isTerminalSeasonMatch(
   );
 }
 
+/** stage 已是 final，或 round_name 经 deriveMatchStage 推导为 final。 */
+export function isFinalMatch(match: Pick<StatusMatchInput, "stage" | "round_name">): boolean {
+  return match.stage === "final" || deriveMatchStage(match.round_name) === "final";
+}
+
+function isConfirmedFinal(match: StatusMatchInput): boolean {
+  return isFinalMatch(match) &&
+    match.match_status === "finished" &&
+    typeof match.regular_home_score === "number" &&
+    typeof match.regular_away_score === "number" &&
+    (match.recheck_status != null || match.result_source === "admin");
+}
+
 export interface EvaluateInput {
   format: LeagueSeasonFormatInput;
   teamIds: readonly string[];
   matches: readonly StatusMatchInput[];
+  /** true 表示杯赛/欧冠这类淘汰赛为主的赛事：决赛完赛即收官。 */
+  final_decides_season?: boolean;
   previous: {
     schedule_status: "uninitialized" | "partial" | "locked";
     completion_status: "open" | "completed";
@@ -42,6 +66,7 @@ export interface EvaluateInput {
 export interface LeagueSeasonEvaluation {
   schedule_status: "uninitialized" | "partial" | "locked";
   completion_status: "open" | "completed";
+  season_phase_state: "open" | "completed";
   completion_confirmed_at: Date | null;
   reopened_at: Date | null;
   reopen_count: number;
@@ -65,23 +90,44 @@ export function evaluateLeagueSeason(input: EvaluateInput): LeagueSeasonEvaluati
   }
   const schedule_status = input.teamIds.length < 2 ? "uninitialized"
     : input.teamIds.length < input.format.team_count || [...required].some((pair) => !existing.has(pair)) ? "partial" : "locked";
+  const terminalFinished = new Set(matches.filter((match) => match.match_status === "finished" && isTerminalSeasonMatch(match)).map((match) => JSON.stringify([match.round_id, match.home_team_id, match.away_team_id])));
+  const ignorablePostponed = (match: StatusMatchInput) => match.match_status === "postponed" && (
+    (typeof match.replaced_by === "string" && match.replaced_by !== "") ||
+    match.season_deadline_exceeded === true ||
+    terminalFinished.has(JSON.stringify([match.round_id, match.home_team_id, match.away_team_id]))
+  );
   const identities = new Map<string, Set<string>>();
   for (const match of matches) {
+    if (ignorablePostponed(match)) continue;
     const key = JSON.stringify([match.round_id, match.home_team_id, match.away_team_id]);
     const ids = identities.get(key) ?? new Set<string>();
     ids.add(match.canonical_match_id);
     identities.set(key, ids);
   }
   const duplicate = [...identities.values()].some((ids) => ids.size > 1);
-  const nonTerminal = matches.some((match) => !isTerminalSeasonMatch(match));
-  const completion_status = schedule_status === "locked" && !duplicate && !nonTerminal ? "completed" : "open";
-  const reopened = input.previous?.completion_status === "completed" && completion_status === "open";
-  const reason = reopened ? "reopened" : schedule_status === "uninitialized" ? "uninitialized"
-    : input.teamIds.length < input.format.team_count ? "missing_teams"
-      : schedule_status === "partial" ? "missing_pairs" : duplicate ? "unconfirmed_duplicate"
-        : nonTerminal ? "non_terminal" : "completed";
+  const nonTerminal = matches.some((match) => !isTerminalSeasonMatch(match) && !ignorablePostponed(match));
+  let completion_status: "open" | "completed";
+  let reason: string;
+  let reopened: boolean;
+  if (input.final_decides_season === true) {
+    const finalConfirmed = matches.some(isConfirmedFinal);
+    completion_status = finalConfirmed ? "completed" : "open";
+    reopened = input.previous?.completion_status === "completed" && completion_status === "open";
+    reason = finalConfirmed ? "final_finished" : reopened ? "reopened"
+      : schedule_status === "uninitialized" ? "uninitialized"
+        : input.teamIds.length < input.format.team_count ? "missing_teams"
+          : schedule_status === "partial" ? "missing_pairs" : "cup_final_pending";
+  } else {
+    completion_status = schedule_status === "locked" && !duplicate && !nonTerminal ? "completed" : "open";
+    reopened = input.previous?.completion_status === "completed" && completion_status === "open";
+    reason = reopened ? "reopened" : schedule_status === "uninitialized" ? "uninitialized"
+      : input.teamIds.length < input.format.team_count ? "missing_teams"
+        : schedule_status === "partial" ? "missing_pairs" : duplicate ? "unconfirmed_duplicate"
+          : nonTerminal ? "non_terminal" : "completed";
+  }
   return {
     schedule_status, completion_status,
+    season_phase_state: completion_status === "completed" ? "completed" : "open",
     completion_confirmed_at: input.previous?.completion_confirmed_at ?? (completion_status === "completed" ? input.now : null),
     reopened_at: reopened ? input.now : input.previous?.reopened_at ?? null,
     reopen_count: (input.previous?.reopen_count ?? 0) + (reopened ? 1 : 0),

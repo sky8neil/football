@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MatchStatus, SettlementStatus } from "../domain/enums.js";
+import { MatchLivePhase, MatchStatus, Provider, SettlementStatus } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { InMemorySchedulerStateStore } from "../infrastructure/cloudbase-scheduler-state.js";
@@ -10,12 +10,47 @@ import { ProviderQuotaExceededError, type ApiFootballFixturesQuery } from "../pr
 import { makeApiFixture } from "../provider/fixture-factory.js";
 import { loadStaleRecoveryBatches, ProviderStaleRecoveryService, STALE_RECOVERY_ROUND_CAP } from "./provider-stale-recovery.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
+import { ProviderResultSyncService } from "./provider-result-sync.js";
+import { pollDueMatches } from "./due-match-poll-run.js";
 
 const now = new Date("2026-10-12T12:00:00.000Z");
 const fixture = { fixture: { id: "external" } } as any;
 
 async function drain(generator: AsyncGenerator<unknown>): Promise<void> {
   for await (const _batch of generator) {}
+}
+
+async function confirmDueFinishes(repo: InMemoryRepository, serverNow: Date) {
+  return pollDueMatches({
+    repo,
+    serverNow,
+    observe: async (match) => {
+      const snapshot = match.finish_first_snapshot;
+      if (snapshot == null) return null;
+      return {
+        live_phase: MatchLivePhase.Ft,
+        match_status: MatchStatus.Finished,
+        provider: snapshot.provider,
+        regular_home_score: snapshot.home_score,
+        regular_away_score: snapshot.away_score,
+      };
+    },
+    freeze: async ({ match, snapshot, now }) => {
+      const mappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+      const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+      if (mapping === undefined) return match;
+      await new ProviderResultSyncService(repo).applyFinishedFixture({
+        provider: snapshot.provider as Provider,
+        providerMatchId: mapping.provider_match_id,
+        status: { kind: "finished" },
+        fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+        rawStatus: "FT",
+        resultProvider: snapshot.provider as Provider,
+        comparedProviders: [snapshot.provider as Provider],
+      }, { reason: "test_due_match_poll_freeze" }, now);
+      return (await repo.matches.findById(match.match_id)) ?? match;
+    },
+  });
 }
 
 function setup(count = 1) {
@@ -98,19 +133,29 @@ describe("stale recovery loader", () => {
       settled_at: null, created_at: kickoff, updated_at: kickoff,
     };
     await repo.matches.insert(match);
-    await repo.matchProviderMappings.insert({ schema_version: 1, match_id: matchId, provider: "football_data", provider_match_id: "1100001", created_at: kickoff, updated_at: kickoff });
+    await repo.matchProviderMappings.insert({ schema_version: 1, match_id: matchId, provider: Provider.FiveDollar, provider_match_id: "1100001", created_at: kickoff, updated_at: kickoff });
     const finalFixture = makeApiFixture({ statusShort: "FT", date: kickoff.toISOString(), timestamp: kickoff.getTime() / 1000 });
-    finalFixture.provider = "football_data";
-    finalFixture.league.id = "PL";
+    finalFixture.provider = Provider.FiveDollar;
+    finalFixture.league.id = "4160026622";
     finalFixture.league.season = seasonId.split("_")[0]!;
     const client = { getFixtures: vi.fn(async (query: ApiFootballFixturesQuery) => query.dateFrom === date.slice(0, 10) ? [finalFixture] : []), getFixturesFromSource: vi.fn(async () => []) };
     const service = new ProviderStaleRecoveryService(repo, client);
     const outcome = await service.run(runNow);
     expect(outcome).toMatchObject({ kind: "completed", items_failed: 0 });
     expect(client.getFixtures).toHaveBeenCalledWith(expect.objectContaining({ season: seasonId.split("_")[0], seasonId }));
+    expect(await repo.matches.findById(matchId)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date(runNow.getTime() + 5 * 60_000),
+      season_id: seasonId,
+    });
+
+    await confirmDueFinishes(repo, new Date(runNow.getTime() + 5 * 60_000));
     expect(await repo.matches.findById(matchId)).toMatchObject({ match_status: MatchStatus.Finished, season_id: seasonId });
     expect(await repo.matches.findActiveWindow({ jobType: "stale_recovery", now: new Date(runNow.getTime() + 24 * 3600_000), limit: 10 })).toEqual([]);
-    expect(client.getFixturesFromSource).not.toHaveBeenCalled();
+
+    const secondaryCalls = client.getFixturesFromSource.mock.calls.length;
+    await service.run(new Date(runNow.getTime() + 10 * 60_000));
+    expect(client.getFixturesFromSource).toHaveBeenCalledTimes(secondaryCalls);
   });
 
   it("[CR42-08] 11 场滞留且前 10 场持续不可恢复时，连续多轮轮转推进并在不改变单轮上限 10 的前提下恢复第 11 场（兼容重启）", async () => {
@@ -160,7 +205,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(2200000 + index),
         created_at: kickoff,
         updated_at: kickoff,
@@ -177,8 +222,8 @@ describe("stale recovery loader", () => {
       date: match11.kickoff_at.toISOString(),
       timestamp: match11.kickoff_at.getTime() / 1000,
     });
-    ft11.provider = "football_data";
-    ft11.league.id = "PL";
+    ft11.provider = Provider.FiveDollar;
+    ft11.league.id = "4160026622";
     ft11.league.season = "2026";
 
     const matchesRepo = repo.matches;
@@ -228,7 +273,12 @@ describe("stale recovery loader", () => {
       schedulerState,
     );
     const round2 = await serviceAfterRestart.run(new Date("2026-10-12T12:10:00.000Z"));
-    expect(round2).toMatchObject({ kind: "completed", items_changed: 1, items_failed: 0 });
+    expect(round2).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
+    expect(await repo.matches.findById(match11Id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-10-12T12:15:00.000Z"),
+    });
+    await confirmDueFinishes(repo, new Date("2026-10-12T12:15:00.000Z"));
     expect(await repo.matches.findById(match11Id)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 3,
@@ -308,7 +358,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(4400000 + index + 1),
         created_at: kickoff,
         updated_at: kickoff,
@@ -325,8 +375,8 @@ describe("stale recovery loader", () => {
       date: match11.kickoff_at.toISOString(),
       timestamp: match11.kickoff_at.getTime() / 1000,
     });
-    ft11.provider = "football_data";
-    ft11.league.id = "PL";
+    ft11.provider = Provider.FiveDollar;
+    ft11.league.id = "4160026622";
     ft11.league.season = "2026";
 
     let roundRequests = 0;
@@ -379,11 +429,13 @@ describe("stale recovery loader", () => {
     expect(cursorAfterRound1?.cursor_kickoff_at?.toISOString()).toBe(kickoffs[1]);
     expect((await repo.matches.findById(match11Id))?.match_status).toBe(MatchStatus.Scheduled);
 
-    // 连续多轮推进，必然访问第 11 场并完场恢复
+    // 连续多轮推进，必然访问第 11 场；首次观察写入等待快照，5 分钟确认后才完场
     let nextRound = 1;
     for (; nextRound <= 5; nextRound += 1) {
       const outcome = await runRound(nextRound * 60);
       expect(outcome).toMatchObject({ kind: "completed", items_failed: 0 });
+      const roundAt = new Date(Date.parse("2026-09-10T12:00:00.000Z") + nextRound * 60 * 60_000);
+      await confirmDueFinishes(repo, new Date(roundAt.getTime() + 5 * 60_000));
       if ((await repo.matches.findById(match11Id))?.match_status === MatchStatus.Finished) {
         break;
       }
@@ -397,7 +449,7 @@ describe("stale recovery loader", () => {
     expect(roundRequestedKeys.flat().some((key) => key.endsWith("|2026-09-07"))).toBe(true);
 
     // 队尾不足 10 场且未耗尽预算的收尾轮次结束后，游标回卷重置为 null
-    const tailOutcome = await runRound((nextRound + 1) * 60);
+    const tailOutcome = await runRound((nextRound + 6) * 60);
     expect(tailOutcome).toMatchObject({ kind: "completed", items_failed: 0 });
     expect(await schedulerState.getStaleRecoveryCursor()).toMatchObject({
       cursor_kickoff_at: null,
@@ -449,7 +501,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(5500000 + index + 1),
         created_at: kickoff,
         updated_at: kickoff,
@@ -464,8 +516,8 @@ describe("stale recovery loader", () => {
       date: day1Kickoff.toISOString(),
       timestamp: day1Kickoff.getTime() / 1000,
     });
-    ft1.provider = "football_data";
-    ft1.league.id = "PL";
+    ft1.provider = Provider.FiveDollar;
+    ft1.league.id = "4160026622";
     ft1.league.season = "2026";
 
     const recordComparisonSkipped = vi.fn();
@@ -482,8 +534,13 @@ describe("stale recovery loader", () => {
 
     const service = new ProviderStaleRecoveryService(repo, client, {}, {}, undefined, client.log, schedulerState);
     const outcome = await service.run(new Date("2026-09-10T12:00:00.000Z"));
-    expect(outcome).toMatchObject({ kind: "completed", items_changed: 1, items_failed: 0 });
+    expect(outcome).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
     expect(recordComparisonSkipped).toHaveBeenCalledWith("fd", "premier_league", expect.any(Error));
+    expect(await repo.matches.findById(match1Id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-09-10T12:05:00.000Z"),
+    });
+    await confirmDueFinishes(repo, new Date("2026-09-10T12:05:00.000Z"));
     expect(await repo.matches.findById(match1Id)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 1,
@@ -540,7 +597,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(6600000 + day),
         created_at: kickoff,
         updated_at: kickoff,
@@ -557,8 +614,8 @@ describe("stale recovery loader", () => {
       date: match11.kickoff_at.toISOString(),
       timestamp: match11.kickoff_at.getTime() / 1000,
     });
-    ft11.provider = "football_data";
-    ft11.league.id = "PL";
+    ft11.provider = Provider.FiveDollar;
+    ft11.league.id = "4160026622";
     ft11.league.season = "2026";
 
     const primaryDatesPerRound: string[][] = [];
@@ -606,10 +663,15 @@ describe("stale recovery loader", () => {
     });
     expect((await repo.matches.findById(match11Id))?.match_status).toBe(MatchStatus.Scheduled);
 
-    // 第 2 轮：推进到第 11 场，通过主源恢复 FT 并回卷游标
+    // 第 2 轮：推进到第 11 场，首次观察写等待快照并回卷游标
     const round2 = await runRound("2026-09-14T12:00:00.000Z");
-    expect(round2).toMatchObject({ kind: "completed", items_changed: 1, items_failed: 0 });
-    expect(secondaryDatesPerRound[1]).toEqual([]);
+    expect(round2).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
+    expect(secondaryDatesPerRound[1]).toEqual(["2026-09-11"]);
+    expect(await repo.matches.findById(match11Id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-09-14T12:05:00.000Z"),
+    });
+    await confirmDueFinishes(repo, new Date("2026-09-14T12:05:00.000Z"));
     expect(await repo.matches.findById(match11Id)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 2,
@@ -671,7 +733,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(7700000 + index + 1),
         created_at: kickoff,
         updated_at: kickoff,
@@ -687,8 +749,8 @@ describe("stale recovery loader", () => {
       date: "2026-09-03T01:00:00.000Z",
       timestamp: Date.parse("2026-09-03T01:00:00.000Z") / 1000,
     });
-    ft2.provider = "football_data";
-    ft2.league.id = "PL";
+    ft2.provider = Provider.FiveDollar;
+    ft2.league.id = "4160026622";
     ft2.league.season = "2026";
 
     const ft3 = makeApiFixture({
@@ -699,8 +761,8 @@ describe("stale recovery loader", () => {
       date: kickoffs[2]!,
       timestamp: Date.parse(kickoffs[2]!) / 1000,
     });
-    ft3.provider = "football_data";
-    ft3.league.id = "PL";
+    ft3.provider = Provider.FiveDollar;
+    ft3.league.id = "4160026622";
     ft3.league.season = "2026";
 
     let primaryRequestsThisRound = 0;
@@ -769,8 +831,9 @@ describe("stale recovery loader", () => {
     });
 
     // 第 4 轮：续查 9/3，命中第 2 场次日窗口 FT 且在同轮命中第 3 场当日 FT（即使 9/4 被预算拒绝也必须落地）
-    expect(await runRound(180)).toMatchObject({ kind: "completed", items_changed: 2, items_failed: 0 });
+    expect(await runRound(180)).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
     expect(requestedPrimaryDates[3]).toEqual(["2026-09-03"]);
+    await confirmDueFinishes(repo, new Date(Date.parse("2026-09-10T12:00:00.000Z") + 185 * 60_000));
     expect(await repo.matches.findById(matchIds[1]!)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 1,
@@ -827,7 +890,7 @@ describe("stale recovery loader", () => {
       await repo.matchProviderMappings.insert({
         schema_version: 1,
         match_id: matchId,
-        provider: "football_data",
+        provider: Provider.FiveDollar,
         provider_match_id: String(8800000 + index + 1),
         created_at: kickoff,
         updated_at: kickoff,
@@ -842,8 +905,8 @@ describe("stale recovery loader", () => {
       date: kickoff1.toISOString(),
       timestamp: kickoff1.getTime() / 1000,
     });
-    ft1.provider = "football_data";
-    ft1.league.id = "PL";
+    ft1.provider = Provider.FiveDollar;
+    ft1.league.id = "4160026622";
     ft1.league.season = "2026";
 
     const ft2 = makeApiFixture({
@@ -854,8 +917,8 @@ describe("stale recovery loader", () => {
       date: "2026-09-02T01:00:00.000Z",
       timestamp: Date.parse("2026-09-02T01:00:00.000Z") / 1000,
     });
-    ft2.provider = "football_data";
-    ft2.league.id = "PL";
+    ft2.provider = Provider.FiveDollar;
+    ft2.league.id = "4160026622";
     ft2.league.season = "2026";
 
     let primaryRequestsThisRound = 0;
@@ -876,9 +939,14 @@ describe("stale recovery loader", () => {
 
     const service = new ProviderStaleRecoveryService(repo, client, {}, {}, undefined, client.log, schedulerState);
 
-    // 第 1 轮：9/1 返回第 1 场 FT，9/2 配额拒绝 -> 第 1 场立即完场，组内进度保留给同日第 2 场
+    // 第 1 轮：9/1 返回第 1 场 FT，9/2 配额拒绝 -> 首次观察写等待快照，组内进度保留给同日第 2 场
     const round1 = await service.run(new Date("2026-09-10T12:00:00.000Z"));
-    expect(round1).toMatchObject({ kind: "completed", items_changed: 1, items_failed: 0 });
+    expect(round1).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
+    expect(await repo.matches.findById(match1Id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-09-10T12:05:00.000Z"),
+    });
+    await confirmDueFinishes(repo, new Date("2026-09-10T12:05:00.000Z"));
     expect(await repo.matches.findById(match1Id)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 2,
@@ -886,18 +954,23 @@ describe("stale recovery loader", () => {
     });
     expect((await repo.matches.findById(match2Id))?.match_status).toBe(MatchStatus.Scheduled);
     expect(await schedulerState.getStaleRecoveryCursor()).toMatchObject({
-      cursor_match_id: match1Id,
+      cursor_match_id: null,
       group_progress: {
         group_key: "premier_league|2026_2027|2026-09-01",
         completed_primary_dates: ["2026-09-01"],
       },
     });
 
-    // 第 2 轮：跳过 9/1，仅查 9/2 恢复第 2 场并清空游标与组内进度
+    // 第 2 轮：跳过 9/1，仅查 9/2 观察第 2 场；5 分钟确认后完场并清空游标与组内进度
     primaryRequestsThisRound = 0;
     const round2 = await service.run(new Date("2026-09-10T13:00:00.000Z"));
-    expect(round2).toMatchObject({ kind: "completed", items_changed: 1, items_failed: 0 });
+    expect(round2).toMatchObject({ kind: "completed", items_changed: 0, items_failed: 0 });
     expect(requestedDates).toEqual(["2026-09-01", "2026-09-02"]);
+    expect(await repo.matches.findById(match2Id)).toMatchObject({
+      result_version: 0,
+      next_poll_at: new Date("2026-09-10T13:05:00.000Z"),
+    });
+    await confirmDueFinishes(repo, new Date("2026-09-10T13:05:00.000Z"));
     expect(await repo.matches.findById(match2Id)).toMatchObject({
       match_status: MatchStatus.Finished,
       regular_home_score: 0,

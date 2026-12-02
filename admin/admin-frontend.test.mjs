@@ -121,12 +121,12 @@ async function mountAdminApp(fetchHandler) {
     btn.dataset.authMode = mode;
     return btn;
   });
-  const navTabBtns = ["anomalies", "settlement", "teams", "seasons", "rebuild", "audit"].map((tab) => {
+  const navTabBtns = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) => {
     const btn = makeElement("button");
     btn.dataset.tab = tab;
     return btn;
   });
-  const tabPanels = ["anomalies", "settlement", "teams", "seasons", "rebuild", "audit"].map((tab) =>
+  const tabPanels = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) =>
     getEl(`tab-${tab}`),
   );
 
@@ -893,7 +893,7 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
 
       const rows = el("seasons-tbody").children;
       expect(rows).toHaveLength(1);
-      const editBtn = rows[0].children[6].children[0];
+      const editBtn = rows[0].children[8].children[0];
       await editBtn.trigger("click");
 
       expect(el("season-edit-league-id").value).toBe("chinese_super_league");
@@ -916,6 +916,436 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
         },
       ]);
       expect(el("global-toast").textContent).toContain("赛季设置已保存");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("赛果复查 Tab 渲染双源差异类型的大白话文案", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/result-reviews")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  review_id: "00000000-0000-4000-8000-0000000000a1",
+                  kind: "second_confirm_mismatch",
+                  match_id: "11111111-1111-4111-8111-111111111111",
+                  league_id: "premier_league",
+                  season_id: "2026",
+                  frozen_score: {
+                    home: 1,
+                    away: 0,
+                    frozen_at: "2026-12-01T10:00:00.000Z",
+                    provider: "5dollar",
+                  },
+                  observed_score: {
+                    home: 2,
+                    away: 0,
+                    status: "finished",
+                    observed_at: "2026-12-01T10:05:00.000Z",
+                    provider: "bsd",
+                  },
+                  status: "open",
+                  resolved_by: null,
+                  resolved_at: null,
+                  resolution: null,
+                  created_at: "2026-12-01T10:05:00.000Z",
+                },
+                {
+                  review_id: "00000000-0000-4000-8000-0000000000b2",
+                  kind: "one_hour_recheck_changed",
+                  match_id: "22222222-2222-4222-8222-222222222222",
+                  league_id: "serie_a",
+                  season_id: "2026",
+                  frozen_score: {
+                    home: 0,
+                    away: 0,
+                    frozen_at: "2026-12-01T08:00:00.000Z",
+                    provider: "5dollar",
+                  },
+                  observed_score: {
+                    home: null,
+                    away: null,
+                    status: "finished",
+                    observed_at: "2026-12-01T09:00:00.000Z",
+                    provider: "bsd",
+                  },
+                  status: "resolved",
+                  resolved_by: "a1",
+                  resolved_at: "2026-12-01T09:10:00.000Z",
+                  resolution: "已核对",
+                  created_at: "2026-12-01T09:00:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      const reviewsTab = document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "reviews");
+      await reviewsTab.trigger("click");
+      await flushTasks();
+
+      const text = el("reviews-tbody").textContent;
+      expect(el("reviews-tbody").children).toHaveLength(2);
+      expect(text).toContain("5 分钟交叉校验不一致");
+      expect(text).toContain("结算 1 小时后比分变动");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("确认关闭复查时提交去掉首尾空格的原因并重新拉取列表", async () => {
+    const reviewId = "00000000-0000-4000-8000-0000000000c3";
+    const calls = [];
+
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      calls.push({
+        url,
+        method,
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      if (method === "GET" && url.startsWith("/v1/admin/result-reviews")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  review_id: reviewId,
+                  kind: "second_confirm_mismatch",
+                  match_id: "33333333-3333-4333-8333-333333333333",
+                  league_id: "bundesliga",
+                  season_id: "2026",
+                  frozen_score: {
+                    home: 3,
+                    away: 1,
+                    frozen_at: "2026-12-01T12:00:00.000Z",
+                    provider: "5dollar",
+                  },
+                  observed_score: {
+                    home: 3,
+                    away: 2,
+                    status: "finished",
+                    observed_at: "2026-12-01T12:05:00.000Z",
+                    provider: "bsd",
+                  },
+                  status: "open",
+                  resolved_by: null,
+                  resolved_at: null,
+                  resolution: null,
+                  created_at: "2026-12-01T12:05:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url === `/v1/admin/result-reviews/${reviewId}/resolve`) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              review_id: reviewId,
+              status: "resolved",
+              resolved_at: "2026-12-01T12:10:00.000Z",
+              resolution: "已核对官方比分",
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      const reviewsTab = document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "reviews");
+      await reviewsTab.trigger("click");
+      await flushTasks();
+
+      const actionBtn = el("reviews-tbody").children[0].children[7].children[1];
+      await actionBtn.trigger("click");
+      expect(el("review-edit-id").value).toBe(reviewId);
+      expect(el("review-edit-reason").value).toBe("");
+
+      el("review-edit-reason").value = "  已核对官方比分  ";
+      await el("review-editor-form").trigger("submit");
+      await flushTasks();
+
+      const post = calls.find((call) => call.method === "POST");
+      expect(post).toMatchObject({
+        url: `/v1/admin/result-reviews/${reviewId}/resolve`,
+        method: "POST",
+        body: { reason: "已核对官方比分" },
+      });
+      const listCalls = calls.filter(
+        (call) => call.method === "GET" && String(call.url).startsWith("/v1/admin/result-reviews"),
+      );
+      expect(listCalls.length).toBeGreaterThanOrEqual(2);
+      expect(el("global-toast").textContent).toContain("已关闭复查");
+      expect(el("review-editor-card").className).toContain("hidden");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("赛季表格展示自动收官阶段与封冠状态", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/league-seasons")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  league_id: "serie_a",
+                  league_name: "意甲",
+                  season_id: "2026",
+                  schedule_status: "open",
+                  completion_status: "open",
+                  manual_override: null,
+                  champion_team_name: null,
+                  season_phase_state: "playoff_pending",
+                  champion_status: "polling",
+                  champion_source: "wikidata",
+                  updated_at: "2026-12-01T02:00:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ data: {} }), { status: 200 });
+    });
+
+    try {
+      const { el } = app;
+      await el("seasons-refresh-btn").trigger("click");
+      await flushTasks();
+
+      const text = el("seasons-tbody").textContent;
+      expect(text).toContain("附加赛待定");
+      expect(text).toContain("轮询中");
+      expect(text).toContain("轮询中 · Wikidata");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("复查列表点击去修正赛果时写入比赛 ID 并切到结算 Tab", async () => {
+    const matchId = "11111111-1111-4111-8111-111111111111";
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/result-reviews")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  review_id: "00000000-0000-4000-8000-0000000000a1",
+                  kind: "second_confirm_mismatch",
+                  match_id: matchId,
+                  league_id: "premier_league",
+                  season_id: "2026",
+                  frozen_score: { home: 1, away: 0 },
+                  observed_score: { home: 2, away: 0 },
+                  status: "open",
+                  created_at: "2026-12-01T10:05:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      const reviewsTab = document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "reviews");
+      await reviewsTab.trigger("click");
+      await flushTasks();
+
+      const fixBtn = el("reviews-tbody").children[0].children[7].children[0];
+      expect(fixBtn.textContent).toBe("去修正赛果");
+      await fixBtn.trigger("click");
+
+      expect(el("retry-match-id").value).toBe(matchId);
+      const activeTab = [...document.querySelectorAll(".nav-tab")].find((btn) => btn.classList.contains("active"));
+      expect(activeTab.dataset.tab).toBe("settlement");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("已关闭的复查行操作列不显示按钮", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/result-reviews")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  review_id: "00000000-0000-4000-8000-0000000000b2",
+                  kind: "one_hour_recheck_changed",
+                  match_id: "22222222-2222-4222-8222-222222222222",
+                  league_id: "serie_a",
+                  season_id: "2026",
+                  frozen_score: { home: 0, away: 0 },
+                  observed_score: { home: 1, away: 0 },
+                  status: "resolved",
+                  created_at: "2026-12-01T09:00:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      const reviewsTab = document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "reviews");
+      await reviewsTab.trigger("click");
+      await flushTasks();
+
+      const opCell = el("reviews-tbody").children[0].children[7];
+      expect(opCell.children).toHaveLength(0);
+      expect(opCell.textContent).toBe("—");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("CR-V03-15: confirmed 冠军区分已人工确认与已自动确认 · Wikidata，复查表展示对阵/来源时间状态及原始报文弹窗", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/league-seasons")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  league_id: "chinese_super_league",
+                  league_name: "中超",
+                  season_id: "2026",
+                  schedule_status: "locked",
+                  completion_status: "completed",
+                  manual_override: null,
+                  champion_team_name: "上海海港",
+                  season_phase_state: "completed",
+                  champion_status: "confirmed",
+                  champion_source: "manual",
+                  updated_at: "2026-12-01T02:00:00.000Z",
+                },
+                {
+                  league_id: "premier_league",
+                  league_name: "英超",
+                  season_id: "2025_2026",
+                  schedule_status: "locked",
+                  completion_status: "completed",
+                  manual_override: null,
+                  champion_team_name: "利物浦",
+                  season_phase_state: "completed",
+                  champion_status: "confirmed",
+                  champion_source: "wikidata",
+                  updated_at: "2026-12-01T02:00:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/result-reviews")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  review_id: "00000000-0000-4000-8000-0000000000d4",
+                  kind: "one_hour_recheck_changed",
+                  match_id: "44444444-4444-4444-8444-444444444444",
+                  match_summary: {
+                    home_team_name: "阿森纳",
+                    away_team_name: "切尔西",
+                    kickoff_at: "2026-12-01T10:00:00.000Z",
+                  },
+                  league_id: "premier_league",
+                  season_id: "2026_2027",
+                  frozen_score: {
+                    home: 2,
+                    away: 1,
+                    frozen_at: "2026-12-01T12:00:00.000Z",
+                    provider: "5dollar",
+                  },
+                  observed_score: {
+                    home: null,
+                    away: null,
+                    status: "abandoned",
+                    observed_at: "2026-12-01T13:00:00.000Z",
+                    provider: "5dollar",
+                  },
+                  raw_payloads: {
+                    primary: { provider: "5dollar", fixture: { id: 99, status: "abandoned" } },
+                    secondary: { provider: "bsd", fixture: { id: 88, home_score: 2 } },
+                  },
+                  status: "open",
+                  created_at: "2026-12-01T13:00:00.000Z",
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      await el("seasons-refresh-btn").trigger("click");
+      await flushTasks();
+      const seasonsText = el("seasons-tbody").textContent;
+      expect(seasonsText).toContain("已人工确认");
+      expect(seasonsText).toContain("已自动确认 · Wikidata");
+      expect(seasonsText).not.toContain("已自动确认 · 人工");
+
+      const reviewsTab = document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "reviews");
+      await reviewsTab.trigger("click");
+      await flushTasks();
+
+      const row = el("reviews-tbody").children[0];
+      const rowText = row.textContent;
+      expect(rowText).toContain("阿森纳 vs 切尔西");
+      expect(rowText).toContain("5dollar");
+      expect(rowText).toContain("状态:abandoned");
+
+      const rawBtn = row.children[8].children[0];
+      expect(rawBtn.textContent).toBe("查看原始报文");
+      await rawBtn.trigger("click");
+      expect(el("review-detail-card").className).not.toContain("hidden");
+      expect(el("review-detail-meta").textContent).toContain("阿森纳 vs 切尔西");
+      expect(el("review-detail-meta").textContent).toContain("状态:abandoned");
+      expect(el("review-detail-json").textContent).toContain('"status": "abandoned"');
+      expect(el("review-detail-json").textContent).toContain('"provider": "bsd"');
+
+      await el("review-detail-close").trigger("click");
+      expect(el("review-detail-card").className).toContain("hidden");
     } finally {
       app.cleanup();
     }

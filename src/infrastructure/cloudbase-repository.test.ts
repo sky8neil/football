@@ -11,7 +11,7 @@ import {
   SettlementStatus,
   UserStatus,
 } from "../domain/enums.js";
-import type { Anomaly, BoardSnapshot, Group, LeagueSeason, Match, Prediction, ProviderReconcileTodo, SeasonTeam, SettlementDoc, User } from "../domain/types.js";
+import type { Anomaly, BoardSnapshot, Group, LeagueSeason, Match, Prediction, ProviderReconcileTodo, ResultReview, SeasonTeam, SettlementDoc, User } from "../domain/types.js";
 import { defaultLevelState } from "../domain/types.js";
 import { GroupsService } from "../application/groups.js";
 import { PersonalLeagueSummaryService } from "../application/personal-league-summary-service.js";
@@ -716,7 +716,7 @@ describe("CloudBaseAppRepository", () => {
       "adminAuditLogs", "admins", "anomalies", "authSessions", "boardSnapshots", "config", "db", "deletedOpenidMappings",
       "groupMembers", "groups", "jobLocks", "leagueSeasons", "levelHistory", "matchProviderMappings",
       "matchResults", "matches", "predictions", "providerReconcileTodos", "providerSnapshots", "rankings",
-      "seasonTeams", "settlementItems", "settlements", "syncLogs", "teamProviderMappings", "teams",
+      "resultReviews", "seasonTeams", "settlementItems", "settlements", "syncLogs", "teamProviderMappings", "teams",
       "unlocks", "userSeasonStats", "users",
     ].sort());
   });
@@ -2600,5 +2600,202 @@ describe("CloudBaseAppRepository Slice 1 ranking patch & deleted user rebuild", 
     ]);
     expect(outcome.created_level_history).toEqual([]);
     expect(await repo.levelHistory.findByUser(USER_ID_2)).toEqual([]);
+  });
+});
+
+const RESULT_REVIEW_MATCH_ID = "00000000-0000-4000-8000-000000000201";
+
+function makeResultReview(overrides: Partial<ResultReview> = {}): ResultReview {
+  return {
+    schema_version: 1,
+    review_id: "00000000-0000-4000-8000-000000000101",
+    kind: "second_confirm_mismatch",
+    match_id: RESULT_REVIEW_MATCH_ID,
+    league_id: "premier_league",
+    season_id: "2026",
+    frozen_score: {
+      home: 1,
+      away: 0,
+      frozen_at: NOW,
+      provider: "5dollar",
+    },
+    observed_score: {
+      home: 2,
+      away: 0,
+      status: "finished",
+      observed_at: NOW,
+      provider: "bsd",
+    },
+    raw_payloads: { primary: { id: "primary" }, secondary: { id: "secondary" } },
+    status: "open",
+    resolved_by: null,
+    resolved_at: null,
+    resolution: null,
+    created_at: NOW,
+    ...overrides,
+  };
+}
+
+describe("CloudBaseAppRepository result_reviews", () => {
+  it("新增后可按 ID 读取，并在事务内锁定后更新", async () => {
+    const repo = createCloudBaseRepository();
+    const review = makeResultReview();
+    await repo.resultReviews.insert(review);
+
+    await expect(repo.resultReviews.findById(review.review_id)).resolves.toEqual(review);
+    await expect(repo.resultReviews.findById("00000000-0000-4000-8000-000000000199")).resolves.toBeNull();
+
+    const resolvedAt = new Date("2026-08-09T13:00:00.000Z");
+    const resolved = {
+      ...review,
+      status: "resolved" as const,
+      resolved_by: "admin-1",
+      resolved_at: resolvedAt,
+      resolution: "confirmed",
+    };
+    await repo.withTransaction(async (tx) => {
+      await expect(tx.resultReviews!.findByIdForUpdate(review.review_id)).resolves.toEqual(review);
+      await tx.resultReviews!.update(resolved);
+    });
+
+    await expect(repo.resultReviews.findById(review.review_id)).resolves.toEqual(resolved);
+  });
+
+  it("按 status/kind 筛选并按 created_at 倒序", async () => {
+    const repo = createCloudBaseRepository();
+    const olderOpen = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000101",
+      created_at: new Date("2026-08-09T13:00:00.000Z"),
+    });
+    const newerOpen = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000103",
+      created_at: new Date("2026-08-09T15:00:00.000Z"),
+    });
+    const openRecheck = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000102",
+      kind: "one_hour_recheck_changed",
+      created_at: new Date("2026-08-09T14:00:00.000Z"),
+    });
+    const resolved = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000104",
+      status: "resolved",
+      created_at: new Date("2026-08-09T16:00:00.000Z"),
+    });
+    await repo.resultReviews.insert(olderOpen);
+    await repo.resultReviews.insert(openRecheck);
+    await repo.resultReviews.insert(newerOpen);
+    await repo.resultReviews.insert(resolved);
+
+    await expect(repo.resultReviews.list({
+      status: "open",
+      kind: "second_confirm_mismatch",
+    })).resolves.toEqual([newerOpen, olderOpen]);
+    await expect(repo.resultReviews.list({
+      status: null,
+      kind: "one_hour_recheck_changed",
+    })).resolves.toEqual([openRecheck]);
+  });
+
+  it("按 match_id 查询", async () => {
+    const repo = createCloudBaseRepository();
+    const older = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000111",
+      created_at: new Date("2026-08-09T13:00:00.000Z"),
+    });
+    const newer = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000112",
+      created_at: new Date("2026-08-09T14:00:00.000Z"),
+    });
+    const other = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000113",
+      match_id: "00000000-0000-4000-8000-000000000202",
+      created_at: new Date("2026-08-09T15:00:00.000Z"),
+    });
+    await repo.resultReviews.insert(older);
+    await repo.resultReviews.insert(other);
+    await repo.resultReviews.insert(newer);
+
+    await expect(repo.resultReviews.findByMatchId(RESULT_REVIEW_MATCH_ID)).resolves.toEqual([newer, older]);
+  });
+
+  it("新增与更新参与事务回滚", async () => {
+    const repo = createCloudBaseRepository();
+    const existing = makeResultReview();
+    await repo.resultReviews.insert(existing);
+    const extra = makeResultReview({
+      review_id: "00000000-0000-4000-8000-000000000120",
+    });
+    const updated = {
+      ...existing,
+      status: "resolved" as const,
+      resolved_by: "admin-1",
+      resolved_at: new Date("2026-08-09T13:00:00.000Z"),
+      resolution: "confirmed",
+    };
+
+    await expect(
+      repo.withTransaction(async (tx) => {
+        await tx.resultReviews!.insert(extra);
+        await tx.resultReviews!.update(updated);
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+
+    await expect(repo.resultReviews.findById(existing.review_id)).resolves.toEqual(existing);
+    await expect(repo.resultReviews.findById(extra.review_id)).resolves.toBeNull();
+  });
+});
+
+describe("CloudBaseAppRepository.findDueByNextPollAt", () => {
+  it.each([
+    ["无范围下推", () => new MemoryCloudBaseDb()],
+    ["有 lteFilter", () => new RangeAwareMemoryCloudBaseDb()],
+  ])("%s 时命中缺失 next_poll_at、开球已过且 scheduled 的比赛", async (_label, createDb) => {
+    const repo = createCloudBaseRepository(createDb());
+    await repo.matches.insert(makeWindowMatch({
+      match_id: "legacy-due",
+      match_status: MatchStatus.Scheduled,
+      kickoff_at: new Date(NOW.getTime() - 60_000),
+    }));
+    await repo.matches.insert(makeWindowMatch({
+      match_id: "legacy-future",
+      match_status: MatchStatus.Scheduled,
+      kickoff_at: new Date(NOW.getTime() + 60_000),
+    }));
+    await repo.matches.insert(makeWindowMatch({
+      match_id: "legacy-finished",
+      match_status: MatchStatus.Finished,
+      kickoff_at: new Date(NOW.getTime() - 60_000),
+    }));
+
+    const found = await repo.matches.findDueByNextPollAt(NOW);
+
+    expect(found.map((match) => match.match_id)).toEqual(["legacy-due"]);
+  });
+
+  it.each([
+    ["无范围下推", () => new MemoryCloudBaseDb()],
+    ["有 lteFilter", () => new RangeAwareMemoryCloudBaseDb()],
+  ])("%s 时忽略 superseded_by 非空的比赛即使 next_poll_at 已到期", async (_label, createDb) => {
+    const repo = createCloudBaseRepository(createDb());
+    const replacement = makeWindowMatch({
+      match_id: "replacement-match",
+      canonical_match_id: "replacement-match",
+      match_status: MatchStatus.Scheduled,
+      next_poll_at: new Date(NOW.getTime() + 60_000),
+    });
+    const superseded = makeWindowMatch({
+      match_id: "superseded-match",
+      canonical_match_id: "replacement-match",
+      match_status: MatchStatus.Scheduled,
+      next_poll_at: new Date(NOW.getTime() - 60_000),
+    });
+    await repo.matches.insert(replacement);
+    await repo.matches.insert(superseded);
+    await repo.matches.update({ ...superseded, superseded_by: replacement.match_id });
+
+    const found = await repo.matches.findDueByNextPollAt(NOW);
+
+    expect(found).toEqual([]);
   });
 });

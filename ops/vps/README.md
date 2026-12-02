@@ -21,7 +21,7 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 |---|---|
 | `football-api.service` | API unit，`Type=simple`（含 `postgresql.service` 依赖、资源限额与进程沙箱） |
 | `football-jobs.service` | 实时轮任务，`Type=oneshot`（`--mode=realtime`，`TimeoutStartSec=150`，`FOOTBALL_PG_POOL_MAX=5`） |
-| `football-jobs.timer` | 每 3 分钟（VPS 实时档，`*:00/3:00`），`Persistent=true` |
+| `football-jobs.timer` | 每分钟（VPS 实时档，`*:*:00`），`Persistent=true` |
 | `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=5`） |
 | `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true` |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
@@ -32,7 +32,8 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 
 ## 调度边界
 
-VPS 模板默认 **3 分钟**（`OnCalendar=*-*-* *:00/3:00`，`AccuracySec=10s`），保留 `Persistent=true`，
+VPS 模板默认 **每分钟**（`OnCalendar=*-*-* *:*:00`，`AccuracySec=5s`），保留 `Persistent=true`。
+每个 job 仍按各自的 `intervalMinutes` 节流，分钟级只是让到期比赛轮询能按时触发，
 这样 `live_match` 的 3 分钟间隔可以真正生效。
 
 CloudBase（腾讯云云函数定时器）的最小粒度是 **15 分钟**，同一份代码在云上 `live_match` 会退化为
@@ -42,7 +43,7 @@ CloudBase（腾讯云云函数定时器）的最小粒度是 **15 分钟**，同
 部署前先跑一次预检，它会按目标打印每个任务的配置间隔与实际生效间隔，云端会被降级的任务会标出来：
 
 ```bash
-npm run vps:preflight            # 目标 VPS，期望 tick=3 分钟、无降级
+npm run vps:preflight            # 目标 VPS，期望 tick=1 分钟、无降级
 npm run deploy:preflight         # 目标按 FOOTBALL_DEPLOY_TARGET / 仓库后端推断
 npm run cloudbase:deploy         # 预检已串在部署链第一位，云端降级会在部署前打印出来
 ```
@@ -70,7 +71,7 @@ npm run vps:db -- --apply
 npm run vps:admin -- --apply --openid <wechat-openid>
 npm run jobs:tick -- --dry-run
 
-# 3. 启用 API 与双定时器（realtime 3m + periodic 15m 错峰）
+# 3. 启用 API 与双定时器（realtime 每分钟 + periodic 15m 错峰）
 sudo cp ops/vps/football-api.service ops/vps/football-jobs.* ops/vps/football-periodic.* /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now football-api.service football-jobs.timer football-periodic.timer
@@ -92,7 +93,7 @@ npm run vps:admin -- --issue-login --openid <wechat-openid>
 
 ```bash
 systemd-analyze verify ops/vps/football-api.service ops/vps/football-jobs.service ops/vps/football-jobs.timer ops/vps/football-periodic.service ops/vps/football-periodic.timer
-systemd-analyze calendar '*-*-* *:00/3:00' '*-*-* *:01/15:00'
+systemd-analyze calendar '*-*-* *:*:00' '*-*-* *:01/15:00'
 caddy validate --config ops/vps/Caddyfile --adapter caddyfile
 ```
 
