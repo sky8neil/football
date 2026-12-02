@@ -615,6 +615,18 @@ export class ProviderFixtureSyncService {
     const match = await resolveEffectiveMatch(this.repo, matchMapping.match_id);
     if (!match) return { kind: "failed", match_id: matchMapping.match_id, anomaly_types: [AnomalyType.ProviderDataInvalid] };
     if (provider === Provider.SportApi && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
+      if (
+        match.result_version > 0 ||
+        match.recheck_status != null ||
+        match.result_source === ResultSource.Admin
+      ) {
+        return {
+          kind: "unchanged",
+          match_id: match.match_id,
+          result_version: match.result_version,
+          settlement_status: match.settlement_status,
+        };
+      }
       // sp 的 home_score/away_score 是 120 分钟总分，不能当作 90 分钟常规比分。
       // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待 BSD 恢复或人工核实。
       const hasRegularScore = match.regular_home_score !== null && match.regular_away_score !== null;

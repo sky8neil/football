@@ -97,9 +97,10 @@ export function isLivePollObservation(observed: MatchPollObservation | null): bo
 export interface MatchPollScheduleChange {
   next_poll_at?: Date | null;
   halftime_first_seen_at?: Date;
-  finish_first_seen_at?: Date;
-  finish_first_snapshot?: MatchFinishFirstSnapshot;
+  finish_first_seen_at?: Date | null;
+  finish_first_snapshot?: MatchFinishFirstSnapshot | null;
   finish_confirmation?: MatchFinishConfirmation;
+  frozen?: boolean;
   needs_bsd_fallback?: MatchPrimarySourceFailure;
 }
 
@@ -113,11 +114,34 @@ export function computeNextPollAt(
   const failure = finishFallbackFailure(match, observed);
   if (failure !== null) return { needs_bsd_fallback: failure };
   const kind = resolveKind(match, observed);
-  if (kind === "defer") return match.next_poll_at != null ? { next_poll_at: null } : {};
   if (kind === "finished") return scheduleFinishConfirmation(match, observed, now);
+  return withClearedFinishSnapshot(match, computeNonFinishedPollAt(match, observed, kind, now));
+}
+
+function computeNonFinishedPollAt(
+  match: MatchPollScheduleState,
+  observed: MatchPollObservation | null,
+  kind: Exclude<PhaseKind, "finished">,
+  now: Date,
+): MatchPollScheduleChange {
+  if (kind === "defer") return match.next_poll_at != null ? { next_poll_at: null } : {};
   if (kind === "halftime") return scheduleHalftime(match, now);
   if (kind === "in_play") return { next_poll_at: addMs(now, LIVE_GAP_MS) };
   return scheduleNotStarted(match, observed, now);
+}
+
+function withClearedFinishSnapshot(
+  match: MatchPollScheduleState,
+  change: MatchPollScheduleChange,
+): MatchPollScheduleChange {
+  if (match.finish_first_snapshot == null && match.finish_first_seen_at == null) {
+    return change;
+  }
+  return {
+    ...change,
+    finish_first_seen_at: null,
+    finish_first_snapshot: null,
+  };
 }
 
 function scheduleNotStarted(

@@ -27,6 +27,8 @@ let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
 let loadedMatchId = null;
+let originalSeasonChampionName = "";
+let originalSeasonChampionSource = null;
 
 const REVIEW_KIND_TEXT = {
   second_confirm_mismatch: "5 分钟交叉校验不一致",
@@ -609,11 +611,17 @@ async function loadLeagueSeasons() {
       editBtn.className = "btn btn-secondary btn-sm";
       editBtn.textContent = "编辑收官/冠军";
       editBtn.addEventListener("click", () => {
+        originalSeasonChampionName = String(item.champion_team_name ?? "").trim();
+        originalSeasonChampionSource = item.champion_source ?? null;
         el("season-editor-title").textContent = `编辑赛季：${item.league_name} · ${item.season_id}`;
         el("season-edit-league-id").value = item.league_id;
         el("season-edit-season-id").value = item.season_id;
         el("season-edit-manual-completed").checked = Boolean(item.manual_override);
-        el("season-edit-champion").value = item.champion_team_name ?? "";
+        el("season-edit-champion").value = originalSeasonChampionName;
+        const confirmManualBox = el("season-edit-confirm-manual-champion");
+        confirmManualBox.checked = false;
+        confirmManualBox.disabled =
+          originalSeasonChampionSource === "manual" || originalSeasonChampionName === "";
         el("season-edit-reason").value = "";
         setVisible(el("season-editor-card"), true);
       });
@@ -959,12 +967,20 @@ function bindEvents() {
     const seasonId = el("season-edit-season-id").value;
     const manualCompleted = el("season-edit-manual-completed").checked;
     const championRaw = el("season-edit-champion").value.trim();
+    const confirmManualChampion = el("season-edit-confirm-manual-champion").checked;
     const reasonErr = validateReason(el("season-edit-reason").value);
     if (reasonErr) return showToast(reasonErr, "error");
+    const championUnchangedNonManual =
+      championRaw === originalSeasonChampionName &&
+      originalSeasonChampionSource !== "manual" &&
+      !confirmManualChampion;
+    const championTeamName = championUnchangedNonManual
+      ? undefined
+      : (championRaw === "" ? null : championRaw);
     try {
       const res = await api.updateLeagueSeason(leagueId, seasonId, {
         manual_completed: manualCompleted,
-        champion_team_name: championRaw === "" ? null : championRaw,
+        champion_team_name: championTeamName,
         reason: el("season-edit-reason").value.trim(),
       });
       setVisible(el("season-editor-card"), false);

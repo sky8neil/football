@@ -3,6 +3,7 @@ import {
   CHAMPION_POLL_INTERVAL_MS,
   CHAMPION_POLL_TIMEOUT_MS,
   applyChampionPollResult,
+  isChampionPollDue,
   planChampionPoll,
   type ChampionPollState,
 } from "./champion-poll.js";
@@ -85,6 +86,81 @@ describe("planChampionPoll", () => {
         NOW,
       ),
     ).toEqual({ action: "query" });
+  });
+});
+
+describe("isChampionPollDue", () => {
+  it("completed 且 champion_next_poll_at 为 null 时返回 true", () => {
+    expect(isChampionPollDue(completed({ champion_next_poll_at: null }), NOW)).toBe(true);
+  });
+
+  it("completed 且 champion_next_poll_at 为到期 Date（<= now）时返回 true", () => {
+    expect(
+      isChampionPollDue(
+        completed({
+          champion_status: "polling",
+          champion_next_poll_at: new Date(NOW.getTime()),
+        }),
+        NOW,
+      ),
+    ).toBe(true);
+    expect(
+      isChampionPollDue(
+        completed({
+          champion_status: "polling",
+          champion_next_poll_at: new Date(NOW.getTime() - 1),
+        }),
+        NOW,
+      ),
+    ).toBe(true);
+  });
+
+  it("champion_next_poll_at 为未来 Date 时返回 false", () => {
+    expect(
+      isChampionPollDue(
+        completed({
+          champion_status: "polling",
+          champion_next_poll_at: new Date(NOW.getTime() + 1),
+        }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
+
+  it("champion_source 为 manual 时返回 false", () => {
+    expect(
+      isChampionPollDue(
+        completed({ champion_source: "manual", champion_next_poll_at: null }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
+
+  it("champion_status 为 confirmed 时返回 false", () => {
+    expect(
+      isChampionPollDue(
+        completed({ champion_status: "confirmed", champion_next_poll_at: null }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
+
+  it("champion_status 为 needs_review 时返回 false", () => {
+    expect(
+      isChampionPollDue(
+        completed({ champion_status: "needs_review", champion_next_poll_at: null }),
+        NOW,
+      ),
+    ).toBe(false);
+  });
+
+  it("completion_status 为 open 时返回 false", () => {
+    expect(
+      isChampionPollDue(
+        completed({ completion_status: "open", champion_next_poll_at: null }),
+        NOW,
+      ),
+    ).toBe(false);
   });
 });
 

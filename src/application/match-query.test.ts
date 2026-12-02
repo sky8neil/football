@@ -914,4 +914,50 @@ describe("MatchQueryService", () => {
     expect(laLiga.items[0]?.league_id).toBe("la_liga");
     expect(laLiga.items.map((item) => item.league_id)).not.toContain("fa_cup");
   });
+
+  it("[CR-MAIN-10] 列表与详情接口透出 round_name 与 stage（缺省为 null）", async () => {
+    const repo = await seedRepository();
+    await repo.matches.insert(makeMatch(MATCH_A, new Date("2026-08-09T13:00:00.000Z"), {
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      round_id: "semi-finals",
+      round_name: "Semi-finals",
+      stage: "semi_final",
+    }));
+    await repo.matches.insert(makeMatch(MATCH_B, new Date("2026-08-09T14:00:00.000Z"), {
+      league_id: "premier_league",
+      season_id: "2026_2027",
+      round_id: "01",
+    }));
+
+    const service = new MatchQueryService(repo, "test-match-cursor-secret");
+    const listed = await service.list({
+      from: null,
+      to: null,
+      status: null,
+      limit: 20,
+      cursor: null,
+      server_now: NOW,
+      authenticated_user_id: null,
+    });
+
+    expect(listed.items.find((item) => item.match_id === MATCH_A)).toMatchObject({
+      round_id: "semi-finals",
+      round_name: "Semi-finals",
+      stage: "semi_final",
+    });
+    expect(listed.items.find((item) => item.match_id === MATCH_B)).toMatchObject({
+      round_id: "01",
+      round_name: null,
+      stage: null,
+    });
+
+    const detailCup = await service.get(MATCH_A, null, NOW);
+    expect(detailCup.round_name).toBe("Semi-finals");
+    expect(detailCup.stage).toBe("semi_final");
+
+    const detailLeague = await service.get(MATCH_B, null, NOW);
+    expect(detailLeague.round_name).toBeNull();
+    expect(detailLeague.stage).toBeNull();
+  });
 });

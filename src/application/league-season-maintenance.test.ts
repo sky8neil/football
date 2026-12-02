@@ -526,4 +526,120 @@ describe("F33 champion poll concurrency", () => {
       champion_status: "confirmed",
     });
   });
+
+  it("已手动标记收官但未设人工冠军时，能正常写入 Wikidata 冠军 (CR-MAIN-01)", async () => {
+    const repo = new InMemoryRepository();
+    const manualOverride = { confirmed_by: "admin", confirmed_at: now, evidence: "official" };
+    await repo.leagueSeasons.insert({
+      schema_version: 1,
+      league_id: "chinese_super_league",
+      season_id: "2026",
+      format: { kind: "double_round_robin", team_count: 16, round_count: 30 },
+      schedule_status: "partial",
+      completion_status: "completed",
+      completion_confirmed_at: now,
+      reopened_at: null,
+      reopen_count: 0,
+      ended_at: now,
+      manual_override: manualOverride,
+      champion_team_name: null,
+      champion_source: null,
+      champion_status: "none",
+      champion_next_poll_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    const log = vi.fn();
+    const onChampionConfirmed = vi.fn();
+    const championFetcher = vi.fn(async (leagueId: string) => (
+      leagueId === "chinese_super_league" ? { team_name: "上海海港", qid: "Q12345" } : null
+    ));
+
+    await new LeagueSeasonMaintenanceService(repo, log, championFetcher, onChampionConfirmed).run(later);
+
+    expect(await repo.leagueSeasons.findByKey("chinese_super_league", "2026")).toMatchObject({
+      completion_status: "completed",
+      manual_override: manualOverride,
+      champion_team_name: "上海海港",
+      champion_source: "wikidata",
+      champion_status: "confirmed",
+      champion_wikidata_qid: "Q12345",
+      champion_next_poll_at: null,
+    });
+    expect(onChampionConfirmed).toHaveBeenCalledWith("chinese_super_league", "2026");
+    expect(log.mock.calls.filter(([event]) => event.event === "champion_poll_discarded_manual")).toEqual([]);
+  });
+
+  it("已手动标记收官且未设人工冠军时，Wikidata 暂无结果能正常进入 polling (CR-MAIN-01)", async () => {
+    const repo = new InMemoryRepository();
+    const manualOverride = { confirmed_by: "admin", confirmed_at: now, evidence: "official" };
+    await repo.leagueSeasons.insert({
+      schema_version: 1,
+      league_id: "chinese_super_league",
+      season_id: "2026",
+      format: { kind: "double_round_robin", team_count: 16, round_count: 30 },
+      schedule_status: "partial",
+      completion_status: "completed",
+      completion_confirmed_at: now,
+      reopened_at: null,
+      reopen_count: 0,
+      ended_at: now,
+      manual_override: manualOverride,
+      champion_team_name: null,
+      champion_source: null,
+      champion_status: "none",
+      champion_next_poll_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    const log = vi.fn();
+    const championFetcher = vi.fn(async () => null);
+
+    await new LeagueSeasonMaintenanceService(repo, log, championFetcher).run(later);
+
+    expect(await repo.leagueSeasons.findByKey("chinese_super_league", "2026")).toMatchObject({
+      completion_status: "completed",
+      manual_override: manualOverride,
+      champion_team_name: null,
+      champion_status: "polling",
+      champion_poll_attempts: 1,
+      champion_poll_started_at: later,
+      champion_next_poll_at: new Date(later.getTime() + 10 * 60 * 1000),
+    });
+    expect(log.mock.calls.filter(([event]) => event.event === "champion_poll_discarded_manual")).toEqual([]);
+  });
+
+  it("查询期间管理员仅新增手动收官标记（未填人工冠军）时仍丢弃本次自动查询结果 (CR-MAIN-01)", async () => {
+    const repo = new InMemoryRepository();
+    await seedRoster(repo);
+    await seedMatches(repo, teamIds);
+    const gate = deferred<string | null>();
+    const championFetcher = vi.fn(() => gate.promise);
+    const log = vi.fn();
+    const running = new LeagueSeasonMaintenanceService(repo, log, championFetcher).run(now);
+
+    await waitForFetcher(championFetcher);
+    const manualOverride = { confirmed_by: "admin", confirmed_at: later, evidence: "official" };
+    const current = (await repo.leagueSeasons.findByKey("chinese_super_league", "2026"))!;
+    await repo.leagueSeasons.update({
+      ...current,
+      manual_override: manualOverride,
+      completion_status: "completed",
+      updated_at: later,
+    });
+    gate.resolve("上海海港");
+    await running;
+
+    const stored = await repo.leagueSeasons.findByKey("chinese_super_league", "2026");
+    expect(stored).toMatchObject({
+      manual_override: manualOverride,
+      champion_team_name: null,
+    });
+    expect(stored?.champion_source ?? null).toBeNull();
+    expect(log).toHaveBeenCalledWith({
+      event: "champion_poll_discarded_manual",
+      league_id: "chinese_super_league",
+      season_id: "2026",
+    });
+  });
 });

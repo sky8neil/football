@@ -1,7 +1,11 @@
 import { applyChampionPollResult, planChampionPoll, type ChampionPollOutcomeInput } from "./champion-poll.js";
 import { activeLeagueSeason, leagueSeasonFormat, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SCHEMA_VERSION } from "../domain/enums.js";
-import { evaluateLeagueSeason, isTerminalSeasonMatch } from "../domain/league-season-status.js";
+import {
+  evaluateLeagueSeason,
+  isTerminalSeasonMatch,
+  markPostponedPastSeasonDeadline,
+} from "../domain/league-season-status.js";
 import type { LeagueSeason, LeagueSeasonFormat, Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 
@@ -11,6 +15,17 @@ export interface LeagueSeasonMaintenanceResult {
   seasons_checked: number;
   completed: number;
   reopened: number;
+}
+
+function sameManualOverride(
+  left: LeagueSeason["manual_override"],
+  right: LeagueSeason["manual_override"],
+): boolean {
+  if (left == null && right == null) return true;
+  if (left == null || right == null) return false;
+  const leftAt = left.confirmed_at instanceof Date ? left.confirmed_at.getTime() : left.confirmed_at;
+  const rightAt = right.confirmed_at instanceof Date ? right.confirmed_at.getTime() : right.confirmed_at;
+  return left.confirmed_by === right.confirmed_by && leftAt === rightAt && left.evidence === right.evidence;
 }
 
 function computeSeasonEndedAt(matches: readonly Match[]): Date | null {
@@ -44,13 +59,7 @@ export class LeagueSeasonMaintenanceService {
       const seasonIds = [...new Set([...known.map((row) => row.season_id), activeLeagueSeason(league, serverNow).season_id])];
       for (const seasonId of seasonIds) {
         const matches = await this.repo.matches.findByLeagueSeason(league.league_id, seasonId);
-        const kickoffMs = matches.filter((match) => match.superseded_by == null && match.kickoff_at instanceof Date).map((match) => match.kickoff_at.getTime());
-        const deadlineMs = kickoffMs.length === 0 ? null : Math.max(...kickoffMs);
-        const evaluatedMatches = deadlineMs === null ? matches : matches.map((match) => (
-          match.match_status === "postponed" && serverNow.getTime() > deadlineMs + 7 * 24 * 60 * 60 * 1000
-            ? { ...match, season_deadline_exceeded: true }
-            : match
-        ));
+        const evaluatedMatches = markPostponedPastSeasonDeadline(matches, serverNow);
         const teamIds = [...new Set((await teams.findByLeagueSeason(league.league_id, seasonId)).map((team) => team.team_id))].sort();
         if (teamIds.length === 0) {
           this.log?.({ event: "league_season_roster_missing", league_id: league.league_id, season_id: seasonId,
@@ -125,9 +134,17 @@ export class LeagueSeasonMaintenanceService {
               this.log?.({ event: "champion_poll_failed", league_id: league.league_id, season_id: seasonId, error: error instanceof Error ? error.message : String(error) });
               fetched = null;
             }
-            // 网络返回后重新读取：期间管理员可能已写入人工冠军，人工值优先。
+            // 网络返回后重新读取：期间管理员可能已写入人工冠军或变更手动收官状态，人工修改优先。
             const current = (await seasons.findByKey(league.league_id, seasonId)) ?? next;
-            if (current.champion_source === "manual" || current.manual_override !== null) {
+            const updatedAtChanged =
+              current.updated_at instanceof Date &&
+              previous.updated_at instanceof Date &&
+              current.updated_at.getTime() !== previous.updated_at.getTime();
+            const manualModifiedConcurrently =
+              current.champion_source === "manual" ||
+              !sameManualOverride(previous.manual_override, current.manual_override) ||
+              updatedAtChanged;
+            if (manualModifiedConcurrently) {
               this.log?.({ event: "champion_poll_discarded_manual", league_id: league.league_id, season_id: seasonId });
               Object.assign(next, current);
             } else {

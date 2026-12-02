@@ -1350,4 +1350,171 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       app.cleanup();
     }
   });
+
+  it("问题 1：编辑赛季冠军区分自动来源原样保存、改名、清空、显式改人工、原人工保留及空队名新建", async () => {
+    const patchCalls = [];
+    const listItems = [
+      {
+        league_id: "premier_league",
+        league_name: "英超",
+        season_id: "2025_2026",
+        schedule_status: "locked",
+        completion_status: "completed",
+        manual_override: null,
+        champion_team_name: "利物浦",
+        season_phase_state: "completed",
+        champion_status: "confirmed",
+        champion_source: "wikidata",
+        updated_at: "2026-12-01T02:00:00.000Z",
+        persisted: true,
+      },
+      {
+        league_id: "chinese_super_league",
+        league_name: "中超",
+        season_id: "2025",
+        schedule_status: "locked",
+        completion_status: "completed",
+        manual_override: null,
+        champion_team_name: "上海海港",
+        season_phase_state: "completed",
+        champion_status: "confirmed",
+        champion_source: "manual",
+        updated_at: "2026-12-01T02:00:00.000Z",
+        persisted: true,
+      },
+      {
+        league_id: "la_liga",
+        league_name: "西甲",
+        season_id: "2025_2026",
+        schedule_status: "locked",
+        completion_status: "open",
+        manual_override: null,
+        champion_team_name: null,
+        season_phase_state: "open",
+        champion_status: "none",
+        champion_source: null,
+        updated_at: "2026-12-01T02:00:00.000Z",
+        persisted: true,
+      },
+    ];
+
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/league-seasons")) {
+        return new Response(JSON.stringify({ data: { items: listItems }, request_id: "r-list" }), { status: 200 });
+      }
+      if (method === "PATCH" && url.startsWith("/v1/admin/league-seasons/")) {
+        const body = JSON.parse(String(init.body));
+        patchCalls.push({ url, body });
+        const parts = url.split("/");
+        return new Response(
+          JSON.stringify({
+            data: {
+              league_id: parts[4],
+              season_id: parts[5],
+              audit_id: `audit-${patchCalls.length}`,
+            },
+            request_id: `r-patch-${patchCalls.length}`,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      await el("seasons-refresh-btn").trigger("click");
+      await flushTasks();
+
+      const editBtnFor = (rowIndex) => el("seasons-tbody").children[rowIndex].children[8].children[0];
+
+      // 1. 自动冠军原样保存：不改队名且未勾选「改为人工冠军」时，不传 champion_team_name
+      await editBtnFor(0).trigger("click");
+      expect(el("season-edit-champion").value).toBe("利物浦");
+      expect(el("season-edit-confirm-manual-champion").checked).toBe(false);
+      el("season-edit-reason").value = "只记录操作原因";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1)).toEqual({
+        url: "/v1/admin/league-seasons/premier_league/2025_2026",
+        body: {
+          manual_completed: false,
+          reason: "只记录操作原因",
+        },
+      });
+      expect(Object.hasOwn(patchCalls.at(-1).body, "champion_team_name")).toBe(false);
+
+      // 2. 自动冠军改名：传新队名
+      await editBtnFor(0).trigger("click");
+      el("season-edit-champion").value = "阿森纳";
+      el("season-edit-reason").value = "修正冠军队名";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1).body).toEqual({
+        manual_completed: false,
+        champion_team_name: "阿森纳",
+        reason: "修正冠军队名",
+      });
+
+      // 3. 自动冠军清空：传 champion_team_name: null
+      await editBtnFor(0).trigger("click");
+      el("season-edit-champion").value = "   ";
+      el("season-edit-reason").value = "清空错误自动冠军";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1).body).toEqual({
+        manual_completed: false,
+        champion_team_name: null,
+        reason: "清空错误自动冠军",
+      });
+      expect(Object.hasOwn(patchCalls.at(-1).body, "champion_team_name")).toBe(true);
+
+      // 4. 显式改人工：队名不改但勾选「改为人工冠军」时传原队名
+      await editBtnFor(0).trigger("click");
+      el("season-edit-confirm-manual-champion").checked = true;
+      el("season-edit-reason").value = "显式转为人工确认";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1).body).toEqual({
+        manual_completed: false,
+        champion_team_name: "利物浦",
+        reason: "显式转为人工确认",
+      });
+
+      // 5. 本来就是人工：队名不改只改收官复选框/原因时，仍传递原队名，且重新打开编辑时复选框已复位
+      await editBtnFor(1).trigger("click");
+      expect(el("season-edit-confirm-manual-champion").checked).toBe(false);
+      el("season-edit-manual-completed").checked = true;
+      el("season-edit-reason").value = "人工冠军赛季补标记收官";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1)).toEqual({
+        url: "/v1/admin/league-seasons/chinese_super_league/2025",
+        body: {
+          manual_completed: true,
+          champion_team_name: "上海海港",
+          reason: "人工冠军赛季补标记收官",
+        },
+      });
+
+      // 6. 已有路径不回退：队名为空的赛季勾选人工收官并填写新队名
+      await editBtnFor(2).trigger("click");
+      el("season-edit-manual-completed").checked = true;
+      el("season-edit-champion").value = "巴塞罗那";
+      el("season-edit-reason").value = "空队名赛季新设人工冠军";
+      await el("season-editor-form").trigger("submit");
+      await flushTasks();
+      expect(patchCalls.at(-1)).toEqual({
+        url: "/v1/admin/league-seasons/la_liga/2025_2026",
+        body: {
+          manual_completed: true,
+          champion_team_name: "巴塞罗那",
+          reason: "空队名赛季新设人工冠军",
+        },
+      });
+    } finally {
+      app.cleanup();
+    }
+  });
 });

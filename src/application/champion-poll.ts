@@ -50,6 +50,22 @@ export function planChampionPoll(
   return { action: "query" };
 }
 
+/** 与 planChampionPoll(season, now).action === "query" 口径一致：null 与已到期 Date 均视为待轮询。 */
+export function isChampionPollDue(
+  season: ChampionPollState,
+  now: Date,
+): boolean {
+  return (
+    season.completion_status === "completed" &&
+    season.champion_source !== "manual" &&
+    season.champion_status !== "confirmed" &&
+    season.champion_status !== "needs_review" &&
+    (season.champion_next_poll_at == null ||
+      (season.champion_next_poll_at instanceof Date &&
+        season.champion_next_poll_at.getTime() <= now.getTime()))
+  );
+}
+
 export interface ChampionPollOutcomePatch {
   champion_status: "polling" | "confirmed" | "needs_review";
   champion_team_name?: string | null;

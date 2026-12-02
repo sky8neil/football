@@ -59,6 +59,53 @@ describe("formatRound", () => {
     expect(formatRound(" 半决赛 ")).toBe("半决赛");
     expect(formatRound(" 第10轮 ")).toBe("第10轮");
   });
+
+  it("prioritizes stage labels when stage is provided", () => {
+    expect(formatRound("group-stage-1", "champions_league", "group", "Group Stage - 1")).toBe("小组赛");
+    expect(formatRound("round-of-16", "fa_cup", "round_of_16", "Round of 16")).toBe("1/8 决赛");
+    expect(formatRound("quarter-finals", "fa_cup", "quarter_final", "Quarter-finals")).toBe("1/4 决赛");
+    expect(formatRound("semi-finals", "fa_cup", "semi_final", "Semi-finals")).toBe("半决赛");
+    expect(formatRound("07", "fa_cup", "final", "07")).toBe("决赛");
+  });
+
+  it("maps common English knockout rounds when stage is absent and keeps 2-arg compatibility", () => {
+    expect(formatRound("semi-finals", "fa_cup")).toBe("半决赛");
+    expect(formatRound("quarter-finals", "fa_cup")).toBe("1/4 决赛");
+    expect(formatRound("final", "fa_cup")).toBe("决赛");
+    expect(formatRound("round-of-16", "champions_league")).toBe("1/8 决赛");
+    expect(formatRound("group-stage-1", "fa_cup")).toBe("小组赛");
+    expect(formatRound("custom-slug", "fa_cup", null, "Quarter-finals")).toBe("1/4 决赛");
+    expect(formatRound(11, "champions_league")).toBe("1/8 决赛 首回合");
+    expect(formatRound("17", "champions_league", null, null)).toBe("决赛");
+    expect(formatRound("01", "premier_league", null, "Regular Season - 1")).toBe("第 1 轮");
+  });
+
+  it("falls back to roundName or raw value for unmapped non-numeric rounds without misclassifying early rounds as final", () => {
+    expect(formatRound("3rd-round", "fa_cup", null, "3rd Round")).toBe("3rd Round");
+    expect(formatRound("1/16-finals", "fa_cup", null, "1/16 Finals")).toBe("1/16 决赛");
+    expect(formatRound("play-offs", "champions_league")).toBe("play-offs");
+    expect(formatRound("third-place-final", "fa_cup")).toBe("third-place-final");
+    expect(formatRound("preliminary-final", "fa_cup")).toBe("preliminary-final");
+  });
+
+  it("maps fractional cup round slugs and texts without falling back to final", () => {
+    expect(formatRound("1-16-finals", "fa_cup", null, "1/16 Finals")).toBe("1/16 决赛");
+    expect(formatRound("1-16-finals", "fa_cup", null, "1/16 Finals")).not.toBe("决赛");
+    expect(formatRound("1-16-finals", "fa_cup")).toBe("1/16 决赛");
+    expect(formatRound("1-32-finals", "fa_cup", null, "1/32-finals")).toBe("1/32 决赛");
+    expect(formatRound("1-64-finals", "fa_cup")).toBe("1/64 决赛");
+    expect(formatRound("1-128-finals", "fa_cup")).toBe("1/128 决赛");
+    expect(formatRound("1-8-finals", "fa_cup")).toBe("1/8 决赛");
+    expect(formatRound("1-4-finals", "fa_cup")).toBe("1/4 决赛");
+    expect(formatRound("1-2-finals", "fa_cup")).toBe("半决赛");
+    expect(formatRound("final", "fa_cup")).toBe("决赛");
+    expect(formatRound("cup-final", "fa_cup", null, "Cup Final")).toBe("决赛");
+    expect(formatRound("07", "fa_cup", "final", "07")).toBe("决赛");
+    expect(formatRound("semi-finals", "fa_cup")).toBe("半决赛");
+    expect(formatRound("round-of-16", "fa_cup", "round_of_16", "Round of 16")).toBe("1/8 决赛");
+    expect(formatRound("2021/22", "fa_cup")).toBe("2021/22");
+    expect(formatRound("2021/22-final", "fa_cup", null, "2021/22 Final")).toBe("决赛");
+  });
 });
 
 describe("formatKickoff", () => {
@@ -142,19 +189,40 @@ describe("formatScoreLine", () => {
     })).toBe("90分钟 2 : 2 · 加时 3 : 2 · 点球 4 : 3");
   });
 
-  it("returns null when only the regular score is present", () => {
+  it("returns null when only the regular score is present or all scores are missing", () => {
     expect(formatScoreLine({
       regular_home_score: 2,
       regular_away_score: 2,
     })).toBeNull();
+    expect(formatScoreLine({
+      regular_home_score: null,
+      regular_away_score: null,
+    })).toBeNull();
+    expect(formatScoreLine(null)).toBeNull();
   });
 
-  it("returns null when the regular score is missing", () => {
+  it("formats live extra-time and penalty segments when regular scores are null", () => {
     expect(formatScoreLine({
+      regular_home_score: null,
+      regular_away_score: null,
+      penalty_home_score: 3,
+      penalty_away_score: 2,
+    })).toBe("点球 3 : 2");
+
+    expect(formatScoreLine({
+      regular_home_score: null,
+      regular_away_score: null,
+      extra_home_score: 1,
+      extra_away_score: 0,
+    })).toBe("加时 +1 : +0");
+
+    expect(formatScoreLine({
+      regular_home_score: null,
+      regular_away_score: null,
       extra_home_score: 1,
       extra_away_score: 0,
       penalty_home_score: 4,
       penalty_away_score: 3,
-    })).toBeNull();
+    })).toBe("加时 +1 : +0 · 点球 4 : 3");
   });
 });

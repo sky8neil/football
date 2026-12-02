@@ -12,7 +12,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface DueMatchObserverDeps {
   repo: MatchFixtureObserverRepo;
-  client: { getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]> };
+  client: {
+    getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+    getPrimaryResultSource?(leagueId: string): ProviderSourceId | null;
+  };
   serverNow: Date;
   log?: (entry: Record<string, unknown>) => void;
 }
@@ -64,10 +67,15 @@ async function observeDueMatch(
   }
 
   const fixture = normalized.fixture;
+  const primarySourceId = deps.client.getPrimaryResultSource?.(league.league_id) ?? null;
+  const primaryProvider = primarySourceId !== null
+    ? providerForSourceId(primarySourceId)
+    : authoritativeResultSourceIsBsd(league) ? "bsd" : "5dollar";
+  const isFallback = fixture.provider != null && fixture.provider !== primaryProvider;
   return toPollObservation(
     fixture,
     fixture.provider ?? null,
-    fixture.provider === "bsd" && !authoritativeResultSourceIsBsd(league),
+    isFallback,
     raw,
   );
 }

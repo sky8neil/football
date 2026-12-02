@@ -149,14 +149,13 @@ export function resolveChampionSelection(
   const localByNormalizedKey = new Map<string, string>();
   for (const team of localTeams) {
     const zh = typeof team.name_zh === "string" ? normalizeTeamName(team.name_zh) : null;
+    if (zh === null) continue;
     const en = typeof team.name === "string" ? normalizeTeamName(team.name) : null;
-    const resolved = zh ?? en;
-    if (resolved === null) continue;
-    if (zh !== null && !localByNormalizedKey.has(zh.toLowerCase())) {
-      localByNormalizedKey.set(zh.toLowerCase(), resolved);
+    if (!localByNormalizedKey.has(zh.toLowerCase())) {
+      localByNormalizedKey.set(zh.toLowerCase(), zh);
     }
     if (en !== null && !localByNormalizedKey.has(en.toLowerCase())) {
-      localByNormalizedKey.set(en.toLowerCase(), resolved);
+      localByNormalizedKey.set(en.toLowerCase(), zh);
     }
   }
   for (const candidate of candidates) {

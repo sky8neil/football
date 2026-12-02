@@ -339,7 +339,11 @@ describe("computeNextPollAt", () => {
       provider: "5dollar",
       regular_home_score: 1,
       regular_away_score: 0,
-    }, confirmAt)).toEqual({ next_poll_at: new Date("2026-12-01T21:46:00.000Z") });
+    }, confirmAt)).toEqual({
+      next_poll_at: new Date("2026-12-01T21:46:00.000Z"),
+      finish_first_seen_at: null,
+      finish_first_snapshot: null,
+    });
   });
 
   it("freezes a cross-source finish when the score matches and the wait has elapsed", () => {
@@ -407,5 +411,139 @@ describe("computeNextPollAt", () => {
       match_status,
       provider: "5dollar",
     }, confirmAt)).toEqual({ next_poll_at: null });
+  });
+
+  describe("finish snapshot clearing when leaving finish confirmation", () => {
+    const withdrawnAt = new Date("2026-12-01T21:46:00.000Z");
+    const staleSeen = new Date("2026-12-01T21:40:00.000Z");
+
+    function pendingWithStaleSnapshot(
+      overrides: Partial<MatchPollScheduleState> = {},
+    ): MatchPollScheduleState {
+      return scheduledMatch({
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: staleSeen,
+        finish_first_snapshot: snapshot(1, 0, "5dollar", staleSeen),
+        next_poll_at: new Date("2026-12-01T21:45:00.000Z"),
+        ...overrides,
+      });
+    }
+
+    it.each([
+      { live_phase: MatchLivePhase.SecondHalf, provider: "5dollar", regular_home_score: 1, regular_away_score: 0 },
+      { match_status: MatchStatus.Live, provider: "5dollar", regular_home_score: 1, regular_away_score: 0 },
+    ])("1. clears snapshot and delays by 1 minute when withdrawn to in-play %#", (observed) => {
+      const change = computeNextPollAt(pendingWithStaleSnapshot(), observed, withdrawnAt);
+      expect(change).toEqual({
+        next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+      });
+      expect(change.finish_confirmation).toBeUndefined();
+    });
+
+    it("2 & 3. restarts a full 5-minute wait after withdrawal and only freezes once 5 minutes elapse from the new anchor", () => {
+      const clearedState = scheduledMatch({
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+        next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
+      });
+      const reFinishAt = new Date("2026-12-01T21:47:00.000Z");
+      const restarted = computeNextPollAt(clearedState, observedFinish(), reFinishAt);
+      expect(restarted).toEqual({
+        next_poll_at: new Date("2026-12-01T21:52:00.000Z"),
+        finish_first_seen_at: reFinishAt,
+        finish_first_snapshot: snapshot(1, 0, "5dollar", reFinishAt),
+        finish_confirmation: "waiting",
+      });
+
+      const beforeDue = new Date("2026-12-01T21:51:59.999Z");
+      const waitingState = scheduledMatch({
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: restarted.finish_first_seen_at!,
+        finish_first_snapshot: restarted.finish_first_snapshot!,
+        next_poll_at: restarted.next_poll_at!,
+      });
+      expect(computeNextPollAt(waitingState, observedFinish(), beforeDue)).toEqual({
+        next_poll_at: new Date("2026-12-01T21:52:00.000Z"),
+        finish_confirmation: "waiting",
+      });
+
+      const newConfirmAt = new Date("2026-12-01T21:52:00.000Z");
+      expect(computeNextPollAt(waitingState, observedFinish(), newConfirmAt)).toEqual({
+        finish_confirmation: "ready_to_freeze",
+      });
+    });
+
+    it.each([
+      { match_status: MatchStatus.Scheduled },
+      { live_phase: MatchLivePhase.PreMatch },
+    ])("4. clears snapshot while keeping not-started interval %#", (observed) => {
+      expect(computeNextPollAt(pendingWithStaleSnapshot(), observed, withdrawnAt)).toEqual({
+        next_poll_at: new Date("2026-12-01T21:49:00.000Z"),
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+      });
+    });
+
+    it("5. clears snapshot while preserving the initial 12-minute halftime wait", () => {
+      expect(computeNextPollAt(
+        pendingWithStaleSnapshot({ halftime_first_seen_at: null }),
+        { live_phase: MatchLivePhase.Halftime },
+        withdrawnAt,
+      )).toEqual({
+        next_poll_at: new Date("2026-12-01T21:58:00.000Z"),
+        halftime_first_seen_at: withdrawnAt,
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+      });
+    });
+
+    it.each([
+      MatchStatus.Postponed,
+      MatchStatus.Cancelled,
+      MatchStatus.Abandoned,
+    ])("6. clears snapshot and stops polling when withdrawn to %s", (match_status) => {
+      expect(computeNextPollAt(pendingWithStaleSnapshot(), { match_status }, withdrawnAt)).toEqual({
+        next_poll_at: null,
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+      });
+      expect(computeNextPollAt(
+        pendingWithStaleSnapshot({ next_poll_at: null }),
+        { match_status },
+        withdrawnAt,
+      )).toEqual({
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+      });
+    });
+
+    it("7. keeps finish confirmation and refreshes snapshot when finished score changes", () => {
+      expect(computeNextPollAt(
+        pendingWithStaleSnapshot(),
+        observedFinish({ regular_home_score: 2, regular_away_score: 0 }),
+        withdrawnAt,
+      )).toEqual({
+        next_poll_at: new Date("2026-12-01T21:51:00.000Z"),
+        finish_first_seen_at: withdrawnAt,
+        finish_first_snapshot: snapshot(2, 0, "5dollar", withdrawnAt),
+        finish_confirmation: "waiting",
+      });
+    });
+
+    it("8. omits snapshot keys on ordinary in-play observations without a snapshot", () => {
+      const change = computeNextPollAt(
+        scheduledMatch({ match_status: MatchStatus.Live, finish_first_seen_at: null, finish_first_snapshot: null }),
+        { live_phase: MatchLivePhase.SecondHalf },
+        withdrawnAt,
+      );
+      expect(change).toEqual({
+        next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
+      });
+      expect("finish_first_seen_at" in change).toBe(false);
+      expect("finish_first_snapshot" in change).toBe(false);
+    });
   });
 });

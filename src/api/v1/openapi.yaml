@@ -1844,6 +1844,15 @@ components:
         - aet
         - pen_ft
         - null
+    MatchStage:
+      type: [string, 'null']
+      enum:
+        - group
+        - round_of_16
+        - quarter_final
+        - semi_final
+        - final
+        - null
     SettlementStatus:
       type: string
       enum: [pending, waiting, settling, settled, correcting, failed, voided]
@@ -1915,6 +1924,10 @@ components:
           type: string
         round_id:
           type: string
+        round_name:
+          type: [string, 'null']
+        stage:
+          $ref: '#/components/schemas/MatchStage'
         home_team:
           $ref: '#/components/schemas/MatchTeam'
         away_team:
@@ -2044,6 +2057,10 @@ components:
           type: string
         round_id:
           type: string
+        round_name:
+          type: [string, 'null']
+        stage:
+          $ref: '#/components/schemas/MatchStage'
         home_team:
           $ref: '#/components/schemas/MatchTeam'
         away_team:

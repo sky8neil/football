@@ -17,6 +17,7 @@
  * 唯一约束在写入时原子校验，等价数据库唯一索引的竞态语义；回滚只撤销本事务自身写入，
  * 不影响其他事务已提交的数据。
  */
+import { isChampionPollDue } from "../application/champion-poll.js";
 import {
   MatchStatus,
   SCHEMA_VERSION,
@@ -968,14 +969,7 @@ export class InMemoryRepository implements AppRepository {
     return {
       findByKey: async (leagueId, seasonId) => store.get(`${leagueId}|${seasonId}`) ?? null,
       findByLeague: async (leagueId) => [...store.values()].filter((season) => season.league_id === leagueId),
-      findChampionPollDue: async (now) => [...store.values()].filter((season) => (
-        season.completion_status === "completed" &&
-        season.champion_status !== "confirmed" &&
-        season.champion_status !== "needs_review" &&
-        season.champion_source !== "manual" &&
-        season.champion_next_poll_at instanceof Date &&
-        season.champion_next_poll_at.getTime() <= now.getTime()
-      )),
+      findChampionPollDue: async (now) => [...store.values()].filter((season) => isChampionPollDue(season, now)),
       insert: async (season) => {
         const key = `${season.league_id}|${season.season_id}`;
         if (store.has(key)) throw new UniqueConstraintError("league_seasons", "uk_league_seasons_league_season", { league_id: season.league_id, season_id: season.season_id });

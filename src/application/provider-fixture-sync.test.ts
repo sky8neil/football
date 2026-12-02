@@ -1638,4 +1638,75 @@ describe("ProviderFixtureSyncService", () => {
     });
     await expect(repo.matchResults.findLatestByMatch(match.match_id)).resolves.toBeNull();
   });
+
+  it("已冻结杯赛比赛收到 sp AET/PEN 报文直接返回 unchanged，保留常规比分且不打开 ProviderResultPending (CR-MAIN-07)", async () => {
+    const repo = new InMemoryRepository();
+    const settledCupMatch = makeMatch({
+      league_id: "fa_cup",
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: NOW,
+      settlement_status: SettlementStatus.Settled,
+      regular_home_score: 1,
+      regular_away_score: 1,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      recheck_status: "passed",
+    });
+    await seedMatch(repo, settledCupMatch, "7100004", Provider.SportApi);
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeSportApiFinishedFixture("7100004", "AET", { home: 2, away: 1 }),
+      {},
+      NOW,
+    );
+
+    expect(outcome).toEqual({
+      kind: "unchanged",
+      match_id: settledCupMatch.match_id,
+      result_version: 1,
+      settlement_status: SettlementStatus.Settled,
+    });
+    await expect(repo.matches.findById(settledCupMatch.match_id)).resolves.toMatchObject({
+      regular_home_score: 1,
+      regular_away_score: 1,
+      result_version: 1,
+    });
+    await expect(
+      repo.anomalies.findByKey(`${settledCupMatch.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toBeNull();
+
+    const adminCupMatch = makeMatch({
+      league_id: "fa_cup",
+      match_status: MatchStatus.Finished,
+      finish_detected_at: NOW,
+      period_anchor_at: NOW,
+      settlement_status: SettlementStatus.Waiting,
+      regular_home_score: 1,
+      regular_away_score: 1,
+      result_version: 1,
+      result_source: ResultSource.Admin,
+    });
+    await seedMatch(repo, adminCupMatch, "7100005", Provider.SportApi);
+
+    const adminOutcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeSportApiFinishedFixture("7100005", "PEN", { home: 2, away: 2 }),
+      {},
+      NOW,
+    );
+
+    expect(adminOutcome).toEqual({
+      kind: "unchanged",
+      match_id: adminCupMatch.match_id,
+      result_version: 1,
+      settlement_status: SettlementStatus.Waiting,
+    });
+    await expect(
+      repo.anomalies.findByKey(`${adminCupMatch.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toBeNull();
+    await expect(
+      repo.anomalies.findByKey(`${adminCupMatch.match_id}:${AnomalyType.AdminProviderResultConflict}`),
+    ).resolves.toBeNull();
+  });
 });

@@ -3,6 +3,8 @@ import type { LeagueSeasonFormat } from "./types.js";
 
 export type LeagueSeasonFormatInput = LeagueSeasonFormat;
 
+export const POSTPONED_SEASON_DEADLINE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface StatusMatchInput {
   match_id: string;
   canonical_match_id: string;
@@ -13,6 +15,7 @@ export interface StatusMatchInput {
   match_status: "scheduled" | "live" | "finished" | "postponed" | "cancelled" | "abandoned";
   regular_home_score: number | null;
   regular_away_score: number | null;
+  kickoff_at?: Date | null;
   replaced_by?: string | null;
   season_deadline_exceeded?: boolean;
   /** provider 轮次名；决赛判定与 match-stage.ts 的 deriveMatchStage 相同。 */
@@ -21,6 +24,36 @@ export interface StatusMatchInput {
   stage?: "group" | "round_of_16" | "quarter_final" | "semi_final" | "final" | null;
   recheck_status?: "pending" | "passed" | "changed" | null;
   result_source?: "provider" | "admin" | null;
+}
+
+/**
+ * 以未作废（superseded_by == null）场次的最晚有效开球时间为赛季截止基准，
+ * 仅对已超过该基准 7 日的 postponed 比赛在副本中标记 season_deadline_exceeded: true，不修改原数组与原对象。
+ */
+export function markPostponedPastSeasonDeadline<
+  T extends Pick<StatusMatchInput, "superseded_by" | "match_status" | "kickoff_at" | "season_deadline_exceeded">,
+>(matches: readonly T[], now: Date): T[] {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    return [...matches];
+  }
+  let deadlineMs: number | null = null;
+  for (const match of matches) {
+    if (match.superseded_by != null) continue;
+    if (!(match.kickoff_at instanceof Date)) continue;
+    const kickoffMs = match.kickoff_at.getTime();
+    if (!Number.isFinite(kickoffMs)) continue;
+    if (deadlineMs === null || kickoffMs > deadlineMs) {
+      deadlineMs = kickoffMs;
+    }
+  }
+  if (deadlineMs === null || now.getTime() <= deadlineMs + POSTPONED_SEASON_DEADLINE_GRACE_MS) {
+    return [...matches];
+  }
+  return matches.map((match) => (
+    match.match_status === "postponed"
+      ? { ...match, season_deadline_exceeded: true }
+      : match
+  ));
 }
 
 /** Q8 收官终态：仅 cancelled 或已具备非空常规比分的 finished 场次允许计入收官，abandoned/无比分 finished 不收官。 */

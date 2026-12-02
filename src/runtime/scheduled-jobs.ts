@@ -1115,6 +1115,7 @@ export async function runScheduledJobs(input: {
         errors.push(error);
         providerData = { outcome: "failed", jobs_run: [], skipped: [], errors };
       }
+      let dueMatchPoll: Awaited<ReturnType<typeof pollDueMatches>> | undefined;
       try {
         let providerClient: ReturnType<ProviderRegistry["asClient"]> | undefined;
         const getClient = () => providerClient ?? (providerClient = runtime.providerRegistry.asClient());
@@ -1133,12 +1134,13 @@ export async function runScheduledJobs(input: {
                 : { withTransaction: runtime.repo.withTransaction.bind(runtime.repo) }),
             }
           : { matchProviderMappings };
-        const dueMatchPoll = await pollDueMatches({
+        dueMatchPoll = await pollDueMatches({
           repo: runtime.repo,
           observe: createDueMatchObserver({
             repo: observerRepo,
             client: {
               getFixtures: (query) => getClient().getFixtures(query),
+              getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
             },
             serverNow,
             log: runtime.log,
@@ -1146,7 +1148,9 @@ export async function runScheduledJobs(input: {
           freeze: async ({ match, snapshot, observation, now }) => {
             const mappings = await matchProviderMappings.findByMatchId(match.match_id);
             const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
-            if (mapping === undefined) return match;
+            if (mapping === undefined) {
+              return (await runtime.repo.matches.findById(match.match_id)) ?? match;
+            }
             const sameSource = observation?.provider === snapshot.provider;
             const rawStatus = finishRawStatus(observation);
             await new ProviderResultSyncService(runtime.repo).applyFinishedFixture({
@@ -1219,11 +1223,12 @@ export async function runScheduledJobs(input: {
       }
       if (mode === "realtime" && runtime.leagueSeasons !== undefined) {
         try {
+          const dueMatchPollFrozen = (dueMatchPoll?.frozen ?? 0) > 0;
           const leagueSeasonsRepo = runtime.repo.leagueSeasons;
           const championPollDue = leagueSeasonsRepo?.findChampionPollDue === undefined
             ? false
             : (await leagueSeasonsRepo.findChampionPollDue(serverNow)).length > 0;
-          if (championPollDue) {
+          if (dueMatchPollFrozen || championPollDue) {
             const outcome = await runLeagueSeasonsMaintenanceJob(runtime, serverNow);
             leagueSeasons = outcome.outcome;
           }

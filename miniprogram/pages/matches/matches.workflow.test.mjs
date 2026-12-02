@@ -1561,4 +1561,47 @@ describe("matches page gateway workflows", () => {
     const wxml = readFileSync(MATCHES_WXML, "utf8");
     expect(wxml).toContain("{{item.scoreLine}}");
   });
+
+  it("[CR-MAIN-09 & CR-MAIN-10] 首页卡片透传 stage/round_name 映射杯赛中文阶段并展示直播加时点球", () => {
+    const { page } = loadPage();
+    page.setData({ selectedLeague: "premier_league", selectedDate: "2026-09-01" });
+
+    const cupSemi = page.decorateItem({
+      ...match("match-cup-semi"),
+      league_id: "fa_cup",
+      competition_name: "足总杯",
+      round_id: "semi-finals",
+      round_name: "Semi-finals",
+      stage: "semi_final",
+      match_status: "live",
+      live_phase: "penalties",
+      regular_home_score: null,
+      regular_away_score: null,
+      penalty_home_score: 3,
+      penalty_away_score: 2,
+    });
+    expect(cupSemi.metaText).toBe("足总杯 · 半决赛");
+    expect(cupSemi.stateText).toBe("点球大战");
+    expect(cupSemi.scoreLine).toBe("点球 3 : 2");
+
+    const cupFinalNumeric = page.decorateItem({
+      ...match("match-cup-final"),
+      league_id: "fa_cup",
+      competition_name: "足总杯",
+      round_id: "07",
+      round_name: "07",
+      stage: "final",
+    });
+    expect(cupFinalNumeric.metaText).toBe("足总杯 · 决赛");
+
+    const leagueRound = page.decorateItem({
+      ...match("match-pl"),
+      league_id: "premier_league",
+      competition_name: "英超",
+      round_id: "03",
+      round_name: "Regular Season - 3",
+      stage: null,
+    });
+    expect(leagueRound.metaText).toBe("英超 · 第 3 轮");
+  });
 });

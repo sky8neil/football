@@ -725,4 +725,46 @@ describe("match detail crowd card", () => {
     });
     expect(page.data.statusText).toBe("加时完场");
   });
+
+  it("[CR-MAIN-09 & CR-MAIN-10] 详情页透传 stage/round_name 映射杯赛中文阶段并展示直播加时点球", () => {
+    const { page } = loadPage();
+    page.data.matchId = "match-1";
+
+    page.applyMatch({
+      match_id: "match-1",
+      league_id: "fa_cup",
+      competition_name: "足总杯",
+      round_id: "semi-finals",
+      round_name: "Semi-finals",
+      stage: "semi_final",
+      match_status: "live",
+      live_phase: "penalties",
+      regular_home_score: null,
+      regular_away_score: null,
+      penalty_home_score: 3,
+      penalty_away_score: 2,
+      can_predict_reason: "CLOSED",
+      home_team: {},
+      away_team: {},
+    });
+    expect(page.data.roundText).toBe("半决赛");
+    expect(page.data.leagueRoundText).toBe("足总杯 · 半决赛");
+    expect(page.data.statusText).toBe("点球大战");
+    expect(page.data.scoreLine).toBe("点球 3 : 2");
+
+    page.applyMatch({
+      match_id: "match-1",
+      league_id: "premier_league",
+      competition_name: "英超",
+      round_id: "05",
+      round_name: "Regular Season - 5",
+      stage: null,
+      match_status: "scheduled",
+      can_predict_reason: null,
+      home_team: {},
+      away_team: {},
+    });
+    expect(page.data.roundText).toBe("第 5 轮");
+    expect(page.data.leagueRoundText).toBe("英超 · 第 5 轮");
+  });
 });

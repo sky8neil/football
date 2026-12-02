@@ -1,3 +1,4 @@
+import { isChampionPollDue } from "../application/champion-poll.js";
 import { MatchStatus, SCHEMA_VERSION, SettlementItemStatus, SettlementStatus } from "../domain/enums.js";
 import { internalError } from "../domain/errors.js";
 import type {
@@ -253,17 +254,8 @@ export class CloudBaseAppRepository implements AppRepository {
       findByKey: async (leagueId, seasonId) => this.one<LeagueSeason>("league_seasons", { league_id: leagueId, season_id: seasonId }),
       findByLeague: async (leagueId) => this.where<LeagueSeason>("league_seasons", { league_id: leagueId }),
       findChampionPollDue: async (now) => {
-        const filter: Record<string, unknown> = { completion_status: "completed" };
-        const nextPollRange = this.db.lteFilter?.("champion_next_poll_at", now);
-        if (nextPollRange !== undefined) Object.assign(filter, nextPollRange);
-        const rows = await this.where<LeagueSeason>("league_seasons", filter);
-        return rows.filter((season) => (
-          season.champion_status !== "confirmed" &&
-          season.champion_status !== "needs_review" &&
-          season.champion_source !== "manual" &&
-          season.champion_next_poll_at instanceof Date &&
-          season.champion_next_poll_at.getTime() <= now.getTime()
-        ));
+        const rows = await this.where<LeagueSeason>("league_seasons", { completion_status: "completed" });
+        return rows.filter((season) => isChampionPollDue(season, now));
       },
       insert: async (season) => this.add("league_seasons", compositeId(season.league_id, season.season_id), season),
       update: async (season) => this.update("league_seasons", compositeId(season.league_id, season.season_id), season),

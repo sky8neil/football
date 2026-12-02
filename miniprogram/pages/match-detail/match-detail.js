@@ -405,7 +405,7 @@ Page({
     const awayPresented = presentTeam(match.away_team, match.league_id);
     const scoreCaption = SCORE_CAPTION[match.match_status] || "开球时间";
     const kickoffText = formatKickoff(match.kickoff_at);
-    const roundText = formatRound(match.round_id, match.league_id);
+    const roundText = formatRound(match.round_id, match.league_id, match.stage, match.round_name);
     const leagueName = match.competition_name || LEAGUE_NAMES[match.league_id] || match.league_id || "";
     const leagueLogo = LEAGUE_LOGOS[match.league_id] || "";
     const leagueRoundText = leagueName && roundText

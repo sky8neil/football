@@ -12,7 +12,11 @@ import {
 } from "../domain/enums.js";
 import { conflictError, internalError, validationError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
-import { evaluateLeagueSeason, isTerminalSeasonMatch } from "../domain/league-season-status.js";
+import {
+  evaluateLeagueSeason,
+  isTerminalSeasonMatch,
+  markPostponedPastSeasonDeadline,
+} from "../domain/league-season-status.js";
 import type { AdminAuditLog, LeagueSeason, Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { AdminAuthorizationService, type AdminWriteAuthorizer } from "./admin.js";
@@ -286,7 +290,9 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
           next.champion_source = null;
           next.champion_status = "none";
           next.champion_wikidata_qid = null;
+          next.champion_poll_started_at = null;
           next.champion_next_poll_at = null;
+          next.champion_poll_attempts = 0;
         }
       }
 
@@ -308,7 +314,7 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
             const evaluated = evaluateLeagueSeason({
               format,
               teamIds,
-              matches,
+              matches: markPostponedPastSeasonDeadline(matches, serverNow),
               previous: base,
               now: serverNow,
               final_decides_season: finalDecidesSeason,
@@ -339,7 +345,7 @@ export class AdminLeagueSeasonsService implements AdminWriteAuthorizer {
         const evaluated = evaluateLeagueSeason({
           format,
           teamIds,
-          matches,
+          matches: markPostponedPastSeasonDeadline(matches, serverNow),
           previous: null,
           now: serverNow,
           final_decides_season: finalDecidesSeason,

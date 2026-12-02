@@ -49,6 +49,8 @@ export interface MatchListItem {
   league_id: string;
   season_id: string;
   round_id: string;
+  round_name: string | null;
+  stage: Match["stage"] | null;
   home_team: {
     team_id: string;
     name: string;
@@ -375,6 +377,8 @@ function toItem(
     league_id: match.league_id,
     season_id: match.season_id,
     round_id: match.round_id,
+    round_name: match.round_name ?? null,
+    stage: match.stage ?? null,
     home_team: mapTeam(homeTeam, match.home_team_id, match.match_id),
     away_team: mapTeam(awayTeam, match.away_team_id, match.match_id),
     kickoff_at: match.kickoff_at.toISOString(),

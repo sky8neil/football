@@ -10,25 +10,70 @@ const CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS = {
   17: "决赛",
 };
 
-function formatRound(value, leagueId) {
-  if (value === null || value === undefined) return "";
+const STAGE_LABELS = {
+  group: "小组赛",
+  round_of_16: "1/8 决赛",
+  quarter_final: "1/4 决赛",
+  semi_final: "半决赛",
+  final: "决赛",
+};
+
+function formatNumericRound(num, leagueId) {
+  if (leagueId === "champions_league" && CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[num]) {
+    return CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[num];
+  }
+  return `第 ${num} 轮`;
+}
+
+function mapEnglishRoundLabel(raw) {
+  if (typeof raw !== "string") return "";
+  const normalized = raw.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (!normalized) return "";
+  if (normalized.includes("semi") || /(?:^|\s)1[\/\s]2(?:\s|$)/.test(normalized)) {
+    return "半决赛";
+  }
+  if (normalized.includes("quarter") || /(?:^|\s)1[\/\s]4(?:\s|$)/.test(normalized)) {
+    return "1/4 决赛";
+  }
+  if (
+    /\bround (?:of )?16\b/.test(normalized) ||
+    normalized.includes("last 16") ||
+    normalized.includes("eighth final") ||
+    /(?:^|\s)1[\/\s]8(?:\s|$)/.test(normalized)
+  ) {
+    return "1/8 决赛";
+  }
+  if (normalized.includes("group")) {
+    return "小组赛";
+  }
+  const earlyFraction = normalized.match(/(?:^|\s)1[\/\s](16|32|64|128)(?:\s|$)/);
+  if (earlyFraction) {
+    return `1/${earlyFraction[1]} 决赛`;
+  }
+  if (
+    /\bfinals?\b/.test(normalized) &&
+    !/(?:(?:^|\s)1[\/\s](?:16|32|64|128)(?:\s|$)|round of (?:32|64|128)|play ?off|preliminary|qualifying|third|3rd|consolation)/.test(normalized)
+  ) {
+    return "决赛";
+  }
+  return "";
+}
+
+function formatRound(value, leagueId, stage, roundName) {
+  const stageKey = typeof stage === "string" ? stage.trim() : "";
+  if (stageKey && STAGE_LABELS[stageKey]) {
+    return STAGE_LABELS[stageKey];
+  }
   if (typeof value === "number") {
     if (!Number.isInteger(value)) return "";
-    if (leagueId === "champions_league" && CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[value]) {
-      return CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[value];
-    }
-    return `第 ${value} 轮`;
+    return formatNumericRound(value, leagueId);
   }
-  const text = String(value).trim();
-  if (!text) return "";
+  const text = value === null || value === undefined ? "" : String(value).trim();
   if (/^\d+$/.test(text)) {
-    const num = Number(text);
-    if (leagueId === "champions_league" && CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[num]) {
-      return CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS[num];
-    }
-    return `第 ${num} 轮`;
+    return formatNumericRound(Number(text), leagueId);
   }
-  return text;
+  const roundNameText = typeof roundName === "string" ? roundName.trim() : "";
+  return mapEnglishRoundLabel(roundNameText) || mapEnglishRoundLabel(text) || roundNameText || text;
 }
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -103,33 +148,38 @@ function formatLiveLabel(item) {
   }
 }
 
-// extra 是净增，展示时按常规+加时换算成加时后总分。
+// extra 是净增：常规比分已落库时换算为加时后总分；直播进行中 regular_* 为空时仅展示净增与点球实时比分。
 function formatScoreLine(item) {
   const match = item || {};
   const regularHome = match.regular_home_score;
   const regularAway = match.regular_away_score;
-  if (!isFiniteNumber(regularHome) || !isFiniteNumber(regularAway)) return null;
-
   const extraHome = match.extra_home_score;
   const extraAway = match.extra_away_score;
   const penaltyHome = match.penalty_home_score;
   const penaltyAway = match.penalty_away_score;
+  const hasRegular = isFiniteNumber(regularHome) && isFiniteNumber(regularAway);
   const hasExtra = isFiniteNumber(extraHome) || isFiniteNumber(extraAway);
   const hasPenalty = isFiniteNumber(penaltyHome) || isFiniteNumber(penaltyAway);
   if (!hasExtra && !hasPenalty) return null;
 
-  let line = `90分钟 ${regularHome} : ${regularAway}`;
-  if (hasExtra) {
-    const extraHomeGoals = isFiniteNumber(extraHome) ? extraHome : 0;
-    const extraAwayGoals = isFiniteNumber(extraAway) ? extraAway : 0;
-    line += ` · 加时 ${regularHome + extraHomeGoals} : ${regularAway + extraAwayGoals}`;
+  const extraHomeGoals = isFiniteNumber(extraHome) ? extraHome : 0;
+  const extraAwayGoals = isFiniteNumber(extraAway) ? extraAway : 0;
+  const penaltyHomeGoals = isFiniteNumber(penaltyHome) ? penaltyHome : 0;
+  const penaltyAwayGoals = isFiniteNumber(penaltyAway) ? penaltyAway : 0;
+
+  const segments = [];
+  if (hasRegular) {
+    segments.push(`90分钟 ${regularHome} : ${regularAway}`);
+    if (hasExtra) {
+      segments.push(`加时 ${regularHome + extraHomeGoals} : ${regularAway + extraAwayGoals}`);
+    }
+  } else if (hasExtra) {
+    segments.push(`加时 +${extraHomeGoals} : +${extraAwayGoals}`);
   }
   if (hasPenalty) {
-    const penaltyHomeGoals = isFiniteNumber(penaltyHome) ? penaltyHome : 0;
-    const penaltyAwayGoals = isFiniteNumber(penaltyAway) ? penaltyAway : 0;
-    line += ` · 点球 ${penaltyHomeGoals} : ${penaltyAwayGoals}`;
+    segments.push(`点球 ${penaltyHomeGoals} : ${penaltyAwayGoals}`);
   }
-  return line;
+  return segments.join(" · ");
 }
 
 module.exports = {

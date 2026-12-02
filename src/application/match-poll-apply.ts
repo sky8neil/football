@@ -1,4 +1,4 @@
-import { MatchStatus } from "../domain/enums.js";
+import { MatchStatus, ResultSource } from "../domain/enums.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
 import type { Match } from "../domain/types.js";
 import {
@@ -27,6 +27,21 @@ export interface MatchPollFreezeInput {
 
 export type MatchPollFreeze = (input: MatchPollFreezeInput) => Promise<Match>;
 
+async function persistMatchFields(
+  repo: MatchPollApplyRepository,
+  matchId: string,
+  baseMatch: Match,
+  fields: Partial<Match>,
+  now: Date,
+): Promise<void> {
+  fields.updated_at = now;
+  if (repo.matches.patchFields !== undefined) {
+    await repo.matches.patchFields(matchId, fields);
+  } else {
+    await repo.matches.update({ ...baseMatch, ...fields, updated_at: now });
+  }
+}
+
 export async function applyMatchPollSchedule(
   repo: MatchPollApplyRepository,
   match: Match,
@@ -52,16 +67,27 @@ export async function applyMatchPollSchedule(
     const snapshot = match.finish_first_snapshot;
     if (snapshot != null) {
       const latest = await freeze({ match, snapshot, observation: observed, now });
+      const { finish_confirmation: _ignoredConfirmation, ...unfrozenChange } = change;
+      if (latest.result_source === ResultSource.Admin) {
+        fields.next_poll_at = null;
+        await persistMatchFields(repo, match.match_id, latest, fields, now);
+        return { ...unfrozenChange, next_poll_at: null, frozen: false };
+      }
+      if (
+        latest.match_status !== MatchStatus.Finished ||
+        latest.result_version <= 0 ||
+        latest.result_source !== ResultSource.Provider
+      ) {
+        if (Object.keys(fields).length > 0) {
+          await persistMatchFields(repo, match.match_id, latest, fields, now);
+        }
+        return { ...unfrozenChange, frozen: false };
+      }
       const recheckAt = new Date(now.getTime() + FINISH_RECHECK_MS);
       fields.recheck_at = recheckAt;
       fields.next_poll_at = recheckAt;
       fields.recheck_status = "pending";
-      fields.updated_at = now;
-      if (repo.matches.patchFields !== undefined) {
-        await repo.matches.patchFields(match.match_id, fields);
-      } else {
-        await repo.matches.update({ ...latest, ...fields, updated_at: now });
-      }
+      await persistMatchFields(repo, match.match_id, latest, fields, now);
       return change;
     }
   }
@@ -78,15 +104,7 @@ export async function applyMatchPollSchedule(
 
   if (Object.keys(fields).length === 0) return change;
 
-  fields.updated_at = now;
-  if (repo.matches.patchFields !== undefined) {
-    await repo.matches.patchFields(match.match_id, fields);
-  } else {
-    await repo.matches.update({
-      ...match,
-      ...fields,
-    });
-  }
+  await persistMatchFields(repo, match.match_id, match, fields, now);
   return change;
 }
 

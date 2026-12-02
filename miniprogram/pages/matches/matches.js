@@ -513,7 +513,7 @@ Page({
     }
     const uiState = submitted ? "submitted_locked" : (storedUi && storedUi !== "submitted_locked" ? storedUi : "collapsed");
     const leagueName = item.competition_name || (LEAGUES.find((league) => league.id === item.league_id) || {}).name || "比赛";
-    const roundText = formatRound(item.round_id, item.league_id);
+    const roundText = formatRound(item.round_id, item.league_id, item.stage, item.round_name);
     const leagueId = item.league_id || this.data.selectedLeague;
     const homePresented = presentTeam(item.home_team, leagueId);
     const awayPresented = presentTeam(item.away_team, leagueId);

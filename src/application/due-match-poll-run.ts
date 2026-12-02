@@ -74,6 +74,7 @@ export function pollDueMatches(deps: DueMatchPollRunDeps): Promise<{
   due: number;
   polled: number;
   updated: number;
+  frozen: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -83,6 +84,7 @@ export function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promise<{
   due: number;
   polled: number;
   updated: number;
+  frozen: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -92,6 +94,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
   due: number;
   polled: number;
   updated: number;
+  frozen: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -103,6 +106,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       due: 0,
       polled: 0,
       updated: 0,
+      frozen: 0,
       errors: [],
       recheck: emptyRecheckCounts(),
       second_confirm: emptySecondConfirmCounts(),
@@ -116,6 +120,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       due: 0,
       polled: 0,
       updated: 0,
+      frozen: 0,
       errors: [],
       recheck: emptyRecheckCounts(),
       second_confirm: emptySecondConfirmCounts(),
@@ -130,6 +135,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
         due: 0,
         polled: 0,
         updated: 0,
+        frozen: 0,
         errors: [],
         recheck: emptyRecheckCounts(),
         second_confirm: emptySecondConfirmCounts(),
@@ -138,6 +144,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
 
     let polled = 0;
     let updated = 0;
+    let frozen = 0;
     const errors: unknown[] = [];
     const recheck = emptyRecheckCounts();
     const secondConfirmCounts = emptySecondConfirmCounts();
@@ -209,7 +216,12 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
             }
           }
         }
-        if (change.finish_confirmation === "ready_to_freeze" && match.finish_first_snapshot != null) {
+        const frozenByProvider =
+          change.finish_confirmation === "ready_to_freeze" &&
+          change.frozen !== false &&
+          match.finish_first_snapshot != null;
+        if (frozenByProvider) {
+          frozen += 1;
           await assertLeaseHeld(lease);
           await resolvePendingResultAnomaly(deps.repo, match.match_id, deps.serverNow);
         }
@@ -219,7 +231,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
         if (
           secondConfirm !== undefined &&
           resultReviews !== undefined &&
-          change.finish_confirmation === "ready_to_freeze" &&
+          frozenByProvider &&
           snapshot != null
         ) {
           try {
@@ -266,6 +278,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       due: result.match_ids.length,
       polled,
       updated,
+      frozen,
       errors,
       recheck,
       second_confirm: secondConfirmCounts,
@@ -382,6 +395,6 @@ function scheduleWasWritten(change: MatchPollScheduleChange, match: Match): bool
     || "halftime_first_seen_at" in change
     || "finish_first_seen_at" in change
     || "finish_first_snapshot" in change
-    || (change.finish_confirmation === "ready_to_freeze" && match.finish_first_snapshot != null)
+    || (change.finish_confirmation === "ready_to_freeze" && change.frozen !== false && match.finish_first_snapshot != null)
   );
 }

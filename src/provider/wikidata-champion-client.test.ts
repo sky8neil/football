@@ -231,4 +231,20 @@ describe("fetchWikidataChampion", () => {
       qid: "Q9617",
     });
   });
+
+  it("本地球队缺少 name_zh 时不收录英文名，保留 Wikidata 简体中文结果 (CR-MAIN-05)", () => {
+    const candidates = [
+      { label: "阿森纳足球俱乐部", lang: "zh-hans", qid: "Q9617" },
+      { label: "Arsenal F.C.", lang: "en", qid: "Q9617" },
+    ] as const;
+    const localTeams = [
+      { name: "Arsenal FC", name_zh: null },
+    ];
+
+    expect(resolveChampionTeamName(candidates, localTeams)).toBe("阿森纳");
+    expect(resolveChampionSelection(candidates, localTeams)).toEqual({
+      team_name: "阿森纳",
+      qid: "Q9617",
+    });
+  });
 });

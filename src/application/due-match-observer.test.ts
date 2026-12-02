@@ -6,6 +6,7 @@ import { makeApiFixture } from "../provider/fixture-factory.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { createDueMatchFallbackObserver, createDueMatchObserver } from "./due-match-observer.js";
+import { computeNextPollAt } from "./match-poll-scheduler.js";
 
 const NOW = new Date("2026-08-09T01:00:00.000Z");
 const KICKOFF = new Date("2026-08-08T14:00:00.000Z");
@@ -348,6 +349,145 @@ describe("createDueMatchObserver", () => {
         expect.objectContaining({ provider: "5dollar", provider_match_id: "5500001" }),
       ]),
     );
+  });
+
+  it("欧冠主源 bsd 降级返回 sportapi 时标记 fallback_source === true，并在已有 bsd 快照满 5 分钟时重建等待 (CR-MAIN-04)", async () => {
+    const spFixture: ApiFootballFixture = {
+      ...makeApiFixture({ fixtureId: 88001, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1 }),
+      provider: "sportapi",
+      league: { id: "85", season: "2026", round: "" },
+    };
+    const observe = createDueMatchObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async () => [
+            { match_id: "m-ucl", provider: "sportapi", provider_match_id: "88001" } as MatchProviderMapping,
+          ],
+        },
+      },
+      client: {
+        getFixtures: async () => [spFixture],
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+    });
+
+    const uclMatch = { ...makeMatch("m-ucl"), league_id: "champions_league" as Match["league_id"] };
+    const observation = await observe(uclMatch);
+
+    expect(observation).toMatchObject({
+      provider: "sportapi",
+      fallback_source: true,
+      match_status: "finished",
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+
+    const seenAt = new Date(NOW.getTime() - 5 * 60_000);
+    const scheduleChange = computeNextPollAt(
+      {
+        kickoff_at: KICKOFF,
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: seenAt,
+        finish_first_snapshot: {
+          provider: "bsd",
+          home_score: 2,
+          away_score: 1,
+          seen_at: seenAt,
+        },
+      },
+      observation,
+      NOW,
+    );
+    expect(scheduleChange).toMatchObject({
+      finish_confirmation: "waiting",
+      finish_first_snapshot: {
+        provider: "sportapi",
+        home_score: 2,
+        away_score: 1,
+      },
+    });
+  });
+
+  it("中超主源 bsd 降级返回 5dollar 或 sportapi 时标记 fallback_source === true，返回 bsd 时为 false (CR-MAIN-04)", async () => {
+    const cslMatch = {
+      ...makeMatch("m-csl"),
+      league_id: "chinese_super_league" as Match["league_id"],
+      season_id: "2026",
+    };
+    const fiveDFixture: ApiFootballFixture = {
+      ...makeApiFixture({ fixtureId: 99001, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 0 }),
+      provider: "5dollar",
+      league: { id: "627772670", season: "2026", round: "01" },
+    };
+    const observe5d = createDueMatchObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async () => [
+            { match_id: "m-csl", provider: "5dollar", provider_match_id: "99001" } as MatchProviderMapping,
+          ],
+        },
+      },
+      client: {
+        getFixtures: async () => [fiveDFixture],
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+    });
+
+    await expect(observe5d(cslMatch)).resolves.toMatchObject({
+      provider: "5dollar",
+      fallback_source: true,
+    });
+
+    const spFixture: ApiFootballFixture = {
+      ...makeApiFixture({ fixtureId: 99002, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 0 }),
+      provider: "sportapi",
+      league: { id: "85", season: "2026", round: "" },
+    };
+    const observeSpWithoutHook = createDueMatchObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async () => [
+            { match_id: "m-csl", provider: "sportapi", provider_match_id: "99002" } as MatchProviderMapping,
+          ],
+        },
+      },
+      client: {
+        getFixtures: async () => [spFixture],
+      },
+      serverNow: NOW,
+    });
+
+    await expect(observeSpWithoutHook(cslMatch)).resolves.toMatchObject({
+      provider: "sportapi",
+      fallback_source: true,
+    });
+
+    const bsdFixture: ApiFootballFixture = {
+      ...makeApiFixture({ fixtureId: 99003, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 0 }),
+      provider: "bsd",
+      league: { id: "52", season: "2026", round: "01" },
+    };
+    const observeBsd = createDueMatchObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async () => [
+            { match_id: "m-csl", provider: "bsd", provider_match_id: "99003" } as MatchProviderMapping,
+          ],
+        },
+      },
+      client: {
+        getFixtures: async () => [bsdFixture],
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+    });
+
+    await expect(observeBsd(cslMatch)).resolves.toMatchObject({
+      provider: "bsd",
+      fallback_source: false,
+    });
   });
 });
 

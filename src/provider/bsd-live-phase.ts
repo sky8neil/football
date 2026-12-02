@@ -57,7 +57,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     }
     return result(LivePhase.Ft, minute);
   }
-  if (input.has_penalty_shootout || period === "PEN" || period === "PENALTIES") {
+  if (status === "penalties" || input.has_penalty_shootout || period === "PEN" || period === "PENALTIES") {
     return result(LivePhase.Penalties, minute);
   }
   if (status === "notstarted" || status === "upcoming") {
@@ -73,7 +73,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     return result(LivePhase.EtHalftime);
   }
   if (period === "HT") {
-    if ((minute !== null && minute >= 91) || input.has_extra_time_score === true) {
+    if (status === "extratime" || (minute !== null && minute >= 91) || input.has_extra_time_score === true) {
       return result(LivePhase.EtHalftime);
     }
     return result(LivePhase.Halftime);
@@ -83,7 +83,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     if (minute === 90 && injury !== null && injury > 0) return result(LivePhase.SecondHalfStoppage, 90, injury);
     return result(LivePhase.SecondHalf, minute);
   }
-  if (period === "ET" || period === "AET" || period === "EXTRATIME") {
+  if (status === "extratime" || period === "ET" || period === "AET" || period === "EXTRATIME") {
     if (minute === null) return result(LivePhase.EtFirstHalf, null);
     if (minute >= 91 && minute <= 105) {
       if (minute === 105 && injury !== null && injury > 0) {

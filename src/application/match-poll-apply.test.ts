@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MatchLivePhase } from "../domain/enums.js";
+import { MatchLivePhase, ResultSource } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
@@ -41,7 +41,7 @@ function makeMatch(
     recheck_status: "pending",
     result_version: 1,
     settled_result_version: 1,
-    result_source: "primary",
+    result_source: ResultSource.Provider,
     scoring_rule_version: "scoring_v1",
     finish_detected_at: new Date("2026-08-08T08:00:00.000Z"),
     settled_at: new Date("2026-08-09T00:00:00.000Z"),
@@ -566,5 +566,203 @@ describe("applyMatchPollSchedule", () => {
       live_phase: "ft",
       display_minute: null,
     });
+  });
+
+  it("freeze 未实际冻结（result_version === 0 或状态非 finished）时不写 recheck 字段且返回 frozen: false", async () => {
+    const seenAt = new Date("2026-12-01T21:40:00.000Z");
+    const now = new Date("2026-12-01T21:45:00.000Z");
+    const match = makeMatch("00000000-0000-4000-8000-000000000412", {
+      match_status: "live",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+      recheck_at: null,
+      recheck_status: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_first_seen_at: seenAt,
+      finish_first_snapshot: {
+        provider: "5dollar",
+        home_score: 1,
+        away_score: 0,
+        seen_at: new Date(seenAt.getTime()),
+      },
+      next_poll_at: now,
+    });
+    const stub = makeStubRepo(match);
+    const freeze = vi.fn<MatchPollFreeze>(async ({ match: current }) => current);
+
+    const result = await applyMatchPollSchedule(
+      stub.repo,
+      match,
+      {
+        live_phase: MatchLivePhase.Ft,
+        match_status: "finished",
+        provider: "5dollar",
+        regular_home_score: 1,
+        regular_away_score: 0,
+      },
+      now,
+      freeze,
+    );
+
+    expect(result).toEqual({ frozen: false });
+    expect(result.finish_confirmation).toBeUndefined();
+    expect(freeze).toHaveBeenCalledTimes(1);
+    expect(stub.patchFields).not.toHaveBeenCalled();
+    expect(stub.update).not.toHaveBeenCalled();
+    expect(stub.stored.recheck_at).toBeNull();
+    expect(stub.stored.recheck_status).toBeNull();
+    expect(stub.stored.next_poll_at).toEqual(now);
+  });
+
+  it("管理员已提前人工定果（result_source === admin）时清空 next_poll_at 且不写 recheck 字段", async () => {
+    const seenAt = new Date("2026-12-01T21:40:00.000Z");
+    const now = new Date("2026-12-01T21:45:00.000Z");
+    const match = makeMatch("00000000-0000-4000-8000-000000000413", {
+      match_status: "finished",
+      settlement_status: "waiting",
+      regular_home_score: 2,
+      regular_away_score: 1,
+      recheck_at: null,
+      recheck_status: null,
+      result_version: 1,
+      settled_result_version: 0,
+      result_source: ResultSource.Admin,
+      finish_first_seen_at: seenAt,
+      finish_first_snapshot: {
+        provider: "5dollar",
+        home_score: 1,
+        away_score: 0,
+        seen_at: new Date(seenAt.getTime()),
+      },
+      next_poll_at: now,
+    });
+    const stub = makeStubRepo(match);
+    const freeze = vi.fn<MatchPollFreeze>(async ({ match: current }) => current);
+
+    const result = await applyMatchPollSchedule(
+      stub.repo,
+      match,
+      {
+        live_phase: MatchLivePhase.Ft,
+        match_status: "finished",
+        provider: "5dollar",
+        regular_home_score: 1,
+        regular_away_score: 0,
+      },
+      now,
+      freeze,
+    );
+
+    expect(result).toEqual({ next_poll_at: null, frozen: false });
+    expect(result.finish_confirmation).toBeUndefined();
+    expect(freeze).toHaveBeenCalledTimes(1);
+    expect(stub.patchFields).toHaveBeenCalledTimes(1);
+    expect(stub.patchFields).toHaveBeenCalledWith(match.match_id, {
+      next_poll_at: null,
+      updated_at: now,
+    });
+    expect(stub.stored.next_poll_at).toBeNull();
+    expect(stub.stored.recheck_at).toBeNull();
+    expect(stub.stored.recheck_status).toBeNull();
+  });
+
+  it("已有快照的比赛收到进行中观察后，库里 finish_first_snapshot 与 finish_first_seen_at 均落为 null 且 freeze 未调用", async () => {
+    const seenAt = new Date("2026-12-01T21:40:00.000Z");
+    const now = new Date("2026-12-01T21:46:00.000Z");
+    const repo = new InMemoryRepository();
+    const match = makeMatch("00000000-0000-4000-8000-000000000414", {
+      kickoff_at: KICKOFF,
+      match_status: "live",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+      recheck_at: null,
+      recheck_status: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_detected_at: null,
+      settled_at: null,
+      finish_first_seen_at: seenAt,
+      finish_first_snapshot: {
+        provider: "5dollar",
+        home_score: 1,
+        away_score: 0,
+        seen_at: new Date(seenAt.getTime()),
+      },
+      next_poll_at: new Date("2026-12-01T21:45:00.000Z"),
+    });
+    await seed(repo, match);
+    const freeze = vi.fn<MatchPollFreeze>(noopFreeze);
+
+    const withdrawn = await applyMatchPollSchedule(
+      repo,
+      match,
+      {
+        match_status: "live",
+        live_phase: MatchLivePhase.SecondHalf,
+        provider: "5dollar",
+        regular_home_score: 1,
+        regular_away_score: 0,
+      },
+      now,
+      freeze,
+    );
+
+    expect(freeze).not.toHaveBeenCalled();
+    expect(withdrawn).toEqual({
+      next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
+      finish_first_seen_at: null,
+      finish_first_snapshot: null,
+    });
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    expect(stored.finish_first_snapshot).toBeNull();
+    expect(stored.finish_first_seen_at).toBeNull();
+    expect(stored.next_poll_at).toEqual(new Date("2026-12-01T21:47:00.000Z"));
+
+    const reFinishedAt = new Date("2026-12-01T21:47:00.000Z");
+    const restarted = await applyMatchPollSchedule(
+      repo,
+      stored,
+      {
+        live_phase: MatchLivePhase.Ft,
+        match_status: "finished",
+        provider: "5dollar",
+        regular_home_score: 1,
+        regular_away_score: 0,
+      },
+      reFinishedAt,
+      freeze,
+    );
+    expect(freeze).not.toHaveBeenCalled();
+    expect(restarted.finish_confirmation).toBe("waiting");
+    expect(restarted.next_poll_at).toEqual(new Date("2026-12-01T21:52:00.000Z"));
+
+    let updatedRow = structuredClone(match);
+    const updateOnlyRepo = {
+      matches: {
+        update: async (next: Match) => {
+          updatedRow = next;
+        },
+      },
+    };
+    await applyMatchPollSchedule(
+      updateOnlyRepo,
+      match,
+      {
+        match_status: "live",
+        live_phase: MatchLivePhase.SecondHalf,
+        provider: "5dollar",
+      },
+      now,
+      freeze,
+    );
+    expect(freeze).not.toHaveBeenCalled();
+    expect(updatedRow.finish_first_snapshot).toBeNull();
+    expect(updatedRow.finish_first_seen_at).toBeNull();
   });
 });

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { evaluateLeagueSeason, type EvaluateInput, type StatusMatchInput } from "./league-season-status.js";
+import {
+  evaluateLeagueSeason,
+  markPostponedPastSeasonDeadline,
+  POSTPONED_SEASON_DEADLINE_GRACE_MS,
+  type EvaluateInput,
+  type StatusMatchInput,
+} from "./league-season-status.js";
 
 const now = new Date("2026-05-01T00:00:00Z");
 const match = (
@@ -204,6 +210,89 @@ describe("league season status", () => {
       completion_status: "completed",
       reason: "final_finished",
       season_phase_state: "completed",
+    });
+  });
+
+  describe("markPostponedPastSeasonDeadline", () => {
+    const baseKickoff = new Date("2026-05-01T12:00:00Z");
+    const lateKickoff = new Date("2026-05-05T12:00:00Z");
+
+    it("延期场开球晚于其他场且 now 未过最晚开球 + 7 天时，副本上没有 season_deadline_exceeded", () => {
+      const finished = { ...match("f1", "a", "b", "finished"), kickoff_at: baseKickoff };
+      const postponed = { ...match("p1", "b", "a", "postponed"), kickoff_at: lateKickoff };
+      const inputMatches = [finished, postponed];
+
+      const beforeDeadline = markPostponedPastSeasonDeadline(
+        inputMatches,
+        new Date(lateKickoff.getTime() + POSTPONED_SEASON_DEADLINE_GRACE_MS - 1),
+      );
+      expect(beforeDeadline).not.toBe(inputMatches);
+      expect(beforeDeadline.every((row) => row.season_deadline_exceeded === undefined)).toBe(true);
+      expect(Object.hasOwn(beforeDeadline[1]!, "season_deadline_exceeded")).toBe(false);
+
+      const exactDeadline = markPostponedPastSeasonDeadline(
+        inputMatches,
+        new Date(lateKickoff.getTime() + POSTPONED_SEASON_DEADLINE_GRACE_MS),
+      );
+      expect(Object.hasOwn(exactDeadline[1]!, "season_deadline_exceeded")).toBe(false);
+    });
+
+    it("now 刚过最晚开球 + 7 天时仅给 postponed 副本置 season_deadline_exceeded: true，不修改原对象", () => {
+      const finished = { ...match("f1", "a", "b", "finished"), kickoff_at: baseKickoff };
+      const scheduled = { ...match("s1", "a", "b", "scheduled"), kickoff_at: baseKickoff };
+      const live = { ...match("l1", "a", "b", "live"), kickoff_at: baseKickoff };
+      const cancelled = { ...match("c1", "a", "b", "cancelled"), kickoff_at: baseKickoff };
+      const abandoned = { ...match("a1", "a", "b", "abandoned"), kickoff_at: baseKickoff };
+      const postponed = { ...match("p1", "b", "a", "postponed"), kickoff_at: lateKickoff };
+      const inputMatches = [finished, scheduled, live, cancelled, abandoned, postponed];
+
+      const marked = markPostponedPastSeasonDeadline(
+        inputMatches,
+        new Date(lateKickoff.getTime() + POSTPONED_SEASON_DEADLINE_GRACE_MS + 1),
+      );
+
+      expect(marked.find((row) => row.match_id === "p1")?.season_deadline_exceeded).toBe(true);
+      for (const nonPostponedId of ["f1", "s1", "l1", "c1", "a1"]) {
+        const row = marked.find((item) => item.match_id === nonPostponedId)!;
+        expect(Object.hasOwn(row, "season_deadline_exceeded")).toBe(false);
+      }
+      expect(Object.hasOwn(postponed, "season_deadline_exceeded")).toBe(false);
+    });
+
+    it("被 superseded_by 顶掉的更晚开球不参与最晚开球计算", () => {
+      const muchLaterKickoff = new Date("2026-06-01T12:00:00Z");
+      const activeFinished = { ...match("f1", "a", "b", "finished"), kickoff_at: baseKickoff };
+      const activePostponed = { ...match("p1", "b", "a", "postponed"), kickoff_at: baseKickoff };
+      const supersededLate = {
+        ...match("old", "a", "b", "scheduled"),
+        superseded_by: "f1",
+        kickoff_at: muchLaterKickoff,
+      };
+
+      const marked = markPostponedPastSeasonDeadline(
+        [activeFinished, activePostponed, supersededLate],
+        new Date(baseKickoff.getTime() + POSTPONED_SEASON_DEADLINE_GRACE_MS + 1000),
+      );
+      expect(marked.find((row) => row.match_id === "p1")?.season_deadline_exceeded).toBe(true);
+      expect(Object.hasOwn(marked.find((row) => row.match_id === "old")!, "season_deadline_exceeded")).toBe(false);
+    });
+
+    it("没有合法 kickoff_at 时不加标记，且无效 Date 不干扰有效比赛最晚开球计算", () => {
+      const noKickoffPostponed = match("p-none", "a", "b", "postponed");
+      const invalidKickoffMatch = { ...match("s-invalid", "b", "a", "scheduled"), kickoff_at: new Date("invalid") };
+
+      const noneMarked = markPostponedPastSeasonDeadline(
+        [noKickoffPostponed, invalidKickoffMatch],
+        new Date("2030-01-01T00:00:00Z"),
+      );
+      expect(Object.hasOwn(noneMarked[0]!, "season_deadline_exceeded")).toBe(false);
+
+      const withValidKickoff = { ...match("f1", "b", "a", "finished"), kickoff_at: baseKickoff };
+      const partiallyValid = markPostponedPastSeasonDeadline(
+        [withValidKickoff, invalidKickoffMatch, noKickoffPostponed],
+        new Date(baseKickoff.getTime() + POSTPONED_SEASON_DEADLINE_GRACE_MS + 1000),
+      );
+      expect(partiallyValid.find((row) => row.match_id === "p-none")?.season_deadline_exceeded).toBe(true);
     });
   });
 });

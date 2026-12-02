@@ -395,12 +395,17 @@
               <span>人工确认收官（manual_override，强制置为 completed）</span>
             </label>
             <label>
-              <span>联赛冠军球队（champion_team_name，留空表示清除）</span>
+              <span>联赛冠军球队（champion_team_name）</span>
               <input id="season-edit-champion" type="text" maxlength="80" placeholder="例如：上海海港">
+              <span class="cell-sub">当前为自动冠军时，不改队名直接保存会保持自动来源；留空并保存才会清除。</span>
             </label>
             <label>
               <span>变更原因（必填，写入审计日志）</span>
               <input id="season-edit-reason" type="text" maxlength="500" required placeholder="例如：2026 赛季中超已收官，设置冠军球队">
+            </label>
+            <label class="checkbox-field full-width">
+              <input id="season-edit-confirm-manual-champion" type="checkbox">
+              <span>改为人工冠军（仅用于把未改动的自动冠军显式转为人工确认，默认不勾选）</span>
             </label>
             <div class="actions-row full-width">
               <button type="submit" class="btn btn-primary">保存赛季设置</button>

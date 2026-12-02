@@ -86,6 +86,7 @@ describe("pollDueMatches", () => {
       due: 2,
       polled: 2,
       updated: 2,
+      frozen: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -120,6 +121,7 @@ describe("pollDueMatches", () => {
       due: 2,
       polled: 2,
       updated: 0,
+      frozen: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -188,6 +190,7 @@ describe("pollDueMatches", () => {
       due: 0,
       polled: 0,
       updated: 0,
+      frozen: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -419,6 +422,7 @@ describe("pollDueMatches", () => {
       due: 0,
       polled: 0,
       updated: 0,
+      frozen: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -885,6 +889,243 @@ describe("pollDueMatches 5 分钟双源交叉校验", () => {
       blocking: false,
       resolution: "provider_result_adopted",
       resolved_at: NOW,
+    });
+  });
+
+  it("freeze 返回未冻结（result_version === 0）时不写 recheck_status、不关闭 ProviderResultPending、不触发二次交叉校验 (CR-MAIN-03)", async () => {
+    const repo = new InMemoryRepository();
+    const seenAt = new Date(NOW.getTime() - FIVE_MINUTES_MS);
+    const match = makeMatch("00000000-0000-4000-8000-000000000379", seenAt);
+    match.match_status = "live";
+    match.settlement_status = "pending";
+    match.regular_home_score = null;
+    match.regular_away_score = null;
+    match.result_version = 0;
+    match.settled_result_version = 0;
+    match.result_source = null;
+    match.recheck_at = null;
+    match.recheck_status = null;
+    match.finish_first_seen_at = seenAt;
+    match.finish_first_snapshot = {
+      provider: "5dollar",
+      home_score: 1,
+      away_score: 0,
+      seen_at: new Date(seenAt.getTime()),
+    };
+    await repo.matches.insert(match);
+    await repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderResultPending,
+        { open: true, blocking: false },
+        { reason: "waiting_freeze" },
+        seenAt,
+      );
+    });
+    const observeSecondary = vi.fn(async () => secondaryScore(2, 0));
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => freezeObservation(),
+      serverNow: NOW,
+      secondConfirm: {
+        observeSecondary,
+        repo: { resultReviews: repo.resultReviews },
+      },
+    });
+
+    expect(result).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      polled: 1,
+      updated: 0,
+      errors: [],
+      second_confirm: { checked: 0, errors: [] },
+    });
+    expect(observeSecondary).not.toHaveBeenCalled();
+    expect(await repo.resultReviews.list({ status: null, kind: null })).toEqual([]);
+    const stored = await repo.matches.findById(match.match_id);
+    expect(stored?.recheck_at).toBeNull();
+    expect(stored?.recheck_status).toBeNull();
+    expect(stored?.next_poll_at).toEqual(seenAt);
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+    });
+  });
+
+  it("管理员已定果（result_source === admin）时清空 next_poll_at、不写 recheck_status、不关闭异常且不触发二次交叉校验 (CR-MAIN-03)", async () => {
+    const repo = new InMemoryRepository();
+    const seenAt = new Date(NOW.getTime() - FIVE_MINUTES_MS);
+    const match = makeMatch("00000000-0000-4000-8000-000000000380", seenAt);
+    match.match_status = "finished";
+    match.settlement_status = "waiting";
+    match.regular_home_score = 2;
+    match.regular_away_score = 1;
+    match.result_version = 1;
+    match.settled_result_version = 0;
+    match.result_source = "admin";
+    match.recheck_at = null;
+    match.recheck_status = null;
+    match.finish_first_seen_at = seenAt;
+    match.finish_first_snapshot = {
+      provider: "5dollar",
+      home_score: 1,
+      away_score: 0,
+      seen_at: new Date(seenAt.getTime()),
+    };
+    await repo.matches.insert(match);
+    await repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderResultPending,
+        { open: true, blocking: false },
+        { reason: "waiting_freeze" },
+        seenAt,
+      );
+    });
+    const observeSecondary = vi.fn(async () => secondaryScore(2, 0));
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => freezeObservation(),
+      serverNow: NOW,
+      secondConfirm: {
+        observeSecondary,
+        repo: { resultReviews: repo.resultReviews },
+      },
+    });
+
+    expect(result).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      polled: 1,
+      updated: 1,
+      errors: [],
+      second_confirm: { checked: 0, errors: [] },
+    });
+    expect(observeSecondary).not.toHaveBeenCalled();
+    expect(await repo.resultReviews.list({ status: null, kind: null })).toEqual([]);
+    const stored = await repo.matches.findById(match.match_id);
+    expect(stored?.next_poll_at).toBeNull();
+    expect(stored?.recheck_at).toBeNull();
+    expect(stored?.recheck_status).toBeNull();
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.ProviderResultPending}`),
+    ).resolves.toMatchObject({
+      status: AnomalyStatus.Open,
+    });
+  });
+
+  it("真正冻结时返回 frozen: 1；未冻结（frozen: false / 管理员定果）时返回 frozen: 0", async () => {
+    const repo = new InMemoryRepository();
+    const seenAt = new Date(NOW.getTime() - FIVE_MINUTES_MS);
+    const freezingMatch = makeMatch("00000000-0000-4000-8000-000000000381", seenAt);
+    freezingMatch.match_status = "live";
+    freezingMatch.settlement_status = "pending";
+    freezingMatch.regular_home_score = null;
+    freezingMatch.regular_away_score = null;
+    freezingMatch.result_version = 0;
+    freezingMatch.settled_result_version = 0;
+    freezingMatch.result_source = null;
+    freezingMatch.finish_detected_at = null;
+    freezingMatch.settled_at = null;
+    freezingMatch.recheck_at = null;
+    freezingMatch.recheck_status = null;
+    freezingMatch.finish_first_seen_at = seenAt;
+    freezingMatch.finish_first_snapshot = {
+      provider: "5dollar",
+      home_score: 1,
+      away_score: 0,
+      seen_at: new Date(seenAt.getTime()),
+    };
+    await repo.matches.insert(freezingMatch);
+
+    const frozenResult = await pollDueMatches({
+      repo,
+      observe: async () => freezeObservation(),
+      freeze: async ({ match, snapshot, now }) => {
+        const updatedMatch: Match = {
+          ...match,
+          match_status: "finished",
+          settlement_status: "waiting",
+          regular_home_score: snapshot.home_score,
+          regular_away_score: snapshot.away_score,
+          result_version: 1,
+          result_source: "provider",
+          finish_detected_at: now,
+          updated_at: now,
+        };
+        await repo.matches.update(updatedMatch);
+        return updatedMatch;
+      },
+      serverNow: NOW,
+    });
+    expect(frozenResult).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      polled: 1,
+      updated: 1,
+      frozen: 1,
+      errors: [],
+    });
+
+    const unfrozenRepo = new InMemoryRepository();
+    const unfrozenMatch = makeMatch("00000000-0000-4000-8000-000000000382", seenAt);
+    unfrozenMatch.match_status = "live";
+    unfrozenMatch.settlement_status = "pending";
+    unfrozenMatch.regular_home_score = null;
+    unfrozenMatch.regular_away_score = null;
+    unfrozenMatch.result_version = 0;
+    unfrozenMatch.settled_result_version = 0;
+    unfrozenMatch.result_source = null;
+    unfrozenMatch.recheck_at = null;
+    unfrozenMatch.recheck_status = null;
+    unfrozenMatch.finish_first_seen_at = seenAt;
+    unfrozenMatch.finish_first_snapshot = {
+      provider: "5dollar",
+      home_score: 1,
+      away_score: 0,
+      seen_at: new Date(seenAt.getTime()),
+    };
+    await unfrozenRepo.matches.insert(unfrozenMatch);
+
+    const adminMatch = makeMatch("00000000-0000-4000-8000-000000000383", seenAt);
+    adminMatch.match_status = "finished";
+    adminMatch.settlement_status = "waiting";
+    adminMatch.regular_home_score = 2;
+    adminMatch.regular_away_score = 1;
+    adminMatch.result_version = 1;
+    adminMatch.settled_result_version = 0;
+    adminMatch.result_source = "admin";
+    adminMatch.recheck_at = null;
+    adminMatch.recheck_status = null;
+    adminMatch.finish_first_seen_at = seenAt;
+    adminMatch.finish_first_snapshot = {
+      provider: "5dollar",
+      home_score: 1,
+      away_score: 0,
+      seen_at: new Date(seenAt.getTime()),
+    };
+    await unfrozenRepo.matches.insert(adminMatch);
+
+    const notFrozenResult = await pollDueMatches({
+      repo: unfrozenRepo,
+      freeze: noopFreeze,
+      observe: async () => freezeObservation(),
+      serverNow: NOW,
+    });
+    expect(notFrozenResult).toMatchObject({
+      bucket: "ran",
+      due: 2,
+      polled: 2,
+      frozen: 0,
+      errors: [],
     });
   });
 });
