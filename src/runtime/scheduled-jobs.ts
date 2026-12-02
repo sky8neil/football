@@ -126,6 +126,8 @@ function finishRawStatus(
   return normalizeFinishRawStatus(observation?.status_code);
 }
 
+export type ProviderJobScope = "all" | "realtime" | "periodic";
+
 export interface RunDueProviderJobsInput {
   cloudDb: CloudBaseDb;
   /** 资源命名空间：底层适配器收的是物理集合名，这里必须自己拼前缀。 */
@@ -139,19 +141,35 @@ export interface RunDueProviderJobsInput {
   staleRecovery: ProviderStaleRecoveryService;
   serverNow: Date;
   log: (entry: Record<string, unknown>) => void;
+  scope?: ProviderJobScope;
 }
 
 export type DueJobDecision =
   | { task: string; action: "run"; reason: "due" | "champion_poll_due"; league_id?: string; due_period_keys?: string[]; due_level_season_ids?: string[]; as_of?: string }
   | { task: string; action: "skip"; reason: string };
 
-const PROVIDER_SYNC_JOBS: ProviderSyncJobType[] = [
+const REALTIME_PROVIDER_SYNC_JOBS: ProviderSyncJobType[] = [
   SyncJobType.PostFinishVerify,
   SyncJobType.LiveMatch,
   SyncJobType.NearMatch,
+];
+
+const PERIODIC_PROVIDER_SYNC_JOBS: ProviderSyncJobType[] = [
   SyncJobType.FutureSchedule,
   SyncJobType.FullScheduleVerify,
 ];
+
+const PERIODIC_PROVIDER_TASKS = new Set<string>([
+  ...PERIODIC_PROVIDER_SYNC_JOBS,
+  SyncJobType.ProviderReconcile,
+  SyncJobType.StaleRecovery,
+]);
+
+function providerSyncJobsForScope(scope: ProviderJobScope): readonly ProviderSyncJobType[] {
+  if (scope === "realtime") return REALTIME_PROVIDER_SYNC_JOBS;
+  if (scope === "periodic") return PERIODIC_PROVIDER_SYNC_JOBS;
+  return [...REALTIME_PROVIDER_SYNC_JOBS, ...PERIODIC_PROVIDER_SYNC_JOBS];
+}
 
 function toEpochMs(value: unknown): number {
   if (value instanceof Date) return value.getTime();
@@ -205,18 +223,24 @@ export async function planDueProviderJobs(input: {
   sourceIds: readonly ProviderSourceId[];
   profile: "test" | "prod";
   serverNow: Date;
+  scope?: ProviderJobScope;
 }): Promise<DueJobDecision[]> {
+  const scope = input.scope ?? "all";
+  const providerSyncJobs = providerSyncJobsForScope(scope);
+  const includeSlowJobs = scope !== "realtime";
   const decisions: DueJobDecision[] = [];
   if (input.sourceIds.length === 0) {
-    for (const jobType of PROVIDER_SYNC_JOBS) {
+    for (const jobType of providerSyncJobs) {
       decisions.push({ task: jobType, action: "skip", reason: "no_provider_sources" });
     }
-    decisions.push({ task: SyncJobType.ProviderReconcile, action: "skip", reason: "no_provider_sources" });
-    decisions.push({ task: SyncJobType.StaleRecovery, action: "skip", reason: "no_provider_sources" });
+    if (includeSlowJobs) {
+      decisions.push({ task: SyncJobType.ProviderReconcile, action: "skip", reason: "no_provider_sources" });
+      decisions.push({ task: SyncJobType.StaleRecovery, action: "skip", reason: "no_provider_sources" });
+    }
     return decisions;
   }
 
-  for (const jobType of PROVIDER_SYNC_JOBS) {
+  for (const jobType of providerSyncJobs) {
     if (jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify) {
       const dueLeagues = await input.providerRegistry.dueLeagues(
         input.syncLeagueIds,
@@ -247,25 +271,27 @@ export async function planDueProviderJobs(input: {
     decisions.push({ task: jobType, action: "run", reason: "due" });
   }
 
-  const lastReconcile = await latestSyncLog(input.cloudDb, input.namespace, SyncJobType.ProviderReconcile);
-  const reconcileSkip = intervalSkip(
-    lastReconcile,
-    input.serverNow,
-    providerJobIntervalMs(SyncJobType.ProviderReconcile, input.profile),
-    failedJobCooldownMs(SyncJobType.ProviderReconcile, input.profile),
-  );
-  decisions.push(reconcileSkip === undefined
-    ? { task: SyncJobType.ProviderReconcile, action: "run", reason: "due" }
-    : { task: SyncJobType.ProviderReconcile, action: "skip", reason: reconcileSkip });
-  const lastRecovery = await latestSyncLog(input.cloudDb, input.namespace, SyncJobType.StaleRecovery);
-  const recoveryInterval = providerJobIntervalMs(SyncJobType.StaleRecovery, input.profile);
-  // 延期待办可能早于 next_attempt_at 到期，但恢复任务本身仍受「每自然小时最多一次」约束，
-  // 因此间隔判定必须独立于 deferred 分支。
-  const recoverySkip = intervalSkip(lastRecovery, input.serverNow, recoveryInterval, failedJobCooldownMs(SyncJobType.StaleRecovery, input.profile))
-    ?? (input.serverNow.getTime() - toEpochMs(lastRecovery?.started_at) < recoveryInterval ? "interval_not_due" : undefined);
-  decisions.push(recoverySkip === undefined
-    ? { task: SyncJobType.StaleRecovery, action: "run", reason: "due" }
-    : { task: SyncJobType.StaleRecovery, action: "skip", reason: recoverySkip });
+  if (includeSlowJobs) {
+    const lastReconcile = await latestSyncLog(input.cloudDb, input.namespace, SyncJobType.ProviderReconcile);
+    const reconcileSkip = intervalSkip(
+      lastReconcile,
+      input.serverNow,
+      providerJobIntervalMs(SyncJobType.ProviderReconcile, input.profile),
+      failedJobCooldownMs(SyncJobType.ProviderReconcile, input.profile),
+    );
+    decisions.push(reconcileSkip === undefined
+      ? { task: SyncJobType.ProviderReconcile, action: "run", reason: "due" }
+      : { task: SyncJobType.ProviderReconcile, action: "skip", reason: reconcileSkip });
+    const lastRecovery = await latestSyncLog(input.cloudDb, input.namespace, SyncJobType.StaleRecovery);
+    const recoveryInterval = providerJobIntervalMs(SyncJobType.StaleRecovery, input.profile);
+    // 延期待办可能早于 next_attempt_at 到期，但恢复任务本身仍受「每自然小时最多一次」约束，
+    // 因此间隔判定必须独立于 deferred 分支。
+    const recoverySkip = intervalSkip(lastRecovery, input.serverNow, recoveryInterval, failedJobCooldownMs(SyncJobType.StaleRecovery, input.profile))
+      ?? (input.serverNow.getTime() - toEpochMs(lastRecovery?.started_at) < recoveryInterval ? "interval_not_due" : undefined);
+    decisions.push(recoverySkip === undefined
+      ? { task: SyncJobType.StaleRecovery, action: "run", reason: "due" }
+      : { task: SyncJobType.StaleRecovery, action: "skip", reason: recoverySkip });
+  }
   return decisions;
 }
 
@@ -323,7 +349,7 @@ async function markPeriodicCycle(
   });
 }
 
-export async function planDuePeriodicJobs(input: {
+async function planDueCorePeriodicJobs(input: {
   runtime: ApplicationRuntime;
   serverNow: Date;
 }): Promise<DueJobDecision[]> {
@@ -460,6 +486,25 @@ export async function planDuePeriodicJobs(input: {
   return decisions;
 }
 
+export async function planDuePeriodicJobs(input: {
+  runtime: ApplicationRuntime;
+  serverNow: Date;
+}): Promise<DueJobDecision[]> {
+  return [
+    ...await planDueCorePeriodicJobs(input),
+    ...await planDueProviderJobs({
+      cloudDb: input.runtime.db,
+      namespace: input.runtime.namespace,
+      providerRegistry: input.runtime.providerRegistry,
+      syncLeagueIds: [...input.runtime.providerSources.sync_leagues],
+      sourceIds: input.runtime.providerSources.sources.map((source) => source.source_id),
+      profile: input.runtime.providerSources.sync_profile,
+      serverNow: input.serverNow,
+      scope: "periodic",
+    }),
+  ];
+}
+
 export const TICK_MODES = ["all", "realtime", "periodic"] as const;
 export type TickMode = (typeof TICK_MODES)[number];
 
@@ -489,6 +534,7 @@ export async function planScheduledJobs(input: {
           sourceIds: input.runtime.providerSources.sources.map((source) => source.source_id),
           profile: input.runtime.providerSources.sync_profile,
           serverNow: input.serverNow,
+          scope: "realtime",
         })
       : []),
     ...(runPeriodic ? await planDuePeriodicJobs(input) : []),
@@ -596,6 +642,13 @@ export function providerScheduleSummary(providerData: Record<string, unknown>): 
 
 export async function runDueProviderJobs(input: RunDueProviderJobsInput): Promise<Record<string, unknown>> {
   const decisions = await planDueProviderJobs(input);
+  return executeDueProviderJobDecisions(input, decisions);
+}
+
+async function executeDueProviderJobDecisions(
+  input: RunDueProviderJobsInput,
+  decisions: readonly DueJobDecision[],
+): Promise<Record<string, unknown>> {
   const skipped: ProviderJobSkipped[] = [];
   const ran: string[] = [];
   const deferred: ProviderJobDeferred[] = [];
@@ -985,12 +1038,39 @@ async function runMaintenanceCleanupJob(
 export async function runDuePeriodicJobs(input: {
   runtime: ApplicationRuntime;
   serverNow: Date;
+  includeProviderJobs?: boolean;
 }): Promise<Record<string, unknown>> {
-  const decisions = await planDuePeriodicJobs(input);
   const skipped: ProviderJobSkipped[] = [];
   const ran: string[] = [];
+  const deferred: ProviderJobDeferred[] = [];
   const failed: ProviderJobFailed[] = [];
   const errors: unknown[] = [];
+  let decisions: DueJobDecision[] = [];
+  try {
+    decisions = await planDueCorePeriodicJobs(input);
+  } catch (error) {
+    // 核心周期任务规划失败时仍要继续尝试慢速 provider 任务，反之亦然。
+    errors.push(error);
+  }
+  let providerDecisions: DueJobDecision[] = [];
+  if (input.includeProviderJobs !== false) {
+    try {
+      const allProviderDecisions = await planDueProviderJobs({
+        cloudDb: input.runtime.db,
+        namespace: input.runtime.namespace,
+        providerRegistry: input.runtime.providerRegistry,
+        syncLeagueIds: [...input.runtime.providerSources.sync_leagues],
+        sourceIds: input.runtime.providerSources.sources.map((source) => source.source_id),
+        profile: input.runtime.providerSources.sync_profile,
+        serverNow: input.serverNow,
+        scope: "periodic",
+      });
+      providerDecisions = allProviderDecisions.filter((decision) => PERIODIC_PROVIDER_TASKS.has(decision.task));
+    } catch (error) {
+      // 慢任务规划失败不能阻断上面的核心周期任务执行。
+      errors.push(error);
+    }
+  }
   const backfill = await backfillMissingNextPollAt(input.runtime.repo, input.serverNow, input.runtime.log);
   errors.push(...backfill.errors);
   let leagueSeasonsOutcome: LeagueSeasonMaintenanceResult | null = null;
@@ -1070,34 +1150,120 @@ export async function runDuePeriodicJobs(input: {
       failed.push({ task: decision.task, reason: "exception" });
     }
   }
+  if (providerDecisions.length > 0) {
+    const provider = await executeDueProviderJobDecisions({
+      cloudDb: input.runtime.db,
+      namespace: input.runtime.namespace,
+      dispatcher: input.runtime.providerDispatcher,
+      providerRegistry: input.runtime.providerRegistry,
+      syncLeagueIds: [...input.runtime.providerSources.sync_leagues],
+      sourceIds: input.runtime.providerSources.sources.map((source) => source.source_id),
+      profile: input.runtime.providerSources.sync_profile,
+      reconcile: input.runtime.providerReconcile,
+      staleRecovery: input.runtime.providerStaleRecovery,
+      serverNow: input.serverNow,
+      log: input.runtime.log,
+      scope: "periodic",
+    }, providerDecisions);
+    const providerRan = Array.isArray(provider.jobs_run) ? provider.jobs_run : [];
+    for (const task of providerRan) {
+      if (typeof task === "string") ran.push(task);
+    }
+    const providerSkipped = Array.isArray(provider.skipped) ? provider.skipped : [];
+    skipped.push(...providerSkipped as ProviderJobSkipped[]);
+    const providerDeferred = Array.isArray(provider.deferred) ? provider.deferred : [];
+    deferred.push(...providerDeferred as ProviderJobDeferred[]);
+    const providerFailed = Array.isArray(provider.failed) ? provider.failed : [];
+    failed.push(...providerFailed as ProviderJobFailed[]);
+    const providerErrors = provider.errors;
+    if (Array.isArray(providerErrors)) errors.push(...providerErrors);
+  }
   return {
     outcome: errors.length > 0 || failed.length > 0 ? "failed" : "completed",
     jobs_run: ran,
     skipped,
+    deferred,
     failed,
     errors,
     league_seasons: leagueSeasonsOutcome,
   };
 }
 
+export interface SettlementCheckPolicy {
+  policy: "always" | "on_demand";
+  due?: boolean;
+}
+
+export function dueMatchPollDidWork(
+  dueMatchPoll: Awaited<ReturnType<typeof pollDueMatches>> | undefined,
+): boolean {
+  if (dueMatchPoll === undefined) return false;
+  return (
+    dueMatchPoll.due > 0 ||
+    dueMatchPoll.polled > 0 ||
+    dueMatchPoll.updated > 0 ||
+    dueMatchPoll.frozen > 0 ||
+    dueMatchPoll.recheck.checked > 0 ||
+    dueMatchPoll.recheck.errors.length > 0 ||
+    dueMatchPoll.second_confirm.checked > 0 ||
+    dueMatchPoll.second_confirm.errors.length > 0 ||
+    dueMatchPoll.errors.length > 0
+  );
+}
+
 export async function runScheduledJobs(input: {
   runtime: ApplicationRuntime;
   serverNow: Date;
   mode?: TickMode;
-}): Promise<{ providerData: Record<string, unknown>; settlements: SettlementTimerOutcome[]; leagueSeasons: LeagueSeasonMaintenanceResult | null; errors: unknown[] }> {
+  settlementCheck?: SettlementCheckPolicy;
+}): Promise<{
+  providerData: Record<string, unknown>;
+  settlements: SettlementTimerOutcome[];
+  leagueSeasons: LeagueSeasonMaintenanceResult | null;
+  errors: unknown[];
+  settlementCheck: { checked: boolean; hadWork: boolean };
+  didWork: boolean;
+  dueMatchPoll?: Awaited<ReturnType<typeof pollDueMatches>>;
+}> {
   const { runtime, serverNow } = input;
   const mode: TickMode = input.mode ?? "all";
   const runRealtime = mode === "all" || mode === "realtime";
   const runPeriodic = mode === "all" || mode === "periodic";
+  const settlementPolicy = input.settlementCheck?.policy ?? "always";
   runtime.providerRegistry.beginTickCache();
   const errors: unknown[] = [];
   let providerData: Record<string, unknown> = runRealtime
     ? { outcome: "failed" }
     : { outcome: "skipped", jobs_run: [], skipped: [], failed: [], errors: [] };
   let settlements: SettlementTimerOutcome[] = [];
+  let settlementCheck = { checked: false, hadWork: false };
   let leagueSeasons: LeagueSeasonMaintenanceResult | null = null;
+  let dueMatchPoll: Awaited<ReturnType<typeof pollDueMatches>> | undefined;
+  let dueMatchPollFailed = false;
+  const checkSettlement = async (): Promise<void> => {
+    try {
+      const outcomes = await runSettlementTimer(runtime.repo, serverNow, runtime.settlementTimerOptions);
+      settlements.push(...outcomes);
+      settlementCheck = {
+        checked: true,
+        hadWork: settlementCheck.hadWork || outcomes.length > 0,
+      };
+    } catch (error) {
+      errors.push(error);
+    }
+  };
   try {
     if (runRealtime) {
+      // realtime 按需结算的到期兜底必须尽可能早于 provider 任务：provider 耗时
+      // 不应把两次实际结算检查推过 30 分钟窗口。all 模式与单轮 CLI 仍沿用原有
+      // provider -> poll -> 结算顺序。
+      if (
+        mode === "realtime" &&
+        settlementPolicy === "on_demand" &&
+        input.settlementCheck?.due === true
+      ) {
+        await checkSettlement();
+      }
       try {
         providerData = await runDueProviderJobs({
           cloudDb: runtime.db,
@@ -1111,6 +1277,7 @@ export async function runScheduledJobs(input: {
           staleRecovery: runtime.providerStaleRecovery,
           serverNow,
           log: runtime.log,
+          scope: "realtime",
         });
         const nested = providerData.errors;
         if (Array.isArray(nested)) errors.push(...nested);
@@ -1118,7 +1285,45 @@ export async function runScheduledJobs(input: {
         errors.push(error);
         providerData = { outcome: "failed", jobs_run: [], skipped: [], errors };
       }
-      let dueMatchPoll: Awaited<ReturnType<typeof pollDueMatches>> | undefined;
+      if (mode === "all") {
+        try {
+          // 兼容基线：all 模式的慢速同步在 due poll 与结算之前执行，且只在实时分支执行一次。
+          const slow = await runDueProviderJobs({
+            cloudDb: runtime.db,
+            namespace: runtime.namespace,
+            dispatcher: runtime.providerDispatcher,
+            providerRegistry: runtime.providerRegistry,
+            syncLeagueIds: [...runtime.providerSources.sync_leagues],
+            sourceIds: runtime.providerSources.sources.map((source) => source.source_id),
+            profile: runtime.providerSources.sync_profile,
+            reconcile: runtime.providerReconcile,
+            staleRecovery: runtime.providerStaleRecovery,
+            serverNow,
+            log: runtime.log,
+            scope: "periodic",
+          });
+          const slowErrors = Array.isArray(slow.errors) ? slow.errors : [];
+          if (slowErrors.length > 0) errors.push(...slowErrors);
+          const slowFailed = Array.isArray(slow.failed) ? slow.failed : [];
+          const asStringList = (value: unknown): string[] => Array.isArray(value)
+            ? value.filter((entry): entry is string => typeof entry === "string")
+            : [];
+          const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+          providerData = {
+            ...providerData,
+            jobs_run: [...asStringList(providerData.jobs_run), ...asStringList(slow.jobs_run)],
+            skipped: [...asList(providerData.skipped), ...asList(slow.skipped)],
+            deferred: [...asList(providerData.deferred), ...asList(slow.deferred)],
+            failed: [...asList(providerData.failed), ...slowFailed],
+            errors: [...asList(providerData.errors), ...slowErrors],
+            outcome: slowFailed.length > 0 || slowErrors.length > 0 || providerData.outcome === "failed"
+              ? "failed"
+              : providerData.outcome,
+          };
+        } catch (error) {
+          errors.push(error);
+        }
+      }
       try {
         let providerClient: ReturnType<ProviderRegistry["asClient"]> | undefined;
         const getClient = () => providerClient ?? (providerClient = runtime.providerRegistry.asClient());
@@ -1217,12 +1422,17 @@ export async function runScheduledJobs(input: {
         });
         providerData = { ...providerData, due_match_poll: dueMatchPoll };
       } catch (error) {
+        dueMatchPollFailed = true;
         errors.push(error);
       }
-      try {
-        settlements = await runSettlementTimer(runtime.repo, serverNow, runtime.settlementTimerOptions);
-      } catch (error) {
-        errors.push(error);
+      const shouldCheckSettlementAfterPoll =
+        settlementPolicy === "always" ||
+        (dueMatchPoll?.frozen ?? 0) > 0 ||
+        // poll 可能在冻结成功后的租约检查/后续比赛才抛错，调用方拿不到 frozen
+        // 计数；按需模式下保守补跑一次结算，避免已冻结结果丢结算。
+        (settlementPolicy === "on_demand" && dueMatchPollFailed);
+      if (shouldCheckSettlementAfterPoll) {
+        await checkSettlement();
       }
       if (mode === "realtime" && runtime.leagueSeasons !== undefined) {
         try {
@@ -1242,7 +1452,12 @@ export async function runScheduledJobs(input: {
     }
     if (runPeriodic) {
       try {
-        const periodic = await runDuePeriodicJobs({ runtime, serverNow });
+        const periodic = await runDuePeriodicJobs({
+          runtime,
+          serverNow,
+          // all 模式的慢速同步已在实时分支按基线顺序执行，这里只跑核心周期任务，避免重复。
+          includeProviderJobs: mode !== "all",
+        });
         leagueSeasons = (periodic.league_seasons as LeagueSeasonMaintenanceResult | null | undefined) ?? null;
         const nested = periodic.errors;
         if (Array.isArray(nested)) errors.push(...nested);
@@ -1253,13 +1468,16 @@ export async function runScheduledJobs(input: {
           ? providerData.jobs_run.filter((value): value is string => typeof value === "string")
           : [];
         const existingSkipped = Array.isArray(providerData.skipped) ? providerData.skipped : [];
+        const existingDeferred = Array.isArray(providerData.deferred) ? providerData.deferred : [];
         const existingFailed = Array.isArray(providerData.failed) ? providerData.failed : [];
         const periodicFailed = Array.isArray(periodic.failed) ? periodic.failed : [];
         const periodicSkipped = Array.isArray(periodic.skipped) ? periodic.skipped : [];
+        const periodicDeferred = Array.isArray(periodic.deferred) ? periodic.deferred : [];
         providerData = {
           ...providerData,
           jobs_run: [...existingRan, ...periodicRan],
           skipped: [...existingSkipped, ...periodicSkipped],
+          deferred: [...existingDeferred, ...periodicDeferred],
           failed: [...existingFailed, ...periodicFailed],
           outcome: errors.length > 0 || existingFailed.length > 0 || periodicFailed.length > 0
             ? "failed"
@@ -1271,7 +1489,26 @@ export async function runScheduledJobs(input: {
         errors.push(error);
       }
     }
-    return { providerData, settlements, leagueSeasons, errors };
+    const jobsRun = Array.isArray(providerData.jobs_run)
+      ? providerData.jobs_run.filter((value): value is string => typeof value === "string")
+      : [];
+    const failedJobs = Array.isArray(providerData.failed) ? providerData.failed : [];
+    const didWork =
+      dueMatchPollDidWork(dueMatchPoll) ||
+      jobsRun.length > 0 ||
+      failedJobs.length > 0 ||
+      settlements.length > 0 ||
+      leagueSeasons !== null ||
+      errors.length > 0;
+    return {
+      providerData,
+      settlements,
+      leagueSeasons,
+      errors,
+      settlementCheck,
+      didWork,
+      ...(dueMatchPoll === undefined ? {} : { dueMatchPoll }),
+    };
   } finally {
     runtime.providerRegistry.endTickCache();
   }

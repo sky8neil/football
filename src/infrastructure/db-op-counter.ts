@@ -198,6 +198,18 @@ export function createCountingDb(db: CloudBaseDb): { db: CloudBaseDb; counter: D
         return inner.findDueMatchesByNextPollAt!(params);
       };
     }
+    if (inner.findEarliestNextPollAt) {
+      wrapped.findEarliestNextPollAt = async (params) => {
+        bump("read", params.collection);
+        return inner.findEarliestNextPollAt!(params);
+      };
+    }
+    if (inner.findEarliestChampionPollAt) {
+      wrapped.findEarliestChampionPollAt = async (params) => {
+        bump("read", params.collection);
+        return inner.findEarliestChampionPollAt!(params);
+      };
+    }
     if (inner.findAnomalyPage) {
       wrapped.findAnomalyPage = async (params) => {
         bump("read", params.collection);

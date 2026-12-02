@@ -12,6 +12,24 @@ const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
 const MINUTE_BOUNDARY_OFFSET_MS = 50;
 export const JOBS_WORKER_TICK_TIMEOUT_MS = 150_000;
+export const WORKER_ACTIVE_INTERVAL_MS = MINUTE_MS;
+export const WORKER_MAX_IDLE_SLEEP_MS = 30 * MINUTE_MS;
+export const WORKER_PRE_MATCH_WINDOW_MS = 30 * MINUTE_MS;
+
+/**
+ * 结算检查是否到期：自动唤醒会先对齐到整分再 +50ms，可能比上次检查后的
+ * 30 分钟阈值提前最多约 1 分钟。这里提前一个活跃间隔判断，确保下一次唤醒
+ * 不会跨过 30 分钟阈值后又睡满 30 分钟。
+ */
+export function settlementCheckDue(
+  lastSettlementCheckAt: number | null,
+  serverNowMs: number,
+  settlementPending = false,
+): boolean {
+  if (lastSettlementCheckAt === null || settlementPending) return true;
+  if (!Number.isFinite(lastSettlementCheckAt) || !Number.isFinite(serverNowMs)) return true;
+  return serverNowMs - lastSettlementCheckAt >= WORKER_MAX_IDLE_SLEEP_MS - WORKER_ACTIVE_INTERVAL_MS;
+}
 
 type JobsWorkerLog = (entry: Record<string, unknown>) => void;
 type JobsWorkerFatal = (error: Error) => void;
@@ -57,6 +75,102 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export interface WorkerWakePlanInput {
+  nowMs?: number;
+  exitCode?: number;
+  settlementPending?: boolean;
+  hasPendingSettlement?: boolean;
+  forceActive?: boolean;
+  nextMatchPollAt?: Date | null;
+  nextChampionPollAt?: Date | null;
+  settlementDueAt?: Date | number | null;
+}
+
+export interface WorkerWakePlan {
+  mode: "active" | "idle";
+  delayMs: number;
+  wakeAtMs: number;
+}
+
+function timestampOf(value: Date | null | undefined): number | null {
+  if (!(value instanceof Date)) return null;
+  const ms = value.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function timestampValue(value: Date | number | null | undefined): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  return timestampOf(value);
+}
+
+function alignedMinuteWakeAt(targetMs: number): number {
+  return Math.floor(targetMs / MINUTE_MS) * MINUTE_MS + MINUTE_BOUNDARY_OFFSET_MS;
+}
+
+export function computeNextWakePlan(input: WorkerWakePlanInput, nowMsInput?: number): WorkerWakePlan {
+  const nowMs = nowMsInput ?? input.nowMs;
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    throw new TypeError("computeNextWakePlan requires a finite nowMs");
+  }
+  const settlementPending = input.settlementPending ?? input.hasPendingSettlement;
+  const activeDelay = minuteDelay(nowMs);
+  const active = (): WorkerWakePlan => ({
+    mode: "active",
+    delayMs: activeDelay,
+    wakeAtMs: nowMs + activeDelay,
+  });
+
+  if ((input.exitCode ?? 0) !== 0 || settlementPending === true || input.forceActive === true) {
+    return active();
+  }
+
+  const nextMatchMs = timestampOf(input.nextMatchPollAt);
+  const nextChampionMs = timestampOf(input.nextChampionPollAt);
+  if (nextMatchMs !== null && nextMatchMs - nowMs <= WORKER_PRE_MATCH_WINDOW_MS) {
+    return active();
+  }
+  if (nextChampionMs !== null && nextChampionMs - nowMs <= WORKER_ACTIVE_INTERVAL_MS) {
+    return active();
+  }
+
+  const candidates = [nowMs + WORKER_MAX_IDLE_SLEEP_MS];
+  const settlementDueMs = timestampValue(input.settlementDueAt);
+  if (settlementDueMs !== null) candidates.push(settlementDueMs);
+  if (nextMatchMs !== null) candidates.push(nextMatchMs - WORKER_PRE_MATCH_WINDOW_MS);
+  if (nextChampionMs !== null) candidates.push(nextChampionMs);
+  const targetMs = Math.min(...candidates);
+  const delayMs = Math.max(activeDelay, alignedMinuteWakeAt(targetMs) - nowMs);
+  return { mode: "idle", delayMs, wakeAtMs: nowMs + delayMs };
+}
+
+function numberValue(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function resultDidWork(result: JobsTickResult): boolean {
+  if (result.worker !== undefined) return result.worker.didWork;
+  if (result.exitCode !== 0) return true;
+  const summary = result.summary;
+  if (summary === undefined) return false;
+  const ran = Array.isArray(summary.ran) ? summary.ran : [];
+  const failed = Array.isArray(summary.failed) ? summary.failed : [];
+  const settlements = typeof summary.settlements === "object" && summary.settlements !== null
+    ? summary.settlements as { attempted?: unknown }
+    : undefined;
+  const errors = typeof summary.error_categories === "object" && summary.error_categories !== null
+    ? Object.values(summary.error_categories as Record<string, unknown>)
+        .reduce<number>((sum, value) => sum + numberValue(value), 0)
+    : 0;
+  return ran.length > 0 || failed.length > 0 || numberValue(settlements?.attempted) > 0 || errors > 0;
+}
+
+function summaryDbOps(summary: Record<string, unknown> | undefined): number {
+  const dbOps = typeof summary?.db_ops === "object" && summary.db_ops !== null
+    ? summary.db_ops as { read?: unknown; write?: unknown }
+    : undefined;
+  return numberValue(dbOps?.read) + numberValue(dbOps?.write);
+}
+
 export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<JobsWorkerHandle> {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
@@ -73,12 +187,6 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   const onFatal = options.onFatal ?? (() => {
     process.exit(1);
   });
-  const runTick = options.runTick
-    ?? ((handle: JobsTickHandle, serverNow: Date) => executeJobsTick(handle, {
-      mode: "realtime",
-      serverNow,
-      log,
-    }));
 
   let handle: JobsTickHandle | undefined;
   let timer: unknown;
@@ -86,6 +194,20 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   let active: Promise<JobsTickResult | undefined> | undefined;
   let closePromise: Promise<void> | undefined;
   let stopPromise: Promise<void> | undefined;
+  let lastSettlementCheckAt: number | null = null;
+  let settlementPending = false;
+
+  const runTick = options.runTick
+    ?? ((tickHandle: JobsTickHandle, serverNow: Date) => executeJobsTick(tickHandle, {
+      mode: "realtime",
+      serverNow,
+      log,
+      quietWhenIdle: true,
+      settlementCheck: {
+        policy: "on_demand",
+        due: settlementCheckDue(lastSettlementCheckAt, serverNow.getTime(), settlementPending),
+      },
+    }));
 
   const closeHandle = (): Promise<void> => {
     if (closePromise !== undefined) return closePromise;
@@ -93,22 +215,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     return closePromise;
   };
 
-  const runOnce = async (serverNow: Date = now()): Promise<JobsTickResult | undefined> => {
-    if (stopping) return undefined;
-    if (active !== undefined) {
-      log({ event: "jobs_worker_tick_skipped", reason: "previous_tick_running" });
-      return undefined;
-    }
-    const tickHandle = handle;
-    if (tickHandle === undefined) return undefined;
-    const pending = new Promise<JobsTickResult>((resolve) => {
+  const withTickTimeout = <T>(operation: () => Promise<T>, onTimeout: () => T): Promise<T> =>
+    new Promise<T>((resolve) => {
       let settled = false;
       let timeoutTimer: unknown;
-      const finish = (result: JobsTickResult): void => {
+      const finish = (value: T): void => {
         if (settled) return;
         settled = true;
         clearTickTimeout(timeoutTimer);
-        resolve(result);
+        resolve(value);
       };
       timeoutTimer = setTickTimeout(() => {
         if (settled) return;
@@ -120,19 +235,41 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         }
         log({ event: "jobs_worker_tick_timeout", timeout_ms: tickTimeoutMs });
         onFatal(new Error(`jobs tick timed out after ${tickTimeoutMs}ms`));
-        resolve({ exitCode: 1 } satisfies JobsTickResult);
+        resolve(onTimeout());
       }, tickTimeoutMs);
-      void Promise.resolve()
-        .then(() => runTick(tickHandle, serverNow))
-        .then(
-          (result) => finish(result),
-          (error: unknown) => {
-            if (settled) return;
-            log({ event: "jobs_worker_tick_error", message: errorMessage(error) });
-            finish({ exitCode: 1 } satisfies JobsTickResult);
-          },
-        );
+      void Promise.resolve().then(operation).then(
+        (value) => finish(value),
+        (error: unknown) => {
+          // 操作本身应自行处理异常；此处仅兜底，超时后不再重新排程。
+          log({ event: "jobs_worker_schedule_error", message: errorMessage(error) });
+          finish(onTimeout());
+        },
+      );
     });
+
+  const runOnce = async (
+    serverNow: Date = now(),
+    timed = true,
+  ): Promise<JobsTickResult | undefined> => {
+    if (stopping) return undefined;
+    if (active !== undefined) {
+      log({ event: "jobs_worker_tick_skipped", reason: "previous_tick_running" });
+      return undefined;
+    }
+    const tickHandle = handle;
+    if (tickHandle === undefined) return undefined;
+    const execute = (): Promise<JobsTickResult> => Promise.resolve()
+      .then(() => runTick(tickHandle, serverNow))
+      .then(
+        (result) => result,
+        (error: unknown) => {
+          log({ event: "jobs_worker_tick_error", message: errorMessage(error) });
+          return { exitCode: 1 } satisfies JobsTickResult;
+        },
+      );
+    const pending = timed
+      ? withTickTimeout(execute, () => ({ exitCode: 1 } satisfies JobsTickResult))
+      : execute();
     active = pending;
     try {
       return await pending;
@@ -141,14 +278,108 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     }
   };
 
-  const scheduleNext = (): void => {
+  const scheduleAfterTick = async (
+    result: JobsTickResult,
+    tickStartedAt: Date,
+  ): Promise<void> => {
+    if (result.worker?.settlementChecked === true) {
+      // 从 tick 开始计时，而不是整个 tick 结束后再计时，避免长 tick 把下一次
+      // 结算检查推过 30 分钟窗口。
+      lastSettlementCheckAt = tickStartedAt.getTime();
+      settlementPending = result.worker.settlementHadWork;
+    }
+
+    const queryNow = now();
+    const queryNowMs = queryNow.getTime();
+    // 查询下界至少覆盖本轮 tick 开始时间：否则 tick 执行期间到期的比赛会被
+    // 严格未来查询排除，导致本应立即活跃却睡满 30 分钟。
+    const wakeQueryAfter = new Date(
+      Math.min(tickStartedAt.getTime(), queryNowMs) - MINUTE_BOUNDARY_GUARD_MS,
+    );
+    let nextMatchPollAt: Date | null = null;
+    let nextChampionPollAt: Date | null = null;
+    let queryFailed = false;
+    const matchesRepo = handle?.application?.repo?.matches;
+    if (matchesRepo?.findEarliestNextPollAt !== undefined) {
+      try {
+        nextMatchPollAt = await matchesRepo.findEarliestNextPollAt(wakeQueryAfter);
+      } catch (error) {
+        queryFailed = true;
+        log({ event: "jobs_worker_wake_query_error", target: "matches", message: errorMessage(error) });
+      }
+    }
+    const leagueSeasonsRepo = handle?.application?.repo?.leagueSeasons;
+    if (leagueSeasonsRepo?.findEarliestChampionPollAt !== undefined) {
+      try {
+        nextChampionPollAt = await leagueSeasonsRepo.findEarliestChampionPollAt(wakeQueryAfter);
+      } catch (error) {
+        queryFailed = true;
+        log({ event: "jobs_worker_wake_query_error", target: "league_seasons", message: errorMessage(error) });
+      }
+    }
     if (stopping) return;
-    timer = setTimer(() => {
-      timer = undefined;
-      if (stopping) return;
-      scheduleNext();
-      void runOnce();
-    }, minuteDelay(now().getTime()));
+
+    // 查询是异步的，必须在查询结束后重新读取当前时间，避免把心跳和下次唤醒
+    // 建在查询开始前的旧时间上（否则实际定时延迟会比日志晚）。
+    const wakeNow = now();
+    const nowMs = wakeNow.getTime();
+    const poll = result.worker?.dueMatchPoll;
+    const unprocessedDue = poll !== undefined && (
+      poll.bucket === "skipped" ||
+      (poll.due > 0 && poll.polled === 0 && poll.frozen === 0 && poll.recheckChecked === 0) ||
+      poll.errors > 0 ||
+      (poll.recheckErrors ?? 0) > 0 ||
+      (poll.secondConfirmErrors ?? 0) > 0
+    );
+    const plan = computeNextWakePlan({
+      nowMs,
+      exitCode: result.exitCode,
+      settlementPending,
+      forceActive: queryFailed || unprocessedDue,
+      nextMatchPollAt,
+      nextChampionPollAt,
+      settlementDueAt: settlementPending || lastSettlementCheckAt === null
+        ? null
+        : lastSettlementCheckAt + WORKER_MAX_IDLE_SLEEP_MS,
+    });
+    log({
+      event: "jobs_worker_heartbeat",
+      at: wakeNow.toISOString(),
+      mode: plan.mode,
+      worked: resultDidWork(result),
+      db_ops: summaryDbOps(result.summary),
+      duration_ms: numberValue(result.summary?.duration_ms),
+      next_wake_in_ms: plan.delayMs,
+      next_wake_at: new Date(plan.wakeAtMs).toISOString(),
+    });
+    if (stopping) return;
+    timer = setTimer(onTimer, plan.delayMs);
+  };
+
+  const onTimer = (): void => {
+    timer = undefined;
+    if (stopping) return;
+    void tickAndSchedule();
+  };
+
+  const tickAndSchedule = async (): Promise<void> => {
+    const tickStartedAt = now();
+    await withTickTimeout(async () => {
+      try {
+        const result = await runOnce(tickStartedAt, false);
+        if (stopping) return;
+        if (result === undefined) {
+          // 公开 runOnce 手工轮次与定时 tick 重叠时本轮会被跳过；必须重新排程，
+          // 否则手工轮次结束后自动调度链会中断。
+          if (timer === undefined) timer = setTimer(onTimer, minuteDelay(now().getTime()));
+          return;
+        }
+        await scheduleAfterTick(result, tickStartedAt);
+      } catch (error) {
+        log({ event: "jobs_worker_schedule_error", message: errorMessage(error) });
+        if (!stopping) timer = setTimer(onTimer, minuteDelay(now().getTime()));
+      }
+    }, () => undefined);
   };
 
   const stop = (): Promise<void> => {
@@ -178,7 +409,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     throw error;
   }
 
-  scheduleNext();
+  timer = setTimer(onTimer, minuteDelay(now().getTime()));
   log({ event: "jobs_worker_started", mode: "realtime" });
   return { runOnce, stop };
 }

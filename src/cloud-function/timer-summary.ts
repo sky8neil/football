@@ -37,10 +37,17 @@ export function buildTimerSummary(input: {
 
   let settled = 0;
   let failed = 0;
+  const settlement_failures: { match_id: string; reason: string }[] = [];
   for (const row of input.settlements) {
     const kind = settlementKind(row.outcome);
     if (kind !== undefined && SETTLED_KINDS.has(kind)) settled += 1;
-    else if (kind === "failed") failed += 1;
+    else if (kind === "failed") {
+      failed += 1;
+      settlement_failures.push({
+        match_id: row.match_id,
+        reason: settlementFailureReason(row.outcome),
+      });
+    }
   }
 
   const ran = [...(input.provider.jobs_run ?? [])];
@@ -56,7 +63,7 @@ export function buildTimerSummary(input: {
     reason: row.reason,
     ...(row.items_failed === undefined ? {} : { items_failed: row.items_failed }),
   }));
-  const outcome = nonBenignErrors === 0 && failedJobs.length === 0
+  const outcome = nonBenignErrors === 0 && failedJobs.length === 0 && failed === 0
     ? "ok"
     : ran.length === 0 && settled === 0
       ? "failed"
@@ -79,6 +86,7 @@ export function buildTimerSummary(input: {
       settled,
       failed,
     },
+    settlement_failures,
     duration_ms: input.durationMs,
     error_categories,
     outcome,
@@ -90,4 +98,13 @@ function settlementKind(outcome: unknown): string | undefined {
   if (typeof outcome !== "object" || outcome === null) return undefined;
   const kind = (outcome as { kind?: unknown }).kind;
   return typeof kind === "string" ? kind : undefined;
+}
+
+function settlementFailureReason(outcome: unknown): string {
+  if (typeof outcome !== "object" || outcome === null) return "settlement_failed";
+  const value = outcome as { message?: unknown; code?: unknown; reason?: unknown };
+  for (const candidate of [value.message, value.code, value.reason]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return "settlement_failed";
 }

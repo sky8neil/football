@@ -89,6 +89,26 @@ describe("buildTimerSummary", () => {
     assertNoSensitiveKeys(summary);
   });
 
+  it("marks settlement failures as failed even without thrown errors and keeps the reason", () => {
+    const summary = buildTimerSummary({
+      taskTypes: TASK_TYPES,
+      provider: { outcome: "skipped", skipped: [{ task: "live_match", reason: "interval_not_due" }] },
+      settlements: [
+        { match_id: "m1", outcome: { kind: "failed", message: "apply item boom" } },
+      ],
+      dbOps: { read: 2, write: 0 },
+      durationMs: 5,
+      errors: [],
+    });
+    expect(summary.outcome).toBe("failed");
+    expect(summary.settlements).toEqual({ attempted: 1, settled: 0, failed: 1 });
+    expect(summary.settlement_failures).toEqual([
+      { match_id: "m1", reason: "apply item boom" },
+    ]);
+    expect(summary.error_categories).toEqual({});
+    assertNoSensitiveKeys(summary);
+  });
+
   it("maps by_collection onto db_ops_by_collection", () => {
     const summary = buildTimerSummary({
       taskTypes: TASK_TYPES,

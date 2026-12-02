@@ -1,4 +1,5 @@
 import { isChampionPollDue } from "../application/champion-poll.js";
+import { isSupportedLeagueId } from "../domain/config.js";
 import { MatchStatus, SCHEMA_VERSION, SettlementItemStatus, SettlementStatus } from "../domain/enums.js";
 import { internalError } from "../domain/errors.js";
 import type {
@@ -258,6 +259,7 @@ export class CloudBaseAppRepository implements AppRepository {
         const rows = await this.where<LeagueSeason>("league_seasons", { completion_status: "completed" });
         return rows.filter((season) => isChampionPollDue(season, now));
       },
+      findEarliestChampionPollAt: async (after) => this.findEarliestChampionPollAt(after),
       insert: async (season) => this.add("league_seasons", compositeId(season.league_id, season.season_id), season),
       update: async (season) => this.update("league_seasons", compositeId(season.league_id, season.season_id), season),
     };
@@ -583,6 +585,7 @@ export class CloudBaseAppRepository implements AppRepository {
       findActiveWindow: async (query) => this.findActiveWindow(query),
       findDueByNextPollAt: async (now, options) => this.findDueByNextPollAt(now, options),
       findMissingNextPollAt: async () => this.findMissingNextPollAt(),
+      findEarliestNextPollAt: async (after) => this.findEarliestNextPollAt(after),
       insert: async (match) => {
         assertMatchResultVersionInvariants(match);
         if (match.superseded_by !== null) {
@@ -1235,6 +1238,53 @@ export class CloudBaseAppRepository implements AppRepository {
       return this.where<Match>("matches", filter);
     }));
     return groups.flat();
+  }
+
+  private async findEarliestNextPollAt(after: Date): Promise<Date | null> {
+    const dedicated = this.db.findEarliestNextPollAt;
+    if (dedicated !== undefined) {
+      const result = await dedicated.call(this.db, { collection: this.collection("matches"), after });
+      return result === null ? null : result instanceof Date ? result : new Date(String(result));
+    }
+    const range = this.db.gteFilter?.("next_poll_at", after);
+    const rows = await this.where<Match>("matches", range ?? {}, {
+      order_by: "next_poll_at",
+      direction: "asc",
+    });
+    const afterMs = after.getTime();
+    let earliest: Date | null = null;
+    for (const match of rows) {
+      if (match.superseded_by != null || !(match.next_poll_at instanceof Date)) continue;
+      const nextPollMs = match.next_poll_at.getTime();
+      if (nextPollMs <= afterMs) continue;
+      if (earliest === null || nextPollMs < earliest.getTime()) earliest = match.next_poll_at;
+    }
+    return earliest;
+  }
+
+  private async findEarliestChampionPollAt(after: Date): Promise<Date | null> {
+    const dedicated = this.db.findEarliestChampionPollAt;
+    if (dedicated !== undefined) {
+      const result = await dedicated.call(this.db, { collection: this.collection("league_seasons"), after });
+      return result === null ? null : result instanceof Date ? result : new Date(String(result));
+    }
+    const rows = await this.where<LeagueSeason>("league_seasons", { completion_status: "completed" });
+    const afterMs = after.getTime();
+    let earliest: Date | null = null;
+    for (const season of rows) {
+      if (
+        !isSupportedLeagueId(season.league_id) ||
+        season.champion_source === "manual" ||
+        season.champion_status === "confirmed" ||
+        season.champion_status === "needs_review"
+      ) continue;
+      const nextPollAt = season.champion_next_poll_at;
+      if (!(nextPollAt instanceof Date) || nextPollAt.getTime() <= afterMs) {
+        return new Date(afterMs);
+      }
+      if (earliest === null || nextPollAt.getTime() < earliest.getTime()) earliest = nextPollAt;
+    }
+    return earliest;
   }
 
   private async findMissingNextPollAt(): Promise<Match[]> {

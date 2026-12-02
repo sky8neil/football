@@ -36,6 +36,7 @@ function handleStub(overrides: Record<string, unknown> = {}): JobsTickHandle {
     providerRegistry: { beginTickCache: vi.fn(), endTickCache: vi.fn(), dueLeagues: vi.fn(async () => []) },
     providerDispatcher: { run: vi.fn() },
     providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+    providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
     leagueSeasons: { run: vi.fn(async () => ({ seasons_checked: 0, completed: 0, reopened: 0 })) },
     schedulerState: {
       getSettlementFallback: vi.fn(async () => null),
@@ -379,10 +380,10 @@ describe("runJobsTick", () => {
     expect(summary).toEqual(expect.objectContaining({ outcome: "ok", mode: "realtime", ran: [] }));
   });
 
-  it("[Slice 5.3] --mode=periodic 只执行赛季维护与周期任务，跳过实时同步与结算", async () => {
+  it("[Slice 5.3] --mode=periodic 执行赛季维护、周期与慢速同步任务，跳过实时同步与结算", async () => {
     const findSettlementTodos = vi.fn(async () => []);
     const dispatcherRun = vi.fn();
-    const reconcileRun = vi.fn();
+    const reconcileRun = vi.fn(async () => ({ kind: "completed" }));
     const leagueSeasonsRun = vi.fn(async () => ({ seasons_checked: 6, completed: 0, reopened: 0 }));
     const handle = handleStub({
       providerSources: { sources: [{ source_id: "fd" }], sync_leagues: new Set(["premier_league"]), sync_profile: "test" },
@@ -406,7 +407,7 @@ describe("runJobsTick", () => {
 
     expect(result.exitCode).toBe(0);
     expect(dispatcherRun).not.toHaveBeenCalled();
-    expect(reconcileRun).not.toHaveBeenCalled();
+    expect(reconcileRun).toHaveBeenCalledTimes(1);
     expect(findSettlementTodos).not.toHaveBeenCalled();
     expect(leagueSeasonsRun).toHaveBeenCalledTimes(1);
     const summary = log.mock.calls.map(([entry]) => entry as Record<string, unknown>)
@@ -495,4 +496,213 @@ describe("runJobsTick", () => {
     expect(endSpy).toHaveBeenCalledTimes(2);
     expect(counted.counter.active).toBe(false);
   });
+  it("quietWhenIdle 空闲轮次只留心跳数据，不打印 timer_summary", async () => {
+    const handle = handleStub();
+    const log = vi.fn();
+    const result = await executeJobsTick(handle, {
+      mode: "realtime",
+      serverNow: new Date("2026-08-09T00:00:00.000Z"),
+      log,
+      quietWhenIdle: true,
+      settlementCheck: { policy: "on_demand", due: false },
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.worker?.didWork).toBe(false);
+    expect(result.worker?.settlementChecked).toBe(false);
+    expect(log.mock.calls.some(([entry]) => (entry as Record<string, unknown>).event === "timer_summary")).toBe(false);
+  });
+
+  it("quietWhenIdle 下真干活或报错仍打印 timer_summary", async () => {
+    const handle = handleStub({
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerDispatcher: { run: vi.fn(async () => { throw new Error("provider down"); }) },
+    });
+    const log = vi.fn();
+    const result = await executeJobsTick(handle, {
+      mode: "realtime",
+      serverNow: new Date("2026-08-09T00:00:00.000Z"),
+      log,
+      quietWhenIdle: true,
+      settlementCheck: { policy: "on_demand", due: true },
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.worker?.didWork).toBe(true);
+    const summaries = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .filter((entry) => entry.event === "timer_summary");
+    expect(summaries).toHaveLength(1);
+    expect(["failed", "partial"]).toContain(summaries[0]?.outcome);
+  });
+
+  it("records due-match recheck errors as a failure even when next_poll_at was not updated", async () => {
+    vi.resetModules();
+    vi.doMock("../runtime/scheduled-jobs.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../runtime/scheduled-jobs.js")>();
+      return {
+        ...actual,
+        runScheduledJobs: vi.fn(async () => ({
+          providerData: { outcome: "completed", jobs_run: [], skipped: [], failed: [], errors: [] },
+          settlements: [],
+          leagueSeasons: null,
+          errors: [],
+          settlementCheck: { checked: false, hadWork: false },
+          didWork: true,
+          dueMatchPoll: {
+            bucket: "ran",
+            due: 1,
+            polled: 0,
+            updated: 0,
+            frozen: 0,
+            errors: [],
+            recheck: { checked: 1, passed: 0, changed: 0, errors: [new Error("recheck failed")] },
+            second_confirm: { checked: 0, errors: [] },
+          },
+        })),
+      };
+    });
+
+    try {
+      const mockedTick = await import("./tick.js");
+      const log = vi.fn();
+      const result = await mockedTick.executeJobsTick(handleStub(), {
+        mode: "realtime",
+        serverNow: new Date("2026-08-09T00:00:00.000Z"),
+        log,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.summary?.outcome).toBe("failed");
+      expect(result.worker?.dueMatchPoll).toMatchObject({
+        recheckChecked: 1,
+        recheckErrors: 1,
+        errors: 0,
+      });
+      expect(log).toHaveBeenCalledWith({
+        event: "jobs_tick_due_match_errors",
+        due_match_poll_errors: [],
+        due_match_recheck_errors: ["recheck failed"],
+        due_match_second_confirm_errors: [],
+      });
+    } finally {
+      vi.doUnmock("../runtime/scheduled-jobs.js");
+      vi.resetModules();
+    }
+  });
+
+  it("records due-match second-confirm errors as a failure and logs the error message", async () => {
+    vi.resetModules();
+    vi.doMock("../runtime/scheduled-jobs.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../runtime/scheduled-jobs.js")>();
+      return {
+        ...actual,
+        runScheduledJobs: vi.fn(async () => ({
+          providerData: { outcome: "completed", jobs_run: [], skipped: [], failed: [], errors: [] },
+          settlements: [],
+          leagueSeasons: null,
+          errors: [],
+          settlementCheck: { checked: false, hadWork: false },
+          didWork: true,
+          dueMatchPoll: {
+            bucket: "ran",
+            due: 1,
+            polled: 1,
+            updated: 0,
+            frozen: 1,
+            errors: [],
+            recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
+            second_confirm: { checked: 1, errors: [new Error("secondary failed")] },
+          },
+        })),
+      };
+    });
+
+    try {
+      const mockedTick = await import("./tick.js");
+      const log = vi.fn();
+      const result = await mockedTick.executeJobsTick(handleStub(), {
+        mode: "realtime",
+        serverNow: new Date("2026-08-09T00:00:00.000Z"),
+        log,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.summary?.outcome).toBe("failed");
+      expect(result.worker?.dueMatchPoll).toMatchObject({
+        secondConfirmChecked: 1,
+        secondConfirmErrors: 1,
+        errors: 0,
+      });
+      expect(log).toHaveBeenCalledWith({
+        event: "jobs_tick_due_match_errors",
+        due_match_poll_errors: [],
+        due_match_recheck_errors: [],
+        due_match_second_confirm_errors: ["secondary failed"],
+      });
+    } finally {
+      vi.doUnmock("../runtime/scheduled-jobs.js");
+      vi.resetModules();
+    }
+  });
+
+  it("records due-match poll errors as a failure and logs the error message", async () => {
+    vi.resetModules();
+    vi.doMock("../runtime/scheduled-jobs.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../runtime/scheduled-jobs.js")>();
+      return {
+        ...actual,
+        runScheduledJobs: vi.fn(async () => ({
+          providerData: { outcome: "completed", jobs_run: [], skipped: [], failed: [], errors: [] },
+          settlements: [],
+          leagueSeasons: null,
+          errors: [],
+          settlementCheck: { checked: false, hadWork: false },
+          didWork: true,
+          dueMatchPoll: {
+            bucket: "ran",
+            due: 1,
+            polled: 1,
+            updated: 0,
+            frozen: 0,
+            errors: [new Error("poll failed")],
+            recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
+            second_confirm: { checked: 0, errors: [] },
+          },
+        })),
+      };
+    });
+
+    try {
+      const mockedTick = await import("./tick.js");
+      const log = vi.fn();
+      const result = await mockedTick.executeJobsTick(handleStub(), {
+        mode: "realtime",
+        serverNow: new Date("2026-08-09T00:00:00.000Z"),
+        log,
+        quietWhenIdle: true,
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.summary?.outcome).toBe("failed");
+      expect(result.worker?.dueMatchPoll).toMatchObject({
+        errors: 1,
+        recheckErrors: 0,
+      });
+      expect(log).toHaveBeenCalledWith({
+        event: "jobs_tick_due_match_errors",
+        due_match_poll_errors: ["poll failed"],
+        due_match_recheck_errors: [],
+        due_match_second_confirm_errors: [],
+      });
+      expect(log.mock.calls.some(([entry]) => (
+        (entry as Record<string, unknown>).event === "timer_summary"
+      ))).toBe(true);
+    } finally {
+      vi.doUnmock("../runtime/scheduled-jobs.js");
+      vi.resetModules();
+    }
+  });
+
 });

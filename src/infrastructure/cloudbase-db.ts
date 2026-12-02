@@ -102,6 +102,16 @@ export interface CloudBaseDb {
     now: Date;
     includeMissingNextPollAt: boolean;
   }): Promise<CloudBaseDocument[]>;
+  /** 专有单行查询：严格晚于 after 的最早 next_poll_at；仅 PostgreSQL 实现。 */
+  findEarliestNextPollAt?(params: {
+    collection: string;
+    after: Date;
+  }): Promise<Date | null>;
+  /** 专有单行查询：下一次封冠轮询时刻，已到期或缺失时间返回 after；仅 PostgreSQL 实现。 */
+  findEarliestChampionPollAt?(params: {
+    collection: string;
+    after: Date;
+  }): Promise<Date | null>;
   findAnomalyPage?(params: CloudBaseAnomalyPageQuery): Promise<CloudBaseDocument[]>;
   findAuditLogPage?(params: CloudBaseAuditLogPageQuery): Promise<CloudBaseDocument[]>;
   /** 专有聚合：按 COALESCE(canonical_match_id, match_id) 统计单场胜平负预测分布。 */

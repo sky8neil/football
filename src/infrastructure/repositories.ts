@@ -18,6 +18,7 @@
  * 不影响其他事务已提交的数据。
  */
 import { isChampionPollDue } from "../application/champion-poll.js";
+import { isSupportedLeagueId } from "../domain/config.js";
 import {
   MatchStatus,
   SCHEMA_VERSION,
@@ -446,6 +447,8 @@ export interface MatchRepository {
     options?: { includeMissingNextPollAt?: boolean },
   ): Promise<Match[]>;
   findMissingNextPollAt?(): Promise<Match[]>;
+  /** 下一场严格晚于 after 的 next_poll_at，用于计算常驻 worker 睡眠时长。 */
+  findEarliestNextPollAt?(after: Date): Promise<Date | null>;
   insert(match: Match): Promise<void>;
   update(match: Match): Promise<void>;
   /** 事务内按 match_id 行锁读取。事务外必须拒绝；缺失返回 null。 */
@@ -755,6 +758,8 @@ export interface LeagueSeasonRepository {
   findByKey(leagueId: string, seasonId: string): Promise<LeagueSeason | null>;
   findByLeague(leagueId: string): Promise<LeagueSeason[]>;
   findChampionPollDue(now: Date): Promise<LeagueSeason[]>;
+  /** 下一次需要封冠轮询的最早时刻；已到期或缺失时间返回 after。 */
+  findEarliestChampionPollAt?(after: Date): Promise<Date | null>;
   insert(season: LeagueSeason): Promise<void>;
   update(season: LeagueSeason): Promise<void>;
 }
@@ -976,6 +981,26 @@ export class InMemoryRepository implements AppRepository {
       findByKey: async (leagueId, seasonId) => store.get(`${leagueId}|${seasonId}`) ?? null,
       findByLeague: async (leagueId) => [...store.values()].filter((season) => season.league_id === leagueId),
       findChampionPollDue: async (now) => [...store.values()].filter((season) => isChampionPollDue(season, now)),
+      findEarliestChampionPollAt: async (after) => {
+        let earliest: Date | null = null;
+        for (const season of store.values()) {
+          if (
+            !isSupportedLeagueId(season.league_id) ||
+            season.completion_status !== "completed" ||
+            season.champion_source === "manual" ||
+            season.champion_status === "confirmed" ||
+            season.champion_status === "needs_review"
+          ) continue;
+          const nextPollAt = season.champion_next_poll_at;
+          if (!(nextPollAt instanceof Date) || nextPollAt.getTime() <= after.getTime()) {
+            return new Date(after.getTime());
+          }
+          if (earliest === null || nextPollAt.getTime() < earliest.getTime()) {
+            earliest = nextPollAt;
+          }
+        }
+        return earliest;
+      },
       insert: async (season) => {
         const key = `${season.league_id}|${season.season_id}`;
         if (store.has(key)) throw new UniqueConstraintError("league_seasons", "uk_league_seasons_league_season", { league_id: season.league_id, season_id: season.season_id });
@@ -1206,6 +1231,7 @@ export class InMemoryRepository implements AppRepository {
       findActiveWindow: (query) => self.findActiveWindow(query),
       findDueByNextPollAt: (now, options) => self.findDueByNextPollAt(now, options),
       findMissingNextPollAt: () => self.findMissingNextPollAt(),
+      findEarliestNextPollAt: (after) => self.findEarliestNextPollAt(after),
       insert: (match) => self.insertMatch(match),
       update: (match) => self.updateMatch(match),
       findByIdForUpdate: (matchId) => self.findMatchByIdForUpdate(matchId),
@@ -1958,6 +1984,20 @@ export class InMemoryRepository implements AppRepository {
         match.next_poll_at == null &&
         (match.match_status === MatchStatus.Scheduled || match.match_status === MatchStatus.Live))
       .sort(compareDueByNextPollAt);
+  }
+
+  private async findEarliestNextPollAt(after: Date): Promise<Date | null> {
+    const afterMs = after.getTime();
+    let earliest: Date | null = null;
+    for (const match of this.store.matchesById.values()) {
+      if (match.superseded_by != null || !(match.next_poll_at instanceof Date)) continue;
+      const nextPollMs = match.next_poll_at.getTime();
+      if (nextPollMs <= afterMs) continue;
+      if (earliest === null || nextPollMs < earliest.getTime()) {
+        earliest = match.next_poll_at;
+      }
+    }
+    return earliest;
   }
 
   private async insertMatch(match: Match): Promise<void> {

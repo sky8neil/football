@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { AnomalyStatus, GroupStatus, MatchStatus, Provider, SettlementStatus } from "../domain/enums.js";
 import { defaultLevelState } from "../domain/types.js";
 import type { Match, MatchProviderMapping, ProviderSnapshot } from "../domain/types.js";
@@ -19,6 +20,8 @@ import {
   POSTGRES_NE_OP,
   compileAnomalyPage,
   compileDueMatchesByNextPollAt,
+  compileEarliestChampionPollAt,
+  compileEarliestNextPollAt,
   compileLatestRegularBoardSnapshot,
   compilePostgresAdjustCounter,
   compilePostgresBeginTransaction,
@@ -3037,5 +3040,39 @@ describe("PostgresDocumentDb 事务内 getForUpdate 与局部 patch [Slice 2]", 
     );
     expect(dueOnly.sql).not.toContain(`${pollExpr} IS NULL AND`);
     expect(dueOnly.params).toEqual([NOW.toISOString()]);
+  });
+});
+
+describe("PostgresDocumentDb v0.3beta-opt2 1.2 next wake queries", () => {
+  it("findEarliestNextPollAt 单行 LIMIT 1 且日期表达式匹配 ix_matches_next_poll_at", () => {
+    const compiled = compileEarliestNextPollAt(CONFIG, { collection: matches(), after: NOW });
+    const pollExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "next_poll_at");
+    const supersededExpr = postgresDocumentFieldExpr(SCHEMA, "matches", "superseded_by");
+    expect(compiled.sql).toBe(
+      `SELECT ${pollExpr} AS next_poll_at FROM "${SCHEMA}"."${matches()}" WHERE ${supersededExpr} IS NULL AND ${pollExpr} IS NOT NULL AND ${pollExpr} > $1::timestamptz ORDER BY ${pollExpr} ASC LIMIT 1`,
+    );
+    expect(compiled.params).toEqual([NOW.toISOString()]);
+
+    const index = buildPostgresSchemaPlan(NAMESPACE, SCHEMA).indexes
+      .find((item) => item.name === "ix_matches_next_poll_at");
+    expect(index?.sql).toContain(`(${pollExpr})`);
+    expect(compiled.sql).toContain(`${pollExpr} > $1::timestamptz`);
+    expect(compiled.sql).not.toContain("document->>'next_poll_at'");
+  });
+
+  it("findEarliestChampionPollAt 仅查 SUPPORTED_LEAGUES 并排除 manual/confirmed/needs_review，优先返回已到期或缺失时间", () => {
+    const compiled = compileEarliestChampionPollAt(CONFIG, { collection: "ft_league_seasons", after: NOW });
+    const leagueExpr = postgresDocumentFieldExpr(SCHEMA, "league_seasons", "league_id");
+    const pollExpr = postgresDocumentFieldExpr(SCHEMA, "league_seasons", "champion_next_poll_at");
+    const completionExpr = postgresDocumentFieldExpr(SCHEMA, "league_seasons", "completion_status");
+    const sourceExpr = postgresDocumentFieldExpr(SCHEMA, "league_seasons", "champion_source");
+    const statusExpr = postgresDocumentFieldExpr(SCHEMA, "league_seasons", "champion_status");
+    expect(compiled.sql).toContain(`${completionExpr} = 'completed'`);
+    expect(compiled.sql).toContain(`${leagueExpr} = ANY($2::text[])`);
+    expect(compiled.sql).toContain(`${sourceExpr} IS NULL OR ${sourceExpr} <> 'manual'`);
+    expect(compiled.sql).toContain(`${statusExpr} IS NULL OR ${statusExpr} NOT IN ('confirmed', 'needs_review')`);
+    expect(compiled.sql).toContain(`${pollExpr} IS NULL OR ${pollExpr} <= $1::timestamptz`);
+    expect(compiled.sql).toContain(`ORDER BY CASE WHEN ${pollExpr} IS NULL OR ${pollExpr} <= $1::timestamptz THEN 0 ELSE 1 END ASC, ${pollExpr} ASC NULLS FIRST LIMIT 1`);
+    expect(compiled.params).toEqual([NOW.toISOString(), SUPPORTED_LEAGUES.map((league) => league.league_id)]);
   });
 });

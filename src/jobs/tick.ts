@@ -14,6 +14,7 @@ import {
   TIMER_TASK_TYPES,
   UNWIRED_PERIODIC_TASKS,
   WIRED_PERIODIC_TASKS,
+  type SettlementCheckPolicy,
   type TickMode,
 } from "../runtime/scheduled-jobs.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
@@ -35,10 +36,29 @@ export interface JobsTickOptions {
   assemble?: (config: GatewayRuntimeConfig) => Promise<JobsTickHandle>;
 }
 
+export interface JobsTickWorkerMetadata {
+  didWork: boolean;
+  settlementChecked: boolean;
+  settlementHadWork: boolean;
+  dueMatchPoll?: {
+    bucket: string;
+    due: number;
+    polled: number;
+    updated: number;
+    frozen: number;
+    recheckChecked: number;
+    recheckErrors?: number;
+    secondConfirmChecked?: number;
+    secondConfirmErrors?: number;
+    errors: number;
+  };
+}
+
 export interface JobsTickResult {
   exitCode: number;
   plan?: Record<string, unknown>;
   summary?: Record<string, unknown>;
+  worker?: JobsTickWorkerMetadata;
 }
 
 function stdoutLog(entry: Record<string, unknown>): void {
@@ -47,6 +67,10 @@ function stdoutLog(entry: Record<string, unknown>): void {
 
 function hasFlag(argv: readonly string[], name: string): boolean {
   return argv.includes(name);
+}
+
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export function parseTickMode(argv: readonly string[]): TickMode {
@@ -146,6 +170,8 @@ export interface JobsTickExecutionOptions {
   serverNow: Date;
   log: (entry: Record<string, unknown>) => void;
   dryRun?: boolean;
+  quietWhenIdle?: boolean;
+  settlementCheck?: SettlementCheckPolicy;
 }
 
 export async function executeJobsTick(
@@ -180,19 +206,30 @@ export async function executeJobsTick(
   let scheduled: Awaited<ReturnType<typeof runScheduledJobs>>;
   let dbOps: ReturnType<JobsTickHandle["counter"]["end"]>;
   try {
-    scheduled = await runScheduledJobs({ runtime: handle.application, serverNow, mode });
+    scheduled = await runScheduledJobs({
+      runtime: handle.application,
+      serverNow,
+      mode,
+      ...(options.settlementCheck === undefined ? {} : { settlementCheck: options.settlementCheck }),
+    });
   } finally {
     dbOps = handle.counter.end();
   }
+  const dueMatchPoll = scheduled.dueMatchPoll;
+  const duePollErrors = dueMatchPoll?.errors ?? [];
+  const recheckErrors = dueMatchPoll?.recheck.errors ?? [];
+  const secondConfirmErrors = dueMatchPoll?.second_confirm.errors ?? [];
+  const dueMatchErrorCount =
+    duePollErrors.length + recheckErrors.length + secondConfirmErrors.length;
   const timerSummary = buildTimerSummary({
     taskTypes: TIMER_TASK_TYPES,
     provider: providerScheduleSummary(scheduled.providerData),
     settlements: scheduled.settlements,
     dbOps,
     durationMs: Date.now() - startedAt,
-    errors: scheduled.errors,
+    errors: [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors],
   });
-  const summary = {
+  const summary: Record<string, unknown> = {
     ...timerSummary,
     mode,
     wired_periodic_tasks: WIRED_PERIODIC_TASKS,
@@ -200,12 +237,47 @@ export async function executeJobsTick(
     settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
     fifteen_items_complete: true,
   };
-  log({ event: "timer_summary", ...summary });
+  if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
+    summary.outcome = "failed";
+  }
+  if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0) {
+    log({ event: "timer_summary", ...summary });
+  }
+  if (dueMatchErrorCount > 0) {
+    log({
+      event: "jobs_tick_due_match_errors",
+      due_match_poll_errors: duePollErrors.map(errorDetail),
+      due_match_recheck_errors: recheckErrors.map(errorDetail),
+      due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
+    });
+  }
   const failed = scheduled.errors.length > 0
     || settlementFailed(scheduled.settlements)
     || timerSummary.outcome === "failed"
-    || timerSummary.outcome === "partial";
-  return { exitCode: failed ? 1 : 0, summary };
+    || timerSummary.outcome === "partial"
+    || dueMatchErrorCount > 0;
+  const worker: JobsTickWorkerMetadata = {
+    didWork: scheduled.didWork,
+    settlementChecked: scheduled.settlementCheck.checked,
+    settlementHadWork: scheduled.settlementCheck.hadWork,
+    ...(dueMatchPoll === undefined
+      ? {}
+      : {
+          dueMatchPoll: {
+            bucket: dueMatchPoll.bucket,
+            due: dueMatchPoll.due,
+            polled: dueMatchPoll.polled,
+            updated: dueMatchPoll.updated,
+            frozen: dueMatchPoll.frozen,
+            recheckChecked: dueMatchPoll.recheck.checked,
+            recheckErrors: recheckErrors.length,
+            secondConfirmChecked: dueMatchPoll.second_confirm.checked,
+            secondConfirmErrors: secondConfirmErrors.length,
+            errors: duePollErrors.length,
+          },
+        }),
+  };
+  return { exitCode: failed ? 1 : 0, summary, worker };
 }
 
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {

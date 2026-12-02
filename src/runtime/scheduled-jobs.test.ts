@@ -21,6 +21,7 @@ import {
   TIMER_TASK_TYPES,
   UNWIRED_PERIODIC_TASKS,
   WIRED_PERIODIC_TASKS,
+  dueMatchPollDidWork,
   planScheduledJobs,
   planDuePeriodicJobs,
   planDueProviderJobs,
@@ -509,6 +510,352 @@ describe("planScheduledJobs", () => {
       { task: SyncJobType.BoardSnapshotSeason, action: "run", reason: "due" },
       { task: SyncJobType.BoardSnapshotSeasonFinal, action: "skip", reason: "no_due_season" },
     ]));
+  });
+});
+
+describe("快慢任务分离", () => {
+  const SLOW_TASKS = [
+    SyncJobType.FutureSchedule,
+    SyncJobType.FullScheduleVerify,
+    SyncJobType.ProviderReconcile,
+    SyncJobType.StaleRecovery,
+  ] as const;
+
+  function splitRuntime() {
+    const dueLeagues = vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+      jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+        ? ["premier_league"]
+        : []
+    ));
+    const runtime = runtimeStub({
+      db: { query: vi.fn(async () => []) },
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues,
+      },
+    });
+    return { runtime, dueLeagues };
+  }
+
+  it("realtime 不规划慢任务，periodic 规划慢任务，all 每项只出现一次", async () => {
+    const realtimeRuntime = splitRuntime();
+    const realtime = await planScheduledJobs({ runtime: realtimeRuntime.runtime, serverNow: NOW, mode: "realtime" });
+    for (const task of SLOW_TASKS) {
+      expect(realtime.tasks.some((decision) => decision.task === task)).toBe(false);
+    }
+    expect(realtime.tasks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ task: SyncJobType.LiveMatch }),
+      expect.objectContaining({ task: SyncJobType.NearMatch }),
+      expect.objectContaining({ task: SyncJobType.PostFinishVerify }),
+    ]));
+    expect(realtimeRuntime.dueLeagues).not.toHaveBeenCalled();
+
+    const periodic = await planScheduledJobs({ runtime: splitRuntime().runtime, serverNow: NOW, mode: "periodic" });
+    for (const task of SLOW_TASKS) {
+      expect(periodic.tasks.filter((decision) => decision.task === task)).toHaveLength(1);
+    }
+
+    const all = await planScheduledJobs({ runtime: splitRuntime().runtime, serverNow: NOW });
+    for (const task of [...SLOW_TASKS, SyncJobType.LiveMatch, SyncJobType.NearMatch, SyncJobType.PostFinishVerify]) {
+      expect(all.tasks.filter((decision) => decision.task === task)).toHaveLength(1);
+    }
+  });
+
+  it("realtime 不执行慢任务，periodic 正常执行慢任务", async () => {
+    const dispatchRun = vi.fn(async (..._args: unknown[]) => ({ kind: "completed" }));
+    const reconcileRun = vi.fn(async () => ({ kind: "completed" }));
+    const staleRun = vi.fn(async () => ({ kind: "completed", items_failed: 0 }));
+    const runtime = runtimeStub({
+      db: { query: vi.fn(async () => []) },
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["premier_league"]
+            : []
+        )),
+      },
+      providerDispatcher: { run: dispatchRun },
+      providerReconcile: { run: reconcileRun },
+      providerStaleRecovery: { run: staleRun },
+    });
+
+    await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+    for (const task of SLOW_TASKS) {
+      expect(dispatchRun.mock.calls.some(([job]) => job === task)).toBe(false);
+    }
+    expect(reconcileRun).not.toHaveBeenCalled();
+    expect(staleRun).not.toHaveBeenCalled();
+
+    await runScheduledJobs({ runtime, serverNow: NOW, mode: "periodic" });
+    expect(dispatchRun).toHaveBeenCalledWith(SyncJobType.FutureSchedule, NOW, "premier_league");
+    expect(dispatchRun).toHaveBeenCalledWith(SyncJobType.FullScheduleVerify, NOW, "premier_league");
+    expect(reconcileRun).toHaveBeenCalledTimes(1);
+    expect(staleRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("mode all 同时执行实时与慢任务且不重复", async () => {
+    const dispatchRun = vi.fn(async (..._args: unknown[]) => ({ kind: "completed" }));
+    const reconcileRun = vi.fn(async () => ({ kind: "completed" }));
+    const staleRun = vi.fn(async () => ({ kind: "completed", items_failed: 0 }));
+    const runtime = runtimeStub({
+      db: { query: vi.fn(async () => []) },
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["premier_league"]
+            : []
+        )),
+      },
+      providerDispatcher: { run: dispatchRun },
+      providerReconcile: { run: reconcileRun },
+      providerStaleRecovery: { run: staleRun },
+    });
+
+    await runScheduledJobs({ runtime, serverNow: NOW });
+    expect(dispatchRun.mock.calls.filter(([job]) => job === SyncJobType.LiveMatch)).toHaveLength(1);
+    expect(dispatchRun.mock.calls.filter(([job]) => job === SyncJobType.FutureSchedule)).toHaveLength(1);
+    expect(dispatchRun.mock.calls.filter(([job]) => job === SyncJobType.FullScheduleVerify)).toHaveLength(1);
+    expect(reconcileRun).toHaveBeenCalledTimes(1);
+    expect(staleRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("慢任务规划失败不阻断核心周期任务，核心规划失败也不阻断慢任务", async () => {
+    const periodFinalize = vi.fn(async () => ({
+      period_type: "week",
+      period_key: "2026-W32",
+      due: true,
+      skipped: false,
+      finalized_count: 0,
+      skipped_count: 0,
+    }));
+    const slowPlanningFailure = runtimeStub({
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => { throw new Error("slow planning failed"); }),
+      },
+      periodFinalize: { finalize: periodFinalize },
+    });
+    const periodic = await runScheduledJobs({
+      runtime: slowPlanningFailure,
+      serverNow: NOW,
+      mode: "periodic",
+    });
+    expect(periodic.providerData.jobs_run).toEqual(expect.arrayContaining([
+      SyncJobType.PeriodFinalize,
+      SyncJobType.DailyConsistency,
+    ]));
+    expect(periodic.errors).toContainEqual(new Error("slow planning failed"));
+
+    const dispatchRun = vi.fn(async () => ({ kind: "completed" }));
+    const corePlanningFailure = runtimeStub({
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["premier_league"]
+            : []
+        )),
+      },
+      providerDispatcher: { run: dispatchRun },
+      schedulerState: {
+        getPeriodicJobCycle: vi.fn(async () => { throw new Error("core planning failed"); }),
+        upsertPeriodicJobCycle: vi.fn(async () => undefined),
+      },
+    });
+    const coreFailed = await runScheduledJobs({
+      runtime: corePlanningFailure,
+      serverNow: NOW,
+      mode: "periodic",
+    });
+    expect(dispatchRun).toHaveBeenCalledWith(SyncJobType.FutureSchedule, NOW, "premier_league");
+    expect(coreFailed.providerData.jobs_run).toEqual(expect.arrayContaining([
+      `${SyncJobType.FutureSchedule}:premier_league`,
+    ]));
+    expect(coreFailed.errors).toContainEqual(new Error("core planning failed"));
+  });
+
+  it("周期合并保留慢任务 deferred 输出", async () => {
+    const nextAttemptAt = new Date(NOW.getTime() + 60_000);
+    const expectedDeferred = {
+      task: `${SyncJobType.FutureSchedule}:premier_league`,
+      next_attempt_at: nextAttemptAt.toISOString(),
+      retry_attempt: 2,
+      last_error_code: "ECONNRESET",
+    };
+    const makeRuntime = () => runtimeStub({
+      db: { query: vi.fn(async () => []) },
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["premier_league"]
+            : []
+        )),
+      },
+      providerDispatcher: {
+        run: vi.fn(async (jobType: string) => (
+          jobType === SyncJobType.FutureSchedule
+            ? {
+                kind: "deferred",
+                fixtures: {
+                  kind: "deferred",
+                  job_type: SyncJobType.FutureSchedule,
+                  next_attempt_at: nextAttemptAt,
+                  retry_attempt: 2,
+                  last_error_code: "ECONNRESET",
+                },
+              }
+            : { kind: "completed" }
+        )),
+      },
+    });
+
+    const all = await runScheduledJobs({ runtime: makeRuntime(), serverNow: NOW, mode: "all" });
+    expect(all.providerData.deferred).toEqual(expect.arrayContaining([expectedDeferred]));
+
+    const periodic = await runScheduledJobs({ runtime: makeRuntime(), serverNow: NOW, mode: "periodic" });
+    expect(periodic.providerData.deferred).toEqual(expect.arrayContaining([expectedDeferred]));
+  });
+
+  it("mode all 慢速同步先于 due poll 与结算执行且不重复", async () => {
+    const repo = new InMemoryRepository();
+    const baseMatches = repo.matches;
+    const duePoll = vi.fn((now: Date) => baseMatches.findDueByNextPollAt(now));
+    const settlement = vi.fn((query: Parameters<typeof baseMatches.findSettlementTodos>[0]) => (
+      baseMatches.findSettlementTodos(query)
+    ));
+    const trackedRepo = Object.create(repo, {
+      matches: {
+        value: {
+          ...baseMatches,
+          findDueByNextPollAt: duePoll,
+          findSettlementTodos: settlement,
+        },
+      },
+    });
+    const dispatchRun = vi.fn(async (..._args: unknown[]) => ({ kind: "completed" }));
+    const reconcileRun = vi.fn(async () => ({ kind: "completed" }));
+    const staleRun = vi.fn(async () => ({ kind: "completed", items_failed: 0 }));
+    const runtime = runtimeStub({
+      repo: trackedRepo,
+      db: { query: vi.fn(async () => []) },
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) => (
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["premier_league"]
+            : []
+        )),
+      },
+      providerDispatcher: { run: dispatchRun },
+      providerReconcile: { run: reconcileRun },
+      providerStaleRecovery: { run: staleRun },
+    });
+
+    const result = await runScheduledJobs({ runtime, serverNow: NOW, mode: "all" });
+    expect(result.errors).toEqual([]);
+
+    const futureScheduleCall = dispatchRun.mock.calls.findIndex(([job]) => job === SyncJobType.FutureSchedule);
+    expect(futureScheduleCall).toBeGreaterThanOrEqual(0);
+    const slowSyncOrder = dispatchRun.mock.invocationCallOrder[futureScheduleCall]!;
+    expect(slowSyncOrder).toBeLessThan(duePoll.mock.invocationCallOrder[0]!);
+    expect(reconcileRun.mock.invocationCallOrder[0]!).toBeLessThan(duePoll.mock.invocationCallOrder[0]!);
+    expect(staleRun.mock.invocationCallOrder[0]!).toBeLessThan(duePoll.mock.invocationCallOrder[0]!);
+    expect(duePoll.mock.invocationCallOrder[0]!).toBeLessThan(settlement.mock.invocationCallOrder[0]!);
+
+    expect(dispatchRun.mock.calls.filter(([job]) => job === SyncJobType.FutureSchedule)).toHaveLength(1);
+    expect(dispatchRun.mock.calls.filter(([job]) => job === SyncJobType.FullScheduleVerify)).toHaveLength(1);
+    expect(reconcileRun).toHaveBeenCalledTimes(1);
+    expect(staleRun).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe("结算按需降频", () => {
+  it("realtime 无冻结且未到期时不查结算，到期后才查", async () => {
+    const findSettlementTodos = vi.fn(async () => []);
+    const runtime = runtimeStub({
+      repo: {
+        matches: { findSettlementTodos, findById: vi.fn() },
+        settlements: { findByStatus: vi.fn(async () => []), findByMatch: vi.fn(async () => []) },
+        rankings: { findAll: vi.fn(async () => []) },
+      },
+    });
+
+    const skipped = await runScheduledJobs({
+      runtime,
+      serverNow: NOW,
+      mode: "realtime",
+      settlementCheck: { policy: "on_demand", due: false },
+    });
+    expect(findSettlementTodos).not.toHaveBeenCalled();
+    expect(skipped.settlementCheck).toEqual({ checked: false, hadWork: false });
+
+    const checked = await runScheduledJobs({
+      runtime,
+      serverNow: new Date(NOW.getTime() + 60_000),
+      mode: "realtime",
+      settlementCheck: { policy: "on_demand", due: true },
+    });
+    expect(findSettlementTodos).toHaveBeenCalledTimes(1);
+    expect(checked.settlementCheck).toEqual({ checked: true, hadWork: false });
+  });
+
+  it("mode all 与单轮 CLI 无策略时始终检查结算", async () => {
+    const findSettlementTodos = vi.fn(async () => []);
+    const runtime = runtimeStub({
+      repo: {
+        matches: { findSettlementTodos, findById: vi.fn() },
+        settlements: { findByStatus: vi.fn(async () => []), findByMatch: vi.fn(async () => []) },
+        rankings: { findAll: vi.fn(async () => []) },
+      },
+    });
+    await runScheduledJobs({ runtime, serverNow: NOW, mode: "all" });
+    expect(findSettlementTodos).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2250,7 +2597,11 @@ describe("runScheduledJobs BSD 完场冻结终态", () => {
     };
   }
 
-  async function runScheduledFreeze(match: Match, fixture: ApiFootballFixture) {
+  async function runScheduledFreeze(
+    match: Match,
+    fixture: ApiFootballFixture,
+    settlementCheck?: { policy: "always" | "on_demand"; due?: boolean },
+  ) {
     const repo = new InMemoryRepository();
     await repo.matches.insert(match);
     await repo.matchProviderMappings.insert({
@@ -2288,7 +2639,12 @@ describe("runScheduledJobs BSD 完场冻结终态", () => {
       settlementTimerOptions: { env: {} },
     } as unknown as ApplicationRuntime;
 
-    const result = await runScheduledJobs({ runtime, serverNow: NOW, mode: "realtime" });
+    const result = await runScheduledJobs({
+      runtime,
+      serverNow: NOW,
+      mode: "realtime",
+      ...(settlementCheck === undefined ? {} : { settlementCheck }),
+    });
     return {
       result,
       stored: await repo.matches.findById(match.match_id),
@@ -2320,6 +2676,121 @@ describe("runScheduledJobs BSD 完场冻结终态", () => {
       regular_away_score: 1,
       provider_status: "PEN",
     });
+  });
+
+  it("按需降频下本轮冻结仍立即结算，即使未到定时检查", async () => {
+    const match = freezeReadyBsdMatch("00000000-0000-4000-8000-000000000704", [2, 1]);
+    const { result } = await runScheduledFreeze(
+      match,
+      bsdFinishedFixture(MatchLivePhase.Ft, [2, 1]),
+      { policy: "on_demand", due: false },
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(result.providerData.due_match_poll).toMatchObject({
+      bucket: "ran",
+      due: 1,
+      frozen: 1,
+    });
+    expect(result.settlementCheck).toEqual({ checked: true, hadWork: true });
+    expect(result.settlements).toHaveLength(1);
+  });
+
+  it("poll 在冻结后失锁抛错时，按需模式保守补跑结算并保留错误", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      const repo = new InMemoryRepository();
+      const matchId = "00000000-0000-4000-8000-000000000705";
+      const match = freezeReadyBsdMatch(matchId, [2, 1]);
+      await repo.matches.insert(match);
+      await repo.matchProviderMappings.insert({
+        schema_version: 1,
+        match_id: matchId,
+        provider: "bsd",
+        provider_match_id: "1200001",
+        created_at: NOW,
+        updated_at: NOW,
+      });
+
+      const baseMatches = repo.matches;
+      const findSettlementTodos = vi.fn((query: Parameters<typeof baseMatches.findSettlementTodos>[0]) => (
+        baseMatches.findSettlementTodos(query)
+      ));
+      Object.defineProperty(repo, "matches", {
+        value: {
+          ...baseMatches,
+          findSettlementTodos,
+          patchFields: async (id: string, fields: Partial<Match>) => {
+            await baseMatches.patchFields!(id, fields);
+            // 冻结写入后推进到续租窗口之外，模拟后续租约检查失败。
+            await vi.advanceTimersByTimeAsync(50_000);
+          },
+        },
+      });
+      const baseLocks = repo.jobLocks;
+      Object.defineProperty(repo, "jobLocks", {
+        value: {
+          acquire: baseLocks.acquire,
+          isHeld: baseLocks.isHeld,
+          isHeldBy: baseLocks.isHeldBy,
+          renew: vi.fn(async () => false),
+          release: baseLocks.release,
+        },
+      });
+
+      const fixture = bsdFinishedFixture(MatchLivePhase.Ft, [2, 1]);
+      const client = {
+        getFixtures: vi.fn(async () => [fixture]),
+        getFixturesFromSource: vi.fn(async () => []),
+        getResultComparisonSources: vi.fn(() => []),
+      };
+      const runtime = {
+        db: { query: vi.fn(async () => []) },
+        namespace: "football_test",
+        repo,
+        log: vi.fn(),
+        providerSources: {
+          sources: [],
+          sync_leagues: new Set<string>(),
+          sync_profile: "test",
+        },
+        providerRegistry: {
+          beginTickCache: vi.fn(),
+          endTickCache: vi.fn(),
+          dueLeagues: vi.fn(async () => []),
+          asClient: () => client,
+        },
+        providerDispatcher: { run: vi.fn() },
+        providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+        providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+        settlementTimerOptions: { env: {} },
+      } as unknown as ApplicationRuntime;
+
+      const result = await runScheduledJobs({
+        runtime,
+        serverNow: NOW,
+        mode: "realtime",
+        settlementCheck: { policy: "on_demand", due: false },
+      });
+
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toMatchObject({
+        name: "DomainError",
+        message: "Provider 同步锁续租失败",
+      });
+      expect(result.providerData.due_match_poll).toBeUndefined();
+      expect(findSettlementTodos).toHaveBeenCalledTimes(1);
+      expect(result.settlementCheck).toEqual({ checked: true, hadWork: true });
+      expect(result.settlements).toHaveLength(1);
+      expect(await repo.matches.findById(matchId)).toMatchObject({
+        match_status: "finished",
+        regular_home_score: 2,
+        regular_away_score: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("BSD aet + status FT 冻结为 AET", async () => {
@@ -3164,5 +3635,32 @@ describe("runScheduledJobs 跨源回退匹配 + 5分钟确认 + 当轮立即结�
       },
       next_poll_at: new Date(NOW.getTime() + 5 * 60_000),
     });
+  });
+
+  it("dueMatchPollDidWork 计入 recheck.errors 与 second_confirm 活动和错误", () => {
+    const empty = {
+      bucket: "ran" as const,
+      due: 0,
+      polled: 0,
+      updated: 0,
+      frozen: 0,
+      errors: [] as unknown[],
+      recheck: { checked: 0, passed: 0, changed: 0, errors: [] as unknown[] },
+      second_confirm: { checked: 0, errors: [] as unknown[] },
+    };
+    expect(dueMatchPollDidWork(undefined)).toBe(false);
+    expect(dueMatchPollDidWork(empty)).toBe(false);
+    expect(dueMatchPollDidWork({
+      ...empty,
+      recheck: { ...empty.recheck, errors: [new Error("recheck failed")] },
+    })).toBe(true);
+    expect(dueMatchPollDidWork({
+      ...empty,
+      second_confirm: { checked: 1, errors: [] },
+    })).toBe(true);
+    expect(dueMatchPollDidWork({
+      ...empty,
+      second_confirm: { checked: 0, errors: [new Error("second confirm failed")] },
+    })).toBe(true);
   });
 });

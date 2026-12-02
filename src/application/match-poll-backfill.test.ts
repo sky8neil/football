@@ -189,8 +189,14 @@ describe("backfillMissingNextPollAt", () => {
     await repo.matches.insert(legacy);
     const runtime = {
       repo,
+      namespace: "football_test",
       schedulerState: new InMemorySchedulerStateStore(),
       log: vi.fn(),
+      providerSources: { sources: [], sync_leagues: new Set(), sync_profile: "test" },
+      providerRegistry: { dueLeagues: vi.fn(async () => []) },
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
       periodFinalize: { finalize: vi.fn(async () => ({ skipped: false })) },
       dailyConsistency: {
         run: vi.fn(async () => ({

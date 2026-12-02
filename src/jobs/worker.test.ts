@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { minuteDelay, startJobsWorker, runJobsWorkerEntrypoint } from "./worker.js";
+import {
+  WORKER_ACTIVE_INTERVAL_MS,
+  WORKER_MAX_IDLE_SLEEP_MS,
+  WORKER_PRE_MATCH_WINDOW_MS,
+  computeNextWakePlan,
+  minuteDelay,
+  settlementCheckDue,
+  startJobsWorker,
+  runJobsWorkerEntrypoint,
+} from "./worker.js";
 import type { JobsTickHandle, JobsTickResult } from "./tick.js";
 
 const ENV = {
@@ -19,7 +28,16 @@ function handleStub(): { handle: JobsTickHandle; close: ReturnType<typeof vi.fn>
   return {
     close,
     handle: {
-      application: {} as JobsTickHandle["application"],
+      application: {
+        repo: {
+          matches: {
+            findEarliestNextPollAt: vi.fn(async (after: Date) => new Date(after.getTime() + 25 * 60_000)),
+          },
+          leagueSeasons: {
+            findEarliestChampionPollAt: vi.fn(async () => null),
+          },
+        },
+      } as unknown as JobsTickHandle["application"],
       counter: {
         begin: vi.fn(),
         end: vi.fn(() => ({ read: 0, write: 0, by_collection: [] })),
@@ -177,6 +195,54 @@ describe("jobs worker", () => {
     await worker.stop();
   });
 
+  it("reschedules after a timer tick overlaps a manual runOnce", async () => {
+    let nowMs = Date.parse("2026-12-02T00:00:50.000Z");
+    let resolveTick: ((result: JobsTickResult) => void) | undefined;
+    const runTick = vi.fn()
+      .mockImplementationOnce(() => new Promise<JobsTickResult>((resolve) => {
+        resolveTick = resolve;
+      }))
+      .mockResolvedValue({ exitCode: 0 });
+    const stub = handleStub();
+    const timers = timerHarness();
+    const log = vi.fn();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    const manual = worker.runOnce(new Date(nowMs));
+    await flush();
+    expect(runTick).toHaveBeenCalledTimes(1);
+
+    nowMs = Date.parse("2026-12-02T00:01:00.000Z");
+    timers.fire();
+    await flush();
+    expect(runTick).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith({
+      event: "jobs_worker_tick_skipped",
+      reason: "previous_tick_running",
+    });
+    expect(timers.setTimer).toHaveBeenCalledTimes(2);
+    expect(timers.delayMs).toBe(minuteDelay(nowMs));
+
+    resolveTick?.({ exitCode: 0 });
+    await manual;
+    await flush();
+
+    nowMs = Date.parse("2026-12-02T00:02:00.000Z");
+    timers.fire();
+    await flush();
+    expect(runTick).toHaveBeenCalledTimes(2);
+
+    await worker.stop();
+  });
+
   it("fails the process when a tick hangs past the timeout instead of skipping forever", async () => {
     let nowMs = Date.parse("2026-12-02T00:00:50.000Z");
     let resolveTick: ((result: JobsTickResult) => void) | undefined;
@@ -217,8 +283,8 @@ describe("jobs worker", () => {
       event: "jobs_worker_tick_timeout",
       timeout_ms: 150_000,
     });
-    expect(timers.clearTimer).toHaveBeenCalledTimes(1);
-    expect(timers.setTimer).toHaveBeenCalledTimes(2);
+    expect(timers.clearTimer).not.toHaveBeenCalled();
+    expect(timers.setTimer).toHaveBeenCalledTimes(1);
 
     resolveTick?.({ exitCode: 0 });
     await flush();
@@ -321,7 +387,7 @@ describe("jobs worker", () => {
 
     const stopping = worker.stop();
     await flush();
-    expect(timers.clearTimer).toHaveBeenCalledTimes(1);
+    expect(timers.clearTimer).not.toHaveBeenCalled();
     expect(stub.close).not.toHaveBeenCalled();
 
     resolveTick?.({ exitCode: 0 });
@@ -352,4 +418,683 @@ describe("jobs worker", () => {
     expect(exit).toHaveBeenCalledWith(0);
     expect(logError).not.toHaveBeenCalled();
   });
+describe("computeNextWakePlan", () => {
+  const NOW_MS = Date.parse("2026-12-02T03:00:00.050Z");
+  const activeDelay = minuteDelay(NOW_MS);
+
+  function plan(overrides: Parameters<typeof computeNextWakePlan>[0] extends infer T ? Partial<T> : never = {}) {
+    return computeNextWakePlan({ nowMs: NOW_MS, ...overrides });
+  }
+
+  it("无未来比赛、无封冠、无结算时睡满 30 分钟", () => {
+    expect(plan()).toMatchObject({
+      mode: "idle",
+      delayMs: WORKER_MAX_IDLE_SLEEP_MS,
+    });
+    expect(plan({ nextMatchPollAt: new Date(NOW_MS + 3 * 60 * 60_000) })).toMatchObject({
+      mode: "idle",
+      delayMs: WORKER_MAX_IDLE_SLEEP_MS,
+    });
+  });
+
+  it("下一场比赛在 38 分钟后时睡 8 分钟，卡在赛前 30 分钟切高频", () => {
+    expect(plan({ nextMatchPollAt: new Date(NOW_MS + 38 * 60_000) })).toEqual({
+      mode: "idle",
+      delayMs: 8 * 60_000,
+      wakeAtMs: NOW_MS + 8 * 60_000,
+    });
+    expect(WORKER_PRE_MATCH_WINDOW_MS).toBe(30 * 60_000);
+  });
+
+  it("下一场比赛在 25 分钟内时进入 1 分钟活跃档", () => {
+    expect(plan({ nextMatchPollAt: new Date(NOW_MS + 25 * 60_000) })).toMatchObject({
+      mode: "active",
+      delayMs: activeDelay,
+    });
+    expect(WORKER_ACTIVE_INTERVAL_MS).toBe(60_000);
+  });
+
+  it("10 分钟后的封冠重试按点醒来，不睡满 30 分钟", () => {
+    expect(plan({ nextChampionPollAt: new Date(NOW_MS + 10 * 60_000) })).toMatchObject({
+      mode: "idle",
+      delayMs: 10 * 60_000,
+    });
+  });
+
+  it("已到期或立即到期的封冠轮询进入 1 分钟活跃档", () => {
+    expect(plan({ nextChampionPollAt: new Date(NOW_MS - 60_000) })).toMatchObject({
+      mode: "active",
+      delayMs: activeDelay,
+    });
+    expect(plan({ nextChampionPollAt: new Date(NOW_MS) })).toMatchObject({
+      mode: "active",
+      delayMs: activeDelay,
+    });
+  });
+
+  it("本轮报错、待结算或查询失败时保持 1 分钟活跃档", () => {
+    expect(plan({ exitCode: 1 })).toMatchObject({ mode: "active", delayMs: activeDelay });
+    expect(plan({ settlementPending: true })).toMatchObject({ mode: "active", delayMs: activeDelay });
+    expect(plan({ forceActive: true })).toMatchObject({ mode: "active", delayMs: activeDelay });
+  });
+
+  it("下一比赛为空但仍有封冠重试时取两者最早值", () => {
+    expect(plan({
+      nextMatchPollAt: null,
+      nextChampionPollAt: new Date(NOW_MS + 45 * 60_000),
+    })).toMatchObject({ mode: "idle", delayMs: WORKER_MAX_IDLE_SLEEP_MS });
+  });
+
+  it("结算兜底截止时间参与最小候选，不越过 30 分钟检查窗口", () => {
+    const lastSettlementCheckAt = NOW_MS - 29 * 60_000;
+    expect(plan({
+      settlementDueAt: lastSettlementCheckAt + WORKER_MAX_IDLE_SLEEP_MS,
+    })).toMatchObject({ mode: "idle", delayMs: 60_000 });
+  });
+});
+
+describe("settlementCheckDue", () => {
+  const LAST_MS = Date.parse("2026-12-02T03:00:00.200Z");
+
+  it("上次结算结束晚于整分 200ms 时，下一次整分唤醒仍会触发结算检查", () => {
+    expect(settlementCheckDue(LAST_MS, Date.parse("2026-12-02T03:29:00.199Z"))).toBe(false);
+    expect(settlementCheckDue(LAST_MS, Date.parse("2026-12-02T03:29:00.200Z"))).toBe(true);
+    expect(settlementCheckDue(LAST_MS, Date.parse("2026-12-02T03:30:00.050Z"))).toBe(true);
+  });
+
+  it("首次检查、待结算或时钟异常时立即检查", () => {
+    expect(settlementCheckDue(null, LAST_MS)).toBe(true);
+    expect(settlementCheckDue(LAST_MS, LAST_MS, true)).toBe(true);
+    expect(settlementCheckDue(Number.NaN, LAST_MS)).toBe(true);
+  });
+});
+
+describe("jobs worker heartbeat", () => {
+  function result(overrides: Partial<JobsTickResult> = {}): JobsTickResult {
+    return {
+      exitCode: 0,
+      worker: {
+        didWork: false,
+        settlementChecked: true,
+        settlementHadWork: false,
+      },
+      summary: {
+        ran: [],
+        failed: [],
+        settlements: { attempted: 0 },
+        db_ops: { read: 1, write: 1 },
+        duration_ms: 4,
+        error_categories: {},
+      },
+      ...overrides,
+    };
+  }
+
+  async function runOneTick(tickResult: JobsTickResult, options: { idle?: boolean } = {}) {
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    if (options.idle === true) {
+      (stub.handle.application.repo.matches as { findEarliestNextPollAt: unknown }).findEarliestNextPollAt =
+        vi.fn(async () => null);
+    }
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => tickResult),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    nowMs = Date.parse("2026-12-02T03:01:00.050Z");
+    timers.fire();
+    await flush();
+    return { log, timers, worker };
+  }
+
+  it("空闲唤醒只打印 1 行心跳，不打印 timer_summary", async () => {
+    const { log, worker } = await runOneTick(result(), { idle: true });
+    const heartbeats = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .filter((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeats).toHaveLength(1);
+    expect(heartbeats[0]).toMatchObject({
+      event: "jobs_worker_heartbeat",
+      mode: "idle",
+      worked: false,
+      db_ops: 2,
+      duration_ms: 4,
+      next_wake_in_ms: WORKER_MAX_IDLE_SLEEP_MS,
+    });
+    expect(log.mock.calls.some(([entry]) => (entry as Record<string, unknown>).event === "timer_summary")).toBe(false);
+    await worker.stop();
+  });
+
+  it("有活唤醒标记 worked=true 并保持动态唤醒", async () => {
+    const { log, worker } = await runOneTick(result({
+      worker: {
+        didWork: true,
+        settlementChecked: true,
+        settlementHadWork: true,
+        dueMatchPoll: { bucket: "ran", due: 1, polled: 1, updated: 1, frozen: 1, recheckChecked: 0, errors: 0 },
+      },
+    }));
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      mode: "active",
+      worked: true,
+      next_wake_in_ms: minuteDelay(Date.parse("2026-12-02T03:01:00.050Z")),
+    });
+    await worker.stop();
+  });
+
+  it("到期复查失败时即使本轮无其它错误也按一分钟重试", async () => {
+    const { log, timers, worker } = await runOneTick(result({
+      exitCode: 0,
+      worker: {
+        didWork: true,
+        settlementChecked: false,
+        settlementHadWork: false,
+        dueMatchPoll: {
+          bucket: "ran",
+          due: 1,
+          polled: 0,
+          updated: 0,
+          frozen: 0,
+          recheckChecked: 1,
+          recheckErrors: 1,
+          errors: 0,
+        },
+      },
+    }), { idle: true });
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      mode: "active",
+      worked: true,
+      next_wake_in_ms: minuteDelay(Date.parse("2026-12-02T03:01:00.050Z")),
+    });
+    expect(timers.delayMs).toBe(minuteDelay(Date.parse("2026-12-02T03:01:00.050Z")));
+    await worker.stop();
+  });
+
+  it("二次确认失败时即使本轮无其它错误也按一分钟重试", async () => {
+    const { log, timers, worker } = await runOneTick(result({
+      exitCode: 0,
+      worker: {
+        didWork: true,
+        settlementChecked: false,
+        settlementHadWork: false,
+        dueMatchPoll: {
+          bucket: "ran",
+          due: 1,
+          polled: 1,
+          updated: 1,
+          frozen: 1,
+          recheckChecked: 0,
+          recheckErrors: 0,
+          secondConfirmChecked: 0,
+          secondConfirmErrors: 1,
+          errors: 0,
+        },
+      },
+    }), { idle: true });
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      mode: "active",
+      worked: true,
+      next_wake_in_ms: minuteDelay(Date.parse("2026-12-02T03:01:00.050Z")),
+    });
+    expect(timers.delayMs).toBe(minuteDelay(Date.parse("2026-12-02T03:01:00.050Z")));
+    await worker.stop();
+  });
+
+  it("纯空闲场景睡满 30 分钟（:00 -> :30）且唤醒时触发结算兜底检查", async () => {
+    const firstTickAt = Date.parse("2026-12-02T03:00:00.050Z");
+    const secondTickAt = Date.parse("2026-12-02T03:30:00.050Z");
+    let nowMs = Date.parse("2026-12-02T02:59:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const findSettlementTodos = vi.fn(async () => []);
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "ft",
+      repo: {
+        matches: {
+          findDueByNextPollAt: vi.fn(async () => []),
+          findEarliestNextPollAt: vi.fn(async () => null),
+          findSettlementTodos,
+          findById: vi.fn(async () => null),
+        },
+        leagueSeasons: {
+          findEarliestChampionPollAt: vi.fn(async () => null),
+        },
+        settlements: {
+          findByStatus: vi.fn(async () => []),
+          findByMatch: vi.fn(async () => []),
+        },
+        rankings: { findAll: vi.fn(async () => []) },
+        jobLocks: {
+          acquire: vi.fn(async () => true),
+          release: vi.fn(async () => undefined),
+          renew: vi.fn(async () => true),
+          isHeldBy: vi.fn(async () => true),
+        },
+      },
+      log,
+      providerSources: { sources: [], sync_leagues: new Set<string>(), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+      },
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as JobsTickHandle["application"];
+    const stub = handleStub();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => ({
+        application: runtime,
+        counter: stub.handle.counter,
+        close: stub.close,
+      }),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = firstTickAt;
+    timers.fire();
+    await flush();
+
+    expect(findSettlementTodos).toHaveBeenCalledTimes(1);
+    expect(timers.delayMs).toBe(WORKER_MAX_IDLE_SLEEP_MS);
+    const heartbeats1 = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .filter((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeats1[0]).toMatchObject({
+      mode: "idle",
+      worked: false,
+      next_wake_in_ms: WORKER_MAX_IDLE_SLEEP_MS,
+      next_wake_at: new Date(secondTickAt).toISOString(),
+    });
+
+    expect(settlementCheckDue(firstTickAt, secondTickAt)).toBe(true);
+    nowMs = secondTickAt;
+    timers.fire();
+    await flush();
+
+    expect(findSettlementTodos).toHaveBeenCalledTimes(2);
+    expect(timers.delayMs).toBe(WORKER_MAX_IDLE_SLEEP_MS);
+    const heartbeats2 = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .filter((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeats2[1]).toMatchObject({
+      mode: "idle",
+      worked: false,
+      next_wake_in_ms: WORKER_MAX_IDLE_SLEEP_MS,
+      next_wake_at: new Date(secondTickAt + WORKER_MAX_IDLE_SLEEP_MS).toISOString(),
+    });
+    await worker.stop();
+  });
+
+  it("异步唤醒查询结束后再读取当前时间计算心跳和延迟", async () => {
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const queryDoneAt = Date.parse("2026-12-02T03:01:07.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    (stub.handle.application.repo.matches as { findEarliestNextPollAt: unknown }).findEarliestNextPollAt =
+      vi.fn(async () => {
+        nowMs = queryDoneAt;
+        return null;
+      });
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => result()),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = Date.parse("2026-12-02T03:01:00.050Z");
+    timers.fire();
+    await flush();
+
+    const expectedWakeAt = Date.parse("2026-12-02T03:31:00.050Z");
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      at: new Date(queryDoneAt).toISOString(),
+      next_wake_in_ms: expectedWakeAt - queryDoneAt,
+      next_wake_at: new Date(expectedWakeAt).toISOString(),
+    });
+    expect(timers.delayMs).toBe(expectedWakeAt - queryDoneAt);
+    await worker.stop();
+  });
+
+  it("tick 执行期间到期的比赛不会被严格未来查询排除，仍立即活跃", async () => {
+    const tickStartedAt = Date.parse("2026-12-02T03:01:00.050Z");
+    const queryDoneAt = Date.parse("2026-12-02T03:05:00.000Z");
+    const dueAt = new Date("2026-12-02T03:02:00.000Z");
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    const findAfter: Date[] = [];
+    (stub.handle.application.repo.matches as { findEarliestNextPollAt: unknown }).findEarliestNextPollAt =
+      vi.fn(async (after: Date) => {
+        findAfter.push(after);
+        return dueAt.getTime() > after.getTime() ? dueAt : null;
+      });
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => {
+        nowMs = queryDoneAt;
+        return result();
+      }),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = tickStartedAt;
+    timers.fire();
+    await flush();
+
+    expect(findAfter[0]?.getTime()).toBeLessThanOrEqual(tickStartedAt);
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      mode: "active",
+      next_wake_in_ms: minuteDelay(queryDoneAt),
+    });
+    expect(timers.delayMs).toBe(minuteDelay(queryDoneAt));
+    await worker.stop();
+  });
+
+  it("唤醒查询永久卡住时复用 tick 超时失败退出并停止排程", async () => {
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const tickTimers = timerHarness();
+    const log = vi.fn();
+    const onFatal = vi.fn();
+    const stub = handleStub();
+    (stub.handle.application.repo.matches as { findEarliestNextPollAt: unknown }).findEarliestNextPollAt =
+      vi.fn(() => new Promise<Date | null>(() => undefined));
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => result()),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      tickTimeoutMs: 150_000,
+      setTickTimeout: tickTimers.setTimer,
+      clearTickTimeout: tickTimers.clearTimer,
+      onFatal,
+    });
+
+    nowMs = Date.parse("2026-12-02T03:01:00.050Z");
+    timers.fire();
+    await flush();
+
+    expect(tickTimers.delayMs).toBe(150_000);
+    tickTimers.fire();
+    await flush();
+
+    expect(onFatal).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith({
+      event: "jobs_worker_tick_timeout",
+      timeout_ms: 150_000,
+    });
+    expect(timers.setTimer).toHaveBeenCalledTimes(1);
+    expect(timers.clearTimer).not.toHaveBeenCalled();
+    await worker.stop();
+    expect(stub.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("长 due poll 也不会把两次实际结算检查推到超过 30 分钟", async () => {
+    const firstTickAt = Date.parse("2026-12-02T03:01:00.050Z");
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const order: string[] = [];
+    const settlementCheckTimes: number[] = [];
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "ft",
+      repo: {
+        matches: {
+          findDueByNextPollAt: vi.fn(async () => {
+            // 模拟一次耗时 5 分钟的长比赛轮询。
+            nowMs += 5 * 60_000;
+            order.push("due_poll");
+            return [];
+          }),
+          findEarliestNextPollAt: vi.fn(async () => null),
+          findSettlementTodos: vi.fn(async () => {
+            settlementCheckTimes.push(nowMs);
+            order.push("settlement");
+            return [];
+          }),
+          findById: vi.fn(async () => null),
+        },
+        settlements: {
+          findByStatus: vi.fn(async () => []),
+          findByMatch: vi.fn(async () => []),
+        },
+        rankings: { findAll: vi.fn(async () => []) },
+        jobLocks: {
+          acquire: vi.fn(async () => true),
+          release: vi.fn(async () => undefined),
+          renew: vi.fn(async () => true),
+          isHeldBy: vi.fn(async () => true),
+        },
+      },
+      log,
+      providerSources: { sources: [], sync_leagues: new Set<string>(), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+      },
+      providerDispatcher: { run: vi.fn() },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as JobsTickHandle["application"];
+    const stub = handleStub();
+    const handle: JobsTickHandle = {
+      application: runtime,
+      counter: stub.handle.counter,
+      close: stub.close,
+    };
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => handle,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = firstTickAt;
+    timers.fire();
+    await flush();
+
+    expect(order.slice(0, 2)).toEqual(["settlement", "due_poll"]);
+    expect(settlementCheckTimes).toHaveLength(1);
+
+    nowMs += timers.delayMs!;
+    timers.fire();
+    await flush();
+
+    expect(settlementCheckTimes).toHaveLength(2);
+    expect(order.slice(2, 4)).toEqual(["settlement", "due_poll"]);
+    expect(settlementCheckTimes[1]! - settlementCheckTimes[0]!).toBeLessThanOrEqual(
+      WORKER_MAX_IDLE_SLEEP_MS,
+    );
+
+    await worker.stop();
+  });
+
+  it("长 provider 场景下按需结算兜底仍在 provider 之前执行", async () => {
+    const firstTickAt = Date.parse("2026-12-02T03:01:00.050Z");
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const order: string[] = [];
+    const settlementCheckTimes: number[] = [];
+    let providerDelayApplied = false;
+    const runtime = {
+      db: { query: vi.fn(async () => []) },
+      namespace: "ft",
+      repo: {
+        matches: {
+          findDueByNextPollAt: vi.fn(async () => {
+            // 模拟一次耗时 5 分钟的长比赛轮询。
+            nowMs += 5 * 60_000;
+            order.push("due_poll");
+            return [];
+          }),
+          findEarliestNextPollAt: vi.fn(async () => null),
+          findSettlementTodos: vi.fn(async () => {
+            settlementCheckTimes.push(nowMs);
+            order.push("settlement");
+            return [];
+          }),
+          findById: vi.fn(async () => null),
+        },
+        settlements: {
+          findByStatus: vi.fn(async () => []),
+          findByMatch: vi.fn(async () => []),
+        },
+        rankings: { findAll: vi.fn(async () => []) },
+        jobLocks: {
+          acquire: vi.fn(async () => true),
+          release: vi.fn(async () => undefined),
+          renew: vi.fn(async () => true),
+          isHeldBy: vi.fn(async () => true),
+        },
+      },
+      log,
+      providerSources: {
+        sources: [{ source_id: "fd" }],
+        sync_leagues: new Set(["premier_league"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+      },
+      providerDispatcher: {
+        run: vi.fn(async () => {
+          if (!providerDelayApplied) {
+            // 模拟一次耗时 20 分钟的 provider 同步。
+            providerDelayApplied = true;
+            nowMs += 20 * 60_000;
+          }
+          order.push("provider");
+          return { kind: "completed" };
+        }),
+      },
+      providerReconcile: { run: vi.fn(async () => ({ kind: "completed" })) },
+      providerStaleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) },
+      settlementTimerOptions: { env: {} },
+    } as unknown as JobsTickHandle["application"];
+    const stub = handleStub();
+    const handle: JobsTickHandle = {
+      application: runtime,
+      counter: stub.handle.counter,
+      close: stub.close,
+    };
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => handle,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = firstTickAt;
+    timers.fire();
+    await flush();
+
+    expect(order.slice(0, 2)).toEqual(["settlement", "provider"]);
+    expect(settlementCheckTimes).toHaveLength(1);
+
+    nowMs += timers.delayMs!;
+    timers.fire();
+    await flush();
+
+    expect(settlementCheckTimes).toHaveLength(2);
+    expect(settlementCheckTimes[1]! - settlementCheckTimes[0]!).toBeLessThanOrEqual(
+      WORKER_MAX_IDLE_SLEEP_MS,
+    );
+
+    await worker.stop();
+  });
+
+  it("长 tick 后从 tick 开始时间记录结算检查，避免超过 30 分钟窗口", async () => {
+    const tickStartedAt = Date.parse("2026-12-02T03:01:00.050Z");
+    const tickEndAt = Date.parse("2026-12-02T03:11:00.000Z");
+    let nowMs = Date.parse("2026-12-02T03:00:12.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    (stub.handle.application.repo.matches as { findEarliestNextPollAt: unknown }).findEarliestNextPollAt =
+      vi.fn(async () => null);
+    (stub.handle.application.repo.leagueSeasons as { findEarliestChampionPollAt: unknown }).findEarliestChampionPollAt =
+      vi.fn(async () => null);
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => {
+        nowMs = tickEndAt;
+        return result();
+      }),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    nowMs = tickStartedAt;
+    timers.fire();
+    await flush();
+
+    const expectedDueAt = tickStartedAt + WORKER_MAX_IDLE_SLEEP_MS;
+    const heartbeat = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_heartbeat");
+    expect(heartbeat).toMatchObject({
+      mode: "idle",
+      next_wake_in_ms: expectedDueAt - tickEndAt,
+    });
+    expect(timers.delayMs).toBe(expectedDueAt - tickEndAt);
+    await worker.stop();
+  });
+});
+
 });

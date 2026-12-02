@@ -2850,3 +2850,121 @@ describe("CloudBaseAppRepository.findMissingNextPollAt", () => {
     ]);
   });
 });
+
+function makeChampionSeason(overrides: Partial<LeagueSeason> = {}): LeagueSeason {
+  const leagueId = overrides.league_id ?? "premier_league";
+  const seasonId = overrides.season_id ?? "2026_2027";
+  return {
+    schema_version: 1,
+    league_id: leagueId,
+    season_id: seasonId,
+    format: { kind: "double_round_robin", team_count: 20, round_count: 38 },
+    schedule_status: "locked",
+    completion_status: "completed",
+    completion_confirmed_at: NOW,
+    reopened_at: null,
+    reopen_count: 0,
+    ended_at: NOW,
+    manual_override: null,
+    champion_status: "polling",
+    champion_source: "wikidata",
+    champion_next_poll_at: null,
+    created_at: NOW,
+    updated_at: NOW,
+    ...overrides,
+  } as LeagueSeason;
+}
+
+describe.each([
+  ["memory", () => new InMemoryRepository()],
+  ["cloudbase", () => createCloudBaseRepository()],
+  ["cloudbase-range", () => createCloudBaseRepository(new RangeAwareMemoryCloudBaseDb())],
+])("earliest next wake queries: %s", (_label, createRepo) => {
+  it("findEarliestNextPollAt 取严格未来最小时间并排除缺失与 superseded", async () => {
+    const repo = createRepo();
+    const replacement = makeWindowMatch({
+      match_id: "replacement",
+      canonical_match_id: "replacement",
+      next_poll_at: new Date(NOW.getTime() + 20 * 60_000),
+    });
+    const superseded = makeWindowMatch({
+      match_id: "superseded",
+      canonical_match_id: "replacement",
+      next_poll_at: new Date(NOW.getTime() + 60_000),
+    });
+    await repo.matches.insert(replacement);
+    await repo.matches.insert(superseded);
+    await repo.matches.update({ ...superseded, superseded_by: replacement.match_id });
+    await repo.matches.insert(makeWindowMatch({
+      match_id: "past",
+      next_poll_at: new Date(NOW.getTime() - 60_000),
+    }));
+    await repo.matches.insert(makeWindowMatch({ match_id: "missing" }));
+    const earliest = new Date(NOW.getTime() + 5 * 60_000);
+    await repo.matches.insert(makeWindowMatch({ match_id: "future-a", next_poll_at: earliest }));
+    await repo.matches.insert(makeWindowMatch({
+      match_id: "future-b",
+      next_poll_at: new Date(NOW.getTime() + 10 * 60_000),
+    }));
+
+    await expect(repo.matches.findEarliestNextPollAt!(NOW)).resolves.toEqual(earliest);
+  });
+
+  it("findEarliestChampionPollAt 忽略 manual/confirmed/needs_review 并返回最小未来时间", async () => {
+    const repo = createRepo();
+    for (const season of [
+      makeChampionSeason({ league_id: "premier_league", champion_source: "manual" }),
+      makeChampionSeason({ league_id: "la_liga", champion_status: "confirmed" }),
+      makeChampionSeason({ league_id: "serie_a", champion_status: "needs_review" }),
+      makeChampionSeason({ league_id: "bundesliga", completion_status: "open" }),
+    ]) await repo.leagueSeasons.insert(season);
+    const earliest = new Date(NOW.getTime() + 3 * 60_000);
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "ligue_1",
+      champion_next_poll_at: earliest,
+    }));
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "chinese_super_league",
+      champion_next_poll_at: new Date(NOW.getTime() + 10 * 60_000),
+    }));
+
+    await expect(repo.leagueSeasons.findEarliestChampionPollAt!(NOW)).resolves.toEqual(earliest);
+  });
+
+  it("findEarliestChampionPollAt 对已到期或缺失时间返回 after", async () => {
+    const repo = createRepo();
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "premier_league",
+      champion_next_poll_at: new Date(NOW.getTime() + 10 * 60_000),
+    }));
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "la_liga",
+      champion_next_poll_at: new Date(NOW.getTime() - 60_000),
+    }));
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "serie_a",
+      champion_next_poll_at: null,
+    }));
+
+    await expect(repo.leagueSeasons.findEarliestChampionPollAt!(NOW)).resolves.toEqual(NOW);
+  });
+
+  it("findEarliestChampionPollAt 忽略非 SUPPORTED_LEAGUES 的赛季", async () => {
+    const repo = createRepo();
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "unsupported_league",
+      champion_next_poll_at: null,
+    }));
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "another_unsupported_league",
+      champion_next_poll_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const earliest = new Date(NOW.getTime() + 5 * 60_000);
+    await repo.leagueSeasons.insert(makeChampionSeason({
+      league_id: "premier_league",
+      champion_next_poll_at: earliest,
+    }));
+
+    await expect(repo.leagueSeasons.findEarliestChampionPollAt!(NOW)).resolves.toEqual(earliest);
+  });
+});

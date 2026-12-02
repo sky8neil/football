@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { MatchStatus, SettlementStatus } from "../domain/enums.js";
 import { COLLECTION_DEFINITIONS, type FieldType } from "../schema/collections.js";
 import { UNIQUE_INDEXES } from "../schema/indexes.js";
@@ -604,6 +605,42 @@ export function compileDueMatchesByNextPollAt(
   };
 }
 
+export function compileEarliestNextPollAt(
+  config: PostgresDocumentDbConfig,
+  params: {
+    collection: string;
+    after: Date;
+  },
+): CompiledSql {
+  const table = qualifiedCollection(config.schema, params.collection);
+  const pollExpr = postgresDocumentFieldExpr(config.schema, "matches", "next_poll_at");
+  const supersededExpr = postgresDocumentFieldExpr(config.schema, "matches", "superseded_by");
+  return {
+    sql: `SELECT ${pollExpr} AS next_poll_at FROM ${table} WHERE ${supersededExpr} IS NULL AND ${pollExpr} IS NOT NULL AND ${pollExpr} > $1::timestamptz ORDER BY ${pollExpr} ASC LIMIT 1`,
+    params: [encodeQueryValue(params.after)],
+  };
+}
+
+export function compileEarliestChampionPollAt(
+  config: PostgresDocumentDbConfig,
+  params: {
+    collection: string;
+    after: Date;
+  },
+): CompiledSql {
+  const table = qualifiedCollection(config.schema, params.collection);
+  const leagueExpr = postgresDocumentFieldExpr(config.schema, "league_seasons", "league_id");
+  const pollExpr = postgresDocumentFieldExpr(config.schema, "league_seasons", "champion_next_poll_at");
+  const completionExpr = postgresDocumentFieldExpr(config.schema, "league_seasons", "completion_status");
+  const sourceExpr = postgresDocumentFieldExpr(config.schema, "league_seasons", "champion_source");
+  const statusExpr = postgresDocumentFieldExpr(config.schema, "league_seasons", "champion_status");
+  const dueRankExpr = `CASE WHEN ${pollExpr} IS NULL OR ${pollExpr} <= $1::timestamptz THEN 0 ELSE 1 END`;
+  return {
+    sql: `SELECT ${pollExpr} AS champion_next_poll_at, ${dueRankExpr} AS due FROM ${table} WHERE ${completionExpr} = 'completed' AND ${leagueExpr} = ANY($2::text[]) AND (${sourceExpr} IS NULL OR ${sourceExpr} <> 'manual') AND (${statusExpr} IS NULL OR ${statusExpr} NOT IN ('confirmed', 'needs_review')) ORDER BY ${dueRankExpr} ASC, ${pollExpr} ASC NULLS FIRST LIMIT 1`,
+    params: [encodeQueryValue(params.after), SUPPORTED_LEAGUES.map((league) => league.league_id)],
+  };
+}
+
 export function compilePredictionHistoryPage(
   config: PostgresDocumentDbConfig,
   params: {
@@ -876,6 +913,12 @@ function asDocument(value: unknown): CloudBaseDocument | null {
   return null;
 }
 
+function dateFromColumn(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 function queryCommand(result: { rows: Array<Record<string, unknown>>; command?: unknown }): string | undefined {
   return typeof result.command === "string" && result.command.length > 0 ? result.command : undefined;
 }
@@ -1063,6 +1106,27 @@ export class PostgresDocumentDb implements CloudBaseDb {
       const document = asDocument(row.document);
       return document === null ? [] : [decodeDocument(params.collection, document)];
     });
+  }
+
+  async findEarliestNextPollAt(params: {
+    collection: string;
+    after: Date;
+  }): Promise<Date | null> {
+    const compiled = compileEarliestNextPollAt(this.config, params);
+    const result = await this.queryFn(compiled.sql, compiled.params);
+    return dateFromColumn(result.rows[0]?.next_poll_at);
+  }
+
+  async findEarliestChampionPollAt(params: {
+    collection: string;
+    after: Date;
+  }): Promise<Date | null> {
+    const compiled = compileEarliestChampionPollAt(this.config, params);
+    const result = await this.queryFn(compiled.sql, compiled.params);
+    const row = result.rows[0];
+    if (row === undefined) return null;
+    if (Number(row.due) === 0) return new Date(params.after.getTime());
+    return dateFromColumn(row.champion_next_poll_at);
   }
 
   async findAnomalyPage(params: CloudBaseAnomalyPageQuery): Promise<CloudBaseDocument[]> {
