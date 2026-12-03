@@ -23,6 +23,14 @@ function flushTasks() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+async function waitFor(predicate, message = "condition not met") {
+  for (let index = 0; index < 200; index += 1) {
+    if (predicate()) return;
+    await flushTasks();
+  }
+  throw new Error(message);
+}
+
 async function mountAdminApp(fetchHandler) {
   const prevWindow = globalThis.window;
   const prevDocument = globalThis.document;
@@ -1513,6 +1521,167 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
           reason: "空队名赛季新设人工冠军",
         },
       });
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("批量解除未知状态异常：加载、预检、逐条解除并刷新", async () => {
+    const resolved = [];
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url === "/v1/admin/anomalies?status=open&blocking=true&limit=100") {
+        return new Response(JSON.stringify({
+          data: {
+            items: [
+              {
+                anomaly_id: "anom-batch-1",
+                match_id: "match-batch-1",
+                type: "UNEXPECTED_PROVIDER_STATUS",
+                status: "open",
+                blocking: true,
+                occurrence_count: 3,
+                last_seen_at: "2026-12-02T22:00:00.000Z",
+              },
+              {
+                anomaly_id: "anom-other",
+                match_id: "match-other",
+                type: "PROVIDER_DATA_INVALID",
+                status: "open",
+                blocking: true,
+                occurrence_count: 1,
+                last_seen_at: "2026-12-02T22:00:00.000Z",
+              },
+            ],
+            page: { next_cursor: null, has_more: false },
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies?")) {
+        return new Response(JSON.stringify({
+          data: { items: [], page: { next_cursor: null, has_more: false } },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/matches/match-batch-1") {
+        return new Response(JSON.stringify({
+          data: {
+            match_id: "match-batch-1",
+            match_status: "finished",
+            settlement_status: "waiting",
+            result_version: 1,
+            regular_home_score: 2,
+            regular_away_score: 1,
+            open_anomalies: [
+              { anomaly_id: "anom-batch-1", blocking: true, status: "open" },
+            ],
+          },
+        }), { status: 200 });
+      }
+      if (method === "POST" && url === "/v1/admin/anomalies/anom-batch-1/resolve") {
+        resolved.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({
+          data: { anomaly_id: "anom-batch-1", audit_id: "audit-batch-1" },
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      await el("batch-anomaly-open-btn").trigger("click");
+      await waitFor(
+        () => el("batch-anomaly-summary").textContent.includes("待处理 1 条"),
+        "batch tool did not load eligible anomaly",
+      );
+      expect(el("batch-anomaly-list").textContent).toContain("anom-batch-1");
+      expect(el("batch-anomaly-list").textContent).not.toContain("anom-other");
+      expect(el("batch-anomaly-submit-btn").disabled).toBe(true);
+
+      el("batch-anomaly-reason").value = "BSD status mapping fix";
+      await el("batch-anomaly-precheck-btn").trigger("click");
+      await waitFor(
+        () => el("batch-anomaly-summary").textContent.includes("预检通过 1/1"),
+        "batch precheck did not pass",
+      );
+      expect(el("batch-anomaly-submit-btn").disabled).toBe(false);
+
+      await el("batch-anomaly-form").trigger("submit");
+      await waitFor(() => resolved.length === 1, "batch resolve did not run");
+      expect(resolved[0]).toEqual({ reason: "BSD status mapping fix" });
+      await waitFor(
+        () => el("batch-anomaly-card").classList.contains("hidden"),
+        "batch card did not close after resolve",
+      );
+      await waitFor(
+        () => el("global-toast").textContent.includes("批量解除完成"),
+        "batch success toast missing",
+      );
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("批量解除预检失败时禁止提交", async () => {
+    let resolveCalls = 0;
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url === "/v1/admin/anomalies?status=open&blocking=true&limit=100") {
+        return new Response(JSON.stringify({
+          data: {
+            items: [{
+              anomaly_id: "anom-batch-2",
+              match_id: "match-batch-2",
+              type: "UNEXPECTED_PROVIDER_STATUS",
+              status: "open",
+              blocking: true,
+              occurrence_count: 1,
+              last_seen_at: "2026-12-02T22:00:00.000Z",
+            }],
+            page: { next_cursor: null, has_more: false },
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies?")) {
+        return new Response(JSON.stringify({
+          data: { items: [], page: { next_cursor: null, has_more: false } },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/matches/match-batch-2") {
+        return new Response(JSON.stringify({
+          data: {
+            match_id: "match-batch-2",
+            match_status: "finished",
+            settlement_status: "pending",
+            result_version: 1,
+            regular_home_score: 2,
+            regular_away_score: 1,
+            open_anomalies: [
+              { anomaly_id: "anom-batch-2", blocking: true, status: "open" },
+            ],
+          },
+        }), { status: 200 });
+      }
+      if (method === "POST") resolveCalls += 1;
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      await el("batch-anomaly-open-btn").trigger("click");
+      await waitFor(
+        () => el("batch-anomaly-summary").textContent.includes("待处理 1 条"),
+        "batch tool did not load eligible anomaly",
+      );
+      el("batch-anomaly-reason").value = "should not run";
+      await el("batch-anomaly-precheck-btn").trigger("click");
+      await waitFor(
+        () => el("batch-anomaly-summary").textContent.includes("预检通过 0/1"),
+        "batch precheck failure not reported",
+      );
+      expect(el("batch-anomaly-submit-btn").disabled).toBe(true);
+      await el("batch-anomaly-form").trigger("submit");
+      await flushTasks();
+      expect(resolveCalls).toBe(0);
     } finally {
       app.cleanup();
     }

@@ -26,6 +26,10 @@ let seasonsRequestSerial = 0;
 let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
+const BATCH_ANOMALY_MAX = 25;
+let batchAnomalyItems = [];
+let batchAnomalyPrechecked = false;
+let batchAnomalyRunning = false;
 let loadedMatchId = null;
 let originalSeasonChampionName = "";
 let originalSeasonChampionSource = null;
@@ -382,6 +386,169 @@ async function loadAnomalies(transition = null) {
   } catch (err) {
     if (requestSerial !== anomaliesRequestSerial) return;
     showToast(formatApiError(err), "error");
+  }
+}
+
+function resetBatchAnomalyTool() {
+  batchAnomalyItems = [];
+  batchAnomalyPrechecked = false;
+  batchAnomalyRunning = false;
+  el("batch-anomaly-summary").textContent = "";
+  el("batch-anomaly-list").textContent = "";
+  el("batch-anomaly-progress").textContent = "";
+  el("batch-anomaly-reason").value = "";
+  el("batch-anomaly-precheck-btn").disabled = false;
+  el("batch-anomaly-submit-btn").disabled = true;
+}
+
+function renderBatchAnomalyList(lines) {
+  el("batch-anomaly-list").textContent = lines.join("\n");
+}
+
+function returnBatchAnomalyLabel(item) {
+  return `${item.match_id} | ${item.anomaly_id} | 次数 ${item.occurrence_count ?? "—"} | ${formatIsoDate(item.last_seen_at)}`;
+}
+
+function validateBatchAnomalyMatch(item, match) {
+  if (!match || typeof match !== "object") return "比赛详情为空";
+  if (match.match_status !== "finished") return `比赛状态不是 finished（${match.match_status ?? "null"}）`;
+  if (match.settlement_status !== "waiting") return `结算状态不是 waiting（${match.settlement_status ?? "null"}）`;
+  if (match.result_version !== 1) return `结果版本不是 1（${match.result_version ?? "null"}）`;
+  if (!Number.isInteger(match.regular_home_score) || match.regular_home_score < 0) return "主队常规比分无效";
+  if (!Number.isInteger(match.regular_away_score) || match.regular_away_score < 0) return "客队常规比分无效";
+  const blocking = Array.isArray(match.open_anomalies)
+    ? match.open_anomalies.filter((anomaly) => anomaly && anomaly.blocking === true)
+    : [];
+  if (blocking.length !== 1) return `阻塞异常数量为 ${blocking.length}，期望 1`;
+  if (blocking[0].anomaly_id !== item.anomaly_id) return "阻塞异常与选中记录不一致";
+  return null;
+}
+
+async function openBatchAnomalyTool() {
+  if (batchAnomalyRunning) return;
+  resetBatchAnomalyTool();
+  setVisible(el("batch-anomaly-card"), true);
+  el("batch-anomaly-precheck-btn").disabled = true;
+  el("batch-anomaly-summary").textContent = "正在加载 open + blocking 异常...";
+  try {
+    const data = await api.listAnomalies({ status: "open", blocking: "true", limit: "100" });
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const unknownStatusItems = items.filter((item) => item.type === "UNEXPECTED_PROVIDER_STATUS");
+    if (unknownStatusItems.length === 0) {
+      el("batch-anomaly-summary").textContent = "当前没有可批量解除的 UNEXPECTED_PROVIDER_STATUS 异常。";
+      return;
+    }
+    if (unknownStatusItems.length > BATCH_ANOMALY_MAX) {
+      el("batch-anomaly-summary").textContent =
+        `当前有 ${unknownStatusItems.length} 条，超过单次上限 ${BATCH_ANOMALY_MAX} 条；请先处理部分后再试。`;
+      renderBatchAnomalyList(unknownStatusItems.map(returnBatchAnomalyLabel));
+      return;
+    }
+    batchAnomalyItems = unknownStatusItems;
+    el("batch-anomaly-summary").textContent =
+      `待处理 ${batchAnomalyItems.length} 条；先点击「预检」，全部通过后才能批量解除。`;
+    renderBatchAnomalyList(batchAnomalyItems.map(returnBatchAnomalyLabel));
+    el("batch-anomaly-precheck-btn").disabled = false;
+  } catch (err) {
+    el("batch-anomaly-summary").textContent = formatApiError(err);
+  }
+}
+
+async function precheckBatchAnomalies() {
+  if (batchAnomalyRunning || batchAnomalyItems.length === 0) return;
+  batchAnomalyRunning = true;
+  batchAnomalyPrechecked = false;
+  el("batch-anomaly-precheck-btn").disabled = true;
+  el("batch-anomaly-submit-btn").disabled = true;
+  const lines = [];
+  let passed = 0;
+  try {
+    for (let index = 0; index < batchAnomalyItems.length; index += 1) {
+      const item = batchAnomalyItems[index];
+      el("batch-anomaly-progress").textContent =
+        `预检中 ${index + 1}/${batchAnomalyItems.length}：${item.anomaly_id}`;
+      try {
+        const match = await api.getMatch(item.match_id);
+        const problem = validateBatchAnomalyMatch(item, match);
+        if (problem === null) {
+          passed += 1;
+          lines.push(`[OK] ${item.match_id} | ${item.anomaly_id}`);
+        } else {
+          lines.push(`[FAIL] ${item.match_id} | ${item.anomaly_id} | ${problem}`);
+        }
+      } catch (err) {
+        lines.push(`[FAIL] ${item.match_id} | ${item.anomaly_id} | ${formatApiError(err)}`);
+      }
+      renderBatchAnomalyList(lines);
+    }
+    batchAnomalyPrechecked = passed === batchAnomalyItems.length;
+    el("batch-anomaly-summary").textContent = batchAnomalyPrechecked
+      ? `预检通过 ${passed}/${batchAnomalyItems.length} 条，可以批量解除。`
+      : `预检通过 ${passed}/${batchAnomalyItems.length} 条，存在失败项，禁止批量解除。`;
+    el("batch-anomaly-submit-btn").disabled = !batchAnomalyPrechecked;
+  } finally {
+    batchAnomalyRunning = false;
+    el("batch-anomaly-precheck-btn").disabled = false;
+    el("batch-anomaly-progress").textContent = batchAnomalyPrechecked
+      ? "预检完成。请输入原因后确认批量解除。"
+      : "预检完成，请先处理失败项。";
+  }
+}
+
+async function submitBatchAnomalies(event) {
+  event.preventDefault();
+  if (batchAnomalyRunning || !batchAnomalyPrechecked || batchAnomalyItems.length === 0) {
+    return showToast("请先完成预检并通过后再提交", "error");
+  }
+  const reason = el("batch-anomaly-reason").value;
+  const reasonErr = validateReason(reason);
+  if (reasonErr) return showToast(reasonErr, "error");
+  if (typeof window.confirm === "function") {
+    const ok = window.confirm(`确认解除 ${batchAnomalyItems.length} 条阻塞异常？该操作会写入审计日志。`);
+    if (!ok) return;
+  }
+  batchAnomalyRunning = true;
+  batchAnomalyPrechecked = false;
+  el("batch-anomaly-submit-btn").disabled = true;
+  el("batch-anomaly-precheck-btn").disabled = true;
+  const total = batchAnomalyItems.length;
+  const completed = [];
+  const remaining = [...batchAnomalyItems];
+  let failure = null;
+  try {
+    for (let index = 0; index < total; index += 1) {
+      const item = remaining[0];
+      el("batch-anomaly-progress").textContent =
+        `解除中 ${index + 1}/${total}：${item.anomaly_id}`;
+      try {
+        await api.resolveAnomaly(item.anomaly_id, { reason: reason.trim() });
+        completed.push(item);
+        remaining.shift();
+      } catch (err) {
+        failure = { item, error: err };
+        break;
+      }
+    }
+    batchAnomalyItems = remaining;
+    renderBatchAnomalyList(batchAnomalyItems.map(returnBatchAnomalyLabel));
+    if (failure === null && completed.length === total) {
+      el("batch-anomaly-summary").textContent = `已解除 ${completed.length}/${total} 条。`;
+      el("batch-anomaly-progress").textContent = "批量解除完成，正在刷新异常列表...";
+      await loadAnomalies();
+      showToast(`批量解除完成：${completed.length} 条`);
+      setVisible(el("batch-anomaly-card"), false);
+      resetBatchAnomalyTool();
+      return;
+    }
+    const reasonText = failure === null ? "未知原因" : formatApiError(failure.error);
+    el("batch-anomaly-summary").textContent =
+      `已解除 ${completed.length}/${total} 条；在 ${failure?.item.anomaly_id ?? "未知记录"} 处停止。`;
+    el("batch-anomaly-progress").textContent = `失败原因：${reasonText}。剩余记录已保留，请重新预检后重试。`;
+    showToast(`批量解除中断：${reasonText}`, "error");
+  } finally {
+    batchAnomalyRunning = false;
+    el("batch-anomaly-precheck-btn").disabled = batchAnomalyItems.length === 0;
+    el("batch-anomaly-submit-btn").disabled = true;
   }
 }
 
@@ -759,6 +926,13 @@ function bindEvents() {
     el("anomaly-next-btn").disabled = true;
     void loadAnomalies();
   });
+  el("batch-anomaly-open-btn").addEventListener("click", () => void openBatchAnomalyTool());
+  el("batch-anomaly-cancel").addEventListener("click", () => {
+    setVisible(el("batch-anomaly-card"), false);
+    resetBatchAnomalyTool();
+  });
+  el("batch-anomaly-precheck-btn").addEventListener("click", () => void precheckBatchAnomalies());
+  el("batch-anomaly-form").addEventListener("submit", (event) => void submitBatchAnomalies(event));
   el("anomaly-prev-btn").addEventListener("click", () => {
     const prev = anomalyPager.planBack();
     if (prev) void loadAnomalies(prev);

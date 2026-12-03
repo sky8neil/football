@@ -99,7 +99,30 @@
               </select>
             </label>
             <button id="anomaly-refresh-btn" type="button" class="btn btn-primary">查询</button>
+            <button id="batch-anomaly-open-btn" type="button" class="btn btn-secondary">批量解除未知状态异常</button>
           </div>
+        </div>
+
+        <div id="batch-anomaly-card" class="subcard hidden">
+          <h3>批量解除未知状态异常</h3>
+          <p class="hint">
+            仅处理 <code>open + blocking + UNEXPECTED_PROVIDER_STATUS</code> 异常，单次最多 25 条。
+            必须先逐场预检，确认比赛已完赛、结算状态为 waiting、结果版本为 1 且比分完整。
+          </p>
+          <p id="batch-anomaly-summary" class="info-box"></p>
+          <pre id="batch-anomaly-list" class="result-box"></pre>
+          <form id="batch-anomaly-form" class="form-stack">
+            <label>
+              <span>解除原因（必填，写入每条审计日志）</span>
+              <input id="batch-anomaly-reason" type="text" maxlength="500" required placeholder="例如：BSD status mapping fix: confirmed finished result_version=1">
+            </label>
+            <div class="actions-row">
+              <button id="batch-anomaly-precheck-btn" type="button" class="btn btn-secondary">预检</button>
+              <button id="batch-anomaly-submit-btn" type="submit" class="btn btn-danger" disabled>确认批量解除</button>
+              <button id="batch-anomaly-cancel" type="button" class="btn btn-secondary">取消</button>
+            </div>
+          </form>
+          <p id="batch-anomaly-progress" class="hint"></p>
         </div>
 
         <div id="resolve-anomaly-card" class="subcard hidden">
