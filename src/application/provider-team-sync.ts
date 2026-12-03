@@ -93,7 +93,8 @@ function normalizeTeamBasic(name: string): string {
     .replace(/\s+/g, " ");
 }
 
-function canonicalAliasKey(name: string): string {
+/** 规范化队名（去音标/符号/别名映射），供队名复用与重复球队审计共用。 */
+export function canonicalAliasKey(name: string): string {
   const basic = normalizeTeamBasic(name);
   return CANONICAL_CLUB_ALIAS_MAP.get(basic) ?? basic;
 }

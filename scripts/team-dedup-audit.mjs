@@ -1,0 +1,140 @@
+/**
+ * 重复球队审计（只读）。
+ *
+ * 背景：2026-12-02 v0.3beta 上线国内杯赛时，ProviderTeamSyncService 还没有队名复用逻辑，
+ * 一次性给杯赛建了 745 支球队，其中 93 支与五大联赛既有球队重复（英文名、无中文名），
+ * 直接导致杯赛里豪门显示英文。事后靠一次性脚本收敛，脚本没入库（docs/v0.33beta.md:273）。
+ *
+ * 本脚本就是那个缺失的可重复工具：扫全表找出「同一家俱乐部存在多条活跃球队记录」，
+ * 默认只读，发现重复时以非 0 退出，方便挂到 cron / CI 当哨兵。
+ *
+ * 用法：
+ *   node scripts/team-dedup-audit.mjs            # 只报告
+ *   node scripts/team-dedup-audit.mjs --json     # 机器可读
+ *   node scripts/team-dedup-audit.mjs --strict   # 有重复即退出 1（默认已是这个行为）
+ *   node scripts/team-dedup-audit.mjs --no-strict
+ */
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * 按规范化队名分组，只保留「同一联赛体系内可能被同步合并」的组：
+ * 同一 league_id、或两条联赛互为父子（杯赛 ↔ 顶级联赛）、或其中一条是欧冠跨联赛。
+ * 不同国家的同名球队（如各地的 "Nacional"）不会被误报。
+ */
+export function findSuspiciousDuplicateGroups(teams, canonicalAliasKey, leagueById) {
+  const groups = new Map();
+  for (const team of teams) {
+    if (team.status !== "active") continue;
+    const key = canonicalAliasKey(team.name);
+    if (key.length === 0) continue;
+    const list = groups.get(key) ?? [];
+    list.push(team);
+    groups.set(key, list);
+  }
+
+  const suspicious = [];
+  for (const [key, list] of groups) {
+    if (list.length < 2) continue;
+    const pairs = [];
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
+        if (relation !== null) pairs.push({ left: i, right: j, relation });
+      }
+    }
+    if (pairs.length === 0) continue;
+    suspicious.push({
+      key,
+      members: list
+        .map((team) => ({
+          team_id: team.team_id,
+          name: team.name,
+          name_zh: team.name_zh ?? null,
+          league_id: team.league_id,
+        }))
+        .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
+      pairs,
+    });
+  }
+  return suspicious.sort((a, b) => a.key.localeCompare(b.key));
+}
+
+/** 返回两条球队记录之间的联赛关系，null 表示不该被当成重复。 */
+export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
+  if (leftLeagueId === rightLeagueId) return "same_league";
+  const left = leagueById(leftLeagueId);
+  const right = leagueById(rightLeagueId);
+  if (left === undefined || right === undefined) return null;
+  if (left.parent_league_id !== null && left.parent_league_id === rightLeagueId) return "cup_parent";
+  if (right.parent_league_id !== null && right.parent_league_id === leftLeagueId) return "cup_parent";
+  if (left.parent_league_id !== null && left.parent_league_id === right.parent_league_id) return "sibling_cups";
+  if (leftLeagueId === "champions_league" && right.is_cup === false) return "champions_league";
+  if (rightLeagueId === "champions_league" && left.is_cup === false) return "champions_league";
+  return null;
+}
+
+function required(value, message) {
+  if (typeof value !== "string" || value.trim().length === 0) throw new Error(message);
+  return value.trim();
+}
+
+export async function main(args = process.argv.slice(2), env = process.env) {
+  const { values } = parseArgs({
+    args,
+    options: { json: { type: "boolean" }, strict: { type: "boolean" }, "no-strict": { type: "boolean" } },
+    strict: true,
+    allowPositionals: false,
+  });
+  const strict = values["no-strict"] === true ? false : true;
+
+  const url = required(env.FOOTBALL_DATABASE_URL, "FOOTBALL_DATABASE_URL is required");
+  const schema = required(env.FOOTBALL_DATABASE_SCHEMA, "FOOTBALL_DATABASE_SCHEMA is required");
+  const namespace = required(env.FOOTBALL_RESOURCE_NAMESPACE, "FOOTBALL_RESOURCE_NAMESPACE is required");
+
+  const { canonicalAliasKey } = await import("../dist/application/provider-team-sync.js");
+  const { findSupportedLeagueById } = await import("../dist/domain/config.js");
+  const { createPostgresAppRepository } = await import("../dist/gateway/repository-factory.js");
+  const pg = await import("pg");
+  const Pg = pg.default ?? pg;
+
+  const pool = new Pg.Pool({ connectionString: url });
+  try {
+    const repo = createPostgresAppRepository(pool, {
+      database_url: url,
+      database_schema: schema,
+      resource_namespace: namespace,
+    });
+    const teams = await repo.teams.findAll();
+    const groups = findSuspiciousDuplicateGroups(teams, canonicalAliasKey, findSupportedLeagueById);
+    const active = teams.filter((team) => team.status === "active").length;
+    const inactive = teams.length - active;
+
+    if (values.json === true) {
+      console.log(JSON.stringify({ active, inactive, suspicious_groups: groups.length, groups }, null, 2));
+    } else {
+      console.log(`活跃球队 ${active} 支 / 失活 ${inactive} 支`);
+      console.log(groups.length === 0 ? "未发现疑似重复球队 ✅" : `发现 ${groups.length} 组疑似重复球队 ❌`);
+      for (const group of groups) {
+        console.log(`\n[${group.key}]`);
+        for (const member of group.members) {
+          console.log(`  ${member.league_id.padEnd(16)} ${member.name}${member.name_zh === null ? "" : ` / ${member.name_zh}`}  ${member.team_id}`);
+        }
+      }
+    }
+    if (strict && groups.length > 0) process.exitCode = 1;
+  } finally {
+    await pool.end();
+  }
+}
+
+const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invoked) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}
