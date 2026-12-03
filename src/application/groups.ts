@@ -245,8 +245,8 @@ function requireOwnerUser(user: User | null): User {
 
 function displayName(owner: User): string {
   return owner.status === UserStatus.Deleted
-    ? "已注销用户的预言群"
-    : `${owner.nickname}的预言群`;
+    ? "已注销用户的猜球群"
+    : `${owner.nickname}的猜球群`;
 }
 
 async function toListItem(

@@ -405,7 +405,7 @@ replay(user, scope) = fold(evaluate, 初始状态 level=1,
 - 群机制（全新，A 无对应，P §10.4-6）——最小规则集：【需确认-07：以下上限均为假设值】
   - 群是**平台自建群**，不依赖微信好友关系链（P §10.3）；由用户创建，产生 8 位邀请码（字符集 `A–Z` 与 `2–9`，去除 `O/I/0/1`），可通过「分享到群」携带邀请码加入。
   - 每群成员上限 500；每用户最多加入 20 个群、最多创建 5 个群。
-  - 群名不开放自由文本（避免内容安全审核面），显示为「{群主昵称}的预言群」；群主注销后群名显示「已注销用户的预言群」，群继续存在。
+  - 群名不开放自由文本（避免内容安全审核面），显示为「{群主昵称}的猜球群」；群主注销后群名显示「已注销用户的猜球群」，群继续存在。
   - 成员可随时退出；群主不可退出，只可解散（软删除，`status=dissolved`，A §0.6 精神）。
   - 加入/退出立即影响群榜；群榜不单独持久化，基于全站榜数据按成员过滤后排序。
   - 集合：`groups{group_id, owner_user_id, invite_code UNIQUE, status, member_count, created_at, updated_at, schema_version}`、`group_members{group_id, user_id, status(active,left), joined_at, left_at}`，唯一 `(group_id, user_id)`。

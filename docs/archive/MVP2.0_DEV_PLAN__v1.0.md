@@ -167,7 +167,7 @@
 | `src/domain/time.test.ts` | 改 | 等级赛季 6/30 vs 7/1；删 month 周期用例（或标删除） | S0 |
 | `src/domain/invariants.ts` | 改 | §40 等级/榜/群断言；level 1..6 | S0 |
 | `src/domain/invariants.test.ts` | 改 | 同步 | S0 |
-| `src/domain/groups.ts` | 加 | 群名拼接「{昵称}的预言群」/「已注销用户的预言群」；成员上限校验纯函数 | S6 |
+| `src/domain/groups.ts` | 加 | 群名拼接「{昵称}的猜球群」/「已注销用户的猜球群」；成员上限校验纯函数 | S6 |
 
 ### 2.2 schema / infrastructure
 

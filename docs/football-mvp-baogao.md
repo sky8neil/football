@@ -286,7 +286,7 @@ function crowdPlan({ match, identityMissing }) {
      后端 `user_season_stats` 表已完整维护了本赛季的 `points`、`valid_predictions`、`exact_hits`，但 `MyProfileData` 与 `SeasonLevelData` 均未暴露本赛季的 `points` 和 `exact_hits`。前端 `miniprogram/pages/profile/profile.wxml:22` 直接写死 `{{statScope === 'career' ? careerPoints : '—'}}` 与 `{{statScope === 'career' ? careerExactHits : '—'}}`，且底部左下角直接输出未格式化的原始 `seasonId`（如 `2026_2027`）。  
   3. **个人资料设置页与成长档案页通过分页拉取近 30 天比赛来反查球队**：  
      `settings.js:31-50` 的 `loadTeams()` 与 `profile.js:173-199` 的 `loadFavoriteTeam()` 调用 `listMatches({ limit: 100 })` 从近 30 天赛程中提取球队，导致处于休赛期或间歇期的联赛球队无法被搜索或显示队徽，而前端 `miniprogram/utils/team-registry.js` 已内置全量 114 支球队的 `TEAM_REGISTRY`。  
-  4. **从「我的」页面创建预言群时 `owned_count` 硬编码为 `1`，且解锁页入口 `onUnlocksTap` 未绑定 WXML**：  
+  4. **从「我的」页面创建猜球群时 `owned_count` 硬编码为 `1`，且解锁页入口 `onUnlocksTap` 未绑定 WXML**：  
      `profile.js:280` 硬编码 `owned_count=1`；`profile.js:296` 定义了 `onUnlocksTap()` 但 `profile.wxml` 无任何元素绑定该事件，导致 `pages/unlocks/unlocks` 无法进入。  
 * **修复方案**：  
   1. 在 `miniprogram/utils/level-presentation.js` 中，将未定级分支条件修正为 `if (level <= 1 || isRated === false)`。  

@@ -67,7 +67,7 @@ describe("/v1/groups API", () => {
       dissolveGroup: vi.fn(async () => undefined),
       listMyGroups: vi.fn(async (): Promise<MyGroupsResult> => ({ items: [], has_more: false, next_cursor: null })),
       getGroup: vi.fn(async (): Promise<GroupDetail> => ({
-        group_id: GROUP_ID, display_name: "Sky的预言群", owner_user_id: USER_ID, role: "owner",
+        group_id: GROUP_ID, display_name: "Sky的猜球群", owner_user_id: USER_ID, role: "owner",
         member_count: 1, status: GroupStatus.Active, joined_at: NOW.toISOString(), invite_code: "ABCDEFGH",
       })),
     };
@@ -83,7 +83,7 @@ describe("/v1/groups API", () => {
 
   it("passes limit and cursor through and returns the real page envelope", async () => {
     const item: GroupListItem = {
-      group_id: GROUP_ID, display_name: "Sky的预言群", owner_user_id: USER_ID, role: "owner",
+      group_id: GROUP_ID, display_name: "Sky的猜球群", owner_user_id: USER_ID, role: "owner",
       member_count: 1, status: GroupStatus.Active, joined_at: NOW.toISOString(),
     };
     const service = {
@@ -127,7 +127,7 @@ describe("/v1/groups API", () => {
   it("routes group detail reads through the authenticated-read bucket", async () => {
     const service = {
       getGroup: vi.fn(async (): Promise<GroupDetail> => ({
-        group_id: GROUP_ID, display_name: "Sky的预言群", owner_user_id: USER_ID, role: "owner",
+        group_id: GROUP_ID, display_name: "Sky的猜球群", owner_user_id: USER_ID, role: "owner",
         member_count: 1, status: GroupStatus.Active, joined_at: NOW.toISOString(), invite_code: "ABCDEFGH",
       })),
     };

@@ -143,7 +143,7 @@ R2 原文只作线索。下表以当前 HEAD 为准。
 | Z09 / Z14 | 当前赛季由 `server_now` 推出，不用选择器第一项；历史赛季不显示群入口 | **属实** | `rankings-view-model.js:69-75,130`；`rankings.js:389-390` |
 | B02 | 统一 `isSeasonRankEligible` | **属实** | `ranking-query.ts:697` |
 | Z12 | 终榜不随之后统计修正/当前赛季重建改变 | **属实** | 常规重建 `writeBoardSnapshotInTransaction` 排除 `is_final`；`generateSeasonFinal` 已有终榜则直接返回。回归 `rebuild-service.test.ts:840-854`（改上赛季统计 + 重建当前赛季，终榜逐字段不变）。查询走 `findFinalBySeason`（`ranking-query.ts:561,584-586`） |
-| M07 | 群文案全部读 `rankings-copy.js` | **部分** | 群列表/加入/详情与 `profile.js:158` 成员数走 copy。`profile.wxml:28-29` 群区标题/按钮仍硬编码「＋ 邀请码加入」「创建预言群」，未绑定已有的 `joinGroupText`/`createGroupText`（copy 为「输入邀请码加入」「创建我的预言群」） |
+| M07 | 群文案全部读 `rankings-copy.js` | **部分** | 群列表/加入/详情与 `profile.js:158` 成员数走 copy。`profile.wxml:28-29` 群区标题/按钮仍硬编码「＋ 邀请码加入」「创建猜球群」，未绑定已有的 `joinGroupText`/`createGroupText`（copy 为「输入邀请码加入」「创建我的猜球群」） |
 | B-README-tab | 10 页面 + 3 tabBar；四榜；比赛页走网关 | **部分** | `miniprogram/app.json:2-36` 10 pages / 3 tabs **属实**；README API 一览仍写 22/25 且漏 crowd、漏 season（`README.md:56-65`） |
 | A2 / R10 | 种子 `new-season` + `new-season-final` | **属实** | `src/gateway/seed.ts:36,308,326` |
 | R02 | 空群周榜「群里本周还没有人入榜」 | **属实** | `rankings-copy.js:9`；`rankings-view-model.js:123-142` |
@@ -174,7 +174,7 @@ R2 原文只作线索。下表以当前 HEAD 为准。
 | F-15 | 个人页/设置页比赛分页 | 逻辑错误 | 重要 | OpenAPI `MatchesData` 的 cursor 在 `data.page.next_cursor`。`profile.js` 解析主队、`settings.js` 拉球队列表都读 `payload.next_cursor`，永远拿不到下一页，翻页停在第一页。比赛首页用法正确（`matches.js:151-152`）。 | `profile.js:177-189`；`settings.js:34-46`；`openapi.yaml:1007-1017`；`src/api/v1/matches.ts:33-38` |
 | F-16 | 个人页最近预测 null | 逻辑错误 | 重要 | `resultClass` 把 `exact_hit`/`wdl_hit` 的 null 当成 miss（class=`miss`）。`resultText` 才判断 `match_score == null`。待结算行会先套「未命中」样式。比分数字本身未用 0 代替。`my-predictions` 走 `match_score === null ? 'pending'`，口径不一致。 | `profile.js:226-229` |
 | F-17 | 排行榜 `me` 合同外字段 | 逻辑错误 | 优化 | `RankingMe` ranked 只有 `status/rank/top_percent`（`additionalProperties: false`）。前端从 `payload.me` 读 `strength_index`/`career_points`/`season_points`/`period_score`；后端 `me` 也不写这些字段。未入榜非实力榜回落 `"0"`，不是 null/「—」。入榜时靠列表项 `ownItem.mainValue` 兜底，所以多数入榜路径仍对。 | `rankings.js:364-366`；`openapi.yaml:1411-1425`；`ranking-query.ts:733-748` |
-| F-18 | 「我的」群区文案 | 不一致 | 优化 | `profile.js` 已准备 `joinGroupText`/`createGroupText`，wxml 未绑定，按钮写死「＋ 邀请码加入」「创建预言群」。 | `profile.js:81-82`；`profile.wxml:28-29`；`rankings-copy.js:34-35` |
+| F-18 | 「我的」群区文案 | 不一致 | 优化 | `profile.js` 已准备 `joinGroupText`/`createGroupText`，wxml 未绑定，按钮写死「＋ 邀请码加入」「创建猜球群」。 | `profile.js:81-82`；`profile.wxml:28-29`；`rankings-copy.js:34-35` |
 | F-06 | crowd 已接入 | 与交付相反，当前正确 | — | 详情按后端 `can_predict` 决定提交；crowd 按计划 hidden/guest/locked/loading 拉 `GET .../crowd`；401 走游客。 | `match-detail.js:179-181,223-258,342-360` |
 | F-07 | 身份边界 | 符合 | — | 客户端禁止在请求里带 `openid`/`user_id`/`token`。 | `miniprogram/services/api.js:34-46` |
 | F-08 | `can_predict` 驱动 | 符合 | — | 列表 `showPredict = can_predict===true && reason===null`；详情 `canSubmit` 同口径，不在前端重算截止时间。 | `matches.js:167`；`match-detail.js:181` |

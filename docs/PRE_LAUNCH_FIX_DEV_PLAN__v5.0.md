@@ -21,7 +21,7 @@
 |---|---|---|---|
 | **Slice A** | 我的预测分享入口 / 分享卡 / 解锁 / 设置 | `CR50-01`、`CR50-02`、`CR50-03`（P1）；`CR50-06`、`CR50-07`、`CR50-08`（P2） | `miniprogram/pages/my-predictions/*`、`miniprogram/pages/share-card/*`、`miniprogram/services/share-card.js`、`miniprogram/pages/unlocks/*`、`miniprogram/pages/settings/*` |
 | **Slice B** | 赛程 / 比赛详情 / 会话 | `CR50-04`、`CR50-05`、`CR50-18`（P1）；`CR50-15`、`CR50-16`、`CR50-17`（P2） | `miniprogram/pages/matches/*`、`miniprogram/utils/match-card-state.js`（及测试）、`miniprogram/pages/match-detail/*`、`miniprogram/utils/crowd-view-model.js`、`miniprogram/pages/session/*` |
-| **Slice C** | 排行榜 / 预言群 | `CR50-09`～`CR50-14`（P2） | `miniprogram/pages/rankings/*`、`miniprogram/pages/groups/*` |
+| **Slice C** | 排行榜 / 猜球群 | `CR50-09`～`CR50-14`（P2） | `miniprogram/pages/rankings/*`、`miniprogram/pages/groups/*` |
 
 ---
 
@@ -165,7 +165,7 @@
   2. 在 `loadFirstPage`、`loadMore` 及关联 profile/groups 异步回调入口捕获 `generation = currentLoginGeneration()`，响应回来时若 `generation !== currentLoginGeneration()` 直接丢弃返回。
 - **回归测试**：`rankings.slice7.test.mjs` 覆盖：① A 处历史赛季禁群态 → 切 B 且加载失败 → 打开范围弹窗仍有加群入口且全部成组字段复位；② A 的 profile/榜单/分页请求在途 → `generation` 变更（不触发 `onShow`）→ 旧响应到达均不写入页面状态。
 
-### CR50-11（P2 / Slice C）：`rankings` 范围弹窗点「加入预言群 ›」未关闭弹窗，返回后遮挡新群榜
+### CR50-11（P2 / Slice C）：`rankings` 范围弹窗点「加入猜球群 ›」未关闭弹窗，返回后遮挡新群榜
 - **位置**：`miniprogram/pages/rankings/rankings.js:200-227, 596-602`
 - **修复**：在 `onInviteTap()` 跳转前及 `onShow()` 入口均设置 `scopeSheetOpen: false`。
 - **回归测试**：`rankings.group-invalid.test.mjs` 覆盖 `onInviteTap()` 立即关闭及加群后通过 `pending_ranking_group_id` 返回新群榜时弹窗保持关闭。

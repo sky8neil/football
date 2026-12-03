@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>预言群 · 状态图册</title>
+<title>猜球群 · 状态图册</title>
 <link rel="stylesheet" href="ui-consistency.css">
 <link rel="stylesheet" href="theme-cc.css">
 <link rel="stylesheet" href="states-cc.css">
@@ -28,18 +28,18 @@ function head(t,sub){return '<div class="subhead">'+back+'<div class="grow"><h1>
 function boxes(code){const cells=[];for(let i=0;i<8;i++){const ch=code[i]||'';cells.push('<span class="'+(ch?'':'empty')+(i===code.length?' cur':'')+'">'+(ch||'')+'</span>');}return '<div class="code-boxes" aria-label="邀请码">'+cells.join('')+'</div>';}
 let html='';
 if(id==='G01'){
- html=head('预言群','和熟悉的人，一起看球')+
+ html=head('猜球群','和熟悉的人，一起看球')+
  '<section class="ccs-card guide-hero"><div class="empty-art">'+I.group+'</div><h2>你还没有加入任何群</h2><p>每个群独立排名，<br>在群里和朋友比一比谁更懂球</p></section>'+
  '<div class="guide-actions">'+
- '<a class="ccs-card guide-action" href="group-states.html?state=G03"><span class="art">'+I.plus+'</span><span class="copy"><b>创建我的预言群</b><small>群名自动为「徐sir的预言群」，最多创建 5 个</small></span>'+I.chev+'</a>'+
+ '<a class="ccs-card guide-action" href="group-states.html?state=G03"><span class="art">'+I.plus+'</span><span class="copy"><b>创建我的猜球群</b><small>群名自动为「徐sir的猜球群」，最多创建 5 个</small></span>'+I.chev+'</a>'+
  '<a class="ccs-card guide-action" href="group-states.html?state=G02"><span class="art">'+I.key+'</span><span class="copy"><b>输入邀请码加入</b><small>向群主要一个 8 位邀请码，最多加入 20 个群</small></span>'+I.chev+'</a></div>'+
  '<ul class="guide-rules"><li>群不依赖微信好友关系，通过邀请码加入</li><li>每个群最多 500 位成员</li><li>群里的排名只和群内成员比较</li></ul>';
 }else if(id==='G02'){
- html=head('加入预言群','输入群主分享的邀请码')+
+ html=head('加入猜球群','输入群主分享的邀请码')+
  '<section class="ccs-card code-panel"><h2>邀请码</h2><p>由 8 位大写字母和数字组成</p>'+boxes('K7M2')+'<button class="ccs-cta" type="button" disabled>加入</button><div class="hint">还差 4 位</div></section>';
 }else{
  html=head('创建成功','把邀请码发给朋友')+
- '<section class="ccs-card success-panel"><div class="empty-art">'+I.ok+'</div><h2>徐sir的预言群</h2><p>已创建，你是群主</p><div class="invite-code">K7M2 9XQA</div><p>邀请码在群设置里随时可查看</p><div class="row-actions"><button class="ccs-cta" type="button">分享到微信</button><button class="ccs-ghost" type="button">复制邀请码</button></div></section>'+
+ '<section class="ccs-card success-panel"><div class="empty-art">'+I.ok+'</div><h2>徐sir的猜球群</h2><p>已创建，你是群主</p><div class="invite-code">K7M2 9XQA</div><p>邀请码在群设置里随时可查看</p><div class="row-actions"><button class="ccs-cta" type="button">分享到微信</button><button class="ccs-ghost" type="button">复制邀请码</button></div></section>'+
  '<section class="ccs-card info-list"><div><span>群成员</span><b>1 / 500</b></div><div><span>群榜单</span><b>成员有预测后出现</b></div><div><span>我创建的群</span><b>1 / 5</b></div></section>';
 }
 document.getElementById('page').innerHTML=html;

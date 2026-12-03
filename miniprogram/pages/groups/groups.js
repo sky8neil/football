@@ -77,7 +77,7 @@ Page({
           canJoin: false,
           canCreate: false,
           loadingAction: false,
-          errorMessage: result.message || "请先登录后查看预言群",
+          errorMessage: result.message || "请先登录后查看猜球群",
         });
         return;
       }
@@ -151,7 +151,7 @@ Page({
           canJoin: false,
           canCreate: false,
           loadingAction: false,
-          errorMessage: result.message || "请先登录后查看预言群",
+          errorMessage: result.message || "请先登录后查看猜球群",
         });
         return;
       }
