@@ -9,6 +9,7 @@ import { MatchStatus, SyncJobType } from "../domain/enums.js";
 import { notFoundError } from "../domain/errors.js";
 import { validateMatchTransition } from "../domain/match-state-machine.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import type { Match } from "../domain/types.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import type { ProviderLeagueRefs } from "../domain/config.js";
@@ -43,6 +44,7 @@ function toObservation(
     status_code: fixture.rawStatus,
     match_status: observedMatchStatus(fixture.status.kind),
     provider: fixture.provider ?? null,
+    kickoff_at: fixture.kickoffAt,
     regular_home_score: fixture.fulltime?.home ?? null,
     regular_away_score: fixture.fulltime?.away ?? null,
     extra_home_score: fixture.extraScore?.home ?? null,
@@ -72,7 +74,10 @@ export function createImmediateMatchSync(
     }
 
     const [season = match.season_id] = match.season_id.split("_");
+    const kickoffMs = match.kickoff_at.getTime();
+    const dayBefore = new Date(kickoffMs - 24 * 60 * 60_000).toISOString().slice(0, 10);
     const day = match.kickoff_at.toISOString().slice(0, 10);
+    const dayAfter = new Date(kickoffMs + 24 * 60 * 60_000).toISOString().slice(0, 10);
     let fixtures: readonly ApiFootballFixture[];
     try {
       fixtures = await deps.client.getFixtures({
@@ -80,9 +85,10 @@ export function createImmediateMatchSync(
         leagueKey: league.league_id,
         season,
         seasonId: match.season_id,
-        dateFrom: day,
-        dateTo: day,
-        jobType: SyncJobType.PostFinishVerify,
+        dateFrom: dayBefore,
+        dateTo: dayAfter,
+        // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
+        jobType: SyncJobType.FutureSchedule,
         serverNow: now,
       });
     } catch (error) {
@@ -123,12 +129,21 @@ export function createImmediateMatchSync(
 
     const latest = (await deps.repo.matches.findById(matchId)) ?? match;
     try {
+      const terminal =
+        latest.match_status === MatchStatus.Cancelled ||
+        latest.match_status === MatchStatus.Abandoned;
       const change = computeNextPollAt(latest, observation, now);
-      if ("next_poll_at" in change && deps.repo.matches.patchFields !== undefined) {
-        await deps.repo.matches.patchFields(latest.match_id, {
-          next_poll_at: change.next_poll_at,
-          updated_at: now,
-        });
+      const fields: Partial<Match> = { updated_at: now };
+      if (terminal) {
+        fields.next_poll_at = null;
+      } else if ("next_poll_at" in change) {
+        fields.next_poll_at = change.next_poll_at;
+      }
+      if ("halftime_first_seen_at" in change) {
+        fields.halftime_first_seen_at = change.halftime_first_seen_at;
+      }
+      if (Object.keys(fields).length > 1 && deps.repo.matches.patchFields !== undefined) {
+        await deps.repo.matches.patchFields(latest.match_id, fields);
       }
     } catch (error) {
       deps.log?.({
@@ -161,7 +176,18 @@ export function createImmediateMatchSync(
         message,
       };
     }
+    if (outcome.kind === "pending") {
+      return {
+        status: "unchanged",
+        provider,
+        observed_match_status: observedStatus,
+        message: "已接入完场初确认，等待 5 分钟复核后进入结算",
+      };
+    }
     if (outcome.kind === "unchanged") {
+      if ("ignored" in outcome && outcome.ignored === true) {
+        return deferred("数据源未返回可接管的权威状态，已交由后台轮询兜底");
+      }
       return {
         status: "unchanged",
         provider,

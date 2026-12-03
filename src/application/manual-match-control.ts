@@ -360,8 +360,13 @@ export class AdminManualMatchControlService {
           if (input.reopen_prediction === true && (input.kickoff_at === undefined || input.kickoff_at === null)) {
             throw conflictError("PREDICTION_REOPEN_FORBIDDEN", "重开预测必须同时提交新的 kickoff_at");
           }
+          if (input.reopen_prediction === true && input.kickoff_confirmed === false) {
+            throw conflictError("PREDICTION_REOPEN_FORBIDDEN", "重开预测要求开球时间已确认");
+          }
           const nextKickoffAt = input.kickoff_at ?? match.kickoff_at;
-          const nextKickoffConfirmed = input.kickoff_confirmed ?? match.kickoff_confirmed;
+          const nextKickoffConfirmed = input.reopen_prediction === true
+            ? true
+            : (input.kickoff_confirmed ?? match.kickoff_confirmed);
           fields.kickoff_at = nextKickoffAt;
           fields.kickoff_confirmed = nextKickoffConfirmed;
           predictionAudit = adjustPredictionForScheduled(
@@ -398,7 +403,10 @@ export class AdminManualMatchControlService {
             fields.kickoff_confirmed = input.kickoff_confirmed;
           }
           const oldClosed = match.prediction_closed_at ?? null;
-          if (oldClosed === null && input.kickoff_at !== undefined) {
+          if (
+            oldClosed === null &&
+            (input.kickoff_at !== undefined || input.kickoff_confirmed !== undefined)
+          ) {
             const nextDeadline = computePredictionDeadline(
               nextKickoffAt,
               input.kickoff_confirmed ?? match.kickoff_confirmed,
@@ -413,6 +421,9 @@ export class AdminManualMatchControlService {
             };
           }
           stripLiveFields(fields);
+          if (match.result_version === 0 && match.settlement_status === SettlementStatus.Pending) {
+            fields.period_anchor_at = null;
+          }
           fields.next_poll_at = new Date(serverNow.getTime() + MANUAL_OBSERVATION_POLL_MS);
           break;
         }
@@ -565,6 +576,11 @@ export class AdminManualMatchControlService {
       if (match.superseded_by !== null && match.superseded_by !== undefined) {
         throw conflictError("MATCH_STATE_CONFLICT", "被合并/替代的场次不可切回自动", {
           superseded_by: match.superseded_by,
+        });
+      }
+      if (match.settlement_status === SettlementStatus.Voided) {
+        throw conflictError("MATCH_STATE_CONFLICT", "已作废场次不可切回自动轮询", {
+          settlement_status: match.settlement_status,
         });
       }
 

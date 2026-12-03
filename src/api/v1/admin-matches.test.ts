@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AdminRole,
   AdminStatus,
@@ -118,6 +118,26 @@ describe("admin matches HTTP handlers", () => {
       provider_last_observed: null,
       open_blocking_anomaly_count: 0,
     });
+  });
+
+  it("列表查询把 status / control_mode 下推到仓储窗口查询", async () => {
+    const repo = await seed();
+    const spy = vi.spyOn(
+      InMemoryRepository.prototype as unknown as { findByKickoffWindow: (...args: unknown[]) => unknown },
+      "findByKickoffWindow",
+    );
+    const service = new AdminMatchesService(repo);
+    await service.listMatches(ADMIN_OPENID, {
+      status: "scheduled",
+      control_mode: "manual",
+      limit: "50",
+    }, NOW);
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "scheduled",
+        control_mode: "manual",
+      }),
+    );
   });
 
   it("PATCH manual-control 拒绝未知字段与 finished，成功时返回 manual 摘要", async () => {

@@ -220,6 +220,20 @@ describe("AdminManualMatchControlService", () => {
     ).rejects.toMatchObject({ code: "PREDICTION_REOPEN_FORBIDDEN" });
   });
 
+  it("已作废场次拒绝切回自动，避免无限轮询", async () => {
+    const repo = await seed(
+      makeMatch({
+        control_mode: "manual",
+        match_status: MatchStatus.Cancelled,
+        settlement_status: SettlementStatus.Voided,
+      }),
+    );
+    const service = new AdminManualMatchControlService(repo);
+    await expect(
+      service.resumeAuto(ADMIN_OPENID, MATCH_ID, "切回", NOW),
+    ).rejects.toMatchObject({ code: "MATCH_STATE_CONFLICT" });
+  });
+
   it("切回自动写入 resume_match_auto 审计并返回即时同步结果", async () => {
     const repo = await seed(
       makeMatch({ control_mode: "manual", match_status: MatchStatus.Postponed }),

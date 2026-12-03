@@ -72,7 +72,7 @@ async function applyManualControlObservation(
         "unknown",
       match_status: observed.match_status ?? match.match_status,
       raw_status: observed.status_code ?? null,
-      kickoff_at: match.kickoff_at,
+      kickoff_at: observed.kickoff_at ?? null,
       live_phase: observed.live_phase ?? null,
       display_minute: observed.display_minute ?? null,
       regular_home_score: observed.regular_home_score ?? null,

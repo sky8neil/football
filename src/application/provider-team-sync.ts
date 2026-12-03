@@ -1,5 +1,5 @@
 import { activeLeagueSeason, findSupportedLeagueById, SUPPORTED_LEAGUES, type SupportedLeague, type SupportedLeagueId } from "../domain/config.js";
-import { AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
+import { AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
 import { newUuid, deterministicUuid } from "../domain/ids.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
@@ -109,6 +109,39 @@ function normalizeTeamCore(name: string): string {
 /** 导出供重复球队审计脚本与单测复用的规范核心名。 */
 export function teamCoreKey(name: string): string {
   return normalizeTeamCore(name);
+}
+
+/** 球队身份隔离异常（候选并列/误配）的确定性 match_id 与 key。 */
+export function teamIdentityReviewAnomalyMatchId(
+  provider: Provider,
+  providerTeamId: string,
+): string {
+  return deterministicUuid(`team_identity_review:${provider}:${providerTeamId}`);
+}
+
+export function teamIdentityReviewAnomalyKey(
+  provider: Provider,
+  providerTeamId: string,
+): string {
+  return `${teamIdentityReviewAnomalyMatchId(provider, providerTeamId)}:${AnomalyType.ProviderDataInvalid}`;
+}
+
+async function resolveTeamIdentityReview(
+  tx: TeamSyncUnitOfWork,
+  provider: Provider,
+  providerTeamId: string,
+  serverNow: Date,
+): Promise<void> {
+  if (tx.anomalies === undefined) return;
+  const key = teamIdentityReviewAnomalyKey(provider, providerTeamId);
+  const existing = await tx.anomalies.findByKey(key);
+  if (existing === null || existing.status === AnomalyStatus.Resolved) return;
+  await tx.anomalies.update({
+    ...existing,
+    status: AnomalyStatus.Resolved,
+    resolved_at: serverNow,
+    resolution: "provider_team_sync_mapped",
+  });
 }
 
 /** canonicalAliasKey 的词元集合，用于词元子集约束。 */
@@ -225,8 +258,17 @@ function findTeamReuse(
 
   const targetTokens = teamNameTokens(providerTeamName);
   const targetCoreTokens = targetCore.length > 0 ? targetCore.split(" ") : [];
-  // 单词元核心（如 milan / paris / bastia）禁止自动复用；已知短名请走别名表 nameRank=0。
-  const coreSafe = targetCoreTokens.length >= 2;
+  const singleCoreToken = targetCoreTokens.length === 1 ? targetCoreTokens[0]! : null;
+  const hasOtherTokenMatch = (candidate: Team): boolean => {
+    if (singleCoreToken === null) return false;
+    return candidateTeams.some(
+      (other) =>
+        other.team_id !== candidate.team_id &&
+        other.status === TeamStatus.Active &&
+        eligibleLeaguePriority(batchLeague, other.league_id) !== null &&
+        teamNameTokens(other.name).includes(singleCoreToken),
+    );
+  };
 
   const scored: Array<{
     team: Team;
@@ -245,14 +287,12 @@ function findTeamReuse(
     const candAlias = canonicalAliasKey(team.name);
     const candCore = normalizeTeamCore(team.name);
     const candTokens = teamNameTokens(team.name);
-    const candCoreTokens = candCore.length > 0 ? candCore.split(" ") : [];
 
     const exact = candBasic === targetBasic || candAlias === targetAlias;
     const coreEqual = targetCore.length > 0 && candCore === targetCore;
     const subsetSafe = coreEqual &&
-      coreSafe &&
-      candCoreTokens.length >= 2 &&
-      tokensSubsetEitherWay(targetTokens, candTokens);
+      tokensSubsetEitherWay(targetTokens, candTokens) &&
+      !hasOtherTokenMatch(team);
 
     if (team.status === TeamStatus.Active) {
       if (exact) {
@@ -330,8 +370,9 @@ async function persistTeamQuarantine(
   serverNow: Date,
 ): Promise<void> {
   if (tx.anomalies === undefined) return;
-  const syntheticMatchId = deterministicUuid(
-    `team_identity_review:${parsed.provider}:${parsed.provider_team_id}`,
+  const syntheticMatchId = teamIdentityReviewAnomalyMatchId(
+    parsed.provider,
+    parsed.provider_team_id,
   );
   await persistAnomalyInTransaction(
     tx,
@@ -521,6 +562,12 @@ export class ProviderTeamSyncService {
               continue;
             }
             await ensureSeasonTeam(existingMapping.team_id, parsed.provider, parsed.provider_team_id);
+            await resolveTeamIdentityReview(
+              tx,
+              parsed.provider,
+              parsed.provider_team_id,
+              serverNow,
+            );
             teamsUnchanged += 1;
             continue;
           }
@@ -543,6 +590,12 @@ export class ProviderTeamSyncService {
               updated_at: serverNow,
             });
             await ensureSeasonTeam(reusableTeam.team_id, parsed.provider, parsed.provider_team_id);
+            await resolveTeamIdentityReview(
+              tx,
+              parsed.provider,
+              parsed.provider_team_id,
+              serverNow,
+            );
             teamsUnchanged += 1;
             continue;
           }

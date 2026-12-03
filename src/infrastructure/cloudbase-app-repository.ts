@@ -1196,11 +1196,19 @@ export class CloudBaseAppRepository implements AppRepository {
     from: Date;
     to: Date;
     league_id?: string | null;
+    status?: string | null;
+    control_mode?: "auto" | "manual" | null;
     limit: number;
   }): Promise<Match[]> {
     const filter: Record<string, unknown> = { superseded_by: null };
     if (query.league_id != null) {
       filter.league_id = query.league_id;
+    }
+    if (query.status != null) {
+      filter.match_status = query.status;
+    }
+    if (query.control_mode === "manual") {
+      filter.control_mode = "manual";
     }
     const lower = this.db.gteFilter?.("kickoff_at", query.from);
     const upper = this.db.lteFilter?.("kickoff_at", query.to);
@@ -1223,6 +1231,11 @@ export class CloudBaseAppRepository implements AppRepository {
     return rows.filter(
       (match) =>
         (query.league_id == null || match.league_id === query.league_id) &&
+        (query.status == null || match.match_status === query.status) &&
+        (query.control_mode == null ||
+          (query.control_mode === "manual"
+            ? match.control_mode === "manual"
+            : match.control_mode !== "manual")) &&
         match.kickoff_at.getTime() >= query.from.getTime() &&
         match.kickoff_at.getTime() <= query.to.getTime(),
     );

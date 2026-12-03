@@ -18,6 +18,7 @@ import { ProviderDataError } from "../provider/http.js";
 import type { NormalizedFixture as ProviderFixture } from "../provider/fixture-mapper.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { filterByTeamPair, roundIdMatches } from "./match-identity.js";
+import { teamIdentityReviewAnomalyMatchId } from "./provider-team-sync.js";
 
 const warnedMatchIdentities = new Set<string>();
 
@@ -166,30 +167,41 @@ async function persistTeamSkipAnomaly(
 ): Promise<void> {
   if (tx.anomalies === undefined) return;
   const provider = fixture.provider ?? Provider.ApiFootball;
-  const syntheticMatchId = deterministicUuid(
-    reason === "team_mapping_missing"
-      ? `team_mapping_missing:${provider}:${detail.providerTeamId}`
-      : `team_identity_review:${provider}:${detail.providerTeamId}`,
-  );
+  const syntheticMatchId = reason === "team_mapping_missing"
+    ? deterministicUuid(`team_mapping_missing:${provider}:${detail.providerTeamId}`)
+    : teamIdentityReviewAnomalyMatchId(provider, detail.providerTeamId);
+  const anomalyKey = `${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`;
+  const details: Record<string, unknown> = {
+    entity_type: "team",
+    reason,
+    provider,
+    provider_team_id: detail.providerTeamId,
+    provider_team_name: detail.providerTeamName,
+    team_id: detail.teamId,
+    league_id: leagueId,
+    season_id: seasonId,
+    source_league_id: fixture.leagueProviderId,
+    side,
+    provider_match_id: fixture.providerMatchId,
+    season: fixture.season,
+  };
+  if (reason === "inactive_team_mapped") {
+    const existing = await tx.anomalies.findByKey(anomalyKey);
+    if (existing !== null && existing.status === "open") {
+      if (Array.isArray(existing.details.candidate_team_ids)) {
+        details.candidate_team_ids = existing.details.candidate_team_ids;
+      }
+      if (Array.isArray(existing.details.candidates)) {
+        details.candidates = existing.details.candidates;
+      }
+    }
+  }
   await persistAnomalyInTransaction(
     tx,
     syntheticMatchId,
     AnomalyType.ProviderDataInvalid,
     { open: true, blocking: false },
-    {
-      entity_type: "team",
-      reason,
-      provider,
-      provider_team_id: detail.providerTeamId,
-      provider_team_name: detail.providerTeamName,
-      team_id: detail.teamId,
-      league_id: leagueId,
-      season_id: seasonId,
-      source_league_id: fixture.leagueProviderId,
-      side,
-      provider_match_id: fixture.providerMatchId,
-      season: fixture.season,
-    },
+    details,
     serverNow,
   );
 }

@@ -286,6 +286,12 @@ export class ProviderFixtureSyncService {
       return;
     }
 
+    const currentMatch = await this.repo.matches.findById(matchId);
+    if (currentMatch !== null && isManualControlActive(currentMatch)) {
+      // 手动模式下不写成功同步快照、不评估/打开异常，只保留 applyFixture 已写入的只读观测。
+      return;
+    }
+
     if (outcome.kind !== "failed" && outcome.kind !== "conflict") {
       await this.markSuccessfulProviderSync(matchId, providerMatchId, provider, serverNow);
       await this.repo.withTransaction(async (tx) => {
@@ -659,7 +665,9 @@ export class ProviderFixtureSyncService {
         },
         created_at: serverNow,
       });
-      if (matchId !== null && tx.anomalies !== undefined) {
+      const match = matchId === null ? null : await tx.matches.findById(matchId);
+      const manualControlActive = match !== null && isManualControlActive(match);
+      if (matchId !== null && tx.anomalies !== undefined && !manualControlActive) {
         for (const anomaly of uniqueAnomalies) {
           await persistAnomalyInTransaction(
             tx,

@@ -41,7 +41,7 @@ describe("share-config", () => {
     expect(share.matchesTimeline("西甲").query).toBe("");
   });
 
-  it("比赛详情动态标题并编码 id，未加载时回退首页", () => {
+  it("比赛详情动态标题并编码 id，未加载名称时仍保留 id", () => {
     expect(
       share.matchDetailShare({ matchId: "m/1", homeName: "阿森纳", awayName: "曼城" }),
     ).toEqual({
@@ -55,10 +55,13 @@ describe("share-config", () => {
       query: "id=m%2F1",
     });
     expect(share.matchDetailShare({ matchId: "" })).toEqual(share.defaultShare());
-    expect(share.matchDetailTimeline({ matchId: "m1" })).toEqual(share.defaultTimeline());
+    expect(share.matchDetailTimeline({ matchId: "m1" })).toEqual({
+      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      query: "id=m1",
+    });
   });
 
-  it("公开主页编码 user_id，未加载时回退通用标题", () => {
+  it("公开主页编码 user_id，未加载名称时仍保留 user_id", () => {
     expect(share.publicProfileShare({ userId: "u/1", displayName: "球王" })).toEqual({
       title: "球王 的预测战绩 · 赛事预言家",
       path: "/pages/public-profile/public-profile?user_id=u%2F1",
@@ -66,6 +69,10 @@ describe("share-config", () => {
     expect(share.publicProfileTimeline({ userId: "u/1", displayName: "球王" }).query).toBe(
       "user_id=u%2F1",
     );
+    expect(share.publicProfileTimeline({ userId: "u1" })).toEqual({
+      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      query: "user_id=u1",
+    });
     expect(share.publicProfileShare({ userId: "u1" })).toEqual(share.defaultShare());
   });
 
@@ -85,15 +92,15 @@ describe("share-config", () => {
     });
   });
 
-  it("群详情朋友圈带 group_id，转发优先带入群邀请码", () => {
-    expect(share.groupDetailTimeline("g/1")).toEqual({
+  it("群详情朋友圈带邀请码", () => {
+    expect(share.groupDetailTimeline("AB12CD34")).toEqual({
       title: "来一起比预测成绩",
-      query: "group_id=g%2F1",
+      query: "code=AB12CD34",
     });
-    expect(share.groupDetailShare("AB12CD34").path).toBe(
-      "/pages/groups/join?code=AB12CD34",
-    );
-    expect(share.groupDetailShare(null).path).toBe("/pages/groups/groups");
+    expect(share.groupDetailTimeline("bad")).toEqual({
+      title: "来一起比预测成绩",
+      query: "",
+    });
   });
 
   it("app.json 中全部页面都定义了转发与朋友圈生命周期回调", () => {

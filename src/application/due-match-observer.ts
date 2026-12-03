@@ -93,6 +93,7 @@ function toPollObservation(
     status_code: fixture.rawStatus,
     match_status: observedMatchStatus(fixture.status.kind),
     provider,
+    kickoff_at: fixture.kickoffAt,
     regular_home_score: fixture.fulltime?.home ?? null,
     regular_away_score: fixture.fulltime?.away ?? null,
     extra_home_score: fixture.extraScore?.home ?? null,

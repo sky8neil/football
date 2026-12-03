@@ -55,9 +55,9 @@ function matchDetailTimeline(options) {
   const matchId = asText(options && options.matchId);
   const homeName = asText(options && options.homeName);
   const awayName = asText(options && options.awayName);
-  if (!matchId || !homeName || !awayName) return defaultTimeline();
+  if (!matchId) return defaultTimeline();
   return {
-    title: `${homeName} vs ${awayName} · 来预测比分`,
+    title: homeName && awayName ? `${homeName} vs ${awayName} · 来预测比分` : DEFAULT_TITLE,
     query: `id=${encodeURIComponent(matchId)}`,
   };
 }
@@ -75,9 +75,9 @@ function publicProfileShare(options) {
 function publicProfileTimeline(options) {
   const userId = asText(options && options.userId);
   const displayName = asText(options && options.displayName);
-  if (!userId || !displayName) return defaultTimeline();
+  if (!userId) return defaultTimeline();
   return {
-    title: `${displayName} 的预测战绩 · 赛事预言家`,
+    title: displayName ? `${displayName} 的预测战绩 · 赛事预言家` : DEFAULT_TITLE,
     query: `user_id=${encodeURIComponent(userId)}`,
   };
 }
@@ -110,19 +110,11 @@ function groupJoinTimeline(inviteCode) {
   };
 }
 
-function groupDetailShare(inviteCode) {
+function groupDetailTimeline(inviteCode) {
   const code = normalizedInviteCode(inviteCode);
   return {
     title: GROUP_SHARED_TITLE,
-    path: code ? `/pages/groups/join?code=${encodeURIComponent(code)}` : "/pages/groups/groups",
-  };
-}
-
-function groupDetailTimeline(groupId) {
-  const id = asText(groupId);
-  return {
-    title: GROUP_SHARED_TITLE,
-    query: id ? `group_id=${encodeURIComponent(id)}` : "",
+    query: code ? `code=${encodeURIComponent(code)}` : "",
   };
 }
 
@@ -140,6 +132,5 @@ module.exports = {
   publicProfileTimeline,
   groupJoinShare,
   groupJoinTimeline,
-  groupDetailShare,
   groupDetailTimeline,
 };

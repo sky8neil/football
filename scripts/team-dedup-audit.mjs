@@ -62,30 +62,65 @@ export function findSuspiciousDuplicateGroups(
   const pushGroups = (map, keyPrefix, pairAllowed) => {
     for (const [key, list] of map) {
       if (list.length < 2) continue;
-      const pairs = [];
+      const parent = list.map((_item, index) => index);
+      const find = (index) => {
+        let current = index;
+        while (parent[current] !== current) {
+          parent[current] = parent[parent[current]];
+          current = parent[current];
+        }
+        return current;
+      };
+      const union = (left, right) => {
+        const leftRoot = find(left);
+        const rightRoot = find(right);
+        if (leftRoot !== rightRoot) parent[rightRoot] = leftRoot;
+      };
+
       for (let i = 0; i < list.length; i += 1) {
         for (let j = i + 1; j < list.length; j += 1) {
           if (pairAllowed && !pairAllowed(list[i], list[j])) continue;
-          const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
-          if (relation !== null) pairs.push({ left: i, right: j, relation });
+          if (leagueRelation(list[i].league_id, list[j].league_id, leagueById) === null) continue;
+          union(i, j);
         }
       }
-      if (pairs.length === 0) continue;
-      const memberKey = list.map((team) => team.team_id).sort().join("|");
-      if (seenMemberSets.has(memberKey)) continue;
-      seenMemberSets.add(memberKey);
-      suspicious.push({
-        key: `${keyPrefix}${key}`,
-        members: list
-          .map((team) => ({
+
+      const components = new Map();
+      for (let index = 0; index < list.length; index += 1) {
+        const root = find(index);
+        const bucket = components.get(root) ?? [];
+        bucket.push(index);
+        components.set(root, bucket);
+      }
+
+      for (const indexes of components.values()) {
+        if (indexes.length < 2) continue;
+        const members = indexes
+          .map((index) => list[index])
+          .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name));
+        const pairs = [];
+        for (let i = 0; i < members.length; i += 1) {
+          for (let j = i + 1; j < members.length; j += 1) {
+            if (pairAllowed && !pairAllowed(members[i], members[j])) continue;
+            const relation = leagueRelation(members[i].league_id, members[j].league_id, leagueById);
+            if (relation !== null) pairs.push({ left: i, right: j, relation });
+          }
+        }
+        if (pairs.length === 0) continue;
+        const memberKey = members.map((team) => team.team_id).sort().join("|");
+        if (seenMemberSets.has(memberKey)) continue;
+        seenMemberSets.add(memberKey);
+        suspicious.push({
+          key: `${keyPrefix}${key}`,
+          members: members.map((team) => ({
             team_id: team.team_id,
             name: team.name,
             name_zh: team.name_zh ?? null,
             league_id: team.league_id,
-          }))
-          .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
-        pairs,
-      });
+          })),
+          pairs,
+        });
+      }
     }
   };
 
@@ -111,8 +146,16 @@ export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
   if (left.parent_league_id !== null && left.parent_league_id === rightLeagueId) return "cup_parent";
   if (right.parent_league_id !== null && right.parent_league_id === leftLeagueId) return "cup_parent";
   if (left.parent_league_id !== null && left.parent_league_id === right.parent_league_id) return "sibling_cups";
-  if (leftLeagueId === "champions_league" && right.is_cup === false) return "champions_league";
-  if (rightLeagueId === "champions_league" && left.is_cup === false) return "champions_league";
+  if (
+    leftLeagueId === "champions_league" &&
+    right.is_cup === false &&
+    rightLeagueId !== "chinese_super_league"
+  ) return "champions_league";
+  if (
+    rightLeagueId === "champions_league" &&
+    left.is_cup === false &&
+    leftLeagueId !== "chinese_super_league"
+  ) return "champions_league";
   const isDomesticCup = (league) =>
     league.is_cup === true &&
     league.parent_league_id !== null &&

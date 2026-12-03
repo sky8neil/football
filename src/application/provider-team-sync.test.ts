@@ -579,4 +579,35 @@ describe("ProviderTeamSyncService", () => {
     });
     expect(await repo.teams.findById(inactiveId)).toMatchObject({ status: TeamStatus.Inactive });
   });
+
+  it("后续命中活跃映射时自动关闭 team_identity_review 隔离异常", async () => {
+    const repo = new InMemoryRepository();
+    const caBastia = newUuid();
+    await repo.teams.insert(existingTeam(caBastia, "CA Bastia", "ligue_1"));
+    const getTeams = async (query: { leagueKey?: string }) => query.leagueKey === "ligue_1"
+      ? [{ provider: Provider.ApiFootball, team: { id: 8105, name: "SC Bastia" } }]
+      : [];
+    const service = new ProviderTeamSyncService(repo, { getTeams });
+
+    await service.sync(NOW, SyncJobType.FutureSchedule, ["ligue_1"]);
+    const anomalyKey = `${deterministicUuid(`team_identity_review:${Provider.ApiFootball}:8105`)}:${AnomalyType.ProviderDataInvalid}`;
+    expect(await repo.anomalies.findByKey(anomalyKey)).toMatchObject({
+      status: AnomalyStatus.Open,
+    });
+
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: caBastia,
+      provider: Provider.ApiFootball,
+      provider_team_id: "8105",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await service.sync(NOW, SyncJobType.FutureSchedule, ["ligue_1"]);
+
+    expect(await repo.anomalies.findByKey(anomalyKey)).toMatchObject({
+      status: AnomalyStatus.Resolved,
+      resolution: "provider_team_sync_mapped",
+    });
+  });
 });

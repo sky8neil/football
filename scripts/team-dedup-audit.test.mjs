@@ -126,6 +126,40 @@ describe("findSuspiciousDuplicateGroups", () => {
     expect(groups[0].members.map((m) => m.name)).toEqual(["Arsenal", "Arsenal FC"]);
   });
 
+  it("pairs 下标与排序后的 members 对齐", () => {
+    const realAliasKey = (name) =>
+      name
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .replace(/\s+/g, " ");
+    const coreKey = (name) =>
+      realAliasKey(name)
+        .split(" ")
+        .filter((token) => token && !/^(fc|cf|afc|sc|ac|cd|ud|ca)$/.test(token))
+        .join(" ");
+    const tokens = (name) => realAliasKey(name).split(" ").filter(Boolean);
+    const groups = findSuspiciousDuplicateGroups(
+      [
+        team("b", "Zeta FC", "la_liga"),
+        team("a", "Zeta", "copa_del_rey"),
+      ],
+      realAliasKey,
+      leagueById,
+      coreKey,
+      tokens,
+    );
+    expect(groups).toHaveLength(1);
+    const group = groups[0];
+    expect(group.members.map((m) => m.team_id)).toEqual(["a", "b"]);
+    for (const pair of group.pairs) {
+      expect(group.members[pair.left].league_id).toBe("copa_del_rey");
+      expect(group.members[pair.right].league_id).toBe("la_liga");
+    }
+  });
+
   it("欧冠与国内杯赛也视为可合并关系", () => {
     expect(leagueRelation("champions_league", "fa_cup", leagueById)).toBe("champions_league");
     expect(leagueRelation("copa_del_rey", "champions_league", leagueById)).toBe("champions_league");

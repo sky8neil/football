@@ -58,6 +58,13 @@ Page({
   confirmingAction: false,
 
   onLoad(options) {
+    const inviteCode = options && typeof options.code === "string" ? options.code.trim() : "";
+    if (inviteCode) {
+      // 朋友圈单页模式只能从群详情带 invite code 进来；非成员直接引导到入群页。
+      const joinUrl = `/pages/groups/join?code=${encodeURIComponent(inviteCode)}`;
+      wx.redirectTo({ url: joinUrl, fail: () => wx.navigateTo({ url: joinUrl }) });
+      return;
+    }
     const groupId = options && typeof options.group_id === "string" ? options.group_id : "";
     const isCreationSuccess = options && options.created === "1";
     const ownedCount = Number(options && options.owned_count) || 1;
@@ -168,7 +175,7 @@ Page({
     const shareConfig = require("../../utils/share-config.js");
     const group = this.data.group;
     if (!group) return shareConfig.defaultTimeline();
-    return shareConfig.groupDetailTimeline(this.groupId);
+    return shareConfig.groupDetailTimeline(group.invite_code);
   },
 
   onCopyInviteTap() {

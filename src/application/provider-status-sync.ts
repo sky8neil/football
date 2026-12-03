@@ -202,6 +202,31 @@ async function recordImmutableRoundConflict(
   );
 }
 
+/**
+ * 事务内锁定并解析最新有效场次，避免与管理员手动控制并发时用旧快照覆写。
+ * 无行锁端口时回退只读解析（兼容旧适配器/单测）。
+ */
+async function lockEffectiveMatchForUpdate(
+  tx: UnitOfWork,
+  matchId: string,
+): Promise<Match | null> {
+  const findByIdForUpdate = tx.matches.findByIdForUpdate;
+  if (findByIdForUpdate === undefined) {
+    return resolveEffectiveMatch(tx, matchId);
+  }
+  const visited = new Set<string>();
+  let currentId = matchId;
+  for (let hops = 0; hops <= 3; hops += 1) {
+    if (visited.has(currentId)) throw internalError("比赛取代关系存在环");
+    visited.add(currentId);
+    const match = await findByIdForUpdate(currentId);
+    if (match === null || match.superseded_by === null) return match;
+    if (hops === 3) throw internalError("比赛取代关系超过三跳");
+    currentId = match.superseded_by;
+  }
+  throw internalError("比赛取代关系异常");
+}
+
 type ManualStatusOutcome =
   | {
       kind: "unchanged";
@@ -258,7 +283,7 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }
@@ -465,7 +490,7 @@ export class ProviderStatusSyncService {
       if (matchMapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, matchMapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, matchMapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }
@@ -589,7 +614,7 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }
@@ -772,7 +797,7 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }
@@ -955,7 +980,7 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }
@@ -1090,7 +1115,7 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
       }

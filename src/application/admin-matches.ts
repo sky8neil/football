@@ -174,13 +174,17 @@ export class AdminMatchesService {
     }
     const query = normalizeAdminMatchListQuery(rawQuery, serverNow);
 
-    const fetchLimit = Math.min(query.limit * 5, 500);
+    const fetchLimit = query.q !== null
+      ? 2000
+      : Math.min(Math.max(query.limit * 5, query.limit), 500);
     let matches: Match[];
     if (this.repo.matches.findByKickoffWindow !== undefined) {
       matches = await this.repo.matches.findByKickoffWindow({
         from: query.from,
         to: query.to,
         league_id: query.league_id,
+        status: query.status,
+        control_mode: query.control_mode,
         limit: fetchLimit,
       });
     } else {

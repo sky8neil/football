@@ -870,6 +870,7 @@ const MATCH_CONTROL_MODE_TEXT = {
 
 let matchesRequestSerial = 0;
 let currentMatchItem = null;
+let originalKickoffInput = "";
 const PREDICTION_LOCK_MINUTES = 10;
 
 function formatBeijingDateTime(value) {
@@ -968,8 +969,14 @@ function renderMatchRows(items) {
     tr.appendChild(observedCell);
 
     const actionCell = document.createElement("td");
+    const settlementLocked = ["settling", "settled", "correcting", "voided"].includes(
+      item.settlement_status,
+    );
+    const voided = item.settlement_status === "voided";
     if (item.match_status === "finished") {
       actionCell.textContent = "已完赛，请走赛果修正";
+    } else if (settlementLocked) {
+      actionCell.textContent = voided ? "已作废，不可手动调整" : "结算中/已结算，不可手动调整";
     } else {
       const controlBtn = document.createElement("button");
       controlBtn.type = "button";
@@ -977,7 +984,7 @@ function renderMatchRows(items) {
       controlBtn.textContent = "手动控制";
       controlBtn.addEventListener("click", () => openMatchControl(item));
       actionCell.appendChild(controlBtn);
-      if (item.control_mode === "manual") {
+      if (item.control_mode === "manual" && !voided) {
         actionCell.appendChild(document.createTextNode(" "));
         const autoBtn = document.createElement("button");
         autoBtn.type = "button";
@@ -1040,8 +1047,9 @@ function updateMatchControlPreview() {
   if (!item) return;
   const status = el("mc-status").value;
   const kickoffDate = fromBeijingInputValue(el("mc-kickoff").value);
+  const kickoffChanged = el("mc-kickoff").value !== originalKickoffInput;
   const lines = [];
-  if (status === "scheduled" || status === "postponed") {
+  if (status === "scheduled") {
     const deadline = computeDeadlineFromKickoff(kickoffDate);
     lines.push(`新开球时间（北京时间）：${formatBeijingDateTime(kickoffDate?.toISOString())}`);
     lines.push(
@@ -1049,6 +1057,13 @@ function updateMatchControlPreview() {
         ? "新预测截止时间：—"
         : `新预测截止时间（开球前 10 分钟）：${formatBeijingDateTime(deadline.toISOString())}`,
     );
+  } else if (status === "postponed") {
+    if (kickoffChanged && kickoffDate !== null) {
+      lines.push(`新开球时间（北京时间）：${formatBeijingDateTime(kickoffDate.toISOString())}`);
+      lines.push("延期时间待定：未封盘时按新开球重算预测截止；已封盘保持关闭。");
+    } else {
+      lines.push("延期时间待定：不修改开球时间与预测截止，已封盘保持关闭。");
+    }
   } else {
     lines.push("该目标状态下不会修改开球时间与预测窗口。");
   }
@@ -1072,6 +1087,7 @@ function openMatchControl(item) {
   const statusSelect = el("mc-status");
   statusSelect.value = item.match_status === "finished" ? "scheduled" : item.match_status;
   el("mc-kickoff").value = toBeijingInputValue(item.kickoff_at);
+  originalKickoffInput = el("mc-kickoff").value;
   el("mc-reason").value = "";
   el("mc-reopen").checked = false;
   setVisible(el("match-auto-card"), false);
@@ -1117,14 +1133,18 @@ async function submitMatchControl(event) {
     if (!confirmed) return;
   }
   const payload = { match_status: status, reason: el("mc-reason").value.trim() };
-  if (status === "scheduled" || status === "postponed") {
+  const kickoffChanged = el("mc-kickoff").value !== originalKickoffInput;
+  if ((status === "scheduled" || status === "postponed") && kickoffChanged) {
     const kickoffDate = fromBeijingInputValue(el("mc-kickoff").value);
     if (kickoffDate !== null) {
       payload.kickoff_at = kickoffDate.toISOString();
-      payload.kickoff_confirmed = true;
+      if (status === "scheduled") payload.kickoff_confirmed = true;
     }
   }
   if (status === "scheduled" && el("mc-reopen").checked) {
+    if (!payload.kickoff_at) {
+      return showToast("重新开放预测必须同时修改开球时间", "error");
+    }
     payload.reopen_prediction = true;
   }
   try {
