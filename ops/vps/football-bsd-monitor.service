@@ -1,0 +1,29 @@
+[Unit]
+Description=Football BSD match full monitor (temporary, Copa del Rey 2026-12-03)
+Documentation=https://github.com/sky8neil/football
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=football
+Group=football
+WorkingDirectory=/home/football
+EnvironmentFile=/etc/football/gateway.env
+ExecStart=/usr/local/bin/node /home/football/scripts/bsd-match-monitor.mjs --events 655555,655556 --matches 34787944-12ef-4333-b9ff-f430df9e895d,3d8cbcb1-a076-4c0c-b3ee-77d49b88ca85 --out docs/monitoring/2026-12-03-copa-del-rey --kickoff 2026-12-03T18:00:00Z --until 2026-12-04T02:00:00Z
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/football/docs/monitoring
+MemoryMax=256M
+LogsDirectory=football
+StandardOutput=append:/var/log/football/bsd-monitor.log
+StandardError=append:/var/log/football/bsd-monitor.log
+SyslogIdentifier=football-bsd-monitor
+
+[Install]
+WantedBy=multi-user.target
