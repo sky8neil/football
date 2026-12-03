@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonicalAliasKey, normalizeTeamCore } from "../src/application/provider-team-sync.ts";
-import { findSuspiciousDuplicateGroups, findUnboundTeams, leagueRelation } from "./team-dedup-audit.mjs";
+import { findSuspiciousDuplicateGroups, findUnboundTeams, leagueRelation, shouldFailStrict } from "./team-dedup-audit.mjs";
 
 // 与 src/domain/config.ts 的 SUPPORTED_LEAGUES 关系保持一致（只取本测试需要的字段）
 const LEAGUES = new Map([
@@ -49,6 +49,7 @@ describe("findSuspiciousDuplicateGroups", () => {
     );
     expect(groups).toHaveLength(1);
     expect(groups[0].match_kind).toBe("core_only");
+    expect(groups[0].has_subset_pair).toBe(true);
     expect(groups[0].members.map((m) => m.league_id)).toEqual(["fa_cup", "premier_league"]);
   });
 
@@ -70,6 +71,7 @@ describe("findSuspiciousDuplicateGroups", () => {
     );
     expect(groups).toHaveLength(1);
     expect(groups[0].match_kind).toBe("core_only");
+    expect(groups[0].has_subset_pair).toBe(false);
   });
 
   it("单核心名（Milan vs AC Milan）照报，但标记为高歧义", () => {
@@ -82,6 +84,54 @@ describe("findSuspiciousDuplicateGroups", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0].match_kind).toBe("core_only");
     expect(groups[0].single_token_core).toBe(true);
+    expect(groups[0].has_subset_pair).toBe(true);
+  });
+
+  it("aliasGroups 未实际成组时不提前认领，仍可进入 core_only 匹配", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [
+        team("a", "Nacional", "la_liga"),
+        team("b", "Nacional", "premier_league"),
+        team("c", "Nacional FC", "fa_cup"),
+      ],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].match_kind).toBe("core_only");
+    expect(groups[0].members.map((m) => m.team_id)).toEqual(["c", "b"]);
+    expect(groups[0].has_subset_pair).toBe(true);
+  });
+
+  it("同组 aliasGroups 仅认领已成组成员，未成组成员仍可参与 core_only", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [
+        team("a1", "Nacional", "premier_league"),
+        team("a2", "Nacional", "fa_cup"),
+        team("b", "Nacional", "la_liga"),
+        team("c", "Nacional FC", "copa_del_rey"),
+      ],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(2);
+    expect(groups.find((g) => g.match_kind === "alias_exact")?.members.map((m) => m.team_id)).toEqual(["a2", "a1"]);
+    expect(groups.find((g) => g.match_kind === "core_only")?.members.map((m) => m.team_id)).toEqual(["c", "b"]);
+  });
+
+  it("单核心名 core_only 拆出多个连通分量时，全部标记 single_token_core", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [
+        team("a1", "AC Milan", "premier_league"),
+        team("a2", "Milan", "fa_cup"),
+        team("b1", "AC Milan", "la_liga"),
+        team("b2", "Milan", "copa_del_rey"),
+      ],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(2);
+    expect(groups.every((g) => g.match_kind === "core_only" && g.single_token_core === true)).toBe(true);
   });
 
   it("不同国家的同名球队不误报", () => {
@@ -119,5 +169,36 @@ describe("findUnboundTeams", () => {
   it("欧冠与国内杯赛也视为可合并关系", () => {
     expect(leagueRelation("champions_league", "fa_cup", leagueById)).toBe("champions_league");
     expect(leagueRelation("copa_del_rey", "champions_league", leagueById)).toBe("champions_league");
+  });
+});
+
+describe("shouldFailStrict", () => {
+  it("仅存在非词元子集的 core_only（如 SC Bastia / CA Bastia）且无无映射队时，不触发 strict 失败", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [team("a", "SC Bastia", "ligue_1"), team("b", "CA Bastia", "ligue_1")],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(1);
+    expect(shouldFailStrict(groups, [])).toBe(false);
+  });
+
+  it("core_only 含词元子集对（Arsenal / Arsenal FC）时触发 strict 失败", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [team("a", "Arsenal FC", "premier_league"), team("b", "Arsenal", "fa_cup")],
+      KEYS,
+      leagueById,
+    );
+    expect(shouldFailStrict(groups, [])).toBe(true);
+  });
+
+  it("存在 alias_exact 或无映射活跃队时触发 strict 失败", () => {
+    const exactGroups = findSuspiciousDuplicateGroups(
+      [team("a", "Sporting Clube de Portugal", "champions_league"), team("b", "Sporting CP", "champions_league")],
+      KEYS,
+      leagueById,
+    );
+    expect(shouldFailStrict(exactGroups, [])).toBe(true);
+    expect(shouldFailStrict([], [team("u", "Guiseley AFC", "fa_cup")])).toBe(true);
   });
 });

@@ -52,6 +52,20 @@ export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
   return null;
 }
 
+/** 判断两队 canonical alias 词元集合是否存在一侧为另一侧子集（区分 Arsenal/Arsenal FC 与 SC Bastia/CA Bastia）。 */
+function hasAliasTokenSubset(leftName, rightName, aliasFn) {
+  const left = aliasFn(leftName).split(" ").filter(Boolean);
+  const right = aliasFn(rightName).split(" ").filter(Boolean);
+  if (left.length === 0 || right.length === 0) return false;
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  const [smaller, larger] = leftSet.size <= rightSet.size ? [leftSet, rightSet] : [rightSet, leftSet];
+  for (const token of smaller) {
+    if (!larger.has(token)) return false;
+  }
+  return true;
+}
+
 /**
  * 找出「同一支球队存在多条活跃记录」的组。
  * keys = { alias(name), core(name) }，两者都来自生产同一套归一函数，避免脚本漂移。
@@ -108,14 +122,22 @@ export function findSuspiciousDuplicateGroups(teams, keys, leagueById) {
         .map((index) => list[index])
         .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name));
       const pairs = [];
+      let hasSubsetPair = false;
       for (let i = 0; i < members.length; i += 1) {
         for (let j = i + 1; j < members.length; j += 1) {
           const relation = leagueRelation(members[i].league_id, members[j].league_id, leagueById);
-          if (relation !== null) pairs.push({ relation });
+          if (relation !== null) {
+            pairs.push({ relation });
+            if (matchKind === "core_only" && hasAliasTokenSubset(members[i].name, members[j].name, keys.alias)) {
+              hasSubsetPair = true;
+            }
+          }
         }
       }
       if (pairs.length === 0) continue;
-      groups.push({
+      // 只认领真正被归入重复组的成员，避免跨无关联赛（leagueRelation === null）的同名队误占后续 core_only 匹配
+      for (const team of members) claimed.add(team.team_id);
+      const group = {
         key,
         match_kind: matchKind,
         members: members.map((team) => ({
@@ -125,13 +147,16 @@ export function findSuspiciousDuplicateGroups(teams, keys, leagueById) {
           league_id: team.league_id,
         })),
         pairs,
-      });
+      };
+      if (matchKind === "core_only") {
+        group.has_subset_pair = hasSubsetPair;
+      }
+      groups.push(group);
     }
   };
 
   for (const [key, list] of aliasGroups) {
     if (list.length < 2) continue;
-    for (const team of list) claimed.add(team.team_id);
     push("alias_exact", key, list);
   }
 
@@ -149,12 +174,22 @@ export function findSuspiciousDuplicateGroups(teams, keys, leagueById) {
   for (const [key, list] of coreGroups) {
     const before = groups.length;
     push("core_only", key, list);
-    if (groups.length > before && key.split(" ").length < 2) {
-      groups[groups.length - 1].single_token_core = true;
+    if (key.split(" ").length < 2) {
+      for (let i = before; i < groups.length; i += 1) {
+        groups[i].single_token_core = true;
+      }
     }
   }
 
   return groups.sort((a, b) => a.match_kind.localeCompare(b.match_kind) || a.key.localeCompare(b.key));
+}
+
+/** 仅当存在确定重复、无映射活跃队或含词元子集关系的 core_only 组时，strict 模式才判失败，避免 SC/CA Bastia 等同城异队触发日检误报。 */
+export function shouldFailStrict(groups, unbound) {
+  if (unbound.length > 0) return true;
+  return groups.some(
+    (group) => group.match_kind === "alias_exact" || (group.match_kind === "core_only" && group.has_subset_pair === true),
+  );
 }
 
 /** 活跃球队里没有任何 provider 映射的那些——同源重复的真正入口（96 支事故就是这个形态）。 */
@@ -239,7 +274,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       }
       if (groups.length === 0 && unbound.length === 0) console.log("\n未发现重复球队，也没有无映射的活跃队 ✅");
     }
-    if (strict && (groups.length > 0 || unbound.length > 0)) process.exitCode = 1;
+    if (strict && shouldFailStrict(groups, unbound)) process.exitCode = 1;
   } finally {
     await pool.end();
   }
