@@ -62,6 +62,7 @@
       <nav class="nav-tabs" aria-label="管理模块">
         <button type="button" class="nav-tab active" data-tab="anomalies">异常监控与解除</button>
         <button type="button" class="nav-tab" data-tab="settlement">赛果修正与重试结算</button>
+        <button type="button" class="nav-tab" data-tab="matches">比赛状态控制</button>
         <button type="button" class="nav-tab" data-tab="reviews">赛果复查与双源差异</button>
         <button type="button" class="nav-tab" data-tab="teams">升班马资料与映射</button>
         <button type="button" class="nav-tab" data-tab="seasons">赛季收官与冠军</button>
@@ -223,6 +224,138 @@
             </form>
             <pre id="retry-result-box" class="result-box hidden"></pre>
           </div>
+        </div>
+      </section>
+
+      <!-- Tab 2.8: Match status control -->
+      <section id="tab-matches" class="panel tab-panel hidden">
+        <div class="panel-header">
+          <h2>比赛状态控制</h2>
+          <div class="toolbar">
+            <label class="inline-field">
+              <span>联赛</span>
+              <select id="matches-league-filter">
+                <option value="">全部</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>状态</span>
+              <select id="matches-status-filter">
+                <option value="">全部</option>
+                <option value="scheduled">未开赛 (scheduled)</option>
+                <option value="postponed">延期 (postponed)</option>
+                <option value="live">进行中 (live)</option>
+                <option value="cancelled">取消 (cancelled)</option>
+                <option value="abandoned">腰斩 (abandoned)</option>
+                <option value="finished">已完赛 (finished)</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>时间</span>
+              <select id="matches-window-filter">
+                <option value="24">近 24 小时</option>
+                <option value="48" selected>未来 48 小时</option>
+                <option value="all">全部已拉取窗口</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <input id="matches-manual-only" type="checkbox">
+              <span>仅看手动控制中</span>
+            </label>
+            <label class="inline-field">
+              <span>搜索</span>
+              <input id="matches-q" type="text" placeholder="队名 / 比赛 ID" maxlength="100">
+            </label>
+            <button id="matches-refresh-btn" type="button" class="btn btn-primary">查询</button>
+          </div>
+        </div>
+        <p class="hint">
+          手动控制模式下，上游同步与轮询只读记录最新观测，不会覆盖比赛状态、开球时间或预测窗口；切回自动后会立即触发一次单场同步接管。
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>联赛 / 轮次</th>
+                <th>对阵</th>
+                <th>开球时间（北京时间）</th>
+                <th>当前状态 / 预测封盘</th>
+                <th>控制模式</th>
+                <th>API 最新观测</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="matches-tbody"></tbody>
+          </table>
+        </div>
+        <div id="matches-empty" class="empty-box hidden">当前筛选条件下没有比赛</div>
+
+        <div id="match-control-card" class="subcard hidden">
+          <div class="panel-header">
+            <h3 id="mc-title">手动控制比赛</h3>
+            <button id="mc-close" type="button" class="btn btn-secondary">收起</button>
+          </div>
+          <form id="match-control-form" class="form-stack">
+            <input id="mc-match-id" type="hidden">
+            <div id="mc-summary" class="info-box"></div>
+            <div class="form-grid">
+              <label>
+                <span>目标状态</span>
+                <select id="mc-status">
+                  <option value="scheduled">scheduled（未开赛 / 顺延时间）</option>
+                  <option value="postponed">postponed（延期时间待定）</option>
+                  <option value="live">live（进行中）</option>
+                  <option value="cancelled">cancelled（取消，将作废本场预测）</option>
+                  <option value="abandoned">abandoned（腰斩）</option>
+                </select>
+              </label>
+              <label>
+                <span>开球时间（北京时间）</span>
+                <input id="mc-kickoff" type="datetime-local">
+              </label>
+            </div>
+            <div class="quick-shift-group">
+              <span class="quick-shift-label">一键顺延：</span>
+              <button type="button" class="btn btn-secondary quick-shift-btn" data-shift="15">+15 分钟</button>
+              <button type="button" class="btn btn-secondary quick-shift-btn" data-shift="30">+30 分钟</button>
+              <button type="button" class="btn btn-secondary quick-shift-btn" data-shift="60">+1 小时</button>
+              <button type="button" class="btn btn-secondary quick-shift-btn" data-shift="120">+2 小时</button>
+            </div>
+            <div id="mc-preview" class="info-box"></div>
+            <label id="mc-reopen-wrap" class="inline-field hidden">
+              <input id="mc-reopen" type="checkbox">
+              <span>重新开放预测窗口（允许用户继续提交 / 补充预测）</span>
+            </label>
+            <label>
+              <span>变更原因（必填，1..500 字）</span>
+              <input id="mc-reason" type="text" maxlength="500" required placeholder="例如：官方公告比赛推迟 30 分钟，API 尚未同步">
+            </label>
+            <div class="quick-shift-group">
+              <span class="quick-shift-label">常用原因：</span>
+              <button type="button" class="btn btn-secondary reason-template-btn" data-template="官方公告比赛延期，开球时间待定">延期待定</button>
+              <button type="button" class="btn btn-secondary reason-template-btn" data-template="官方公告比赛推迟 30 分钟，API 尚未同步">推迟 30 分钟</button>
+              <button type="button" class="btn btn-secondary reason-template-btn" data-template="官方公告比赛推迟 1 小时，API 尚未同步">推迟 1 小时</button>
+            </div>
+            <button type="submit" class="btn btn-primary">提交手动控制</button>
+          </form>
+        </div>
+
+        <div id="match-auto-card" class="subcard hidden">
+          <div class="panel-header">
+            <h3>切回自动模式并立即同步</h3>
+            <button id="ma-close" type="button" class="btn btn-secondary">收起</button>
+          </div>
+          <div id="ma-compare" class="info-box"></div>
+          <form id="match-auto-form" class="form-stack">
+            <input id="ma-match-id" type="hidden">
+            <label>
+              <span>切回原因（必填，1..500 字）</span>
+              <input id="ma-reason" type="text" maxlength="500" required value="API 已恢复更新，切回自动同步">
+            </label>
+            <button type="submit" class="btn btn-primary">切回自动并立即同步</button>
+          </form>
+          <pre id="ma-result" class="result-box hidden"></pre>
         </div>
       </section>
 

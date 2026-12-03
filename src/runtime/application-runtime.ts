@@ -18,6 +18,8 @@ import { ProviderPostFinishVerifyService } from "../application/provider-post-fi
 import { ProviderReconcileService } from "../application/provider-reconcile.js";
 import { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
 import { ProviderSyncDispatcher } from "../application/provider-sync-dispatcher.js";
+import { createImmediateMatchSync } from "../application/manual-match-sync.js";
+import type { ImmediateMatchSync } from "../application/manual-match-control.js";
 import { fetchWikidataChampion, resolveChampionSelection } from "../provider/wikidata-champion-client.js";
 import type { SettlementTimerOptions } from "../application/settlement-timer.js";
 import { SUPPORTED_LEAGUES } from "../domain/config.js";
@@ -71,6 +73,7 @@ export interface ApplicationRuntime {
     session: SessionService;
     matches: MatchQueryService;
     league_status?: LeagueStatusService;
+    sync_match_now?: ImmediateMatchSync;
   };
 }
 
@@ -182,6 +185,12 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
       session: new SessionService(input.repo),
       matches: new MatchQueryService(input.repo, input.matchCursorSecret),
       league_status: leagueStatusService,
+      sync_match_now: createImmediateMatchSync({
+        repo: input.repo,
+        client: providerClient,
+        providerLeagueRefs,
+        log: logger,
+      }),
     },
   };
 }

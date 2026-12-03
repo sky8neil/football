@@ -211,6 +211,32 @@ export interface MatchFinishFirstSnapshot {
   seen_at: Date;
 }
 
+/** 比赛同步控制模式；未设置时语义等价于 "auto"。 */
+export type MatchControlMode = "auto" | "manual";
+
+/** 最近一次管理员手动控制的审计元数据。 */
+export interface MatchManualControl {
+  /** 管理员 openid / admin_id（与 admin_audit_logs.admin_id 口径保持一致）。 */
+  updated_by: string;
+  updated_at: Date;
+  reason: string;
+  previous_match_status?: MatchStatus | null;
+  previous_kickoff_at?: Date | null;
+}
+
+/** 最近一次来自上游同步/轮询的只读观测快照（手动模式下也持续刷新）。 */
+export interface MatchProviderLastObserved {
+  provider: string;
+  match_status: MatchStatus;
+  raw_status: string | null;
+  kickoff_at: Date | null;
+  live_phase: MatchLivePhase | null;
+  display_minute: number | null;
+  regular_home_score: number | null;
+  regular_away_score: number | null;
+  observed_at: Date;
+}
+
 export interface Match extends BaseDoc {
   match_id: string;
   canonical_match_id: string;
@@ -244,6 +270,12 @@ export interface Match extends BaseDoc {
   halftime_first_seen_at?: Date | null;
   finish_first_seen_at?: Date | null;
   finish_first_snapshot?: MatchFinishFirstSnapshot | null;
+  /** 同步控制模式；未设置时语义等价于 "auto"。 */
+  control_mode?: MatchControlMode;
+  /** 最近一次管理员手动控制的审计元数据（切回自动后保留历史摘要）。 */
+  manual_control?: MatchManualControl | null;
+  /** 最近一次上游只读观测快照；auto/manual 模式均可刷新。 */
+  provider_last_observed?: MatchProviderLastObserved | null;
   recheck_at?: Date | null;
   recheck_status?: "pending" | "passed" | "changed" | null;
   result_provider_used?: string | null;

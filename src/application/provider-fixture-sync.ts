@@ -33,6 +33,10 @@ import { AnomalyEvaluationService } from "./anomaly-evaluation.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import { decideProviderResultAdoption, type ProviderResultObservation } from "./provider-result-adoption.js";
+import {
+  isManualControlActive,
+  recordProviderLastObserved,
+} from "./manual-match-control.js";
 
 const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
   Provider.ApiFootball,
@@ -154,6 +158,10 @@ async function persistMapperFailure(
     await tx.providerSnapshots.insert(snapshot);
 
     const uniqueAnomalies = groupedAnomalies(anomalies);
+    // 手动控制隔离：仅保留 snapshot 诊断留档，禁止打开阻塞异常或推进 finished/waiting。
+    if (match !== null && isManualControlActive(match)) {
+      return { kind: "failed", match_id: match.match_id, anomaly_types: [] };
+    }
     if (!isScheduleAuthority) {
       console.warn("[provider_secondary_mapper_failed]", {
         provider,
@@ -665,6 +673,26 @@ export class ProviderFixtureSyncService {
     if (!matchMapping) return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
     const match = await resolveEffectiveMatch(this.repo, matchMapping.match_id);
     if (!match) return { kind: "failed", match_id: matchMapping.match_id, anomaly_types: [AnomalyType.ProviderDataInvalid] };
+    if (isManualControlActive(match)) {
+      // 手动模式：只记录赛果只读观测，不冻结、不打开 PROVIDER_RESULT_* 异常。
+      await recordProviderLastObserved(this.repo.matches, match.match_id, {
+        provider,
+        match_status: MatchStatus.Finished,
+        raw_status: fixture.rawStatus,
+        kickoff_at: fixture.kickoffAt,
+        live_phase: fixture.livePhase ?? null,
+        display_minute: fixture.displayMinute ?? null,
+        regular_home_score: fixture.fulltime?.home ?? null,
+        regular_away_score: fixture.fulltime?.away ?? null,
+        observed_at: serverNow,
+      });
+      return {
+        kind: "unchanged",
+        match_id: match.match_id,
+        result_version: match.result_version,
+        settlement_status: match.settlement_status,
+      };
+    }
     if (provider === Provider.SportApi && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
       if (
         match.result_version > 0 ||

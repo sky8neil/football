@@ -259,6 +259,8 @@ export const AdminAuditAction = {
   UpsertTeamMapping: "upsert_team_mapping",
   UpdateLeagueSeason: "update_league_season",
   ResolveResultReview: "resolve_result_review",
+  ManualMatchControl: "manual_match_control",
+  ResumeMatchAuto: "resume_match_auto",
 } as const;
 export type AdminAuditAction =
   (typeof AdminAuditAction)[keyof typeof AdminAuditAction];
@@ -291,6 +293,8 @@ export const ADMIN_AUDIT_ENTITY_TYPE_BY_ACTION: Readonly<
   [AdminAuditAction.UpsertTeamMapping]: AdminAuditEntityType.TeamProviderMapping,
   [AdminAuditAction.UpdateLeagueSeason]: AdminAuditEntityType.LeagueSeason,
   [AdminAuditAction.ResolveResultReview]: AdminAuditEntityType.ResultReview,
+  [AdminAuditAction.ManualMatchControl]: AdminAuditEntityType.Match,
+  [AdminAuditAction.ResumeMatchAuto]: AdminAuditEntityType.Match,
 };
 
 /** 单场计分结果枚举：0 / 3 / 12（规范 9.2）。 */

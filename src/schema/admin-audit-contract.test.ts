@@ -19,6 +19,8 @@ describe("admin_audit_logs contract", () => {
       UpsertTeamMapping: "upsert_team_mapping",
       UpdateLeagueSeason: "update_league_season",
       ResolveResultReview: "resolve_result_review",
+      ManualMatchControl: "manual_match_control",
+      ResumeMatchAuto: "resume_match_auto",
     });
     expect(AdminAuditEntityType).toEqual({
       Match: "match",
@@ -43,6 +45,8 @@ describe("admin_audit_logs contract", () => {
       upsert_team_mapping: "team_provider_mapping",
       update_league_season: "league_season",
       resolve_result_review: "result_review",
+      manual_match_control: "match",
+      resume_match_auto: "match",
     });
   });
 
@@ -64,6 +68,8 @@ describe("admin_audit_logs contract", () => {
       "upsert_team_mapping",
       "update_league_season",
       "resolve_result_review",
+      "manual_match_control",
+      "resume_match_auto",
     ]);
     expect(fields.entity_type?.enum).toEqual([
       "match",

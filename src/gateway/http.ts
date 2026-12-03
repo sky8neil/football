@@ -7,6 +7,7 @@ import { makeRequestId, mapErrorToHttp } from "../api/v1/validation.js";
 import { SessionService } from "../application/session.js";
 import { MatchQueryService } from "../application/match-query.js";
 import { LeagueStatusService } from "../application/league-status-service.js";
+import type { ImmediateMatchSync } from "../application/manual-match-control.js";
 import { validationError } from "../domain/errors.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 import {
@@ -295,6 +296,7 @@ export async function startGatewayServer(options: {
   let sessions: AuthSessionStore | undefined;
   let adminConsumedJtis: AdminConsumedJtiStore | undefined;
   let wechatHttp: WechatCode2SessionHttp | undefined;
+  let syncMatchNow: ImmediateMatchSync | undefined;
   let healthCheck: () => Promise<boolean> = async () => true;
   let closeHandle: () => Promise<void>;
 
@@ -312,6 +314,7 @@ export async function startGatewayServer(options: {
     sessions = runtime.sessions;
     adminConsumedJtis = runtime.adminConsumedJtis;
     wechatHttp = runtime.wechatHttp;
+    syncMatchNow = runtime.services.sync_match_now;
     healthCheck = () => runtime.healthCheck();
     closeHandle = () => runtime.close();
   } else {
@@ -374,7 +377,12 @@ export async function startGatewayServer(options: {
           body,
           server_now: new Date(),
           config,
-          services: { session, matches, league_status: leagueStatus },
+          services: {
+            session,
+            matches,
+            league_status: leagueStatus,
+            ...(syncMatchNow !== undefined ? { sync_match_now: syncMatchNow } : {}),
+          },
           repo,
           rate_limiter: rateLimiter,
           ...(clientIp !== undefined ? { client_ip: clientIp } : {}),

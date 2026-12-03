@@ -8,8 +8,10 @@ import {
   type MatchPollObservation,
   type MatchPollScheduleChange,
 } from "./match-poll-scheduler.js";
+import { isManualControlActive } from "./manual-match-control.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
+const MANUAL_OBSERVATION_POLL_MS = 3 * 60_000;
 
 export interface MatchPollApplyRepository {
   matches: {
@@ -42,6 +44,48 @@ async function persistMatchFields(
   }
 }
 
+/**
+ * 手动模式轮询：终态停轮询；活跃状态每 3 分钟只读记录一次观测，
+ * 严禁 freeze、状态推进或时间字段覆盖。
+ */
+async function applyManualControlObservation(
+  repo: MatchPollApplyRepository,
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+): Promise<MatchPollScheduleChange> {
+  if (
+    match.match_status === MatchStatus.Cancelled ||
+    match.match_status === MatchStatus.Abandoned
+  ) {
+    const fields: Partial<Match> = { next_poll_at: null };
+    await persistMatchFields(repo, match.match_id, match, fields, now);
+    return { next_poll_at: null };
+  }
+
+  const fields: Partial<Match> = {};
+  if (observed !== null && observed.primary_failure == null) {
+    fields.provider_last_observed = {
+      provider:
+        observed.provider ??
+        match.provider_last_observed?.provider ??
+        "unknown",
+      match_status: observed.match_status ?? match.match_status,
+      raw_status: observed.status_code ?? null,
+      kickoff_at: match.kickoff_at,
+      live_phase: observed.live_phase ?? null,
+      display_minute: observed.display_minute ?? null,
+      regular_home_score: observed.regular_home_score ?? null,
+      regular_away_score: observed.regular_away_score ?? null,
+      observed_at: now,
+    };
+  }
+  const nextPollAt = new Date(now.getTime() + MANUAL_OBSERVATION_POLL_MS);
+  fields.next_poll_at = nextPollAt;
+  await persistMatchFields(repo, match.match_id, match, fields, now);
+  return { next_poll_at: nextPollAt };
+}
+
 export async function applyMatchPollSchedule(
   repo: MatchPollApplyRepository,
   match: Match,
@@ -49,6 +93,9 @@ export async function applyMatchPollSchedule(
   now: Date,
   freeze: MatchPollFreeze,
 ): Promise<MatchPollScheduleChange> {
+  if (isManualControlActive(match)) {
+    return applyManualControlObservation(repo, match, observed, now);
+  }
   const change = computeNextPollAt(match, observed, now);
   const fields: Partial<Match> = {};
 

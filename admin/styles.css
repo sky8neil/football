@@ -345,6 +345,67 @@ th {
   color: var(--ok-text);
 }
 
+.badge-auto {
+  background: #eef2f6;
+  color: #475467;
+}
+
+.badge-manual {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.badge-hint {
+  background: #e0f2fe;
+  color: #026aa2;
+  margin-left: 6px;
+}
+
+.badge-closed {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.badge-status-live {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.badge-status-postponed,
+.badge-status-cancelled,
+.badge-status-abandoned {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.sub-hint {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.quick-shift-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-shift-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.empty-box {
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  margin-top: 12px;
+}
+
 .pager-bar {
   display: flex;
   justify-content: flex-end;

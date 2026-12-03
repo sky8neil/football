@@ -13,6 +13,7 @@ import {
   type AnomalyPersistenceResult,
   type PersistableAnomalyDecision,
 } from "./anomaly-persistence.js";
+import { isManualControlActive } from "./manual-match-control.js";
 
 export interface MatchAnomalyEvaluationResult {
   type: AnomalyType;
@@ -109,12 +110,22 @@ export class AnomalyEvaluationService {
       }
 
       const results: MatchAnomalyEvaluationResult[] = [];
+      const manualControlActive = isManualControlActive(match);
+      const decide = (decision: PersistableAnomalyDecision): PersistableAnomalyDecision =>
+        manualControlActive
+          ? {
+              open: false,
+              blocking: false,
+              resolve: { resolution: "manual_control_active", resolvedAt: serverNow },
+            }
+          : decision;
+
       results.push(
         await persistDecision(
           tx,
           match.match_id,
           AnomalyType.LiveSyncStale,
-          liveSyncStaleDecision(match.match_status, lastSuccessfulSyncAt, serverNow),
+          decide(liveSyncStaleDecision(match.match_status, lastSuccessfulSyncAt, serverNow)),
           staleDetails(lastSuccessfulSyncAt),
           serverNow,
         ),
@@ -125,13 +136,19 @@ export class AnomalyEvaluationService {
         match.period_anchor_at,
         serverNow,
       );
-      if (tooLongDecision !== null) {
+      if (tooLongDecision !== null || manualControlActive) {
         results.push(
           await persistDecision(
             tx,
             match.match_id,
             AnomalyType.LiveTooLong,
-            tooLongDecision,
+            decide(
+              tooLongDecision ?? {
+                open: false,
+                blocking: false,
+                resolve: { resolution: "manual_control_active", resolvedAt: serverNow },
+              },
+            ),
             liveTooLongDetails(match, serverNow),
             serverNow,
           ),
@@ -144,11 +161,13 @@ export class AnomalyEvaluationService {
           tx,
           match.match_id,
           AnomalyType.FinishedNoScore,
-          finishedNoScoreDecision(
-            match.match_status,
-            match.finish_detected_at,
-            hasLegalScore,
-            serverNow,
+          decide(
+            finishedNoScoreDecision(
+              match.match_status,
+              match.finish_detected_at,
+              hasLegalScore,
+              serverNow,
+            ),
           ),
           finishedNoScoreDetails(match, hasLegalScore),
           serverNow,

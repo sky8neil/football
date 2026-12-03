@@ -1243,6 +1243,14 @@ describe("handleGatewayRequest S7 routes", () => {
     ["POST", "/v1/admin/result-reviews/00000000-0000-4000-8000-000000000001/resolve", { reason: "test" }, 401],
     ["GET", "/v1/admin/audit-logs", undefined, 401],
     ["GET", "/v1/admin/teams", undefined, 401],
+    ["GET", "/v1/admin/matches", undefined, 401],
+    ["PATCH", "/v1/admin/matches/00000000-0000-4000-8000-000000000001/manual-control", {
+      match_status: "postponed",
+      reason: "test",
+    }, 401],
+    ["POST", "/v1/admin/matches/00000000-0000-4000-8000-000000000001/auto-mode", {
+      reason: "test",
+    }, 401],
     ["PATCH", "/v1/admin/teams/00000000-0000-4000-8000-000000000001", { name_zh: "阿森纳", reason: "test" }, 401],
     ["POST", "/v1/admin/teams/00000000-0000-4000-8000-000000000001/mappings", {
       provider: "openfoot",
@@ -1442,6 +1450,9 @@ describe("public_reads rate limit isolation by client_ip and user_id", () => {
     ["GET", "/v1/admin/teams/00000000-0000-4000-8000-000000000001"],
     ["GET", "/v1/admin/teams/00000000-0000-4000-8000-000000000001/mappings"],
     ["GET", "/v1/admin/matches/00000000-0000-4000-8000-000000000001/result-corrections"],
+    ["POST", "/v1/admin/matches"],
+    ["GET", "/v1/admin/matches/00000000-0000-4000-8000-000000000001/manual-control"],
+    ["GET", "/v1/admin/matches/00000000-0000-4000-8000-000000000001/auto-mode"],
     ["GET", "/v1/admin/rebuild/users/00000000-0000-4000-8000-000000000001"],
     ["GET", "/v1/admin/rebuild/rankings"],
     ["GET", "/v1/groups"],

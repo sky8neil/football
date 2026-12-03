@@ -1,7 +1,13 @@
 import { conflictError, validationError } from "../../domain/errors.js";
 import { isValidUuid } from "../../domain/ids.js";
-import type { AnomalyStatus, AnomalyType, LeagueId, MatchStatus, ResultSource, SettlementStatus } from "../../domain/enums.js";
+import type { AnomalyStatus, AnomalyType, LeagueId, MatchLivePhase, MatchStatus, ResultSource, SettlementStatus } from "../../domain/enums.js";
 import type { AdminMatchDetailService } from "../../application/admin-match-detail.js";
+import {
+  serializeManualControl,
+  serializeProviderLastObserved,
+  type AdminMatchManualControlResponse,
+  type AdminProviderLastObservedResponse,
+} from "./admin-matches.js";
 import { assertUnknownFields } from "./validation.js";
 import { defaultApiRateLimiter, type RateLimiter } from "./rate-limit.js";
 
@@ -45,6 +51,13 @@ export interface AdminMatchDetailResponseData {
   regular_home_score: number | null;
   regular_away_score: number | null;
   superseded_by: string | null;
+  kickoff_confirmed: boolean;
+  prediction_deadline_at: string | null;
+  prediction_closed_at: string | null;
+  control_mode: "auto" | "manual";
+  manual_control: AdminMatchManualControlResponse | null;
+  provider_last_observed: AdminProviderLastObservedResponse | null;
+  next_poll_at: string | null;
   home_team: AdminMatchDetailTeamResponse;
   away_team: AdminMatchDetailTeamResponse;
   open_anomalies: AdminMatchDetailAnomalyResponse[];
@@ -104,6 +117,13 @@ export async function getAdminMatchDetail(
         regular_home_score: match.regular_home_score,
         regular_away_score: match.regular_away_score,
         superseded_by: match.superseded_by,
+        kickoff_confirmed: match.kickoff_confirmed,
+        prediction_deadline_at: match.prediction_deadline_at?.toISOString() ?? null,
+        prediction_closed_at: match.prediction_closed_at?.toISOString() ?? null,
+        control_mode: match.control_mode === "manual" ? "manual" : "auto",
+        manual_control: serializeManualControl(match.manual_control ?? null),
+        provider_last_observed: serializeProviderLastObserved(match.provider_last_observed ?? null),
+        next_poll_at: match.next_poll_at?.toISOString() ?? null,
         home_team: {
           team_id: match.home_team_id,
           name: home_team?.name ?? match.home_team_id,

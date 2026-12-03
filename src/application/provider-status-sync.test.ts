@@ -1468,6 +1468,34 @@ describe("F35 scheduled 开球变化重算 next_poll_at", () => {
     });
   });
 
+  it("手动控制模式下 Provider 状态同步只读观测、不覆盖状态且不创建阻塞异常", async () => {
+    const { repo } = await setup(
+      makeMatch({ control_mode: "manual", match_status: MatchStatus.Postponed }),
+    );
+    const outcome = await new ProviderStatusSyncService(repo).applyLiveFixture(
+      makeFixture(),
+      {},
+      SECOND_NOW,
+    );
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: MATCH_ID,
+      match_status: MatchStatus.Postponed,
+    });
+    const persisted = await repo.matches.findById(MATCH_ID);
+    expect(persisted?.match_status).toBe(MatchStatus.Postponed);
+    expect(persisted?.live_phase).toBeUndefined();
+    expect(persisted?.prediction_closed_at).toBeNull();
+    expect(persisted?.provider_last_observed).toMatchObject({
+      provider: "api_football",
+      match_status: MatchStatus.Live,
+      raw_status: "1H",
+      observed_at: SECOND_NOW,
+    });
+    const anomalies = await repo.anomalies.findOpenByMatch?.(MATCH_ID);
+    expect(anomalies ?? []).toEqual([]);
+  });
+
   it("postponed / cancelled / abandoned 落库清空 next_poll_at 并从到期查询移除", async () => {
     const duePoll = new Date("2026-08-09T00:57:00.000Z");
     const queryAt = new Date("2026-08-09T01:00:00.000Z");
