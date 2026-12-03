@@ -1,67 +1,28 @@
 /**
  * 重复球队审计（只读）。
  *
- * 背景：2026-12-02 v0.3beta 上线国内杯赛时，ProviderTeamSyncService 还没有队名复用逻辑，
- * 一次性给杯赛建了 745 支球队，其中 93 支与五大联赛既有球队重复（英文名、无中文名），
- * 直接导致杯赛里豪门显示英文。事后靠一次性脚本收敛，脚本没入库（docs/v0.33beta.md:273）。
+ * 背景：2026-12-02 v0.3beta 上线国内杯赛时，BSD 作为新数据源首次同步球队，
+ * 93 支五大联赛球队在库里早已由 football_data 存在（Arsenal FC / fd:57），
+ * BSD 用新 id（18）不认识它们，于是建了同名新队（Arsenal）。收敛靠一次性脚本，
+ * 脚本没入库（docs/v0.33beta.md:273）。
  *
- * 本脚本就是那个缺失的可重复工具：扫全表找出「同一家俱乐部存在多条活跃球队记录」，
- * 默认只读，发现重复时以非 0 退出，方便挂到 cron / CI 当哨兵。
+ * 判定分两级，因为「同名」有两种可信度：
+ *   alias_exact —— canonicalAliasKey 完全相同（含别名表），可信度高
+ *   core_only   —— 只有剥掉 FC/SC/CA 等前后缀后才相同（Arsenal vs Arsenal FC），
+ *                  可能是同一队的别名，也可能是同城两家不同俱乐部（SC Bastia / CA Bastia），
+ *                  只报「需人工确认」，不当成确定重复
  *
  * 用法：
  *   node scripts/team-dedup-audit.mjs            # 只报告
  *   node scripts/team-dedup-audit.mjs --json     # 机器可读
- *   node scripts/team-dedup-audit.mjs --strict   # 有重复即退出 1（默认已是这个行为）
  *   node scripts/team-dedup-audit.mjs --no-strict
+ * 默认有可疑即退出 1，方便挂 cron 当哨兵。
  */
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-
-/**
- * 按规范化队名分组，只保留「同一联赛体系内可能被同步合并」的组：
- * 同一 league_id、或两条联赛互为父子（杯赛 ↔ 顶级联赛）、或其中一条是欧冠跨联赛。
- * 不同国家的同名球队（如各地的 "Nacional"）不会被误报。
- */
-export function findSuspiciousDuplicateGroups(teams, canonicalAliasKey, leagueById) {
-  const groups = new Map();
-  for (const team of teams) {
-    if (team.status !== "active") continue;
-    const key = canonicalAliasKey(team.name);
-    if (key.length === 0) continue;
-    const list = groups.get(key) ?? [];
-    list.push(team);
-    groups.set(key, list);
-  }
-
-  const suspicious = [];
-  for (const [key, list] of groups) {
-    if (list.length < 2) continue;
-    const pairs = [];
-    for (let i = 0; i < list.length; i += 1) {
-      for (let j = i + 1; j < list.length; j += 1) {
-        const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
-        if (relation !== null) pairs.push({ left: i, right: j, relation });
-      }
-    }
-    if (pairs.length === 0) continue;
-    suspicious.push({
-      key,
-      members: list
-        .map((team) => ({
-          team_id: team.team_id,
-          name: team.name,
-          name_zh: team.name_zh ?? null,
-          league_id: team.league_id,
-        }))
-        .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
-      pairs,
-    });
-  }
-  return suspicious.sort((a, b) => a.key.localeCompare(b.key));
-}
 
 /** 返回两条球队记录之间的联赛关系，null 表示不该被当成重复。 */
 export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
@@ -75,6 +36,88 @@ export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
   if (leftLeagueId === "champions_league" && right.is_cup === false) return "champions_league";
   if (rightLeagueId === "champions_league" && left.is_cup === false) return "champions_league";
   return null;
+}
+
+/**
+ * 找出「同一支球队存在多条活跃记录」的组。
+ * keys = { alias(name), core(name) }，两者都来自生产同一套归一函数，避免脚本漂移。
+ */
+export function findSuspiciousDuplicateGroups(teams, keys, leagueById) {
+  const active = teams.filter(
+    (team) => team.status === "active" && typeof team.name === "string" && team.name.trim().length > 0,
+  );
+
+  const aliasGroups = new Map();
+  for (const team of active) {
+    const key = keys.alias(team.name);
+    if (key.length === 0) continue;
+    const list = aliasGroups.get(key) ?? [];
+    list.push(team);
+    aliasGroups.set(key, list);
+  }
+
+  const claimed = new Set();
+  const groups = [];
+  const push = (matchKind, key, list) => {
+    if (list.length < 2) return;
+    const pairs = [];
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
+        if (relation !== null) pairs.push({ relation });
+      }
+    }
+    if (pairs.length === 0) return;
+    groups.push({
+      key,
+      match_kind: matchKind,
+      members: list
+        .map((team) => ({
+          team_id: team.team_id,
+          name: team.name,
+          name_zh: team.name_zh ?? null,
+          league_id: team.league_id,
+        }))
+        .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
+      pairs,
+    });
+  };
+
+  for (const [key, list] of aliasGroups) {
+    if (list.length < 2) continue;
+    for (const team of list) claimed.add(team.team_id);
+    push("alias_exact", key, list);
+  }
+
+  // 二级：只看第一级没并进任何组的队，按「去前后缀核心名」再分一次。
+  // 单词元核心（如 "Milan"）也照报，但标记 single_token_core，提示歧义更高、必须人工确认。
+  const coreGroups = new Map();
+  for (const team of active) {
+    if (claimed.has(team.team_id)) continue;
+    const core = keys.core(team.name);
+    if (core.length === 0) continue;
+    const list = coreGroups.get(core) ?? [];
+    list.push(team);
+    coreGroups.set(core, list);
+  }
+  for (const [key, list] of coreGroups) {
+    const before = groups.length;
+    push("core_only", key, list);
+    if (groups.length > before && key.split(" ").length < 2) {
+      groups[groups.length - 1].single_token_core = true;
+    }
+  }
+
+  return groups.sort((a, b) => a.match_kind.localeCompare(b.match_kind) || a.key.localeCompare(b.key));
+}
+
+/** 活跃球队里没有任何 provider 映射的那些——同源重复的真正入口（96 支事故就是这个形态）。 */
+export function findUnboundTeams(teams, mappings) {
+  const bound = new Set(mappings.map((mapping) => mapping.team_id));
+  return teams
+    .filter((team) => team.status === "active" && !bound.has(team.team_id))
+    .map((team) => ({ team_id: team.team_id, name: team.name, name_zh: team.name_zh ?? null, league_id: team.league_id }))
+    .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name));
 }
 
 function required(value, message) {
@@ -95,7 +138,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
   const schema = required(env.FOOTBALL_DATABASE_SCHEMA, "FOOTBALL_DATABASE_SCHEMA is required");
   const namespace = required(env.FOOTBALL_RESOURCE_NAMESPACE, "FOOTBALL_RESOURCE_NAMESPACE is required");
 
-  const { canonicalAliasKey } = await import("../dist/application/provider-team-sync.js");
+  const { canonicalAliasKey, normalizeTeamCore } = await import("../dist/application/provider-team-sync.js");
   const { findSupportedLeagueById } = await import("../dist/domain/config.js");
   const { createPostgresAppRepository } = await import("../dist/gateway/repository-factory.js");
   const pg = await import("pg");
@@ -109,23 +152,48 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       resource_namespace: namespace,
     });
     const teams = await repo.teams.findAll();
-    const groups = findSuspiciousDuplicateGroups(teams, canonicalAliasKey, findSupportedLeagueById);
+    const mappings = (await repo.teamProviderMappings.findAll?.()) ?? [];
+    const groups = findSuspiciousDuplicateGroups(
+      teams,
+      { alias: canonicalAliasKey, core: normalizeTeamCore },
+      findSupportedLeagueById,
+    );
+    const unbound = mappings.length > 0 ? findUnboundTeams(teams, mappings) : [];
     const active = teams.filter((team) => team.status === "active").length;
     const inactive = teams.length - active;
+    const exact = groups.filter((group) => group.match_kind === "alias_exact").length;
+    const core = groups.filter((group) => group.match_kind === "core_only").length;
 
     if (values.json === true) {
-      console.log(JSON.stringify({ active, inactive, suspicious_groups: groups.length, groups }, null, 2));
+      console.log(JSON.stringify({
+        active,
+        inactive,
+        alias_exact_groups: exact,
+        core_only_groups: core,
+        unbound_active_teams: unbound.length,
+        groups,
+        unbound,
+      }, null, 2));
     } else {
       console.log(`活跃球队 ${active} 支 / 失活 ${inactive} 支`);
-      console.log(groups.length === 0 ? "未发现疑似重复球队 ✅" : `发现 ${groups.length} 组疑似重复球队 ❌`);
+      console.log(`确定重复 ${exact} 组 / 疑似需人工确认 ${core} 组 / 无映射活跃队 ${unbound.length} 支`);
       for (const group of groups) {
-        console.log(`\n[${group.key}]`);
+        const tag = group.match_kind === "alias_exact" ? "确定" : "待确认";
+        console.log(`\n[${tag}] ${group.key}  (${group.pairs[0]?.relation ?? "-"})`);
         for (const member of group.members) {
           console.log(`  ${member.league_id.padEnd(16)} ${member.name}${member.name_zh === null ? "" : ` / ${member.name_zh}`}  ${member.team_id}`);
         }
       }
+      if (unbound.length > 0) {
+        console.log("\n[无 provider 映射的活跃球队]");
+        for (const team of unbound.slice(0, 20)) {
+          console.log(`  ${team.league_id.padEnd(16)} ${team.name}  ${team.team_id}`);
+        }
+        if (unbound.length > 20) console.log(`  …另有 ${unbound.length - 20} 支`);
+      }
+      if (groups.length === 0 && unbound.length === 0) console.log("\n未发现重复球队，也没有无映射的活跃队 ✅");
     }
-    if (strict && groups.length > 0) process.exitCode = 1;
+    if (strict && (groups.length > 0 || unbound.length > 0)) process.exitCode = 1;
   } finally {
     await pool.end();
   }

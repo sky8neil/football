@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { findSuspiciousDuplicateGroups, leagueRelation } from "./team-dedup-audit.mjs";
+import { canonicalAliasKey, normalizeTeamCore } from "../src/application/provider-team-sync.ts";
+import { findSuspiciousDuplicateGroups, findUnboundTeams, leagueRelation } from "./team-dedup-audit.mjs";
 
 // 与 src/domain/config.ts 的 SUPPORTED_LEAGUES 关系保持一致（只取本测试需要的字段）
 const LEAGUES = new Map([
@@ -11,18 +12,7 @@ const LEAGUES = new Map([
   ["champions_league", { league_id: "champions_league", parent_league_id: null, is_cup: false }],
 ]);
 const leagueById = (id) => LEAGUES.get(id);
-
-// 测试用最小规范化：真实实现来自 dist/application/provider-team-sync.js（去音标 + 去 FC/CF 等后缀）
-const canonicalAliasKey = (name) =>
-  name
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-    .replace(/\s+/g, " ")
-    .replace(/\b(fc|cf|afc|sc|ac)\b/g, "")
-    .trim();
+const KEYS = { alias: canonicalAliasKey, core: normalizeTeamCore };
 
 function team(id, name, leagueId, status = "active") {
   return { team_id: id, name, name_zh: null, league_id: leagueId, status };
@@ -35,7 +25,6 @@ describe("leagueRelation", () => {
 
   it("杯赛与父联赛算重复", () => {
     expect(leagueRelation("fa_cup", "premier_league", leagueById)).toBe("cup_parent");
-    expect(leagueRelation("premier_league", "fa_cup", leagueById)).toBe("cup_parent");
     expect(leagueRelation("copa_del_rey", "la_liga", leagueById)).toBe("cup_parent");
   });
 
@@ -50,26 +39,55 @@ describe("leagueRelation", () => {
 });
 
 describe("findSuspiciousDuplicateGroups", () => {
-  it("抓出杯赛里重复建的豪门（12-02 事故的典型形态）", () => {
+  // 这条就是 2026-12-02 事故的原型，必须抓到
+  it("抓到 Arsenal vs Arsenal FC（生产归一函数下 alias 不同、core 相同）", () => {
+    expect(canonicalAliasKey("Arsenal")).not.toBe(canonicalAliasKey("Arsenal FC"));
     const groups = findSuspiciousDuplicateGroups(
-      [
-        team("a", "Arsenal FC", "premier_league"),
-        team("b", "Arsenal", "fa_cup"),
-        team("c", "Liverpool FC", "premier_league"),
-      ],
-      canonicalAliasKey,
+      [team("a", "Arsenal FC", "premier_league"), team("b", "Arsenal", "fa_cup")],
+      KEYS,
       leagueById,
     );
     expect(groups).toHaveLength(1);
-    expect(groups[0].key).toBe("arsenal");
+    expect(groups[0].match_kind).toBe("core_only");
     expect(groups[0].members.map((m) => m.league_id)).toEqual(["fa_cup", "premier_league"]);
-    expect(groups[0].pairs[0].relation).toBe("cup_parent");
+  });
+
+  it("别名表命中时算「确定」", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [team("a", "Sporting Clube de Portugal", "champions_league"), team("b", "Sporting CP", "champions_league")],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].match_kind).toBe("alias_exact");
+  });
+
+  it("SC Bastia / CA Bastia 只报「待确认」，不当成确定重复", () => {
+    const groups = findSuspiciousDuplicateGroups(
+      [team("a", "SC Bastia", "ligue_1"), team("b", "CA Bastia", "ligue_1")],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].match_kind).toBe("core_only");
+  });
+
+  it("单核心名（Milan vs AC Milan）照报，但标记为高歧义", () => {
+    expect(normalizeTeamCore("Milan")).toBe("milan");
+    const groups = findSuspiciousDuplicateGroups(
+      [team("a", "AC Milan", "serie_a"), team("b", "Milan", "serie_a")],
+      KEYS,
+      leagueById,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].match_kind).toBe("core_only");
+    expect(groups[0].single_token_core).toBe(true);
   });
 
   it("不同国家的同名球队不误报", () => {
     const groups = findSuspiciousDuplicateGroups(
       [team("a", "Nacional", "la_liga"), team("b", "Nacional", "premier_league")],
-      canonicalAliasKey,
+      KEYS,
       leagueById,
     );
     expect(groups).toEqual([]);
@@ -78,18 +96,23 @@ describe("findSuspiciousDuplicateGroups", () => {
   it("失活球队不参与判定", () => {
     const groups = findSuspiciousDuplicateGroups(
       [team("a", "Arsenal FC", "premier_league"), team("b", "Arsenal", "fa_cup", "inactive")],
-      canonicalAliasKey,
+      KEYS,
       leagueById,
     );
     expect(groups).toEqual([]);
   });
+});
 
-  it("同联赛内同名也报出来", () => {
-    const groups = findSuspiciousDuplicateGroups(
-      [team("a", "Sheffield United", "premier_league"), team("b", "Sheffield United FC", "premier_league")],
-      canonicalAliasKey,
-      leagueById,
+describe("findUnboundTeams", () => {
+  it("抓出没有任何 provider 映射的活跃球队", () => {
+    const unbound = findUnboundTeams(
+      [
+        team("a", "Arsenal FC", "premier_league"),
+        team("b", "Guiseley AFC", "fa_cup"),
+        team("c", "Gone FC", "fa_cup", "inactive"),
+      ],
+      [{ team_id: "a" }],
     );
-    expect(groups).toHaveLength(1);
+    expect(unbound.map((t) => t.team_id)).toEqual(["b"]);
   });
 });

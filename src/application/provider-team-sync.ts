@@ -99,7 +99,8 @@ export function canonicalAliasKey(name: string): string {
   return CANONICAL_CLUB_ALIAS_MAP.get(basic) ?? basic;
 }
 
-function normalizeTeamCore(name: string): string {
+/** 去掉俱乐部前后缀（FC/SC/CA…）与年份后的核心名，供审计做「疑似同队」二级判定。 */
+export function normalizeTeamCore(name: string): string {
   return canonicalAliasKey(name)
     .split(" ")
     .filter((tok) => tok.length > 0 && !/^(18\d{2}|19\d{2})$/.test(tok) && !CLUB_AFFIX_TOKENS.has(tok))
