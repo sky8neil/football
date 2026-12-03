@@ -1613,8 +1613,9 @@ describe("matches page gateway workflows", () => {
     expect(wxss).toMatch(/\.pred-editor\s*\{[^}]*align-items:\s*flex-end;/);
     expect(wxss).toMatch(/\.stepper-sep\s*\{[^}]*flex:\s*none;\s*height:\s*var\(--stepper-button-size\);\s*line-height:\s*var\(--stepper-button-size\);/);
 
-    // F6: 7 leagues distributed cleanly without clipping
-    expect(wxss).toMatch(/\.league\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0;[^}]*margin-right:\s*4px;/);
+    // F6: 7 leagues rendered as square horizontally scrollable tiles
+    expect(wxss).toMatch(/\.leagues\s*\{[^}]*white-space:\s*nowrap;/);
+    expect(wxss).toMatch(/\.league\s*\{[^}]*display:\s*inline-flex;[^}]*width:\s*52px;[^}]*height:\s*52px;/);
 
     // F7: monogram badges
     expect(wxml).toContain("item.homeIsPlaceholder");

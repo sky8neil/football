@@ -4,7 +4,7 @@
   <view class="welcome"><view class="welcome-avatar">{{avatarText}}</view><view class="welcome-copy"><view class="welcome-title">{{nickname}}，今天看哪场？</view></view></view>
 
   <view class="leagues-wrap">
-    <scroll-view class="leagues" scroll-x enable-flex scroll-with-animation>
+    <scroll-view class="leagues" scroll-x scroll-with-animation>
       <view wx:for="{{leagues}}" wx:key="id" class="league {{item.id === selectedLeague ? 'active' : ''}}" data-id="{{item.id}}" bindtap="onLeagueTap">
         <image class="league-logo" src="{{item.logo}}" mode="aspectFit"></image>
         <view class="league-label"><text>{{item.name}}</text></view>
@@ -20,7 +20,7 @@
     </scroll-view>
   </view>
 
-  <view class="hint"><text>{{hintText}}</text><text wx:if="{{recentScore !== null && recentScore !== undefined}}">最近成绩 <text class="hint-plus">+{{recentScore}}</text></text></view>
+  <view wx:if="{{recentScore !== null && recentScore !== undefined}}" class="hint"><text></text><text>最近成绩 <text class="hint-plus">+{{recentScore}}</text></text></view>
 
   <view class="results {{resultsTransition}}">
     <view wx:if="{{state === 'loading'}}" class="loading-skeleton" aria-label="加载中">
