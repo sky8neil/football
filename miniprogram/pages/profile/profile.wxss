@@ -176,7 +176,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .page .card { border-radius: 16px; border: 1px solid var(--ui-line); box-shadow: var(--ui-shadow); }
 .page .card:not(.hero):not(.next-level-panel) { background: var(--ui-card); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 .page .html-h2, .page .upgrade-heading .html-h2 { font-size: 15px; line-height: 1.5; font-weight: 700; }
-.page .eyebrow { font-size: 11px; line-height: 1.5; font-weight: 600; color: var(--ui-secondary); }
+.page .eyebrow { font-size: 15px; line-height: 1.5; font-weight: 700; letter-spacing: normal; color: var(--ui-secondary); }
 .page .section-title { margin: 22px 0 10px; }
 .page .section-title .html-p, .page .text-button, .page .stats-footer,
 .page .group-copy .html-small, .page .group-actions button,
