@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { AnomalyType, MatchStatus, Provider, SettlementStatus } from "../domain/enums.js";
 import { MVP_SEASON } from "../domain/config.js";
-import { newUuid } from "../domain/ids.js";
+import { newUuid, deterministicUuid } from "../domain/ids.js";
 import { MatchStage } from "../domain/match-stage.js";
 import type { Team, TeamProviderMapping } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
@@ -61,7 +61,7 @@ describe("Provider schedule discovery", () => {
     raw.league.season = 2025;
     const fixture = normalizeFixture(raw).fixture;
     const result = await new ProviderScheduleSyncService(repo).discover(fixture, {}, new Date("2027-01-02T00:00:00Z"), "2025_2026");
-    expect((await repo.matches.findById(result.match_id))?.season_id).toBe("2025_2026");
+    expect((await repo.matches.findById(result.match_id!))?.season_id).toBe("2025_2026");
     expect(await repo.seasonTeams.findByLeagueSeason("premier_league", "2025_2026")).toEqual([]);
   });
   it("显式目标季与来源赛季不符时记录 league.season 诊断", async () => {
@@ -80,7 +80,7 @@ describe("Provider schedule discovery", () => {
     delete (raw.league as { season?: unknown }).season;
     const result = await new ProviderFixtureSyncService(repo).applyFixture(raw, {}, new Date("2027-01-02T00:00:00Z"), "2025_2026");
     expect(result.kind).toBe("applied");
-    if (result.match_id) expect((await repo.matches.findById(result.match_id))?.season_id).toBe("2025_2026");
+    if (result.match_id) expect((await repo.matches.findById(result.match_id!))?.season_id).toBe("2025_2026");
   });
   it.each([MatchStatus.Scheduled, MatchStatus.Postponed])("新来源 ID 归并非终态候选 %s 并保留历史字段", async (status) => {
     const repo = new InMemoryRepository();
@@ -366,16 +366,20 @@ describe("Provider schedule discovery", () => {
     });
   });
 
-  it("缺少 Provider 球队 mapping 时 fail closed 且不创建比赛事实", async () => {
+  it("缺少 Provider 球队 mapping 时单场跳过、写 team_mapping_missing 且不创建比赛事实", async () => {
     const repo = new InMemoryRepository();
     const homeTeamId = newUuid();
     await repo.teams.insert(makeTeam(homeTeamId));
     await repo.teamProviderMappings.insert(makeTeamMapping(homeTeamId, "40"));
     const fixture = makeApiFixture({ fixtureId: 1100102, statusShort: "NS" });
 
-    await expect(
-      new ProviderFixtureSyncService(repo).applyFixture(fixture, { fixture }, NOW),
-    ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(fixture, { fixture }, NOW);
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "team_mapping_missing",
+      provider_match_id: "1100102",
+    });
     await expect(repo.matches.findBySeason(MVP_SEASON.season_id)).resolves.toEqual([]);
     await expect(
       repo.matchProviderMappings.findByProviderAndExternalId(
@@ -383,6 +387,66 @@ describe("Provider schedule discovery", () => {
         "1100102",
       ),
     ).resolves.toBeNull();
+
+    const anomalyKey = `${deterministicUuid(
+      `team_mapping_missing:${Provider.ApiFootball}:41`,
+    )}:${AnomalyType.ProviderDataInvalid}`;
+    await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
+      blocking: false,
+      details: expect.objectContaining({
+        entity_type: "team",
+        reason: "team_mapping_missing",
+        provider_team_id: "41",
+        side: "away",
+        provider_match_id: "1100102",
+      }),
+    });
+  });
+
+  it("缺少球队 mapping 的 live fixture 同样单场跳过而不抛错", async () => {
+    const repo = new InMemoryRepository();
+    const homeTeamId = newUuid();
+    await repo.teams.insert(makeTeam(homeTeamId));
+    await repo.teamProviderMappings.insert(makeTeamMapping(homeTeamId, "40"));
+    const fixture = makeApiFixture({ fixtureId: 1100104, statusShort: "1H" });
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(fixture, { fixture }, NOW);
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "team_mapping_missing",
+    });
+    await expect(repo.matches.findBySeason(MVP_SEASON.season_id)).resolves.toEqual([]);
+  });
+
+  it("球队 mapping 指向失活队时单场跳过并写 inactive_team_mapped", async () => {
+    const repo = new InMemoryRepository();
+    const homeTeamId = newUuid();
+    const awayTeamId = newUuid();
+    await repo.teams.insert({ ...makeTeam(homeTeamId), status: "inactive" });
+    await repo.teams.insert(makeTeam(awayTeamId));
+    await repo.teamProviderMappings.insert(makeTeamMapping(homeTeamId, "40"));
+    await repo.teamProviderMappings.insert(makeTeamMapping(awayTeamId, "41"));
+    const fixture = makeApiFixture({ fixtureId: 1100103, statusShort: "NS" });
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(fixture, { fixture }, NOW);
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "inactive_team_mapped",
+    });
+    const anomalyKey = `${deterministicUuid(
+      `team_identity_review:${Provider.ApiFootball}:40`,
+    )}:${AnomalyType.ProviderDataInvalid}`;
+    await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
+      blocking: false,
+      details: expect.objectContaining({
+        entity_type: "team",
+        reason: "inactive_team_mapped",
+        team_id: homeTeamId,
+        side: "home",
+      }),
+    });
   });
 
   it("改期归并强制继承已关闭 prediction_closed_at，拒绝合并 Live/已开赛，并校验 round_id (A-S3-03)", async () => {
@@ -494,7 +558,7 @@ describe("Provider schedule discovery", () => {
       {},
       new Date("2026-08-08T00:00:00.000Z"),
     );
-    expect((await repo.matches.findById(outcome.match_id))?.next_poll_at).toEqual(
+    expect((await repo.matches.findById(outcome.match_id!))?.next_poll_at).toEqual(
       new Date("2026-08-09T00:57:00.000Z"),
     );
   });
@@ -524,7 +588,7 @@ describe("Provider schedule discovery", () => {
       round: "Round of 16",
     })).fixture;
     const outcome = await new ProviderScheduleSyncService(repo).discover(fixture, {}, NOW);
-    const match = await repo.matches.findById(outcome.match_id);
+    const match = await repo.matches.findById(outcome.match_id!);
     expect(match).toMatchObject({
       round_name: "Round of 16",
       stage: MatchStage.RoundOf16,
@@ -542,7 +606,7 @@ describe("Provider schedule discovery", () => {
     raw.fixture.round_stage = "final";
     const fixture = normalizeFixture(raw).fixture;
     const outcome = await new ProviderScheduleSyncService(repo).discover(fixture, {}, NOW);
-    const match = await repo.matches.findById(outcome.match_id);
+    const match = await repo.matches.findById(outcome.match_id!);
     expect(match).toMatchObject({
       round_name: "07",
       stage: MatchStage.Final,
@@ -558,7 +622,7 @@ describe("Provider schedule discovery", () => {
       round: "1/8",
     })).fixture;
     const outcome = await new ProviderScheduleSyncService(repo).discover(fixture, {}, NOW);
-    const match = await repo.matches.findById(outcome.match_id);
+    const match = await repo.matches.findById(outcome.match_id!);
     expect(match).toMatchObject({
       round_name: "1/8",
       stage: MatchStage.RoundOf16,
@@ -574,7 +638,7 @@ describe("Provider schedule discovery", () => {
       round: "Regular Season - 14",
     })).fixture;
     const outcome = await new ProviderScheduleSyncService(repo).discover(fixture, {}, NOW);
-    const match = await repo.matches.findById(outcome.match_id);
+    const match = await repo.matches.findById(outcome.match_id!);
     expect(match).toMatchObject({
       round_name: "Regular Season - 14",
       stage: null,

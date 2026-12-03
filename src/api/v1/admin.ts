@@ -50,6 +50,25 @@ export type {
   GetAdminMatchDetailInput,
   GetAdminMatchDetailSuccessResponse,
 } from "./admin-match-detail.js";
+export {
+  getAdminMatches,
+  patchAdminManualMatchControl,
+  postAdminResumeMatchAuto,
+  validateAutoModePayload,
+  validateManualControlPayload,
+} from "./admin-matches.js";
+export type {
+  AdminMatchAutoModeInput,
+  AdminMatchListItemResponse,
+  AdminMatchManualControlInput,
+  AdminMatchManualControlResponse,
+  AdminMatchTeamResponse,
+  AdminManualControlSuccessResponse,
+  AdminProviderLastObservedResponse,
+  AdminResumeAutoSuccessResponse,
+  GetAdminMatchesInput,
+  GetAdminMatchesSuccessResponse,
+} from "./admin-matches.js";
 
 const ADMIN_RESULT_CORRECTION_FIELDS = new Set([
   "expected_result_version",

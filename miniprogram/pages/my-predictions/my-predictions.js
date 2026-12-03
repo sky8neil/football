@@ -655,4 +655,14 @@ Page({
     if (!this.data.filterReady) this.loadFilters();
     return this.loadFirstPage();
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultShare();
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultTimeline();
+  },
 });

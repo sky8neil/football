@@ -118,6 +118,22 @@ export function createAdminApiClient(options = {}) {
       return request("GET", "/admin/anomalies", { query: params });
     },
 
+    listMatches(params = {}) {
+      return request("GET", "/admin/matches", { query: params });
+    },
+
+    setManualMatchControl(matchId, payload) {
+      return request("PATCH", `/admin/matches/${encodeURIComponent(matchId)}/manual-control`, {
+        body: payload,
+      });
+    },
+
+    resumeMatchAuto(matchId, { reason }) {
+      return request("POST", `/admin/matches/${encodeURIComponent(matchId)}/auto-mode`, {
+        body: { reason },
+      });
+    },
+
     resolveAnomaly(anomalyId, { reason }) {
       return request("POST", `/admin/anomalies/${encodeURIComponent(anomalyId)}/resolve`, {
         body: { reason },

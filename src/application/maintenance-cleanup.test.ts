@@ -317,7 +317,6 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
       "result_changed",
       "provider_conflict",
       "admin_conflict",
-      "provider_error",
     ] as const;
     const rows: StoredRow[] = [];
     for (const [idx, eventType] of eventTypes.entries()) {
@@ -334,6 +333,40 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
     expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((row) => row._id)).toEqual(
       eventTypes.flatMap((_, idx) => [`exact-${idx}`, `keep-${idx}`]),
     );
+  });
+
+  it("provider_error 快照超过 14 天删除，14–180 天内的非错误快照保留", async () => {
+    const { db, store } = makeCleanupFakeDb({
+      provider_snapshots: [
+        {
+          _id: "err-15d",
+          event_type: "provider_error",
+          created_at: new Date(NOW.getTime() - 15 * DAY_MS),
+        },
+        {
+          _id: "err-13d",
+          event_type: "provider_error",
+          created_at: new Date(NOW.getTime() - 13 * DAY_MS),
+        },
+        {
+          _id: "result-40d",
+          event_type: "result_observed",
+          created_at: new Date(NOW.getTime() - 40 * DAY_MS),
+        },
+        {
+          _id: "discovered-179d",
+          event_type: "discovered",
+          created_at: new Date(NOW.getTime() - 179 * DAY_MS),
+        },
+      ],
+    });
+    const res = await new MaintenanceCleanupService({ db, namespace: NS }).run(NOW);
+    expect(res.deleted.provider_snapshots).toBe(1);
+    expect(store.get(cloudBaseCollectionName(NS, "provider_snapshots"))?.map((row) => row._id)).toEqual([
+      "err-13d",
+      "result-40d",
+      "discovered-179d",
+    ]);
   });
 
   it("只清理超过 15 天的 football_data 快照，其他 provider_snapshots 保留", async () => {
@@ -459,13 +492,13 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
     });
     const result = await service.run(NOW, onProgress);
 
-    // 5 条 football_data：2+2+1；4 条超 180 天：2+2 后补一次 0 才停。0 批不计入删除数。
-    expect(snapshotRemoved).toEqual([2, 2, 1, 2, 2, 0]);
+    // 5 条 football_data：2+2+1；provider_error 目标空删一批；4 条超 180 天：2+2 后补一次 0 才停。
+    expect(snapshotRemoved).toEqual([2, 2, 1, 0, 2, 2, 0]);
     expect(result.deleted.provider_snapshots).toBe(9);
     expect(result.truncated).toBe(false);
     expect(onProgress).toHaveBeenCalledTimes(seenSizes.length);
     // usage 两组 + sync_logs 各空删一批，然后才是快照批次。
-    expect(seenSizes).toEqual([12, 12, 12, 10, 8, 7, 5, 3, 3]);
+    expect(seenSizes).toEqual([12, 12, 12, 10, 8, 7, 7, 5, 3, 3]);
     expect(store.get(table)?.map((row) => row._id)).toEqual([
       "fd-14d",
       "bsd-179d",
@@ -544,8 +577,8 @@ describe("MaintenanceCleanupService [Slice 5.4]", () => {
       truncated: true,
       deleted: expect.objectContaining({ provider_snapshots: 8 }),
     }));
-    // usage 两组 + sync_logs + 两个快照目标各 2 批。
-    expect(onProgress).toHaveBeenCalledTimes(7);
+    // usage 两组 + sync_logs + 三个快照目标（football_data / provider_error / 180天全量）各最多 2 批。
+    expect(onProgress).toHaveBeenCalledTimes(8);
   });
 
   it("续租回调抛错时立即中止，后续批次不再删除", async () => {

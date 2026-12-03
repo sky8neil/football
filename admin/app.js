@@ -201,7 +201,7 @@ const api = createAdminApiClient({
 });
 
 function populateStaticSelects() {
-  for (const selectId of ["teams-league-filter", "seasons-league-filter"]) {
+  for (const selectId of ["teams-league-filter", "seasons-league-filter", "matches-league-filter"]) {
     const leagueSelect = el(selectId);
     for (const league of LEAGUES) {
       const opt = document.createElement("option");
@@ -246,6 +246,7 @@ function switchTab(tab) {
   });
   if (tab === "anomalies") void loadAnomalies();
   if (tab === "reviews") void loadResultReviews();
+  if (tab === "matches") void loadMatches();
   if (tab === "teams") void loadTeams();
   if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
@@ -853,6 +854,332 @@ async function loadAuditLogs(transition = null) {
   }
 }
 
+const MATCH_STATUS_TEXT = {
+  scheduled: "未开赛",
+  postponed: "延期",
+  live: "进行中",
+  cancelled: "取消",
+  abandoned: "腰斩",
+  finished: "已完赛",
+};
+
+const MATCH_CONTROL_MODE_TEXT = {
+  auto: "自动",
+  manual: "手动接管",
+};
+
+let matchesRequestSerial = 0;
+let currentMatchItem = null;
+let originalKickoffInput = "";
+const PREDICTION_LOCK_MINUTES = 10;
+
+function formatBeijingDateTime(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+}
+
+function toBeijingInputValue(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const shifted = new Date(date.getTime() + 8 * 60 * 60_000);
+  return shifted.toISOString().slice(0, 16);
+}
+
+function fromBeijingInputValue(value) {
+  if (!value) return null;
+  const date = new Date(`${value}:00.000+08:00`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function computeDeadlineFromKickoff(kickoffDate) {
+  if (kickoffDate === null) return null;
+  return new Date(kickoffDate.getTime() - PREDICTION_LOCK_MINUTES * 60_000);
+}
+
+function teamLabel(team) {
+  if (!team) return "—";
+  return team.name_zh || team.name || team.team_id;
+}
+
+function renderMatchRows(items) {
+  const tbody = el("matches-tbody");
+  tbody.textContent = "";
+  setVisible(el("matches-empty"), items.length === 0);
+  for (const item of items) {
+    const tr = document.createElement("tr");
+
+    tr.appendChild(makeCell(`${item.league_id} / ${item.round_name ?? item.round_id ?? "—"}`));
+
+    const teamsCell = document.createElement("td");
+    teamsCell.textContent = `${teamLabel(item.home_team)} vs ${teamLabel(item.away_team)}`;
+    tr.appendChild(teamsCell);
+
+    tr.appendChild(makeCell(formatBeijingDateTime(item.kickoff_at)));
+
+    const statusCell = document.createElement("td");
+    const statusBadge = makeBadge(
+      MATCH_STATUS_TEXT[item.match_status] ?? item.match_status,
+      `badge-status-${item.match_status}`,
+    );
+    statusCell.appendChild(statusBadge);
+    if (item.prediction_closed_at) {
+      statusCell.appendChild(document.createTextNode(" "));
+      statusCell.appendChild(makeBadge("预测已关闭", "badge-closed"));
+    } else if (item.prediction_deadline_at) {
+      const tip = document.createElement("div");
+      tip.className = "sub-hint";
+      tip.textContent = `截止 ${formatBeijingDateTime(item.prediction_deadline_at)}`;
+      statusCell.appendChild(tip);
+    }
+    tr.appendChild(statusCell);
+
+    const modeCell = document.createElement("td");
+    modeCell.appendChild(
+      makeBadge(
+        MATCH_CONTROL_MODE_TEXT[item.control_mode] ?? item.control_mode ?? "自动",
+        item.control_mode === "manual" ? "badge-manual" : "badge-auto",
+      ),
+    );
+    tr.appendChild(modeCell);
+
+    const observedCell = document.createElement("td");
+    const observed = item.provider_last_observed;
+    if (observed) {
+      const main = document.createElement("div");
+      main.textContent =
+        `${MATCH_STATUS_TEXT[observed.match_status] ?? observed.match_status}` +
+        (observed.display_minute != null ? ` ${observed.display_minute}'` : "") +
+        (observed.regular_home_score != null && observed.regular_away_score != null
+          ? ` ${observed.regular_home_score}:${observed.regular_away_score}`
+          : "");
+      observedCell.appendChild(main);
+      const sub = document.createElement("div");
+      sub.className = "sub-hint";
+      sub.textContent = `${observed.provider} · ${formatBeijingDateTime(observed.observed_at)}`;
+      observedCell.appendChild(sub);
+      if (item.control_mode === "manual" && observed.match_status !== item.match_status) {
+        observedCell.appendChild(makeBadge("可切回自动", "badge-hint"));
+      }
+    } else {
+      observedCell.textContent = "暂无观测";
+    }
+    tr.appendChild(observedCell);
+
+    const actionCell = document.createElement("td");
+    const settlementLocked = ["settling", "settled", "correcting", "voided"].includes(
+      item.settlement_status,
+    );
+    const voided = item.settlement_status === "voided";
+    if (item.match_status === "finished") {
+      actionCell.textContent = "已完赛，请走赛果修正";
+    } else if (settlementLocked) {
+      actionCell.textContent = voided ? "已作废，不可手动调整" : "结算中/已结算，不可手动调整";
+    } else {
+      const controlBtn = document.createElement("button");
+      controlBtn.type = "button";
+      controlBtn.className = "btn btn-secondary";
+      controlBtn.textContent = "手动控制";
+      controlBtn.addEventListener("click", () => openMatchControl(item));
+      actionCell.appendChild(controlBtn);
+      if (item.control_mode === "manual" && !voided) {
+        actionCell.appendChild(document.createTextNode(" "));
+        const autoBtn = document.createElement("button");
+        autoBtn.type = "button";
+        autoBtn.className = "btn btn-primary";
+        autoBtn.textContent = "切回自动";
+        autoBtn.addEventListener("click", () => openMatchAuto(item));
+        actionCell.appendChild(autoBtn);
+      }
+    }
+    tr.appendChild(actionCell);
+
+    tbody.appendChild(tr);
+  }
+}
+
+async function loadMatches() {
+  const requestSerial = ++matchesRequestSerial;
+  try {
+    const windowMode = el("matches-window-filter").value || "48";
+    const now = Date.now();
+    const query = { limit: 100 };
+    if (el("matches-league-filter").value) query.league_id = el("matches-league-filter").value;
+    if (el("matches-status-filter").value) query.status = el("matches-status-filter").value;
+    if (el("matches-q").value.trim()) query.q = el("matches-q").value.trim();
+    if (el("matches-manual-only").checked) query.control_mode = "manual";
+    if (windowMode === "24") {
+      query.from = new Date(now - 24 * 60 * 60_000).toISOString();
+      query.to = new Date(now + 24 * 60 * 60_000).toISOString();
+    } else if (windowMode === "48") {
+      query.from = new Date(now - 6 * 60 * 60_000).toISOString();
+      query.to = new Date(now + 48 * 60 * 60_000).toISOString();
+    } else {
+      query.from = new Date(now - 45 * 24 * 60 * 60_000).toISOString();
+      query.to = new Date(now + 45 * 24 * 60 * 60_000).toISOString();
+    }
+    const data = await api.listMatches(query);
+    if (requestSerial !== matchesRequestSerial) return;
+    renderMatchRows(data?.items ?? []);
+  } catch (err) {
+    if (requestSerial !== matchesRequestSerial) return;
+    showToast(formatApiError(err), "error");
+  }
+}
+
+function matchSummaryLines(item) {
+  const observed = item.provider_last_observed;
+  return [
+    `对阵：${teamLabel(item.home_team)} vs ${teamLabel(item.away_team)}`,
+    `当前状态：${MATCH_STATUS_TEXT[item.match_status] ?? item.match_status}（${MATCH_CONTROL_MODE_TEXT[item.control_mode] ?? item.control_mode}）`,
+    `开球时间（北京时间）：${formatBeijingDateTime(item.kickoff_at)}`,
+    `预测截止：${formatBeijingDateTime(item.prediction_deadline_at)}；封盘：${formatBeijingDateTime(item.prediction_closed_at)}`,
+    observed
+      ? `API 最新观测：${MATCH_STATUS_TEXT[observed.match_status] ?? observed.match_status} · ${observed.provider} · ${formatBeijingDateTime(observed.observed_at)}`
+      : "API 最新观测：暂无",
+  ];
+}
+
+function updateMatchControlPreview() {
+  const item = currentMatchItem;
+  if (!item) return;
+  const status = el("mc-status").value;
+  const kickoffDate = fromBeijingInputValue(el("mc-kickoff").value);
+  const kickoffChanged = el("mc-kickoff").value !== originalKickoffInput;
+  const lines = [];
+  if (status === "scheduled") {
+    const deadline = computeDeadlineFromKickoff(kickoffDate);
+    lines.push(`新开球时间（北京时间）：${formatBeijingDateTime(kickoffDate?.toISOString())}`);
+    lines.push(
+      deadline === null
+        ? "新预测截止时间：—"
+        : `新预测截止时间（开球前 10 分钟）：${formatBeijingDateTime(deadline.toISOString())}`,
+    );
+  } else if (status === "postponed") {
+    if (kickoffChanged && kickoffDate !== null) {
+      lines.push(`新开球时间（北京时间）：${formatBeijingDateTime(kickoffDate.toISOString())}`);
+      lines.push("延期时间待定：未封盘时按新开球重算预测截止；已封盘保持关闭。");
+    } else {
+      lines.push("延期时间待定：不修改开球时间与预测截止，已封盘保持关闭。");
+    }
+  } else {
+    lines.push("该目标状态下不会修改开球时间与预测窗口。");
+  }
+  const alreadyClosed = item.prediction_closed_at != null;
+  const deadline = computeDeadlineFromKickoff(kickoffDate);
+  const canReopen =
+    alreadyClosed &&
+    status === "scheduled" &&
+    deadline !== null &&
+    deadline.getTime() > Date.now();
+  setVisible(el("mc-reopen-wrap"), canReopen);
+  if (!canReopen) el("mc-reopen").checked = false;
+  el("mc-preview").textContent = lines.join("\n");
+}
+
+function openMatchControl(item) {
+  currentMatchItem = item;
+  el("mc-match-id").value = item.match_id;
+  el("mc-title").textContent = `手动控制比赛：${teamLabel(item.home_team)} vs ${teamLabel(item.away_team)}`;
+  el("mc-summary").textContent = matchSummaryLines(item).join("\n");
+  const statusSelect = el("mc-status");
+  statusSelect.value = item.match_status === "finished" ? "scheduled" : item.match_status;
+  el("mc-kickoff").value = toBeijingInputValue(item.kickoff_at);
+  originalKickoffInput = el("mc-kickoff").value;
+  el("mc-reason").value = "";
+  el("mc-reopen").checked = false;
+  setVisible(el("match-auto-card"), false);
+  setVisible(el("match-control-card"), true);
+  updateMatchControlPreview();
+  el("match-control-card").scrollIntoView?.({ behavior: "smooth", block: "start" });
+}
+
+function openMatchAuto(item) {
+  el("ma-match-id").value = item.match_id;
+  const observed = item.provider_last_observed;
+  const lines = [
+    `对阵：${teamLabel(item.home_team)} vs ${teamLabel(item.away_team)}`,
+    `当前手动状态：${MATCH_STATUS_TEXT[item.match_status] ?? item.match_status} · 开球 ${formatBeijingDateTime(item.kickoff_at)}`,
+    observed
+      ? `API 最新观测：${MATCH_STATUS_TEXT[observed.match_status] ?? observed.match_status} · ${observed.provider} · ${formatBeijingDateTime(observed.observed_at)}`
+      : "API 最新观测：暂无",
+  ];
+  el("ma-compare").textContent = lines.join("\n");
+  el("ma-result").textContent = "";
+  setVisible(el("ma-result"), false);
+  setVisible(el("match-control-card"), false);
+  setVisible(el("match-auto-card"), true);
+  el("match-auto-card").scrollIntoView?.({ behavior: "smooth", block: "start" });
+}
+
+async function submitMatchControl(event) {
+  event.preventDefault();
+  const matchId = el("mc-match-id").value.trim();
+  if (!isValidUuid(matchId)) return showToast("match_id 必须为 UUID v4", "error");
+  const status = el("mc-status").value;
+  const reasonErr = validateReason(el("mc-reason").value);
+  if (reasonErr) return showToast(reasonErr, "error");
+  if (status === "cancelled" || status === "abandoned") {
+    const confirmed =
+      typeof window.confirm === "function"
+        ? window.confirm(
+            status === "cancelled"
+              ? "取消比赛会作废本场预测与结算，确认继续？"
+              : "标记腰斩后本场停止自动轮询，需人工或切回自动后核查，确认继续？",
+          )
+        : true;
+    if (!confirmed) return;
+  }
+  const payload = { match_status: status, reason: el("mc-reason").value.trim() };
+  const kickoffChanged = el("mc-kickoff").value !== originalKickoffInput;
+  if ((status === "scheduled" || status === "postponed") && kickoffChanged) {
+    const kickoffDate = fromBeijingInputValue(el("mc-kickoff").value);
+    if (kickoffDate !== null) {
+      payload.kickoff_at = kickoffDate.toISOString();
+      if (status === "scheduled") payload.kickoff_confirmed = true;
+    }
+  }
+  if (status === "scheduled" && el("mc-reopen").checked) {
+    if (!payload.kickoff_at) {
+      return showToast("重新开放预测必须同时修改开球时间", "error");
+    }
+    payload.reopen_prediction = true;
+  }
+  try {
+    const res = await api.setManualMatchControl(matchId, payload);
+    setVisible(el("match-control-card"), false);
+    showToast(`已切入手动控制（审计 ${res.audit_id}）`);
+    await loadMatches();
+  } catch (err) {
+    showToast(formatApiError(err), "error");
+  }
+}
+
+async function submitMatchAuto(event) {
+  event.preventDefault();
+  const matchId = el("ma-match-id").value.trim();
+  if (!isValidUuid(matchId)) return showToast("match_id 必须为 UUID v4", "error");
+  const reasonErr = validateReason(el("ma-reason").value);
+  if (reasonErr) return showToast(reasonErr, "error");
+  try {
+    const res = await api.resumeMatchAuto(matchId, { reason: el("ma-reason").value.trim() });
+    const out = el("ma-result");
+    out.textContent = JSON.stringify(res?.immediate_sync ?? res, null, 2);
+    setVisible(out, true);
+    showToast(
+      res?.immediate_sync?.status === "conflict"
+        ? "已切回自动，但 API 状态存在冲突，请按提示核实"
+        : `已切回自动：${res?.immediate_sync?.message ?? "已提交"}`,
+      res?.immediate_sync?.status === "conflict" ? "error" : "ok",
+    );
+    await loadMatches();
+  } catch (err) {
+    showToast(formatApiError(err), "error");
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll("[data-auth-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1208,6 +1535,41 @@ function bindEvents() {
       showToast(formatApiError(err), "error");
     }
   });
+
+  // Match status control
+  el("matches-refresh-btn").addEventListener("click", () => void loadMatches());
+  for (const filterId of ["matches-league-filter", "matches-status-filter", "matches-window-filter"]) {
+    el(filterId).addEventListener("change", () => void loadMatches());
+  }
+  el("matches-manual-only").addEventListener("change", () => void loadMatches());
+  el("matches-q").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void loadMatches();
+    }
+  });
+  el("mc-close").addEventListener("click", () => setVisible(el("match-control-card"), false));
+  el("ma-close").addEventListener("click", () => setVisible(el("match-auto-card"), false));
+  el("mc-status").addEventListener("change", () => updateMatchControlPreview());
+  el("mc-kickoff").addEventListener("input", () => updateMatchControlPreview());
+  el("mc-kickoff").addEventListener("change", () => updateMatchControlPreview());
+  for (const btn of document.querySelectorAll(".quick-shift-btn")) {
+    btn.addEventListener("click", () => {
+      const shift = Number(btn.dataset.shift);
+      const current = fromBeijingInputValue(el("mc-kickoff").value);
+      const base = current ?? new Date();
+      const next = new Date(base.getTime() + shift * 60_000);
+      el("mc-kickoff").value = toBeijingInputValue(next.toISOString());
+      updateMatchControlPreview();
+    });
+  }
+  for (const btn of document.querySelectorAll(".reason-template-btn")) {
+    btn.addEventListener("click", () => {
+      el("mc-reason").value = btn.dataset.template ?? "";
+    });
+  }
+  el("match-control-form").addEventListener("submit", (event) => void submitMatchControl(event));
+  el("match-auto-form").addEventListener("submit", (event) => void submitMatchAuto(event));
 
   // Audit logs
   for (const filterId of ["audit-action-filter", "audit-target-type-filter", "audit-limit-filter"]) {

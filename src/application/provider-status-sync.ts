@@ -11,6 +11,11 @@ import { newUuid } from "../domain/ids.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
 import { validateMatchTransition } from "../domain/match-state-machine.js";
 import { shouldVoidOnCancel, validateSettlementTransition } from "../domain/settlement-state-machine.js";
+import {
+  isManualControlActive,
+  providerObservedFromFixture,
+  recordProviderLastObserved,
+} from "./manual-match-control.js";
 import { computePredictionDeadline } from "../domain/time.js";
 import type { Match, ProviderSnapshot, TeamProviderMapping } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
@@ -197,6 +202,64 @@ async function recordImmutableRoundConflict(
   );
 }
 
+/**
+ * 事务内锁定并解析最新有效场次，避免与管理员手动控制并发时用旧快照覆写。
+ * 无行锁端口时回退只读解析（兼容旧适配器/单测）。
+ */
+async function lockEffectiveMatchForUpdate(
+  tx: UnitOfWork,
+  matchId: string,
+): Promise<Match | null> {
+  const findByIdForUpdate = tx.matches.findByIdForUpdate;
+  if (findByIdForUpdate === undefined) {
+    return resolveEffectiveMatch(tx, matchId);
+  }
+  const visited = new Set<string>();
+  let currentId = matchId;
+  for (let hops = 0; hops <= 3; hops += 1) {
+    if (visited.has(currentId)) throw internalError("比赛取代关系存在环");
+    visited.add(currentId);
+    const match = await findByIdForUpdate(currentId);
+    if (match === null || match.superseded_by === null) return match;
+    if (hops === 3) throw internalError("比赛取代关系超过三跳");
+    currentId = match.superseded_by;
+  }
+  throw internalError("比赛取代关系异常");
+}
+
+type ManualStatusOutcome =
+  | {
+      kind: "unchanged";
+      match_id: string;
+      match_status: Exclude<Match["match_status"], "finished">;
+    }
+  | null;
+
+/**
+ * 手动控制隔离：manual 模式下上游状态同步只刷新只读观测快照，
+ * 跳过状态机校验、开球时间修改与阻塞冲突异常创建。
+ */
+async function isolateManualStatusObservation(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: NormalizedFixture,
+  serverNow: Date,
+): Promise<ManualStatusOutcome> {
+  if (!isManualControlActive(match)) {
+    return null;
+  }
+  await recordProviderLastObserved(
+    tx.matches,
+    match.match_id,
+    providerObservedFromFixture(fixture, serverNow),
+  );
+  return {
+    kind: "unchanged",
+    match_id: match.match_id,
+    match_status: match.match_status as Exclude<Match["match_status"], "finished">,
+  };
+}
+
 /** 应用 mapper 已验证的 Provider 状态；不连接真实 Provider，也不启动结算。 */
 export class ProviderStatusSyncService {
   constructor(private readonly repo: AppRepository) {}
@@ -220,9 +283,14 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      const manualOutcome = await isolateManualStatusObservation(tx, match, fixture, serverNow);
+      if (manualOutcome !== null) {
+        return manualOutcome;
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
@@ -422,9 +490,23 @@ export class ProviderStatusSyncService {
       if (matchMapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, matchMapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, matchMapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      if (isManualControlActive(match)) {
+        await recordProviderLastObserved(
+          tx.matches,
+          match.match_id,
+          providerObservedFromFixture(fixture, serverNow),
+        );
+        return {
+          kind: "unchanged",
+          match_id: match.match_id,
+          home_team_id: match.home_team_id,
+          away_team_id: match.away_team_id,
+        };
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
@@ -532,9 +614,14 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      const manualOutcome = await isolateManualStatusObservation(tx, match, fixture, serverNow);
+      if (manualOutcome !== null) {
+        return manualOutcome;
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
@@ -710,9 +797,14 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      const manualOutcome = await isolateManualStatusObservation(tx, match, fixture, serverNow);
+      if (manualOutcome !== null) {
+        return manualOutcome;
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
@@ -888,9 +980,14 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      const manualOutcome = await isolateManualStatusObservation(tx, match, fixture, serverNow);
+      if (manualOutcome !== null) {
+        return manualOutcome;
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
@@ -1018,9 +1115,14 @@ export class ProviderStatusSyncService {
       if (mapping === null) {
         throw notFoundError("MATCH");
       }
-      const match = await resolveEffectiveMatch(tx, mapping.match_id);
+      const match = await lockEffectiveMatchForUpdate(tx, mapping.match_id);
       if (match === null) {
         throw internalError("Provider match mapping 指向不存在的 match");
+      }
+
+      const manualOutcome = await isolateManualStatusObservation(tx, match, fixture, serverNow);
+      if (manualOutcome !== null) {
+        return manualOutcome;
       }
 
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);

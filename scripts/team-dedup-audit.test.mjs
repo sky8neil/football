@@ -115,4 +115,9 @@ describe("findUnboundTeams", () => {
     );
     expect(unbound.map((t) => t.team_id)).toEqual(["b"]);
   });
+
+  it("欧冠与国内杯赛也视为可合并关系", () => {
+    expect(leagueRelation("champions_league", "fa_cup", leagueById)).toBe("champions_league");
+    expect(leagueRelation("copa_del_rey", "champions_league", leagueById)).toBe("champions_league");
+  });
 });

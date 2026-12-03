@@ -253,4 +253,20 @@ Page({
       fail: () => wx.switchTab({ url: "/pages/rankings/rankings" }),
     });
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.publicProfileShare({
+      userId: this.data.userId,
+      displayName: this.data.displayName,
+    });
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.publicProfileTimeline({
+      userId: this.data.userId,
+      displayName: this.data.displayName,
+    });
+  },
 });

@@ -906,6 +906,18 @@ Page({
       this.setData({ loadingMore: false, errorMessage: (error && error.message) || "加载更多失败，请重试" });
     });
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    const league = LEAGUES.find((item) => item.id === this.data.selectedLeague);
+    return shareConfig.matchesShare(league ? league.name : "");
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    const league = LEAGUES.find((item) => item.id === this.data.selectedLeague);
+    return shareConfig.matchesTimeline(league ? league.name : "");
+  },
 });
 
 if (typeof module !== "undefined") module.exports = { buildDates, beijingParts, buildHintText, upcomingMatchInfo };

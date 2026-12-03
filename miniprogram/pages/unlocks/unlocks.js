@@ -182,4 +182,14 @@ Page({
   onGoPredict() {
     wx.switchTab({ url: "/pages/matches/matches" });
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultShare();
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultTimeline();
+  },
 });

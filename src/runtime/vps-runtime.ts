@@ -15,6 +15,14 @@ import {
 } from "../gateway/repository-factory.js";
 import { createWechatCode2SessionHttp } from "../gateway/wechat-http.js";
 import type { WechatCode2SessionHttp } from "../gateway/wechat-login.js";
+import { ProviderBudget } from "../provider/budget.js";
+import { ProviderRegistry } from "../provider/registry.js";
+import { loadProviderSources } from "../provider/sources.js";
+import { CloudBaseProviderUsageStore } from "../infrastructure/cloudbase-provider-usage.js";
+import { CloudBaseProviderKeyStateStore } from "../infrastructure/cloudbase-provider-key-state.js";
+import { CloudBaseProviderLeagueStateStore } from "../infrastructure/cloudbase-provider-league-state.js";
+import { createImmediateMatchSync } from "../application/manual-match-sync.js";
+import type { ImmediateMatchSync } from "../application/manual-match-control.js";
 
 export interface VpsRuntime {
   db: CloudBaseDb;
@@ -22,6 +30,7 @@ export interface VpsRuntime {
   sessions: AuthSessionStore;
   adminConsumedJtis: AdminConsumedJtiStore;
   wechatHttp: WechatCode2SessionHttp;
+  services: { sync_match_now: ImmediateMatchSync };
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -45,6 +54,27 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     input.postgres.database_schema,
   );
   const wechatHttp = input.wechatHttp ?? createWechatCode2SessionHttp();
+  const env = input.env ?? process.env;
+  const logger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
+  const providerSources = loadProviderSources(env);
+  const providerRegistry = new ProviderRegistry({
+    config: providerSources,
+    budget: new ProviderBudget(
+      providerSources.sources,
+      new CloudBaseProviderUsageStore(db, input.postgres.resource_namespace),
+      logger,
+    ),
+    keyStateStore: new CloudBaseProviderKeyStateStore(db, input.postgres.resource_namespace),
+    leagueStateStore: new CloudBaseProviderLeagueStateStore(db, input.postgres.resource_namespace),
+    minimumGapMs: Number(env.FOOTBALL_PROVIDER_MIN_GAP_SECONDS ?? "3") * 1000,
+    log: logger,
+  });
+  const syncMatchNow = createImmediateMatchSync({
+    repo,
+    client: providerRegistry.asClient(),
+    providerLeagueRefs: providerSources.league_refs,
+    log: logger,
+  });
   let closed = false;
   let healthCache: { ok: boolean; expiresAt: number } | null = null;
   let healthInflight: Promise<boolean> | null = null;
@@ -68,6 +98,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     sessions,
     adminConsumedJtis,
     wechatHttp,
+    services: { sync_match_now: syncMatchNow },
     healthCheck() {
       if (closed) return Promise.resolve(false);
       const now = Date.now();

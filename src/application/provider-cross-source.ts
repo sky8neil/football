@@ -8,6 +8,7 @@ import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-ma
 import type { ApiFootballFixture } from "../provider/types.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
+import { unlinkedSnapshotThrottle } from "./snapshot-throttle.js";
 
 const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi", "bsd"]);
 const warnedMissingTeamMappings = new Set<string>();
@@ -289,6 +290,9 @@ async function persistMissingTeamMappingAnomaly(
 async function recordUnlinked(repo: AppRepository, provider: Provider, fixture: NormalizedFixture, now: Date, reason: string): Promise<void> {
   const snapshots = repo.providerSnapshots;
   if (!snapshots) return;
+  if (!unlinkedSnapshotThrottle.shouldWrite(`${provider}:${fixture.providerMatchId}:${reason}`, now)) {
+    return;
+  }
   await snapshots.insert({
     schema_version: SCHEMA_VERSION,
     snapshot_id: newUuid(),

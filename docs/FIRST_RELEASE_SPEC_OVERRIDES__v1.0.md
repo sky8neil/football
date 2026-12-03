@@ -63,6 +63,7 @@
 - **`D-S3-06`**：`sync_logs` 留存周期统一为 **60 天**（覆盖原 §37 30 天）。
 - **`D-S3-07`**：确认 VPS `realtime(3m)` + `periodic(15m)` 拆分、高频任务共用 `sync_logs` 与跨 tick `deferred` 持久化退避。
 - **`D-S3-08`**：确认 `post_finish_verify` 定量 `105m` 兜底入窗与 `24h` 后转每日复核。
+- **`D-S3-09`（2026-12-03 手动控制例外）**：规范 §6.4.2「`prediction_closed_at` 一旦非 null 永远不得恢复为 null」的唯一人工例外入口为后台「比赛状态控制」的 `PATCH /v1/admin/matches/:matchId/manual-control` 且显式 `reopen_prediction: true`；须同时满足目标为 `scheduled` 且新 `kickoff_at` 晚于当前、按新开球重算的截止时间晚于当前、`settlement_status = pending` 且 `result_version = settled_result_version = 0`，并写入完整前后值审计；Provider 自动同步/轮询路径依旧严格禁止重开。
 
 ### 3.3 成长等级、排行榜、解锁与休赛期收官（S5 / S6 / S7）
 - **`D-S5-01`（Q8 首次排行周）**：确认 `FOOTBALL_RANKING_FIRST_PERIOD_KEY`（prod 必填、dev 默认 `"2026-W31"`）、每次返 `first_period_key`/`server_now` 及上线前默认周榜返 `200` 空列表契约。

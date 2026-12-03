@@ -18,10 +18,13 @@ import { getRankings } from "../api/v1/rankings.js";
 import {
   getAdminAnomalies,
   getAdminMatchDetail,
+  getAdminMatches,
+  patchAdminManualMatchControl,
   postAdminRebuildRankings,
   postAdminRebuildUserStats,
   postAdminResolveAnomaly,
   postAdminResultCorrection,
+  postAdminResumeMatchAuto,
   postAdminRetrySettlement,
 } from "../api/v1/admin.js";
 import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
@@ -60,6 +63,11 @@ import { GroupsService } from "../application/groups.js";
 import { AdminAnomaliesService } from "../application/admin-anomalies.js";
 import { AdminAuditLogsService } from "../application/admin-audit-logs.js";
 import { AdminMatchDetailService } from "../application/admin-match-detail.js";
+import { AdminMatchesService } from "../application/admin-matches.js";
+import {
+  AdminManualMatchControlService,
+  type ImmediateMatchSync,
+} from "../application/manual-match-control.js";
 import { AdminResolveAnomalyService } from "../application/admin-resolve-anomaly.js";
 import { AdminResultReviewsService } from "../application/admin-result-reviews.js";
 import { AdminResultCorrectionService } from "../application/admin-result-correction.js";
@@ -118,6 +126,8 @@ export interface GatewayRequestInput {
     levels?: Pick<LevelsQueryService, "getLevels">;
     unlocks?: Pick<UnlocksQueryService, "getUnlocks">;
     rankings?: Pick<RankingQueryService, "list">;
+    /** 可选：切回自动模式的单场即时同步器（VPS/HTTP 运行时装配）。 */
+    sync_match_now?: ImmediateMatchSync;
   };
   repo: AppRepository;
   rate_limiter: RateLimiter;
@@ -294,6 +304,7 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/result-reviews": ["GET"],
   "/v1/admin/audit-logs": ["GET"],
   "/v1/admin/teams": ["GET"],
+  "/v1/admin/matches": ["GET"],
   "/v1/admin/rebuild/rankings": ["POST"],
   "/v1/groups": ["POST"],
   "/v1/groups/join": ["POST"],
@@ -336,6 +347,12 @@ function allowedMethods(path: string): readonly string[] | null {
     return ["PATCH"];
   }
   if (/^\/v1\/admin\/matches\/[^/]+\/result-corrections$/.test(path)) {
+    return ["POST"];
+  }
+  if (/^\/v1\/admin\/matches\/[^/]+\/manual-control$/.test(path)) {
+    return ["PATCH"];
+  }
+  if (/^\/v1\/admin\/matches\/[^/]+\/auto-mode$/.test(path)) {
     return ["POST"];
   }
   if (/^\/v1\/admin\/matches\/[^/]+\/retry-settlement$/.test(path)) {
@@ -996,6 +1013,56 @@ export async function handleGatewayRequest(
         rate_limiter: input.rate_limiter,
       });
       input.services.league_status?.invalidate?.();
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/matches") {
+      const result = await getAdminMatches(new AdminMatchesService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+      });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    const manualControlMatchId = path.match(
+      /^\/v1\/admin\/matches\/([^/]+)\/manual-control$/,
+    )?.[1];
+    if (method === "PATCH" && manualControlMatchId !== undefined) {
+      const result = await patchAdminManualMatchControl(
+        new AdminManualMatchControlService(input.repo, input.services.sync_match_now),
+        {
+          trusted_openid: trustedOpenid,
+          match_id: manualControlMatchId,
+          body: input.body,
+          server_now: input.server_now,
+          request_id: requestId,
+          rate_limiter: input.rate_limiter,
+        },
+      );
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    const autoModeMatchId = path.match(
+      /^\/v1\/admin\/matches\/([^/]+)\/auto-mode$/,
+    )?.[1];
+    if (method === "POST" && autoModeMatchId !== undefined) {
+      const result = await postAdminResumeMatchAuto(
+        new AdminManualMatchControlService(input.repo, input.services.sync_match_now),
+        {
+          trusted_openid: trustedOpenid,
+          match_id: autoModeMatchId,
+          body: input.body,
+          server_now: input.server_now,
+          request_id: requestId,
+          rate_limiter: input.rate_limiter,
+        },
+      );
       logGateway(requestId, path, result.status, undefined);
       return result;
     }

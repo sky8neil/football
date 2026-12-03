@@ -441,6 +441,15 @@ export interface MatchRepository {
   findSettlementFallbackPage(query: SettlementTodoQuery): Promise<Match[]>;
   /** RP09：按比赛窗口在数据库侧筛选候选，避免整赛季读入内存。 */
   findActiveWindow(query: ActiveWindowQuery): Promise<Match[]>;
+  /** 后台管理台比赛检索：按开球时间窗口 + 可选联赛/状态/控制模式筛选（不含已替代场次）。 */
+  findByKickoffWindow?(query: {
+    from: Date;
+    to: Date;
+    league_id?: string | null;
+    status?: string | null;
+    control_mode?: "auto" | "manual" | null;
+    limit: number;
+  }): Promise<Match[]>;
   /** 不传 options 时含缺失 next_poll_at 的开球兜底；includeMissingNextPollAt 为 false 时排除。 */
   findDueByNextPollAt(
     now: Date,
@@ -1229,6 +1238,7 @@ export class InMemoryRepository implements AppRepository {
       findSettlementTodos: (query) => self.findSettlementTodos(query),
       findSettlementFallbackPage: (query) => self.findSettlementFallbackPage(query),
       findActiveWindow: (query) => self.findActiveWindow(query),
+      findByKickoffWindow: (query) => self.findByKickoffWindow(query),
       findDueByNextPollAt: (now, options) => self.findDueByNextPollAt(now, options),
       findMissingNextPollAt: () => self.findMissingNextPollAt(),
       findEarliestNextPollAt: (after) => self.findEarliestNextPollAt(after),
@@ -1964,6 +1974,33 @@ export class InMemoryRepository implements AppRepository {
 
   private async findActiveWindow(query: ActiveWindowQuery): Promise<Match[]> {
     return selectActiveWindow(this.store.matchesById.values(), query);
+  }
+
+  private async findByKickoffWindow(query: {
+    from: Date;
+    to: Date;
+    league_id?: string | null;
+    status?: string | null;
+    control_mode?: "auto" | "manual" | null;
+    limit: number;
+  }): Promise<Match[]> {
+    const fromMs = query.from.getTime();
+    const toMs = query.to.getTime();
+    return [...this.store.matchesById.values()]
+      .filter(
+        (match) =>
+          match.superseded_by == null &&
+          (query.league_id == null || match.league_id === query.league_id) &&
+          (query.status == null || match.match_status === query.status) &&
+          (query.control_mode == null ||
+            (query.control_mode === "manual"
+              ? match.control_mode === "manual"
+              : match.control_mode !== "manual")) &&
+          match.kickoff_at.getTime() >= fromMs &&
+          match.kickoff_at.getTime() <= toMs,
+      )
+      .sort((left, right) => right.kickoff_at.getTime() - left.kickoff_at.getTime())
+      .slice(0, query.limit);
   }
 
   private async findDueByNextPollAt(

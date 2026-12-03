@@ -583,6 +583,7 @@ export class CloudBaseAppRepository implements AppRepository {
       findSettlementTodos: async (query) => this.findSettlementTodos(query),
       findSettlementFallbackPage: async (query) => this.findSettlementFallbackPage(query),
       findActiveWindow: async (query) => this.findActiveWindow(query),
+      findByKickoffWindow: async (query) => this.findByKickoffWindow(query),
       findDueByNextPollAt: async (now, options) => this.findDueByNextPollAt(now, options),
       findMissingNextPollAt: async () => this.findMissingNextPollAt(),
       findEarliestNextPollAt: async (after) => this.findEarliestNextPollAt(after),
@@ -1189,6 +1190,55 @@ export class CloudBaseAppRepository implements AppRepository {
       }
     }
     return selectActiveWindow(collected.values(), query);
+  }
+
+  private async findByKickoffWindow(query: {
+    from: Date;
+    to: Date;
+    league_id?: string | null;
+    status?: string | null;
+    control_mode?: "auto" | "manual" | null;
+    limit: number;
+  }): Promise<Match[]> {
+    const filter: Record<string, unknown> = { superseded_by: null };
+    if (query.league_id != null) {
+      filter.league_id = query.league_id;
+    }
+    if (query.status != null) {
+      filter.match_status = query.status;
+    }
+    if (query.control_mode === "manual") {
+      filter.control_mode = "manual";
+    }
+    const lower = this.db.gteFilter?.("kickoff_at", query.from);
+    const upper = this.db.lteFilter?.("kickoff_at", query.to);
+    if (lower !== undefined) Object.assign(filter, lower);
+    if (upper !== undefined) {
+      const current = filter.kickoff_at as { and?: (other: unknown) => unknown } | undefined;
+      if (current !== undefined) {
+        filter.kickoff_at = typeof current.and === "function"
+          ? current.and(upper.kickoff_at)
+          : { ...current, ...upper.kickoff_at as object };
+      } else {
+        Object.assign(filter, upper);
+      }
+    }
+    const rows = await this.where<Match>("matches", filter, {
+      order_by: "kickoff_at",
+      direction: "desc",
+      limit: query.limit,
+    });
+    return rows.filter(
+      (match) =>
+        (query.league_id == null || match.league_id === query.league_id) &&
+        (query.status == null || match.match_status === query.status) &&
+        (query.control_mode == null ||
+          (query.control_mode === "manual"
+            ? match.control_mode === "manual"
+            : match.control_mode !== "manual")) &&
+        match.kickoff_at.getTime() >= query.from.getTime() &&
+        match.kickoff_at.getTime() <= query.to.getTime(),
+    );
   }
 
   private async findDueByNextPollAt(

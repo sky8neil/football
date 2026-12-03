@@ -814,4 +814,22 @@ Page({
   onRetry() {
     this.loadDetail();
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.matchDetailShare({
+      matchId: this.data.matchId,
+      homeName: this.data.homeNameZh,
+      awayName: this.data.awayNameZh,
+    });
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.matchDetailTimeline({
+      matchId: this.data.matchId,
+      homeName: this.data.homeNameZh,
+      awayName: this.data.awayNameZh,
+    });
+  },
 });

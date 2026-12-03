@@ -543,6 +543,67 @@ describe("document-codec Date/JSONB 编解码", () => {
     expect(byMatch?.sql).toContain(`((document ->> 'match_id'))`);
   });
 
+  it("matches 手动控制与 Provider 观测内嵌 Date 往返无精度丢失且兼容缺失字段", () => {
+    const observedAt = new Date("2026-12-03T22:49:00.000Z");
+    const updatedAt = new Date("2026-12-03T22:50:00.000Z");
+    const previousKickoff = new Date("2026-12-03T23:00:00.000Z");
+    const doc: CloudBaseDocument = {
+      _id: "m-manual",
+      match_id: "m-manual",
+      canonical_match_id: "m-manual",
+      superseded_by: null,
+      kickoff_at: "2026-12-03T15:00:00.000Z",
+      control_mode: "manual",
+      manual_control: {
+        updated_by: "admin-1",
+        updated_at: updatedAt.toISOString(),
+        reason: "官方公告推迟",
+        previous_match_status: "scheduled",
+        previous_kickoff_at: previousKickoff.toISOString(),
+      },
+      provider_last_observed: {
+        provider: "bsd",
+        match_status: "scheduled",
+        raw_status: "NS",
+        kickoff_at: "2026-12-03T15:00:00.000Z",
+        live_phase: null,
+        display_minute: null,
+        regular_home_score: null,
+        regular_away_score: null,
+        observed_at: observedAt.toISOString(),
+      },
+    };
+    const decoded = decodeDocument("matches", doc);
+    const manual = decoded.manual_control as {
+      updated_at: Date;
+      previous_kickoff_at: Date;
+    };
+    const observed = decoded.provider_last_observed as {
+      kickoff_at: Date;
+      observed_at: Date;
+    };
+    expect(manual.updated_at).toBeInstanceOf(Date);
+    expect(manual.updated_at.getTime()).toBe(updatedAt.getTime());
+    expect(manual.previous_kickoff_at.getTime()).toBe(previousKickoff.getTime());
+    expect(observed.kickoff_at).toBeInstanceOf(Date);
+    expect(observed.observed_at.getTime()).toBe(observedAt.getTime());
+    expect(decoded.kickoff_at).toBeInstanceOf(Date);
+
+    const roundTrip = decodeDocument("matches", encodeDocument(decoded));
+    expect(
+      (roundTrip.provider_last_observed as { observed_at: Date }).observed_at.getTime(),
+    ).toBe(observedAt.getTime());
+
+    const legacy = decodeDocument("matches", {
+      _id: "m-legacy",
+      match_id: "m-legacy",
+      kickoff_at: NOW.toISOString(),
+    });
+    expect(legacy.control_mode).toBeUndefined();
+    expect(legacy.manual_control).toBeUndefined();
+    expect(legacy.provider_last_observed).toBeUndefined();
+  });
+
   it("查询值中的 Date/嵌套条件编码为同一 UTC ISO", () => {
     expect(encodeQueryValue(KICKOFF)).toBe("2026-08-08T14:00:00.000Z");
     expect(encodeQueryValue({ kickoff_at: { __lte: NOW } })).toEqual({

@@ -42,6 +42,8 @@ export interface MatchPollObservation {
   status_code?: string | null;
   match_status?: MatchStatusName | null;
   provider?: string | null;
+  /** 上游 fixture 的开球时间（只读观测，不代表本地已生效时间）。 */
+  kickoff_at?: Date | null;
   regular_home_score?: number | null;
   regular_away_score?: number | null;
   extra_home_score?: number | null;

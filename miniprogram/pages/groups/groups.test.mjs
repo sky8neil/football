@@ -403,6 +403,21 @@ describe("group pages", () => {
     });
   });
 
+  it("朋友圈单页模式跳转被拦截时展示邀请码兜底而不再白屏", () => {
+    const wxStub = installWx();
+    globalThis.wx.redirectTo = (options) => options.fail && options.fail();
+    globalThis.wx.navigateTo = (options) => options.fail && options.fail();
+    const { config } = loadPage("detail");
+    const page = instantiate(config);
+    page.onLoad({ code: "ab12cd34" });
+    expect(page.data.state).toBe("timelineInvite");
+    expect(page.data.timelineInviteCode).toBe("AB12 CD34");
+    expect(page.data.timelineInviteText).toContain("前往小程序");
+    expect(wxStub.navs).toEqual([]);
+    const wxml = readFileSync(join(HERE, "detail.wxml"), "utf8");
+    expect(wxml).toContain("state === 'timelineInvite'");
+  });
+
   it("marks a newly created group and copies its invite code", async () => {
     const wxStub = installWx();
     let copied;

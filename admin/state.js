@@ -30,6 +30,9 @@ export const AUDIT_ACTIONS = [
   "update_team",
   "upsert_team_mapping",
   "update_league_season",
+  "resolve_result_review",
+  "manual_match_control",
+  "resume_match_auto",
 ];
 
 export const AUDIT_TARGET_TYPES = [
@@ -163,6 +166,8 @@ export function formatApiError(error) {
       error.details?.actual_result_version !== undefined
         ? `比赛 result_version 已更新为 v${error.details.actual_result_version}，请先重新读取最新赛果`
         : "比赛 result_version 已更新，请先重新读取最新赛果",
+    MATCH_STATE_CONFLICT: "当前比赛状态不允许此操作，请刷新后确认（已完赛请走赛果修正，已结算或已被替代的场次不可手动调整）",
+    PREDICTION_REOPEN_FORBIDDEN: "当前不满足重新开放预测的条件（仅 scheduled + 新开球时间距现在超过 10 分钟 + 未产生赛果时可重开）",
   };
   const hint = hints[code];
   return hint ? `[${code}] ${hint}（${message}）` : `[${code}] ${message}`;

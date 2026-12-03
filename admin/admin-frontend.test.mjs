@@ -269,6 +269,55 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
     expect(calls.at(-1)).toMatchObject({ url: "/v1/admin/auth/logout", method: "POST" });
   });
 
+  it("比赛状态控制 API 客户端：列表/手动控制/切回自动请求参数与错误提示", async () => {
+    const calls = [];
+    const fetchImpl = vi.fn(async (url, init = {}) => {
+      calls.push({
+        url,
+        method: init.method ?? "GET",
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(JSON.stringify({ data: { ok: true }, request_id: "r" }), { status: 200 });
+    });
+    const client = createAdminApiClient({ baseUrl: "/v1", fetchImpl, getToken: () => "t" });
+
+    await client.listMatches({
+      league_id: "premier_league",
+      status: "scheduled",
+      control_mode: "manual",
+      q: "阿森纳",
+      limit: 50,
+    });
+    await client.setManualMatchControl("00000000-0000-4000-8000-000000000021", {
+      match_status: "scheduled",
+      kickoff_at: "2026-12-03T15:30:00.000Z",
+      reopen_prediction: true,
+      reason: "官方公告推迟",
+    });
+    await client.resumeMatchAuto("00000000-0000-4000-8000-000000000021", {
+      reason: "API 已恢复更新",
+    });
+
+    expect(calls[0].method).toBe("GET");
+    expect(calls[0].url).toContain("/admin/matches?");
+    expect(calls[0].url).toContain("control_mode=manual");
+    expect(calls[0].url).toContain(`q=${encodeURIComponent("阿森纳")}`);
+    expect(calls[1]).toMatchObject({
+      method: "PATCH",
+      url: "/v1/admin/matches/00000000-0000-4000-8000-000000000021/manual-control",
+    });
+    expect(calls[1].body).toMatchObject({ reopen_prediction: true });
+    expect(calls[2]).toMatchObject({
+      method: "POST",
+      url: "/v1/admin/matches/00000000-0000-4000-8000-000000000021/auto-mode",
+      body: { reason: "API 已恢复更新" },
+    });
+    expect(formatApiError({ code: "MATCH_STATE_CONFLICT", message: "x" })).toContain("赛果修正");
+    expect(
+      formatApiError({ code: "PREDICTION_REOPEN_FORBIDDEN", message: "x" }),
+    ).toContain("重新开放预测");
+  });
+
   it("401/403 响应时自动清理 token 并触发 onUnauthorized 回调", async () => {
     let token = "stale-token";
     const onUnauthorized = vi.fn();

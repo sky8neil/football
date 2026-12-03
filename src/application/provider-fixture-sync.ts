@@ -33,6 +33,11 @@ import { AnomalyEvaluationService } from "./anomaly-evaluation.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import { decideProviderResultAdoption, type ProviderResultObservation } from "./provider-result-adoption.js";
+import {
+  isManualControlActive,
+  recordProviderLastObserved,
+} from "./manual-match-control.js";
+import { mapperFailureSnapshotThrottle } from "./snapshot-throttle.js";
 
 const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
   Provider.ApiFootball,
@@ -59,13 +64,21 @@ export interface ProviderFixtureIgnored {
   ignored: true;
 }
 
+export interface ProviderFixtureSkipped {
+  kind: "skipped";
+  match_id: null;
+  reason: "team_mapping_missing" | "inactive_team_mapped";
+  provider_match_id: string;
+}
+
 export type ProviderFixtureSyncOutcome =
   | ProviderStatusSyncOutcome
   | ProviderTeamChangeOutcome
   | ProviderResultSyncOutcome
   | ProviderFixtureFailure
   | ProviderFixturePending
-  | ProviderFixtureIgnored;
+  | ProviderFixtureIgnored
+  | ProviderFixtureSkipped;
 
 type MapperFailureUnitOfWork = UnitOfWork & {
   matchProviderMappings: NonNullable<UnitOfWork["matchProviderMappings"]>;
@@ -140,6 +153,11 @@ async function persistMapperFailure(
       throw internalError("Provider match mapping 指向不存在的 match");
     }
 
+    const uniqueAnomalies = groupedAnomalies(anomalies);
+    const throttleKey = `${provider}:${providerMatchId}:${rawStatus ?? ""}:${uniqueAnomalies
+      .map((anomaly) => anomaly.type)
+      .sort()
+      .join(",")}`;
     const snapshot: ProviderSnapshot = {
       schema_version: SCHEMA_VERSION,
       snapshot_id: newUuid(),
@@ -151,9 +169,14 @@ async function persistMapperFailure(
       payload,
       created_at: serverNow,
     };
-    await tx.providerSnapshots.insert(snapshot);
+    if (mapperFailureSnapshotThrottle.shouldWrite(throttleKey, serverNow)) {
+      await tx.providerSnapshots.insert(snapshot);
+    }
 
-    const uniqueAnomalies = groupedAnomalies(anomalies);
+    // 手动控制隔离：仅保留 snapshot 诊断留档，禁止打开阻塞异常或推进 finished/waiting。
+    if (match !== null && isManualControlActive(match)) {
+      return { kind: "failed", match_id: match.match_id, anomaly_types: [] };
+    }
     if (!isScheduleAuthority) {
       console.warn("[provider_secondary_mapper_failed]", {
         provider,
@@ -267,6 +290,12 @@ export class ProviderFixtureSyncService {
   ): Promise<void> {
     const matchId = outcome.match_id;
     if (matchId === null) {
+      return;
+    }
+
+    const currentMatch = await this.repo.matches.findById(matchId);
+    if (currentMatch !== null && isManualControlActive(currentMatch)) {
+      // 手动模式下不写成功同步快照、不评估/打开异常，只保留 applyFixture 已写入的只读观测。
       return;
     }
 
@@ -444,7 +473,10 @@ export class ProviderFixtureSyncService {
             serverNow,
             targetSeasonId,
           );
-          if (normalized.fixture.status.kind === MatchStatus.Scheduled) {
+          if (
+            normalized.fixture.status.kind === MatchStatus.Scheduled ||
+            outcome.kind === "skipped"
+          ) {
             await this.evaluateAfterFixture(
               outcome,
               normalized.fixture.providerMatchId,
@@ -640,7 +672,9 @@ export class ProviderFixtureSyncService {
         },
         created_at: serverNow,
       });
-      if (matchId !== null && tx.anomalies !== undefined) {
+      const match = matchId === null ? null : await tx.matches.findById(matchId);
+      const manualControlActive = match !== null && isManualControlActive(match);
+      if (matchId !== null && tx.anomalies !== undefined && !manualControlActive) {
         for (const anomaly of uniqueAnomalies) {
           await persistAnomalyInTransaction(
             tx,
@@ -665,6 +699,26 @@ export class ProviderFixtureSyncService {
     if (!matchMapping) return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
     const match = await resolveEffectiveMatch(this.repo, matchMapping.match_id);
     if (!match) return { kind: "failed", match_id: matchMapping.match_id, anomaly_types: [AnomalyType.ProviderDataInvalid] };
+    if (isManualControlActive(match)) {
+      // 手动模式：只记录赛果只读观测，不冻结、不打开 PROVIDER_RESULT_* 异常。
+      await recordProviderLastObserved(this.repo.matches, match.match_id, {
+        provider,
+        match_status: MatchStatus.Finished,
+        raw_status: fixture.rawStatus,
+        kickoff_at: fixture.kickoffAt,
+        live_phase: fixture.livePhase ?? null,
+        display_minute: fixture.displayMinute ?? null,
+        regular_home_score: fixture.fulltime?.home ?? null,
+        regular_away_score: fixture.fulltime?.away ?? null,
+        observed_at: serverNow,
+      });
+      return {
+        kind: "unchanged",
+        match_id: match.match_id,
+        result_version: match.result_version,
+        settlement_status: match.settlement_status,
+      };
+    }
     if (provider === Provider.SportApi && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
       if (
         match.result_version > 0 ||

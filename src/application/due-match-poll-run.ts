@@ -10,6 +10,7 @@ import type {
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { acquireDueMatchPollLease, runDueMatchPoll } from "./due-match-poll.js";
 import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
+import { isManualControlActive } from "./manual-match-control.js";
 import type { MatchPollObservation, MatchPollScheduleChange } from "./match-poll-scheduler.js";
 import {
   isOneHourRecheckDue,
@@ -152,7 +153,11 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       const match = await deps.repo.matches.findById(matchId);
       if (match === null) continue;
       await lease.assertHeld();
-      if (deps.oneHourRecheck !== undefined && isOneHourRecheckDue(match, deps.serverNow)) {
+      if (
+        !isManualControlActive(match) &&
+        deps.oneHourRecheck !== undefined &&
+        isOneHourRecheckDue(match, deps.serverNow)
+      ) {
         recheck.checked += 1;
         try {
           const action = await runOneHourRecheckForMatch(

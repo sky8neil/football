@@ -14,6 +14,7 @@ import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.j
 import { AdminAuthorizationService, type AdminWriteAuthorizer } from "./admin.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { missingTeamMappingAnomalyKey } from "./provider-cross-source.js";
+import { teamIdentityReviewAnomalyKey } from "./provider-team-sync.js";
 
 export interface AdminTeamWithMappings {
   team: Team;
@@ -368,7 +369,16 @@ export class AdminTeamsService implements AdminWriteAuthorizer {
           `admin_team_mapping:${auditId}`,
           serverNow,
         );
-        if (resolvedId === null) {
+        const resolvedIdentityId = await resolveTeamAnomalyByKey(
+          tx,
+          teamIdentityReviewAnomalyKey(input.provider, providerTeamId),
+          `admin_team_mapping:${auditId}`,
+          serverNow,
+        );
+        const resolvedIds = [resolvedId, resolvedIdentityId].filter(
+          (id): id is string => id !== null,
+        );
+        if (resolvedIds.length === 0) {
           throw conflictError("TEAM_MAPPING_UNCHANGED", "该外部源队名/队 ID 映射已指向当前球队", {
             team_id: teamId,
             provider: input.provider,
@@ -391,7 +401,7 @@ export class AdminTeamsService implements AdminWriteAuthorizer {
             team_id: existing.team_id,
             provider: existing.provider,
             provider_team_id: existing.provider_team_id,
-            resolved_anomaly_ids: [resolvedId],
+            resolved_anomaly_ids: resolvedIds,
           },
           reason,
           created_at: serverNow,
@@ -403,7 +413,7 @@ export class AdminTeamsService implements AdminWriteAuthorizer {
           mapping: existing,
           status: "unchanged",
           audit_log: auditLog,
-          resolved_anomaly_ids: [resolvedId],
+          resolved_anomaly_ids: resolvedIds,
         };
       } else if (!overwrite) {
         throw conflictError("TEAM_MAPPING_CONFLICT", "外部源队名/队 ID 已映射到其他球队", {
@@ -433,6 +443,13 @@ export class AdminTeamsService implements AdminWriteAuthorizer {
         serverNow,
       );
       if (resolvedId !== null) resolvedAnomalyIds.push(resolvedId);
+      const resolvedIdentityId = await resolveTeamAnomalyByKey(
+        tx,
+        teamIdentityReviewAnomalyKey(input.provider, providerTeamId),
+        `admin_team_mapping:${auditId}`,
+        serverNow,
+      );
+      if (resolvedIdentityId !== null) resolvedAnomalyIds.push(resolvedIdentityId);
 
       const auditLog: AdminAuditLog = {
         schema_version: SCHEMA_VERSION,

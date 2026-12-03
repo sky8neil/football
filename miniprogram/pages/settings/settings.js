@@ -521,4 +521,14 @@ Page({
       },
     });
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultShare();
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultTimeline();
+  },
 });

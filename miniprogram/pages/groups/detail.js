@@ -51,6 +51,8 @@ Page({
     rankingLabel: COPY.groupRankingLabel,
     rankingHintText: COPY.groupRankingHint,
     ownedLabel: COPY.groupOwnedLabel,
+    timelineInviteCode: "",
+    timelineInviteText: COPY.groupTimelineInviteHint,
   },
 
   requestSerial: 0,
@@ -58,6 +60,21 @@ Page({
   confirmingAction: false,
 
   onLoad(options) {
+    const inviteCode = options && typeof options.code === "string" ? options.code.trim() : "";
+    if (inviteCode) {
+      // 朋友圈单页模式只能从群详情带 invite code 进来；redirect/navigate 均可能被微信拦截。
+      const joinUrl = `/pages/groups/join?code=${encodeURIComponent(inviteCode)}`;
+      wx.redirectTo({
+        url: joinUrl,
+        fail: () => {
+          wx.navigateTo({
+            url: joinUrl,
+            fail: () => this.enterTimelineInviteState(inviteCode),
+          });
+        },
+      });
+      return;
+    }
     const groupId = options && typeof options.group_id === "string" ? options.group_id : "";
     const isCreationSuccess = options && options.created === "1";
     const ownedCount = Number(options && options.owned_count) || 1;
@@ -71,6 +88,22 @@ Page({
       ownedCountText: `${ownedCount} / 5`,
     });
     return this.loadGroup();
+  },
+
+  enterTimelineInviteState(inviteCode) {
+    const normalized = String(inviteCode || "").trim().toUpperCase();
+    const formatted = normalized.length === 8
+      ? `${normalized.slice(0, 4)} ${normalized.slice(4)}`
+      : normalized;
+    setShareMenuEnabled(false);
+    this.setData({
+      state: "timelineInvite",
+      title: COPY.groupSharedTitle,
+      subtitle: "",
+      timelineInviteCode: formatted,
+      timelineInviteText: COPY.groupTimelineInviteHint,
+      errorMessage: "",
+    });
   },
 
   onShow() {
@@ -162,6 +195,13 @@ Page({
       title: COPY.groupSharedTitle,
       path: `/pages/groups/join?code=${encodeURIComponent(group.invite_code)}`,
     };
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    const group = this.data.group;
+    if (!group) return shareConfig.defaultTimeline();
+    return shareConfig.groupDetailTimeline(group.invite_code);
   },
 
   onCopyInviteTap() {

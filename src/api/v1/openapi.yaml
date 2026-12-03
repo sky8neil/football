@@ -1536,6 +1536,148 @@ paths:
           $ref: '#/components/responses/InternalError'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /admin/matches:
+    get:
+      tags: [admin]
+      summary: 查询后台比赛列表（比赛状态控制）
+      x-requires-trusted-openid: true
+      parameters:
+        - name: league_id
+          in: query
+          schema:
+            $ref: '#/components/schemas/LeagueId'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/MatchStatus'
+        - name: control_mode
+          in: query
+          schema:
+            type: string
+            enum: [auto, manual]
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 100
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: 后台比赛列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminMatchListEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/matches/{match_id}/manual-control:
+    patch:
+      tags: [admin]
+      summary: 切入手动控制并调整比赛状态与开球时间
+      x-requires-trusted-openid: true
+      parameters:
+        - name: match_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminManualMatchControlRequest'
+      responses:
+        '200':
+          description: 手动控制结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminManualMatchControlEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/matches/{match_id}/auto-mode:
+    post:
+      tags: [admin]
+      summary: 切回自动模式并触发单场即时同步
+      x-requires-trusted-openid: true
+      parameters:
+        - name: match_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminResumeMatchAutoRequest'
+      responses:
+        '200':
+          description: 切回自动结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminResumeMatchAutoEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /admin/matches/{match_id}/result-corrections:
     post:
       tags: [admin]
@@ -4088,6 +4230,308 @@ components:
           $ref: '#/components/schemas/AdminResolveResultReviewData'
         request_id:
           type: string
+    AdminMatchManualControl:
+      type: object
+      additionalProperties: false
+      required: [updated_by, updated_at, reason, previous_match_status, previous_kickoff_at]
+      properties:
+        updated_by:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        reason:
+          type: string
+        previous_match_status:
+          anyOf:
+            - $ref: '#/components/schemas/MatchStatus'
+            - type: 'null'
+        previous_kickoff_at:
+          type: string
+          format: date-time
+          nullable: true
+    AdminProviderLastObserved:
+      type: object
+      additionalProperties: false
+      required:
+        - provider
+        - match_status
+        - raw_status
+        - kickoff_at
+        - live_phase
+        - display_minute
+        - regular_home_score
+        - regular_away_score
+        - observed_at
+      properties:
+        provider:
+          type: string
+        match_status:
+          $ref: '#/components/schemas/MatchStatus'
+        raw_status:
+          type: string
+          nullable: true
+        kickoff_at:
+          type: string
+          format: date-time
+          nullable: true
+        live_phase:
+          type: string
+          nullable: true
+        display_minute:
+          type: integer
+          nullable: true
+        regular_home_score:
+          type: integer
+          nullable: true
+        regular_away_score:
+          type: integer
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+    AdminMatchListItem:
+      type: object
+      additionalProperties: false
+      required:
+        - match_id
+        - league_id
+        - season_id
+        - round_id
+        - round_name
+        - home_team
+        - away_team
+        - kickoff_at
+        - kickoff_confirmed
+        - prediction_deadline_at
+        - prediction_closed_at
+        - match_status
+        - settlement_status
+        - result_version
+        - regular_home_score
+        - regular_away_score
+        - control_mode
+        - manual_control
+        - provider_last_observed
+        - next_poll_at
+        - open_blocking_anomaly_count
+      properties:
+        match_id:
+          type: string
+          format: uuid
+        league_id:
+          $ref: '#/components/schemas/LeagueId'
+        season_id:
+          type: string
+        round_id:
+          type: string
+        round_name:
+          type: string
+          nullable: true
+        home_team:
+          $ref: '#/components/schemas/AdminMatchDetailTeam'
+        away_team:
+          $ref: '#/components/schemas/AdminMatchDetailTeam'
+        kickoff_at:
+          type: string
+          format: date-time
+        kickoff_confirmed:
+          type: boolean
+        prediction_deadline_at:
+          type: string
+          format: date-time
+          nullable: true
+        prediction_closed_at:
+          type: string
+          format: date-time
+          nullable: true
+        match_status:
+          $ref: '#/components/schemas/MatchStatus'
+        settlement_status:
+          $ref: '#/components/schemas/SettlementStatus'
+        result_version:
+          type: integer
+          minimum: 0
+        regular_home_score:
+          type: integer
+          nullable: true
+        regular_away_score:
+          type: integer
+          nullable: true
+        control_mode:
+          type: string
+          enum: [auto, manual]
+        manual_control:
+          anyOf:
+            - $ref: '#/components/schemas/AdminMatchManualControl'
+            - type: 'null'
+        provider_last_observed:
+          anyOf:
+            - $ref: '#/components/schemas/AdminProviderLastObserved'
+            - type: 'null'
+        next_poll_at:
+          type: string
+          format: date-time
+          nullable: true
+        open_blocking_anomaly_count:
+          type: integer
+          minimum: 0
+    AdminMatchListData:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminMatchListItem'
+    AdminMatchListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminMatchListData'
+        request_id:
+          type: string
+    AdminManualMatchControlRequest:
+      type: object
+      additionalProperties: false
+      required: [match_status, reason]
+      properties:
+        match_status:
+          type: string
+          enum: [scheduled, postponed, live, cancelled, abandoned]
+        kickoff_at:
+          type: string
+          format: date-time
+        kickoff_confirmed:
+          type: boolean
+        reopen_prediction:
+          type: boolean
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AdminManualMatchControlData:
+      type: object
+      additionalProperties: false
+      required:
+        - match_id
+        - control_mode
+        - match_status
+        - kickoff_at
+        - prediction_deadline_at
+        - prediction_closed_at
+        - settlement_status
+        - manual_control
+        - audit_id
+      properties:
+        match_id:
+          type: string
+          format: uuid
+        control_mode:
+          type: string
+          enum: [manual]
+        match_status:
+          $ref: '#/components/schemas/MatchStatus'
+        kickoff_at:
+          type: string
+          format: date-time
+        prediction_deadline_at:
+          type: string
+          format: date-time
+          nullable: true
+        prediction_closed_at:
+          type: string
+          format: date-time
+          nullable: true
+        settlement_status:
+          $ref: '#/components/schemas/SettlementStatus'
+        manual_control:
+          anyOf:
+            - $ref: '#/components/schemas/AdminMatchManualControl'
+            - type: 'null'
+        audit_id:
+          type: string
+          format: uuid
+    AdminManualMatchControlEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminManualMatchControlData'
+        request_id:
+          type: string
+    AdminResumeMatchAutoRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AdminImmediateSyncResult:
+      type: object
+      additionalProperties: false
+      required: [status, provider, observed_match_status, message]
+      properties:
+        status:
+          type: string
+          enum: [applied, unchanged, conflict, deferred]
+        provider:
+          type: string
+          nullable: true
+        observed_match_status:
+          anyOf:
+            - $ref: '#/components/schemas/MatchStatus'
+            - type: 'null'
+        message:
+          type: string
+    AdminResumeMatchAutoData:
+      type: object
+      additionalProperties: false
+      required:
+        - match_id
+        - control_mode
+        - match_status
+        - kickoff_at
+        - next_poll_at
+        - audit_id
+        - immediate_sync
+      properties:
+        match_id:
+          type: string
+          format: uuid
+        control_mode:
+          type: string
+          enum: [auto]
+        match_status:
+          $ref: '#/components/schemas/MatchStatus'
+        kickoff_at:
+          type: string
+          format: date-time
+        next_poll_at:
+          type: string
+          format: date-time
+          nullable: true
+        audit_id:
+          type: string
+          format: uuid
+          nullable: true
+        immediate_sync:
+          $ref: '#/components/schemas/AdminImmediateSyncResult'
+    AdminResumeMatchAutoEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminResumeMatchAutoData'
+        request_id:
+          type: string
     AdminMatchDetailTeam:
       type: object
       additionalProperties: false
@@ -4186,6 +4630,31 @@ components:
         superseded_by:
           type: string
           format: uuid
+          nullable: true
+        kickoff_confirmed:
+          type: boolean
+        prediction_deadline_at:
+          type: string
+          format: date-time
+          nullable: true
+        prediction_closed_at:
+          type: string
+          format: date-time
+          nullable: true
+        control_mode:
+          type: string
+          enum: [auto, manual]
+        manual_control:
+          anyOf:
+            - $ref: '#/components/schemas/AdminMatchManualControl'
+            - type: 'null'
+        provider_last_observed:
+          anyOf:
+            - $ref: '#/components/schemas/AdminProviderLastObserved'
+            - type: 'null'
+        next_poll_at:
+          type: string
+          format: date-time
           nullable: true
         home_team:
           $ref: '#/components/schemas/AdminMatchDetailTeam'
