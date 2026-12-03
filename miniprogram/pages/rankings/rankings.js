@@ -3,7 +3,7 @@ const { getMyProfile } = require("../../services/profile.js");
 const { getMyLevels } = require("../../services/levels.js");
 const { listMyGroups } = require("../../services/groups.js");
 const { buildRankingViewModel } = require("../../utils/rankings-view-model.js");
-const { headerHeight } = require("../../utils/ui-layout.js");
+const { headerHeight, headerMetrics } = require("../../utils/ui-layout.js");
 const { formatLevelSeasonLabel } = require("../../utils/level-season.js");
 const COPY = require("../../utils/rankings-copy.js");
 const authService = require("../../services/auth.js");
@@ -115,10 +115,28 @@ function applyAuthOrDeletedState(page, result) {
   return false;
 }
 
+function resolveHeaderLayout() {
+  if (typeof headerMetrics === "function") {
+    return headerMetrics();
+  }
+  const totalHeight = typeof headerHeight === "function" ? headerHeight() : 88;
+  return {
+    top: Math.max(24, totalHeight - 40),
+    height: 32,
+    totalHeight,
+    rightReserve: 108,
+  };
+}
+
+const INITIAL_HEADER = resolveHeaderLayout();
+
 Page({
   data: {
     state: "loading",
-    headerHeight: headerHeight(),
+    headerHeight: INITIAL_HEADER.totalHeight,
+    headerTop: INITIAL_HEADER.top,
+    headerCapsuleHeight: INITIAL_HEADER.height,
+    headerRightReserve: INITIAL_HEADER.rightReserve,
     nickname: "", avatarText: "球", currentUserId: "",
     board: "week",
     availableBoards: ["week", "career", "strength"],
@@ -166,6 +184,13 @@ Page({
   },
 
   onLoad() {
+    const headerLayout = resolveHeaderLayout();
+    this.setData({
+      headerHeight: headerLayout.totalHeight,
+      headerTop: headerLayout.top,
+      headerCapsuleHeight: headerLayout.height,
+      headerRightReserve: headerLayout.rightReserve,
+    });
     this.userChangedSeason = false;
     this.autoSeasonFallback = false;
     this.userSelectedWeek = false;
@@ -224,9 +249,16 @@ Page({
   },
 
   onShow() {
+    const headerLayout = resolveHeaderLayout();
     const tabBar = this.getTabBar && this.getTabBar();
     if (tabBar) tabBar.setData({ selected: 1 });
-    this.setData({ scopeSheetOpen: false });
+    this.setData({
+      scopeSheetOpen: false,
+      headerHeight: headerLayout.totalHeight,
+      headerTop: headerLayout.top,
+      headerCapsuleHeight: headerLayout.height,
+      headerRightReserve: headerLayout.rightReserve,
+    });
     const generation = currentLoginGeneration();
     if (generation !== this.loginGeneration) {
       this.loginGeneration = generation;

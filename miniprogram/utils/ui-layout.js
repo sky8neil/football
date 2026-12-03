@@ -2,13 +2,21 @@
 function headerMetrics() {
   try {
     const info = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
-    const capsule = wx.getMenuButtonBoundingClientRect();
-    const statusBarHeight = Number.isFinite(info && info.statusBarHeight) ? info.statusBarHeight : 44;
-    const top = Number.isFinite(capsule && capsule.top) ? capsule.top : statusBarHeight + 4;
-    const height = Number.isFinite(capsule && capsule.height) && capsule.height > 0 ? capsule.height : 32;
-    const bottom = Number.isFinite(capsule && capsule.bottom) ? capsule.bottom : top + height;
+    const capsule = wx.getMenuButtonBoundingClientRect ? wx.getMenuButtonBoundingClientRect() : null;
+    const statusBarHeight = Number.isFinite(info && info.statusBarHeight) && info.statusBarHeight > 0
+      ? info.statusBarHeight
+      : 44;
+    const hasCapsule = Boolean(
+      capsule
+      && Number.isFinite(capsule.top) && capsule.top > 0
+      && Number.isFinite(capsule.height) && capsule.height > 0
+      && Number.isFinite(capsule.bottom) && capsule.bottom > capsule.top
+    );
+    const top = hasCapsule ? capsule.top : statusBarHeight + 4;
+    const height = hasCapsule ? capsule.height : 32;
+    const bottom = hasCapsule ? capsule.bottom : top + height;
     const windowWidth = Number.isFinite(info && info.windowWidth) && info.windowWidth > 0 ? info.windowWidth : 375;
-    const rightReserve = Number.isFinite(capsule && capsule.left) && capsule.left > 0
+    const rightReserve = hasCapsule && Number.isFinite(capsule.left) && capsule.left > 0
       ? Math.max(96, windowWidth - capsule.left + 12)
       : 108;
     const gap = Math.max(8, top - statusBarHeight);
