@@ -30,10 +30,9 @@ function loadTeamRegistry() {
   });
 }
 
-function expectWebp(file) {
-  const header = readFileSync(file).subarray(0, 12);
-  expect(header.subarray(0, 4).toString("ascii")).toBe("RIFF");
-  expect(header.subarray(8, 12).toString("ascii")).toBe("WEBP");
+function expectPng(file) {
+  const header = readFileSync(file).subarray(0, 8);
+  expect(header.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
 }
 
 function loadLogoRegistry() {
@@ -48,13 +47,13 @@ describe("mini program league logos", () => {
   it("resolves the Bundesliga and Serie A logos from packaged assets", () => {
     const registry = loadLogoRegistry();
     const logoPaths = {
-      bundesliga: "../../assets/logos/leagues/bundesliga.webp",
-      serie_a: "../../assets/logos/leagues/serie_a.webp",
+      bundesliga: "../../assets/logos/leagues/bundesliga.png",
+      serie_a: "../../assets/logos/leagues/serie_a.png",
     };
 
     for (const [leagueId, logoPath] of Object.entries(logoPaths)) {
       expect(registry.getLeagueLogo(leagueId)).toBe(logoPath);
-      expect(existsSync(join(ROOT, "assets", "logos", "leagues", `${leagueId}.webp`))).toBe(true);
+      expect(existsSync(join(ROOT, "assets", "logos", "leagues", `${leagueId}.png`))).toBe(true);
       expect(registry.getTeamLogo(leagueId, "unknown-team")).toBe(registry.PLACEHOLDER);
     }
   });
@@ -68,7 +67,7 @@ describe("mini program league logos", () => {
     );
 
     for (const leagueId of LEAGUE_IDS) {
-      expect(miniManifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.webp`);
+      expect(miniManifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.png`);
       expect(designManifest.league_logos[leagueId]).toBe(`assets/logos/leagues/${leagueId}.png`);
       expect(stripPaths(designManifest.team_logos[leagueId])).toEqual(stripPaths(miniManifest.team_logos[leagueId]));
       const registered = loadLogoRegistry().MANIFEST[leagueId].teams;
@@ -123,7 +122,7 @@ describe("new Bundesliga and Serie A team assets", () => {
     for (const [slug, path] of Object.entries(r.MANIFEST[league].teams)) {
       expect(r.getTeamLogo(league, { team_id: "uuid", name: slug })).toBe(path);
       expect(existsSync(join(ROOT, "pages", "matches", path))).toBe(true);
-      expectWebp(join(ROOT, "pages", "matches", path));
+      expectPng(join(ROOT, "pages", "matches", path));
     }
   });
   it.each([
@@ -197,25 +196,25 @@ describe("team_id-first logo resolution", () => {
 
   it("resolves all 15 non-top-5 Champions League teams by name and team_id", () => {
     const r = loadLogoRegistry();
-    expect(r.getLeagueLogo("champions_league")).toBe("../../assets/logos/leagues/champions_league.webp");
+    expect(r.getLeagueLogo("champions_league")).toBe("../../assets/logos/leagues/champions_league.png");
     expect(Object.keys(r.MANIFEST.champions_league.teams)).toHaveLength(15);
     for (const [slug, path] of Object.entries(r.MANIFEST.champions_league.teams)) {
       expect(existsSync(join(ROOT, "pages", "matches", path))).toBe(true);
-      expectWebp(join(ROOT, "pages", "matches", path));
+      expectPng(join(ROOT, "pages", "matches", path));
       expect(r.getTeamLogo("champions_league", slug)).toBe(path);
     }
     expect(r.getTeamLogo("champions_league", "FK Bodø/Glimt")).toBe(r.MANIFEST.champions_league.teams["bodo-glimt"]);
     expect(r.getTeamLogo("champions_league", "ŠK Slovan Bratislava")).toBe(r.MANIFEST.champions_league.teams["slovan-bratislava"]);
   });
 
-  it("[F7] resolves all 6 supported domestic cup competition logos from packaged WebP assets", () => {
+  it("[F7] resolves all 6 supported domestic cup competition logos from packaged PNG assets", () => {
     const r = loadLogoRegistry();
     for (const cupId of ["fa_cup", "efl_cup", "copa_del_rey", "coppa_italia", "dfb_pokal", "coupe_de_france"]) {
       const logoPath = r.getLeagueLogo(cupId);
-      expect(logoPath).toBe(`../../assets/logos/cup/${cupId}.webp`);
+      expect(logoPath).toBe(`../../assets/logos/cup/${cupId}.png`);
       const file = join(ROOT, "pages", "matches", logoPath);
       expect(existsSync(file)).toBe(true);
-      expectWebp(file);
+      expectPng(file);
     }
   });
 

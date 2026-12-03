@@ -121,7 +121,7 @@ describe("presentTeam", () => {
 
   it("[Q-PLAN-2] prioritizes server team.name_zh over local registry and falls back to safe server logo_url when local logo misses", () => {
     const getTeamLogo = vi.fn((_leagueId, team) =>
-      team && team.team_id === BAYERN_ID ? "../../assets/logos/teams/bundesliga/bayern-munchen.webp" : "../../assets/logos/placeholders/team-placeholder.png",
+      team && team.team_id === BAYERN_ID ? "../../assets/logos/teams/bundesliga/bayern-munchen.png" : "../../assets/logos/placeholders/team-placeholder.png",
     );
     const { presentTeam } = loadPresentation(getTeamLogo);
 
@@ -134,7 +134,7 @@ describe("presentTeam", () => {
     }, "bundesliga")).toEqual({
       teamId: BAYERN_ID,
       nameZh: "拜仁（服务端覆盖）",
-      logo: "../../assets/logos/teams/bundesliga/bayern-munchen.webp",
+      logo: "../../assets/logos/teams/bundesliga/bayern-munchen.png",
       isPlaceholderLogo: false,
       monogram: "拜仁",
       missing: false,
@@ -191,7 +191,7 @@ describe("presentTeam", () => {
   it("[F7] exposes isPlaceholderLogo and Chinese/English monogram badges", () => {
     const getTeamLogo = vi.fn((_leagueId, team) => (
       team && team.name === "Chelsea FC"
-        ? "../../assets/logos/teams/premier-league/chelsea.webp"
+        ? "../../assets/logos/teams/premier-league/chelsea.png"
         : "../../assets/logos/placeholders/team-placeholder.png"
     ));
     const { presentTeam } = loadPresentation(getTeamLogo);

@@ -40,19 +40,19 @@ const REASON_TEXT = {
 };
 
 const LEAGUE_LOGOS = {
-  premier_league: "/assets/logos/leagues/premier_league.webp",
-  la_liga: "/assets/logos/leagues/la_liga.webp",
-  serie_a: "/assets/logos/leagues/serie_a.webp",
-  bundesliga: "/assets/logos/leagues/bundesliga.webp",
-  ligue_1: "/assets/logos/leagues/ligue_1.webp",
-  chinese_super_league: "/assets/logos/leagues/chinese_super_league.webp",
-  champions_league: "/assets/logos/leagues/champions_league.webp",
-  fa_cup: "/assets/logos/cup/fa_cup.webp",
-  efl_cup: "/assets/logos/cup/efl_cup.webp",
-  copa_del_rey: "/assets/logos/cup/copa_del_rey.webp",
-  coppa_italia: "/assets/logos/cup/coppa_italia.webp",
-  dfb_pokal: "/assets/logos/cup/dfb_pokal.webp",
-  coupe_de_france: "/assets/logos/cup/coupe_de_france.webp",
+  premier_league: "/assets/logos/leagues/premier_league.png",
+  la_liga: "/assets/logos/leagues/la_liga.png",
+  serie_a: "/assets/logos/leagues/serie_a.png",
+  bundesliga: "/assets/logos/leagues/bundesliga.png",
+  ligue_1: "/assets/logos/leagues/ligue_1.png",
+  chinese_super_league: "/assets/logos/leagues/chinese_super_league.png",
+  champions_league: "/assets/logos/leagues/champions_league.png",
+  fa_cup: "/assets/logos/cup/fa_cup.png",
+  efl_cup: "/assets/logos/cup/efl_cup.png",
+  copa_del_rey: "/assets/logos/cup/copa_del_rey.png",
+  coppa_italia: "/assets/logos/cup/coppa_italia.png",
+  dfb_pokal: "/assets/logos/cup/dfb_pokal.png",
+  coupe_de_france: "/assets/logos/cup/coupe_de_france.png",
 };
 
 const STATUS_TEXT = {

@@ -29,30 +29,18 @@ function loadCommonJs(filePath) {
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const miniProgramRoot = resolve(scriptDirectory, "../miniprogram");
 const { getTeamLogo, PLACEHOLDER, MANIFEST } = loadCommonJs(resolve(scriptDirectory, "../miniprogram/utils/logo-registry.js"));
-const MAX_LOGO_EDGE = 160;
+const MAX_LOGO_EDGE = 128;
 const MAX_LOGO_BYTES = 100 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-function uint24le(buffer, offset) {
-  return buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16);
-}
-
-function parseWebpSize(buffer) {
-  if (buffer.length < 30 || buffer.toString("ascii", 0, 4) !== "RIFF" || buffer.toString("ascii", 8, 12) !== "WEBP") {
+function parsePngSize(buffer) {
+  if (buffer.length < 24 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return null;
   }
-  const chunk = buffer.toString("ascii", 12, 16);
-  if (chunk === "VP8X") {
-    return { width: 1 + uint24le(buffer, 24), height: 1 + uint24le(buffer, 27) };
-  }
-  if (chunk === "VP8L") {
-    const bits = buffer.readUInt32LE(21);
-    return { width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
-  }
-  if (chunk === "VP8 ") {
-    if (buffer[23] !== 0x9d || buffer[24] !== 0x01 || buffer[25] !== 0x2a) return null;
-    return { width: buffer.readUInt16LE(26) & 0x3fff, height: buffer.readUInt16LE(28) & 0x3fff };
-  }
-  return null;
+  return {
+    width: buffer.readUInt32BE(16),
+    height: buffer.readUInt32BE(20),
+  };
 }
 
 function validateLogoAssets() {
@@ -73,20 +61,16 @@ function validateLogoAssets() {
       continue;
     }
     const extension = extname(file).toLowerCase();
-    if (isPlaceholder) {
-      if (extension !== ".png" && extension !== ".webp") {
-        problems.push(`placeholder must stay PNG/WebP: ${logoPath}`);
-      }
-    } else if (extension !== ".webp") {
-      problems.push(`team/league logo must be WebP: ${logoPath}`);
+    if (extension !== ".png") {
+      problems.push(`logo must be PNG: ${logoPath}`);
     }
     if (statSync(file).size > MAX_LOGO_BYTES) {
       problems.push(`logo exceeds ${MAX_LOGO_BYTES} bytes: ${logoPath}`);
     }
-    if (!isPlaceholder && extension === ".webp") {
-      const dimensions = parseWebpSize(readFileSync(file));
+    if (!isPlaceholder && extension === ".png") {
+      const dimensions = parsePngSize(readFileSync(file));
       if (!dimensions) {
-        problems.push(`invalid WebP: ${logoPath}`);
+        problems.push(`invalid PNG: ${logoPath}`);
       } else if (Math.max(dimensions.width, dimensions.height) > MAX_LOGO_EDGE) {
         problems.push(`logo exceeds ${MAX_LOGO_EDGE}px: ${logoPath} (${dimensions.width}x${dimensions.height})`);
       }
@@ -98,8 +82,8 @@ function validateLogoAssets() {
     if (!existsSync(directory)) continue;
     for (const relativePath of readdirSync(directory, { recursive: true })) {
       const lower = String(relativePath).toLowerCase();
-      if (lower.endsWith(".png") || lower.endsWith(".svg")) {
-        problems.push(`stale non-WebP asset remains: ${folder}/${relativePath}`);
+      if (lower.endsWith(".webp") || lower.endsWith(".svg")) {
+        problems.push(`stale non-PNG asset remains: ${folder}/${relativePath}`);
       }
     }
   }
