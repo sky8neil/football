@@ -63,13 +63,21 @@ export interface ProviderFixtureIgnored {
   ignored: true;
 }
 
+export interface ProviderFixtureSkipped {
+  kind: "skipped";
+  match_id: null;
+  reason: "team_mapping_missing" | "inactive_team_mapped";
+  provider_match_id: string;
+}
+
 export type ProviderFixtureSyncOutcome =
   | ProviderStatusSyncOutcome
   | ProviderTeamChangeOutcome
   | ProviderResultSyncOutcome
   | ProviderFixtureFailure
   | ProviderFixturePending
-  | ProviderFixtureIgnored;
+  | ProviderFixtureIgnored
+  | ProviderFixtureSkipped;
 
 type MapperFailureUnitOfWork = UnitOfWork & {
   matchProviderMappings: NonNullable<UnitOfWork["matchProviderMappings"]>;
@@ -452,7 +460,10 @@ export class ProviderFixtureSyncService {
             serverNow,
             targetSeasonId,
           );
-          if (normalized.fixture.status.kind === MatchStatus.Scheduled) {
+          if (
+            normalized.fixture.status.kind === MatchStatus.Scheduled ||
+            outcome.kind === "skipped"
+          ) {
             await this.evaluateAfterFixture(
               outcome,
               normalized.fixture.providerMatchId,

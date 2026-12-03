@@ -25,41 +25,80 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
  * 同一 league_id、或两条联赛互为父子（杯赛 ↔ 顶级联赛）、或其中一条是欧冠跨联赛。
  * 不同国家的同名球队（如各地的 "Nacional"）不会被误报。
  */
-export function findSuspiciousDuplicateGroups(teams, canonicalAliasKey, leagueById) {
-  const groups = new Map();
+export function findSuspiciousDuplicateGroups(
+  teams,
+  canonicalAliasKey,
+  leagueById,
+  teamCoreKey,
+  teamNameTokens,
+) {
+  const canUseCore = typeof teamCoreKey === "function";
+  const tokensOf = typeof teamNameTokens === "function"
+    ? (name) => teamNameTokens(name)
+    : (name) => canonicalAliasKey(name).split(" ").filter((token) => token.length > 0);
+
+  const aliasGroups = new Map();
+  const coreGroups = new Map();
   for (const team of teams) {
     if (team.status !== "active") continue;
     const key = canonicalAliasKey(team.name);
     if (key.length === 0) continue;
-    const list = groups.get(key) ?? [];
-    list.push(team);
-    groups.set(key, list);
+    const aliasList = aliasGroups.get(key) ?? [];
+    aliasList.push(team);
+    aliasGroups.set(key, aliasList);
+
+    if (canUseCore) {
+      const core = teamCoreKey(team.name);
+      if (core.length === 0) continue;
+      const coreList = coreGroups.get(core) ?? [];
+      coreList.push(team);
+      coreGroups.set(core, coreList);
+    }
   }
 
   const suspicious = [];
-  for (const [key, list] of groups) {
-    if (list.length < 2) continue;
-    const pairs = [];
-    for (let i = 0; i < list.length; i += 1) {
-      for (let j = i + 1; j < list.length; j += 1) {
-        const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
-        if (relation !== null) pairs.push({ left: i, right: j, relation });
+  const seenMemberSets = new Set();
+
+  const pushGroups = (map, keyPrefix, pairAllowed) => {
+    for (const [key, list] of map) {
+      if (list.length < 2) continue;
+      const pairs = [];
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          if (pairAllowed && !pairAllowed(list[i], list[j])) continue;
+          const relation = leagueRelation(list[i].league_id, list[j].league_id, leagueById);
+          if (relation !== null) pairs.push({ left: i, right: j, relation });
+        }
       }
+      if (pairs.length === 0) continue;
+      const memberKey = list.map((team) => team.team_id).sort().join("|");
+      if (seenMemberSets.has(memberKey)) continue;
+      seenMemberSets.add(memberKey);
+      suspicious.push({
+        key: `${keyPrefix}${key}`,
+        members: list
+          .map((team) => ({
+            team_id: team.team_id,
+            name: team.name,
+            name_zh: team.name_zh ?? null,
+            league_id: team.league_id,
+          }))
+          .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
+        pairs,
+      });
     }
-    if (pairs.length === 0) continue;
-    suspicious.push({
-      key,
-      members: list
-        .map((team) => ({
-          team_id: team.team_id,
-          name: team.name,
-          name_zh: team.name_zh ?? null,
-          league_id: team.league_id,
-        }))
-        .sort((a, b) => a.league_id.localeCompare(b.league_id) || a.name.localeCompare(b.name)),
-      pairs,
-    });
-  }
+  };
+
+  // 先按 canonicalAliasKey 精确分组（兼容既有输出），再按核心名 + 词元子集补盲区。
+  pushGroups(aliasGroups, "");
+  pushGroups(coreGroups, "", (left, right) => {
+    const a = tokensOf(left.name);
+    const b = tokensOf(right.name);
+    if (a.length === 0 || b.length === 0) return false;
+    const [small, large] = a.length <= b.length ? [a, b] : [b, a];
+    return small.every((token) => large.includes(token));
+  });
+
   return suspicious.sort((a, b) => a.key.localeCompare(b.key));
 }
 
@@ -74,6 +113,12 @@ export function leagueRelation(leftLeagueId, rightLeagueId, leagueById) {
   if (left.parent_league_id !== null && left.parent_league_id === right.parent_league_id) return "sibling_cups";
   if (leftLeagueId === "champions_league" && right.is_cup === false) return "champions_league";
   if (rightLeagueId === "champions_league" && left.is_cup === false) return "champions_league";
+  const isDomesticCup = (league) =>
+    league.is_cup === true &&
+    league.parent_league_id !== null &&
+    league.parent_league_id !== "chinese_super_league";
+  if (leftLeagueId === "champions_league" && isDomesticCup(right)) return "champions_league";
+  if (rightLeagueId === "champions_league" && isDomesticCup(left)) return "champions_league";
   return null;
 }
 
@@ -95,7 +140,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
   const schema = required(env.FOOTBALL_DATABASE_SCHEMA, "FOOTBALL_DATABASE_SCHEMA is required");
   const namespace = required(env.FOOTBALL_RESOURCE_NAMESPACE, "FOOTBALL_RESOURCE_NAMESPACE is required");
 
-  const { canonicalAliasKey } = await import("../dist/application/provider-team-sync.js");
+  const { canonicalAliasKey, teamCoreKey, teamNameTokens } = await import("../dist/application/provider-team-sync.js");
   const { findSupportedLeagueById } = await import("../dist/domain/config.js");
   const { createPostgresAppRepository } = await import("../dist/gateway/repository-factory.js");
   const pg = await import("pg");
@@ -109,7 +154,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       resource_namespace: namespace,
     });
     const teams = await repo.teams.findAll();
-    const groups = findSuspiciousDuplicateGroups(teams, canonicalAliasKey, findSupportedLeagueById);
+    const groups = findSuspiciousDuplicateGroups(teams, canonicalAliasKey, findSupportedLeagueById, teamCoreKey, teamNameTokens);
     const active = teams.filter((team) => team.status === "active").length;
     const inactive = teams.length - active;
 

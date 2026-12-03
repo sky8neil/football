@@ -1,7 +1,7 @@
 import { activeLeagueSeason, findSupportedLeagueById, SUPPORTED_LEAGUES, type SupportedLeague, type SupportedLeagueId } from "../domain/config.js";
 import { AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
-import { newUuid } from "../domain/ids.js";
+import { newUuid, deterministicUuid } from "../domain/ids.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import {
@@ -106,6 +106,27 @@ function normalizeTeamCore(name: string): string {
     .join(" ");
 }
 
+/** 导出供重复球队审计脚本与单测复用的规范核心名。 */
+export function teamCoreKey(name: string): string {
+  return normalizeTeamCore(name);
+}
+
+/** canonicalAliasKey 的词元集合，用于词元子集约束。 */
+export function teamNameTokens(name: string): string[] {
+  return canonicalAliasKey(name)
+    .split(" ")
+    .filter((token) => token.length > 0);
+}
+
+function tokensSubsetEitherWay(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length === 0 || right.length === 0) return false;
+  const rightSet = new Set(right);
+  const leftSet = new Set(left);
+  return leftSet.size <= rightSet.size
+    ? [...leftSet].every((token) => rightSet.has(token))
+    : [...rightSet].every((token) => leftSet.has(token));
+}
+
 function eligibleLeaguePriority(batchLeague: SupportedLeague, existingLeagueId: string): number | null {
   if (existingLeagueId === batchLeague.league_id) return 0;
   const existingLeague = findSupportedLeagueById(existingLeagueId);
@@ -136,18 +157,76 @@ function eligibleLeaguePriority(batchLeague: SupportedLeague, existingLeagueId: 
   ) {
     return 3;
   }
+  // 欧冠 ↔ 国内杯赛连通：先在杯赛建档、后续打进欧冠的球队可低优先级复用。
+  if (
+    batchLeague.league_id === "champions_league" &&
+    existingLeague?.is_cup === true &&
+    String(existingLeague.parent_league_id) !== "chinese_super_league"
+  ) {
+    return 3;
+  }
+  if (
+    existingLeagueId === "champions_league" &&
+    batchLeague.is_cup === true &&
+    String(batchLeague.parent_league_id) !== "chinese_super_league"
+  ) {
+    return 3;
+  }
   return null;
 }
 
-function findReusableActiveTeam(
+export type TeamReuseQuarantineReason =
+  | "team_reuse_ambiguous"
+  | "inactive_team_matched"
+  | "inactive_team_mapped";
+
+export interface TeamReuseCandidateSummary {
+  team_id: string;
+  name: string;
+  name_zh: string | null;
+  league_id: string;
+  status: Team["status"];
+}
+
+export type TeamReuseDecision =
+  | { kind: "matched"; team: Team }
+  | {
+      kind: "quarantined";
+      reason: TeamReuseQuarantineReason;
+      candidates: TeamReuseCandidateSummary[];
+    }
+  | { kind: "none" };
+
+function candidateSummary(team: Team): TeamReuseCandidateSummary {
+  return {
+    team_id: team.team_id,
+    name: team.name,
+    name_zh: team.name_zh ?? null,
+    league_id: team.league_id,
+    status: team.status,
+  };
+}
+
+/**
+ * 三态复用判定：
+ * - matched：安全命中唯一活跃规范队；
+ * - quarantined：候选并列 / 命中失活队 / 高风险近邻，交由人工隔离区确认；
+ * - none：无任何近似候选，可安全自动建队。
+ */
+function findTeamReuse(
   candidateTeams: readonly Team[],
   batchLeague: SupportedLeague,
   providerTeamName: string,
-): Team | null {
+): TeamReuseDecision {
   const targetBasic = normalizeTeamBasic(providerTeamName);
   const targetAlias = canonicalAliasKey(providerTeamName);
   const targetCore = normalizeTeamCore(providerTeamName);
-  if (targetBasic.length === 0) return null;
+  if (targetBasic.length === 0) return { kind: "none" };
+
+  const targetTokens = teamNameTokens(providerTeamName);
+  const targetCoreTokens = targetCore.length > 0 ? targetCore.split(" ") : [];
+  // 单词元核心（如 milan / paris / bastia）禁止自动复用；已知短名请走别名表 nameRank=0。
+  const coreSafe = targetCoreTokens.length >= 2;
 
   const scored: Array<{
     team: Team;
@@ -155,47 +234,123 @@ function findReusableActiveTeam(
     leagueRank: number;
     nameRank: number;
   }> = [];
+  const inactiveMatched: Team[] = [];
+  const highRisk: Team[] = [];
 
   for (const team of candidateTeams) {
-    if (team.status !== TeamStatus.Active) continue;
     const leagueRank = eligibleLeaguePriority(batchLeague, team.league_id);
     if (leagueRank === null) continue;
 
     const candBasic = normalizeTeamBasic(team.name);
     const candAlias = canonicalAliasKey(team.name);
     const candCore = normalizeTeamCore(team.name);
+    const candTokens = teamNameTokens(team.name);
+    const candCoreTokens = candCore.length > 0 ? candCore.split(" ") : [];
 
-    let nameRank: number | null = null;
-    if (candBasic === targetBasic || candAlias === targetAlias) {
-      nameRank = 0;
-    } else if (targetCore.length > 0 && candCore === targetCore) {
-      nameRank = 1;
+    const exact = candBasic === targetBasic || candAlias === targetAlias;
+    const coreEqual = targetCore.length > 0 && candCore === targetCore;
+    const subsetSafe = coreEqual &&
+      coreSafe &&
+      candCoreTokens.length >= 2 &&
+      tokensSubsetEitherWay(targetTokens, candTokens);
+
+    if (team.status === TeamStatus.Active) {
+      if (exact) {
+        scored.push({ team, hasNameZhRank: team.name_zh != null ? 0 : 1, leagueRank, nameRank: 0 });
+      } else if (subsetSafe) {
+        scored.push({ team, hasNameZhRank: team.name_zh != null ? 0 : 1, leagueRank, nameRank: 1 });
+      } else if (coreEqual) {
+        highRisk.push(team);
+      }
+      continue;
     }
-    if (nameRank === null) continue;
 
-    scored.push({
-      team,
-      hasNameZhRank: team.name_zh != null ? 0 : 1,
-      leagueRank,
-      nameRank,
-    });
+    // 失活候选同样只在“确实命中”时进入隔离区，避免无差别放大。
+    if (exact || coreEqual) {
+      inactiveMatched.push(team);
+    }
   }
 
-  if (scored.length === 0) return null;
-  scored.sort(
-    (left, right) =>
-      left.hasNameZhRank - right.hasNameZhRank ||
-      left.leagueRank - right.leagueRank ||
-      left.nameRank - right.nameRank,
+  if (scored.length > 0) {
+    scored.sort(
+      (left, right) =>
+        left.hasNameZhRank - right.hasNameZhRank ||
+        left.leagueRank - right.leagueRank ||
+        left.nameRank - right.nameRank,
+    );
+    const best = scored[0]!;
+    const tied = scored.filter(
+      (entry) =>
+        entry.hasNameZhRank === best.hasNameZhRank &&
+        entry.leagueRank === best.leagueRank &&
+        entry.nameRank === best.nameRank,
+    );
+    if (tied.length === 1) {
+      return { kind: "matched", team: best.team };
+    }
+    return {
+      kind: "quarantined",
+      reason: "team_reuse_ambiguous",
+      candidates: tied.map((entry) => candidateSummary(entry.team)),
+    };
+  }
+
+  if (inactiveMatched.length > 0) {
+    return {
+      kind: "quarantined",
+      reason: "inactive_team_matched",
+      candidates: inactiveMatched.map(candidateSummary),
+    };
+  }
+
+  if (highRisk.length > 0) {
+    const seen = new Set<string>();
+    const candidates = highRisk
+      .filter((team) => {
+        if (seen.has(team.team_id)) return false;
+        seen.add(team.team_id);
+        return true;
+      })
+      .map(candidateSummary);
+    return {
+      kind: "quarantined",
+      reason: "team_reuse_ambiguous",
+      candidates,
+    };
+  }
+
+  return { kind: "none" };
+}
+
+async function persistTeamQuarantine(
+  tx: TeamSyncUnitOfWork,
+  parsed: ReturnType<typeof parseProviderTeam>,
+  batch: { league: SupportedLeague; seasonId: string },
+  decision: Extract<TeamReuseDecision, { kind: "quarantined" }>,
+  serverNow: Date,
+): Promise<void> {
+  if (tx.anomalies === undefined) return;
+  const syntheticMatchId = deterministicUuid(
+    `team_identity_review:${parsed.provider}:${parsed.provider_team_id}`,
   );
-  const best = scored[0]!;
-  const tiedCount = scored.filter(
-    (entry) =>
-      entry.hasNameZhRank === best.hasNameZhRank &&
-      entry.leagueRank === best.leagueRank &&
-      entry.nameRank === best.nameRank,
-  ).length;
-  return tiedCount === 1 ? best.team : null;
+  await persistAnomalyInTransaction(
+    tx,
+    syntheticMatchId,
+    AnomalyType.ProviderDataInvalid,
+    { open: true, blocking: false },
+    {
+      entity_type: "team",
+      reason: decision.reason,
+      provider: parsed.provider,
+      provider_team_id: parsed.provider_team_id,
+      provider_team_name: parsed.name,
+      league_id: batch.league.league_id,
+      season_id: batch.seasonId,
+      candidate_team_ids: decision.candidates.map((candidate) => candidate.team_id),
+      candidates: decision.candidates,
+    },
+    serverNow,
+  );
 }
 
 function parseProviderTeam(raw: ApiFootballTeam): {
@@ -316,9 +471,7 @@ export class ProviderTeamSyncService {
 
     return this.repo.withTransaction(async (tx) => {
       requireTeamSyncPorts(tx);
-      const candidateTeams: Team[] = ((await tx.teams.findAll?.()) ?? []).filter(
-        (team) => team.status === TeamStatus.Active,
-      );
+      const candidateTeams: Team[] = (await tx.teams.findAll?.()) ?? [];
       let teamsCreated = 0;
       let teamsUnchanged = 0;
 
@@ -353,14 +506,34 @@ export class ProviderTeamSyncService {
             if (existingTeam === null) {
               throw internalError("Provider team mapping 指向不存在的 team");
             }
+            if (existingTeam.status !== TeamStatus.Active) {
+              await persistTeamQuarantine(
+                tx,
+                parsed,
+                batch,
+                {
+                  kind: "quarantined",
+                  reason: "inactive_team_mapped",
+                  candidates: [candidateSummary(existingTeam)],
+                },
+                serverNow,
+              );
+              continue;
+            }
             await ensureSeasonTeam(existingMapping.team_id, parsed.provider, parsed.provider_team_id);
             teamsUnchanged += 1;
             continue;
           }
 
-          // 自动建队前先按规范化队名复用既有活跃规范队（优先带 name_zh，支持杯赛父联赛与欧冠跨联赛），防止 BSD 重复建队。
-          const reusableTeam = findReusableActiveTeam(candidateTeams, batch.league, parsed.name);
-          if (reusableTeam !== null) {
+          // 自动建队前先按规范化队名复用既有规范队（优先带 name_zh，支持杯赛父联赛与欧冠跨联赛），
+          // 拿不准时进入异常隔离区 fail-closed，绝不静默新建重复队。
+          const reuse = findTeamReuse(candidateTeams, batch.league, parsed.name);
+          if (reuse.kind === "quarantined") {
+            await persistTeamQuarantine(tx, parsed, batch, reuse, serverNow);
+            continue;
+          }
+          if (reuse.kind === "matched") {
+            const reusableTeam = reuse.team;
             await tx.teamProviderMappings.insert({
               schema_version: SCHEMA_VERSION,
               team_id: reusableTeam.team_id,

@@ -164,6 +164,13 @@ Page({
     };
   },
 
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    const group = this.data.group;
+    if (!group) return shareConfig.defaultTimeline();
+    return shareConfig.groupDetailTimeline(this.groupId);
+  },
+
   onCopyInviteTap() {
     const inviteCode = this.data.group && this.data.group.invite_code;
     if (!inviteCode) return;

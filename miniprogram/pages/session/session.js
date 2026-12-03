@@ -290,4 +290,14 @@ Page({
     wx.removeStorageSync("pending_group_invite_code");
     wx.switchTab({ url: HOME_URL });
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultShare();
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultTimeline();
+  },
 });

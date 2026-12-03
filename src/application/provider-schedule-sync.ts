@@ -1,5 +1,6 @@
 import { activeLeagueSeason, FIXED_CONFIG_V1, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import {
+  AnomalyType,
   MatchStatus,
   Provider,
   SCHEMA_VERSION,
@@ -7,7 +8,7 @@ import {
   TeamStatus,
 } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
-import { newUuid } from "../domain/ids.js";
+import { newUuid, deterministicUuid } from "../domain/ids.js";
 import { deriveMatchStage } from "../domain/match-stage.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
 import { computePredictionDeadline } from "../domain/time.js";
@@ -15,15 +16,23 @@ import type { Match, ProviderSnapshot } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import { ProviderDataError } from "../provider/http.js";
 import type { NormalizedFixture as ProviderFixture } from "../provider/fixture-mapper.js";
+import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { filterByTeamPair, roundIdMatches } from "./match-identity.js";
 
 const warnedMatchIdentities = new Set<string>();
 
-export type ProviderScheduleSyncOutcome = {
-  kind: "applied";
-  match_id: string;
-  match_status: typeof MatchStatus.Scheduled;
-};
+export type ProviderScheduleSyncOutcome =
+  | {
+      kind: "applied";
+      match_id: string;
+      match_status: typeof MatchStatus.Scheduled;
+    }
+  | {
+      kind: "skipped";
+      match_id: null;
+      reason: "team_mapping_missing" | "inactive_team_mapped";
+      provider_match_id: string;
+    };
 
 type ScheduleSyncUnitOfWork = UnitOfWork & {
   teams: NonNullable<UnitOfWork["teams"]>;
@@ -140,6 +149,59 @@ function discoveredSnapshot(
   };
 }
 
+type ScheduleSkipReason = "team_mapping_missing" | "inactive_team_mapped";
+
+/**
+ * 赛程发现遇到未映射 / 指向失活球队时写非阻塞异常并单场跳过，不阻断同批其他比赛。
+ */
+async function persistTeamSkipAnomaly(
+  tx: UnitOfWork,
+  fixture: ProviderFixture,
+  side: "home" | "away",
+  reason: ScheduleSkipReason,
+  detail: { providerTeamId: string; providerTeamName: string | null; teamId: string | null },
+  leagueId: string,
+  seasonId: string | null,
+  serverNow: Date,
+): Promise<void> {
+  if (tx.anomalies === undefined) return;
+  const provider = fixture.provider ?? Provider.ApiFootball;
+  const syntheticMatchId = deterministicUuid(
+    reason === "team_mapping_missing"
+      ? `team_mapping_missing:${provider}:${detail.providerTeamId}`
+      : `team_identity_review:${provider}:${detail.providerTeamId}`,
+  );
+  await persistAnomalyInTransaction(
+    tx,
+    syntheticMatchId,
+    AnomalyType.ProviderDataInvalid,
+    { open: true, blocking: false },
+    {
+      entity_type: "team",
+      reason,
+      provider,
+      provider_team_id: detail.providerTeamId,
+      provider_team_name: detail.providerTeamName,
+      team_id: detail.teamId,
+      league_id: leagueId,
+      season_id: seasonId,
+      source_league_id: fixture.leagueProviderId,
+      side,
+      provider_match_id: fixture.providerMatchId,
+      season: fixture.season,
+    },
+    serverNow,
+  );
+}
+
+type ScheduleDiscoverWork = {
+  cacheKey: string | null;
+  seasonMatches: Match[];
+  match: Match | null;
+  merge: boolean;
+  outcome: ProviderScheduleSyncOutcome;
+};
+
 /** 首次发现合法 fixture 时建立内部 match 与 Provider mapping；状态由调用方另行应用。 */
 export class ProviderScheduleSyncService {
   private readonly seasonMatches = new Map<string, Match[]>();
@@ -156,11 +218,21 @@ export class ProviderScheduleSyncService {
     seasonId?: string,
   ): Promise<ProviderScheduleSyncOutcome> {
     assertValidServerNow(serverNow);
-    const result = await this.repo.withTransaction(async (tx) => {
+    const result = await this.repo.withTransaction(async (tx): Promise<ScheduleDiscoverWork> => {
       requirePorts(tx);
       if (fixture.kickoffAt === null) {
         throw internalError("Provider 赛程发现只接受 mapper 已验证的 kickoff");
       }
+
+      const provider = fixture.provider ?? Provider.ApiFootball;
+      const providerLeague = findSupportedLeagueByProviderId(
+        fixture.leagueProviderId,
+        provider,
+        this.providerLeagueRefs,
+      );
+      const resolvedLeagueId = providerLeague?.league_id ?? fixture.leagueProviderId;
+      const resolvedSeasonId = seasonId ??
+        (providerLeague === undefined ? null : activeLeagueSeason(providerLeague, serverNow).season_id);
 
       const existing = await tx.matchProviderMappings.findByProviderAndExternalId(
         fixture.provider ?? Provider.ApiFootball,
@@ -181,7 +253,50 @@ export class ProviderScheduleSyncService {
         ),
       ]);
       if (homeMapping === null || awayMapping === null) {
-        throw internalError("Provider 赛程发现缺少球队 mapping");
+        if (homeMapping === null) {
+          await persistTeamSkipAnomaly(
+            tx,
+            fixture,
+            "home",
+            "team_mapping_missing",
+            {
+              providerTeamId: fixture.homeTeamProviderId,
+              providerTeamName: fixture.homeTeamName ?? null,
+              teamId: null,
+            },
+            resolvedLeagueId,
+            resolvedSeasonId,
+            serverNow,
+          );
+        }
+        if (awayMapping === null) {
+          await persistTeamSkipAnomaly(
+            tx,
+            fixture,
+            "away",
+            "team_mapping_missing",
+            {
+              providerTeamId: fixture.awayTeamProviderId,
+              providerTeamName: fixture.awayTeamName ?? null,
+              teamId: null,
+            },
+            resolvedLeagueId,
+            resolvedSeasonId,
+            serverNow,
+          );
+        }
+        return {
+          cacheKey: null,
+          seasonMatches: [],
+          match: null,
+          merge: false,
+          outcome: {
+            kind: "skipped",
+            match_id: null,
+            reason: "team_mapping_missing",
+            provider_match_id: fixture.providerMatchId,
+          },
+        };
       }
 
       const [homeTeam, awayTeam] = await Promise.all([
@@ -194,7 +309,50 @@ export class ProviderScheduleSyncService {
         homeTeam.status !== TeamStatus.Active ||
         awayTeam.status !== TeamStatus.Active
       ) {
-        throw internalError("Provider 赛程发现的球队 mapping 不指向 active team");
+        if (homeTeam === null || homeTeam.status !== TeamStatus.Active) {
+          await persistTeamSkipAnomaly(
+            tx,
+            fixture,
+            "home",
+            "inactive_team_mapped",
+            {
+              providerTeamId: fixture.homeTeamProviderId,
+              providerTeamName: fixture.homeTeamName ?? null,
+              teamId: homeMapping.team_id,
+            },
+            resolvedLeagueId,
+            resolvedSeasonId,
+            serverNow,
+          );
+        }
+        if (awayTeam === null || awayTeam.status !== TeamStatus.Active) {
+          await persistTeamSkipAnomaly(
+            tx,
+            fixture,
+            "away",
+            "inactive_team_mapped",
+            {
+              providerTeamId: fixture.awayTeamProviderId,
+              providerTeamName: fixture.awayTeamName ?? null,
+              teamId: awayMapping.team_id,
+            },
+            resolvedLeagueId,
+            resolvedSeasonId,
+            serverNow,
+          );
+        }
+        return {
+          cacheKey: null,
+          seasonMatches: [],
+          match: null,
+          merge: false,
+          outcome: {
+            kind: "skipped",
+            match_id: null,
+            reason: "inactive_team_mapped",
+            provider_match_id: fixture.providerMatchId,
+          },
+        };
       }
 
       const match = buildMatch(
@@ -323,8 +481,10 @@ export class ProviderScheduleSyncService {
         match_status: MatchStatus.Scheduled,
       } };
     });
-    if (result.merge) this.seasonMatches.delete(result.cacheKey);
-    else this.seasonMatches.set(result.cacheKey, [...result.seasonMatches, result.match]);
+    if (result.cacheKey !== null && result.match !== null) {
+      if (result.merge) this.seasonMatches.delete(result.cacheKey);
+      else this.seasonMatches.set(result.cacheKey, [...result.seasonMatches, result.match]);
+    }
     return result.outcome;
   }
 }

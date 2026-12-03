@@ -211,4 +211,14 @@ Page({
     this.setData({ loading: false });
     this.setInviteCode(this.data.inviteCode, "");
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.groupJoinShare(this.data.inviteCode);
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.groupJoinTimeline(this.data.inviteCode);
+  },
 });

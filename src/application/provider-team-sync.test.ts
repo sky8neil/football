@@ -3,7 +3,7 @@ import { AdminAuthorizationService } from "./admin.js";
 import { AdminAnomaliesService } from "./admin-anomalies.js";
 import { activeLeagueSeason, SUPPORTED_LEAGUES } from "../domain/config.js";
 import { AdminRole, AdminStatus, AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION, SyncJobType, TeamStatus } from "../domain/enums.js";
-import { newUuid } from "../domain/ids.js";
+import { newUuid, deterministicUuid } from "../domain/ids.js";
 import type { TeamProviderMapping } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import type { ApiFootballTeam } from "../provider/types.js";
@@ -21,6 +21,28 @@ function orphanMapping(providerTeamId: string): TeamProviderMapping {
     team_id: newUuid(),
     provider: Provider.ApiFootball,
     provider_team_id: providerTeamId,
+    created_at: NOW,
+    updated_at: NOW,
+  };
+}
+
+function existingTeam(
+  teamId: string,
+  name: string,
+  leagueId: import("../domain/enums.js").LeagueId,
+  status: TeamStatus = TeamStatus.Active,
+): import("../domain/types.js").Team {
+  return {
+    schema_version: SCHEMA_VERSION,
+    team_id: teamId,
+    league_id: leagueId,
+    name,
+    name_zh: null,
+    logo_url: null,
+    short_name: null,
+    primary_color: null,
+    secondary_color: null,
+    status,
     created_at: NOW,
     updated_at: NOW,
   };
@@ -359,7 +381,7 @@ describe("ProviderTeamSyncService", () => {
     expect(outcome).toEqual({
       kind: "completed",
       teams_read: 6,
-      teams_created: 2, // 仅失活的 Manchester United 替代新队 + Inter Club d'Escaldes
+      teams_created: 1, // 仅 Inter Club d'Escaldes；失活 Manchester United 进隔离区不新建
       teams_unchanged: 4, // City (fa_cup 复用 + CL 命中已有映射) + Inter + Gladbach
     });
 
@@ -372,9 +394,28 @@ describe("ProviderTeamSyncService", () => {
     expect(bsdCity?.team_id).toBe(cityId);
     expect(bsdInter?.team_id).toBe(interId);
     expect(bsdGladbach?.team_id).toBe(gladbachId);
-    expect(bsdUnited?.team_id).not.toBe(cityId);
-    expect(bsdUnited?.team_id).not.toBe(inactiveUnitedId);
+    expect(bsdUnited).toBeNull();
     expect(bsdInterEscaldes?.team_id).not.toBe(interId);
+
+    const unitedReview = await repo.anomalies.findByKey(
+      `${deterministicUuid(`team_identity_review:${Provider.Bsd}:9002`)}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(unitedReview).toMatchObject({
+      blocking: false,
+      status: AnomalyStatus.Open,
+      details: expect.objectContaining({
+        entity_type: "team",
+        reason: "inactive_team_matched",
+        provider: Provider.Bsd,
+        provider_team_id: "9002",
+        provider_team_name: "Manchester United",
+        candidate_team_ids: [inactiveUnitedId],
+      }),
+    });
+    expect(await repo.teams.findById(inactiveUnitedId)).toMatchObject({
+      status: TeamStatus.Inactive,
+      name: "Manchester United FC",
+    });
 
     // 复用既有带中文名球队时不得覆盖字段，也不得打开 team_name_zh_missing 异常
     expect(await repo.teams.findById(cityId)).toMatchObject({
@@ -388,5 +429,154 @@ describe("ProviderTeamSyncService", () => {
       .toEqual(expect.arrayContaining([expect.objectContaining({ team_id: cityId })]));
     expect(await repo.seasonTeams.findByLeagueSeason("champions_league", activeLeagueSeason(SUPPORTED_LEAGUES.find((l) => l.league_id === "champions_league")!, NOW).season_id))
       .toEqual(expect.arrayContaining([expect.objectContaining({ team_id: cityId })]));
+  });
+
+  it("候选并列时进入隔离区且不阻断同批其他球队", async () => {
+    const repo = new InMemoryRepository();
+    const psg1 = newUuid();
+    const psg2 = newUuid();
+    await repo.teams.insert(existingTeam(psg1, "Paris Saint-Germain", "la_liga"));
+    await repo.teams.insert(existingTeam(psg2, "Paris Saint Germain", "la_liga"));
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "la_liga"
+        ? [
+            { provider: Provider.ApiFootball, team: { id: 8001, name: "Paris Saint-Germain" } },
+            { provider: Provider.ApiFootball, team: { id: 8002, name: "Olympique Lyonnais" } },
+          ]
+        : [],
+    });
+
+    await expect(service.sync(NOW, SyncJobType.FutureSchedule, ["la_liga"])).resolves.toEqual({
+      kind: "completed",
+      teams_read: 2,
+      teams_created: 1,
+      teams_unchanged: 0,
+    });
+    expect(await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8001")).toBeNull();
+    const lyon = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8002");
+    expect(lyon).not.toBeNull();
+    const anomaly = await repo.anomalies.findByKey(
+      `${deterministicUuid(`team_identity_review:${Provider.ApiFootball}:8001`)}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(anomaly).toMatchObject({
+      blocking: false,
+      details: expect.objectContaining({
+        reason: "team_reuse_ambiguous",
+        candidate_team_ids: expect.arrayContaining([psg1, psg2]),
+      }),
+    });
+  });
+
+  it("SC Bastia 与 CA Bastia 不误合并，进入隔离区", async () => {
+    const repo = new InMemoryRepository();
+    const caBastia = newUuid();
+    await repo.teams.insert(existingTeam(caBastia, "CA Bastia", "ligue_1"));
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "ligue_1"
+        ? [{ provider: Provider.ApiFootball, team: { id: 8101, name: "SC Bastia" } }]
+        : [],
+    });
+
+    await expect(service.sync(NOW, SyncJobType.FutureSchedule, ["ligue_1"])).resolves.toEqual({
+      kind: "completed",
+      teams_read: 1,
+      teams_created: 0,
+      teams_unchanged: 0,
+    });
+    expect(await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8101")).toBeNull();
+    const anomaly = await repo.anomalies.findByKey(
+      `${deterministicUuid(`team_identity_review:${Provider.ApiFootball}:8101`)}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(anomaly?.details).toMatchObject({
+      reason: "team_reuse_ambiguous",
+      candidate_team_ids: [caBastia],
+    });
+  });
+
+  it("单词元短名 Milan 在 AC Milan / Inter Milan 并存时不误合并", async () => {
+    const repo = new InMemoryRepository();
+    const acMilan = newUuid();
+    const interMilan = newUuid();
+    await repo.teams.insert(existingTeam(acMilan, "AC Milan", "serie_a"));
+    await repo.teams.insert(existingTeam(interMilan, "Inter Milan", "serie_a"));
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "serie_a"
+        ? [{ provider: Provider.ApiFootball, team: { id: 8102, name: "Milan" } }]
+        : [],
+    });
+
+    await expect(service.sync(NOW, SyncJobType.FutureSchedule, ["serie_a"])).resolves.toEqual({
+      kind: "completed",
+      teams_read: 1,
+      teams_created: 0,
+      teams_unchanged: 0,
+    });
+    const anomaly = await repo.anomalies.findByKey(
+      `${deterministicUuid(`team_identity_review:${Provider.ApiFootball}:8102`)}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(anomaly?.details).toMatchObject({
+      reason: "team_reuse_ambiguous",
+      candidate_team_ids: [acMilan],
+    });
+    expect(
+      await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8102"),
+    ).toBeNull();
+  });
+
+  it("先在杯赛建档的球队可在欧冠低优先级复用", async () => {
+    const repo = new InMemoryRepository();
+    const villa = newUuid();
+    await repo.teams.insert(existingTeam(villa, "Aston Villa FC", "fa_cup"));
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "champions_league"
+        ? [{ provider: Provider.ApiFootball, team: { id: 8201, name: "Aston Villa" } }]
+        : [],
+    });
+
+    await expect(service.sync(NOW, SyncJobType.FutureSchedule, ["champions_league"])).resolves.toEqual({
+      kind: "completed",
+      teams_read: 1,
+      teams_created: 0,
+      teams_unchanged: 1,
+    });
+    const mapping = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8201");
+    expect(mapping?.team_id).toBe(villa);
+  });
+
+  it("existingMapping 指向失活队时写 inactive_team_mapped 且不崩", async () => {
+    const repo = new InMemoryRepository();
+    const inactiveId = newUuid();
+    await repo.teams.insert(existingTeam(inactiveId, "Inactive FC", "premier_league", TeamStatus.Inactive));
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: inactiveId,
+      provider: Provider.ApiFootball,
+      provider_team_id: "8301",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "premier_league"
+        ? [{ provider: Provider.ApiFootball, team: { id: 8301, name: "Inactive FC" } }]
+        : [],
+    });
+
+    await expect(service.sync(NOW, SyncJobType.FutureSchedule, ["premier_league"])).resolves.toEqual({
+      kind: "completed",
+      teams_read: 1,
+      teams_created: 0,
+      teams_unchanged: 0,
+    });
+    const anomaly = await repo.anomalies.findByKey(
+      `${deterministicUuid(`team_identity_review:${Provider.ApiFootball}:8301`)}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(anomaly).toMatchObject({
+      blocking: false,
+      details: expect.objectContaining({
+        reason: "inactive_team_mapped",
+        candidate_team_ids: [inactiveId],
+      }),
+    });
+    expect(await repo.teams.findById(inactiveId)).toMatchObject({ status: TeamStatus.Inactive });
   });
 });

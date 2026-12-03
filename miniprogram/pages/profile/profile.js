@@ -530,4 +530,14 @@ Page({
     }
     return Promise.all([this.loadPage(), this.loadRecentPredictions()]);
   },
+
+  onShareAppMessage() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultShare();
+  },
+
+  onShareTimeline() {
+    const shareConfig = require("../../utils/share-config.js");
+    return shareConfig.defaultTimeline();
+  },
 });

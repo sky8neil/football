@@ -92,4 +92,42 @@ describe("findSuspiciousDuplicateGroups", () => {
     );
     expect(groups).toHaveLength(1);
   });
+
+  it("核心名 + 词元子集补捉 Arsenal / Arsenal FC 盲区", () => {
+    const realAliasKey = (name) =>
+      name
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .replace(/\s+/g, " ");
+    const coreKey = (name) =>
+      realAliasKey(name)
+        .split(" ")
+        .filter((token) => token && !/^(fc|cf|afc|sc|ac|cd|ud|ca)$/.test(token) && !/^(18|19)\d{2}$/.test(token))
+        .join(" ");
+    const tokens = (name) => realAliasKey(name).split(" ").filter(Boolean);
+
+    const groups = findSuspiciousDuplicateGroups(
+      [
+        team("a", "Arsenal FC", "premier_league"),
+        team("b", "Arsenal", "fa_cup"),
+        team("c", "SC Bastia", "ligue_1"),
+        team("d", "CA Bastia", "ligue_1"),
+      ],
+      realAliasKey,
+      leagueById,
+      coreKey,
+      tokens,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].key).toBe("arsenal");
+    expect(groups[0].members.map((m) => m.name)).toEqual(["Arsenal", "Arsenal FC"]);
+  });
+
+  it("欧冠与国内杯赛也视为可合并关系", () => {
+    expect(leagueRelation("champions_league", "fa_cup", leagueById)).toBe("champions_league");
+    expect(leagueRelation("copa_del_rey", "champions_league", leagueById)).toBe("champions_league");
+  });
 });
