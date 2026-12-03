@@ -37,6 +37,7 @@ import {
   isManualControlActive,
   recordProviderLastObserved,
 } from "./manual-match-control.js";
+import { mapperFailureSnapshotThrottle } from "./snapshot-throttle.js";
 
 const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
   Provider.ApiFootball,
@@ -152,6 +153,11 @@ async function persistMapperFailure(
       throw internalError("Provider match mapping 指向不存在的 match");
     }
 
+    const uniqueAnomalies = groupedAnomalies(anomalies);
+    const throttleKey = `${provider}:${providerMatchId}:${rawStatus ?? ""}:${uniqueAnomalies
+      .map((anomaly) => anomaly.type)
+      .sort()
+      .join(",")}`;
     const snapshot: ProviderSnapshot = {
       schema_version: SCHEMA_VERSION,
       snapshot_id: newUuid(),
@@ -163,9 +169,10 @@ async function persistMapperFailure(
       payload,
       created_at: serverNow,
     };
-    await tx.providerSnapshots.insert(snapshot);
+    if (mapperFailureSnapshotThrottle.shouldWrite(throttleKey, serverNow)) {
+      await tx.providerSnapshots.insert(snapshot);
+    }
 
-    const uniqueAnomalies = groupedAnomalies(anomalies);
     // 手动控制隔离：仅保留 snapshot 诊断留档，禁止打开阻塞异常或推进 finished/waiting。
     if (match !== null && isManualControlActive(match)) {
       return { kind: "failed", match_id: match.match_id, anomaly_types: [] };

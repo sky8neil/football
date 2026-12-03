@@ -15,6 +15,11 @@
     <view>{{errorMessage}}</view>
     <button bindtap="onRetry">{{retryText}}</button>
   </view>
+  <view wx:elif="{{state === 'timelineInvite'}}" class="group-summary">
+    <view class="invite-label">{{inviteCodeLabel}}</view>
+    <view class="invite-code">{{timelineInviteCode}}</view>
+    <view class="share-hint">{{timelineInviteText}}</view>
+  </view>
   <view wx:elif="{{state === 'ready'}}">
     <view class="group-summary">
       <view wx:if="{{isCreationSuccess}}" class="success-mark">✓</view>

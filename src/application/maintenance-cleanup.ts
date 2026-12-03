@@ -11,6 +11,7 @@ export const MAINTENANCE_CLEANUP_DEFAULTS = {
   providerUsageLongRetentionDays: 365,
   syncLogsRetentionDays: 60,
   providerSnapshotsRetentionDays: 180,
+  providerErrorSnapshotsRetentionDays: 14,
   footballDataSnapshotsRetentionDays: 15,
   boardSnapshotsKeepVersions: 24,
   deleteBatchSize: 1000,
@@ -169,6 +170,9 @@ export class MaintenanceCleanupService {
       const snapshots = await this.cleanupFootballDataSnapshots(db, namespace, serverNow);
       providerSnapshotsDeleted += snapshots.deleted;
       truncated = truncated || snapshots.truncated;
+      const errorSnapshots = await this.cleanupProviderErrorSnapshots(db, namespace, serverNow);
+      providerSnapshotsDeleted += errorSnapshots.deleted;
+      truncated = truncated || errorSnapshots.truncated;
       const agedSnapshots = await this.cleanupCollectionBefore(
         db,
         namespace,
@@ -225,6 +229,23 @@ export class MaintenanceCleanupService {
     const range = beforeFilter(db, "created_at", cutoff);
     if (range === undefined) return { deleted: 0, truncated: false };
     return this.deleteInBatches(db, table, { provider: "football_data", ...range });
+  }
+
+  /** 诊断用 provider_error 快照只保留 14 天，正常赛果/状态快照仍按 180 天保留。 */
+  private async cleanupProviderErrorSnapshots(
+    db: CloudBaseDb,
+    namespace: string,
+    serverNow: Date,
+  ): Promise<DeleteBatchResult> {
+    if (db.deleteWhere === undefined) return { deleted: 0, truncated: false };
+    const table = cloudBaseCollectionName(namespace, "provider_snapshots");
+    const cutoff = subtractDays(
+      serverNow,
+      MAINTENANCE_CLEANUP_DEFAULTS.providerErrorSnapshotsRetentionDays,
+    );
+    const range = beforeFilter(db, "created_at", cutoff);
+    if (range === undefined) return { deleted: 0, truncated: false };
+    return this.deleteInBatches(db, table, { event_type: "provider_error", ...range });
   }
 
   private async cleanupProviderUsage(

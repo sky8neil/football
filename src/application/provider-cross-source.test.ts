@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdminAnomaliesService } from "./admin-anomalies.js";
 import { AdminRole, AdminStatus, AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION } from "../domain/enums.js";
 import { newUuid } from "../domain/ids.js";
@@ -7,6 +7,7 @@ import { InMemoryRepository, type AppRepository } from "../infrastructure/reposi
 import { loadProviderSources } from "../provider/sources.js";
 import { ensureCrossSourceMatchMapping, missingTeamMappingAnomalyKey } from "./provider-cross-source.js";
 import { decideProviderResultAdoption } from "./provider-result-adoption.js";
+import { resetSnapshotThrottles } from "./snapshot-throttle.js";
 
 const NOW = new Date("2026-10-12T12:00:00.000Z");
 const MATCH_ID = "00000000-0000-4000-8000-000000000001";
@@ -14,6 +15,7 @@ const HOME_ID = "00000000-0000-4000-8000-000000000002";
 const AWAY_ID = "00000000-0000-4000-8000-000000000003";
 
 afterEach(() => vi.restoreAllMocks());
+beforeEach(() => resetSnapshotThrottles());
 
 function fixture(overrides: Record<string, unknown> = {}) {
   return {
@@ -138,6 +140,15 @@ describe("ensureCrossSourceMatchMapping", () => {
       provider: "5dollar", event_type: "provider_error", provider_entity_id: "provider-match-1",
       payload: expect.objectContaining({ diag_code: "DIAG_PROVIDER_MATCH_UNLINKED", reason: "team_mapping_missing" }),
     }));
+  });
+
+  it("同一未映射场次 1 小时内只写一条诊断快照，超过 1 小时再写", async () => {
+    const { repo, snapshots } = makeRepo({ missingTeam: true });
+    await ensureCrossSourceMatchMapping(repo, fixture(), NOW);
+    await ensureCrossSourceMatchMapping(repo, fixture(), new Date(NOW.getTime() + 30 * 60_000));
+    expect(snapshots.insert).toHaveBeenCalledTimes(1);
+    await ensureCrossSourceMatchMapping(repo, fixture(), new Date(NOW.getTime() + 61 * 60_000));
+    expect(snapshots.insert).toHaveBeenCalledTimes(2);
   });
 
   it("warns once for the same unmapped provider team across fixtures and records each snapshot", async () => {

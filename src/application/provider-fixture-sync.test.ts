@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import {
   AnomalyStatus,
   AnomalyType,
@@ -15,8 +15,10 @@ import { InMemoryRepository, type AppRepository, type UnitOfWork } from "../infr
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
 import { ProviderResultSyncService } from "./provider-result-sync.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { resetSnapshotThrottles } from "./snapshot-throttle.js";
 
 const NOW = new Date("2026-08-09T00:00:00.000Z");
+beforeEach(() => resetSnapshotThrottles());
 
 function makeMatch(overrides: Partial<Match> = {}): Match {
   const canonicalMatchIdentity = overrides.match_id ?? (newUuid());
@@ -648,6 +650,26 @@ describe("ProviderFixtureSyncService", () => {
       status: "open",
     });
     expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).toHaveLength(1);
+  });
+
+  it("同错误 1 小时内只写一条 provider_error 快照，但 anomaly occurrence_count 照常递增", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch();
+    await seedMatch(repo, match, "1100107");
+    const service = new ProviderFixtureSyncService(repo);
+    const payload = { fixture: { id: 1100107 } };
+    const fixture = makeFixture("1100107", "FT", { home: null, away: null });
+
+    await service.applyFixture(fixture, payload, NOW);
+    await service.applyFixture(fixture, payload, new Date(NOW.getTime() + 30 * 60_000));
+    expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).toHaveLength(1);
+    const anomaly = await repo.anomalies.findByKey(
+      `${match.match_id}:${AnomalyType.InvalidFinalScore}`,
+    );
+    expect(anomaly?.occurrence_count).toBeGreaterThanOrEqual(2);
+
+    await service.applyFixture(fixture, payload, new Date(NOW.getTime() + 61 * 60_000));
+    expect(await repo.providerSnapshots.findByEntity("match", match.match_id)).toHaveLength(2);
   });
 
   it("合法 Provider 观察后确定性 resolve PROVIDER_DATA_INVALID，且保留比赛事实", async () => {

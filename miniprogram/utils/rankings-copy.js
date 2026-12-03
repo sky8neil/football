@@ -51,6 +51,7 @@ const RANKING_COPY = {
   leaveGroup: "退出群",
   dissolveGroup: "解散群",
   groupSharedTitle: "来一起比预测成绩",
+  groupTimelineInviteHint: "点击右下角「前往小程序」即可输入邀请码加入猜球群",
   groupLoadFailed: "读取群信息失败",
   groupActionFailed: "操作失败，请重试",
   groupMembershipChanged: "群成员状态已变化，请重新选择群",
