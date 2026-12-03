@@ -18,7 +18,8 @@ import {
   type TickMode,
 } from "../runtime/scheduled-jobs.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
-import { SyncJobType } from "../domain/enums.js";
+import { AnomalyStatus, SyncJobType } from "../domain/enums.js";
+import { buildSettlementHealth } from "../application/settlement-health.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 
@@ -250,6 +251,38 @@ export async function executeJobsTick(
       due_match_recheck_errors: recheckErrors.map(errorDetail),
       due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
     });
+  }
+  if (mode === "periodic" && handle.application.repo.anomalies !== undefined) {
+    try {
+      const repo = handle.application.repo;
+      const anomalyRepo = repo.anomalies;
+      if (anomalyRepo === undefined) throw new Error("anomalies repository port 未配置");
+      const [todos, anomalyPage] = await Promise.all([
+        repo.matches.findSettlementTodos({ limit: 500 }),
+        anomalyRepo.findPage({
+          status: AnomalyStatus.Open,
+          blocking: true,
+          after: null,
+          limit: 100,
+        }),
+      ]);
+      const health = buildSettlementHealth({
+        now: serverNow,
+        waiting: todos,
+        openBlocking: anomalyPage?.items ?? [],
+        openBlockingTruncated: anomalyPage?.has_more ?? false,
+        waitingTruncated: todos.length >= 500,
+      });
+      log({ event: "settlement_health", ...health });
+      if (health.alert) {
+        log({ event: "settlement_health_alert", severity: "error", ...health });
+      }
+    } catch (error) {
+      log({
+        event: "settlement_health_error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const failed = scheduled.errors.length > 0
     || settlementFailed(scheduled.settlements)
