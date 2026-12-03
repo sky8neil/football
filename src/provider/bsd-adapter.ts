@@ -3,21 +3,42 @@ import { ProviderDataError } from "./http.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, ProviderHttpClient } from "./adapter.js";
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
 import { deriveBsdLivePhase } from "./bsd-live-phase.js";
+import { normalizeBsdPeriod } from "./bsd-period.js";
 import type { ApiFootballFixture, ApiFootballScorePeriod, ApiFootballTeam } from "./types.js";
 
 function mapStatus(status: unknown): string {
-  switch (status) {
+  const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
+  switch (normalized) {
     case "upcoming":
-    case "notstarted": return "NS";
-    case "live": return "LIVE";
-    case "finished": return "FT";
-    case "cancelled": return "CANC";
-    case "postponed": return "PST";
-    case "unresolved": return "UNRESOLVED";
-    case "aet": return "AET";
-    case "extratime": return "ET";
-    case "penalties": return "P";
-    default: return typeof status === "string" ? status : "";
+    case "notstarted":
+    case "delayed":
+      return "NS";
+    case "live":
+    case "inprogress":
+      return "LIVE";
+    case "1st_half":
+      return "1H";
+    case "halftime":
+      return "HT";
+    case "2nd_half":
+      return "2H";
+    case "finished":
+      return "FT";
+    case "cancelled":
+    case "canceled":
+      return "CANC";
+    case "postponed":
+      return "PST";
+    case "unresolved":
+      return "UNRESOLVED";
+    case "aet":
+      return "AET";
+    case "extratime":
+      return "ET";
+    case "penalties":
+      return "P";
+    default:
+      return typeof status === "string" ? status.trim() : "";
   }
 }
 
@@ -76,7 +97,7 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
   const homeName = asText(event.home_team);
   const awayName = asText(event.away_team);
   const dateSeason = asIdentifier(event.season) ?? league.season_ref;
-  const livePeriod = typeof event.period === "string" ? event.period.trim().toLowerCase() : "";
+  const period = normalizeBsdPeriod(event.period);
   const rawStatusLower = String(event.status ?? "").trim().toLowerCase();
   const penaltyShootout = asRecord(event.penalty_shootout);
   const hasPenaltyShootout = penaltyShootout !== null
@@ -89,22 +110,20 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
 
   let status: string;
   if (rawStatusLower === "finished") {
-    if (hasPenaltyShootout || livePeriod === "pen" || livePeriod === "penalties") {
+    if (hasPenaltyShootout || period === "PEN") {
       status = "PEN";
-    } else if (livePeriod === "aet" || livePeriod === "extratime" || hasExtraTimeScore) {
+    } else if (period === "ET" || hasExtraTimeScore) {
       status = "AET";
     } else {
       status = mapStatus(event.status);
     }
-  } else if (rawStatusLower === "live") {
-    if (livePeriod === "pen" || livePeriod === "penalties" || hasPenaltyShootout) {
+  } else if (rawStatusLower === "live" || rawStatusLower === "inprogress") {
+    if (period === "PEN" || hasPenaltyShootout) {
       status = "P";
     } else if (
-      livePeriod === "et" ||
-      livePeriod === "extratime" ||
-      livePeriod === "aet" ||
-      livePeriod === "et_ht" ||
-      livePeriod === "etht"
+      period === "ET" ||
+      period === "ET_HT" ||
+      hasExtraTimeScore
     ) {
       status = "ET";
     } else {

@@ -142,6 +142,55 @@ describe("BsdAdapter extra scores and live phase", () => {
     expect(fixture?.score?.penalty).toEqual({ home: null, away: null });
     expect(fixture?.live_phase).toBeNull();
   });
+  it.each([
+    ["delayed", "NS", "scheduled"],
+    ["1st_half", "1H", "live"],
+    ["halftime", "HT", "live"],
+    ["2nd_half", "2H", "live"],
+    ["inprogress", "LIVE", "live"],
+    ["canceled", "CANC", "cancelled"],
+    ["cancelled", "CANC", "cancelled"],
+    ["postponed", "PST", "postponed"],
+  ])("maps BSD status %s to %s", async (rawStatus, short, kind) => {
+    const [fixture] = await new BsdAdapter(clientFor([event({ status: rawStatus })]))
+      .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe(short);
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.fixture.status.kind).toBe(kind);
+    expect(normalized.entityFailed).not.toBe(true);
+  });
+
+  it("maps BSD live period aliases and status-derived phases", async () => {
+    const fixtures = await new BsdAdapter(clientFor([
+      event({ id: "p1", status: "1st_half", period: "1st_half", current_minute: 30 }),
+      event({ id: "p2", status: "halftime", period: "halftime" }),
+      event({ id: "p3", status: "2nd_half", period: "2nd_half", current_minute: 72 }),
+      event({ id: "p4", status: "inprogress", period: "extra_time", current_minute: 98 }),
+      event({ id: "p5", status: "inprogress", penalty_shootout: { home: 4, away: 3 } }),
+      event({ id: "p6", status: "delayed" }),
+    ])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixtures.map((fixture) => fixture.fixture.status?.short)).toEqual([
+      "1H", "HT", "2H", "ET", "P", "NS",
+    ]);
+    expect(fixtures.map((fixture) => fixture.live_phase)).toEqual([
+      "first_half", "halftime", "second_half", "et_first_half", "penalties", "pre_match",
+    ]);
+    expect(fixtures[0]?.display_minute).toBe(30);
+    expect(fixtures[2]?.display_minute).toBe(72);
+  });
+
+  it("keeps unknown BSD statuses fail-closed", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({ status: "break" })]))
+      .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.fixture.status.kind).toBe("unexpected");
+    expect(normalized.entityFailed).toBe(true);
+    expect(normalized.anomalies.some((anomaly) => anomaly.type === "UNEXPECTED_PROVIDER_STATUS")).toBe(true);
+  });
+
   it("keeps only regular-season events for league competitions", async () => {
     const results = ["regular-season", "group", "semi-final", "final"].map((stage, index) => event({
       id: `league-${index}`,

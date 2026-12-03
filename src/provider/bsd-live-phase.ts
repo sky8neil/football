@@ -2,6 +2,7 @@ import {
   MatchLivePhase as LivePhase,
   type MatchLivePhase,
 } from "../domain/enums.js";
+import { bsdPeriodFromStatus, normalizeBsdPeriod, type BsdCanonicalPeriod } from "./bsd-period.js";
 
 export interface BsdLivePhaseInput {
   status: string;
@@ -16,12 +17,6 @@ export interface BsdLivePhaseResult {
   live_phase: MatchLivePhase | null;
   display_minute: number | null;
   stoppage_time: number | null;
-}
-
-function normalizePeriod(period: string | null | undefined): string | null {
-  if (typeof period !== "string") return null;
-  const normalized = period.trim().toUpperCase();
-  return normalized === "" ? null : normalized;
 }
 
 function normalizeMinute(minute: number | null | undefined): number | null {
@@ -39,28 +34,28 @@ function result(
 
 export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult {
   const status = input.status.trim().toLowerCase();
-  const period = normalizePeriod(input.period);
+  const period: BsdCanonicalPeriod | null =
+    normalizeBsdPeriod(input.period) ?? bsdPeriodFromStatus(status);
   const minute = normalizeMinute(input.current_minute);
   const injury = normalizeMinute(input.injury_time);
 
   if (status === "finished" || status === "aet") {
-    if (input.has_penalty_shootout || period === "PEN" || period === "PENALTIES") {
+    if (input.has_penalty_shootout || period === "PEN") {
       return result(LivePhase.PenFt, minute);
     }
     if (
       status === "aet" ||
-      period === "AET" ||
-      period === "EXTRATIME" ||
+      period === "ET" ||
       input.has_extra_time_score === true
     ) {
       return result(LivePhase.Aet, minute);
     }
     return result(LivePhase.Ft, minute);
   }
-  if (status === "penalties" || input.has_penalty_shootout || period === "PEN" || period === "PENALTIES") {
+  if (status === "penalties" || input.has_penalty_shootout || period === "PEN") {
     return result(LivePhase.Penalties, minute);
   }
-  if (status === "notstarted" || status === "upcoming") {
+  if (status === "notstarted" || status === "upcoming" || status === "delayed") {
     return result(LivePhase.PreMatch);
   }
 
@@ -69,7 +64,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     if (minute === 45 && injury !== null && injury > 0) return result(LivePhase.FirstHalfStoppage, 45, injury);
     return result(LivePhase.FirstHalf, minute);
   }
-  if (period === "ET_HT" || period === "ETHT") {
+  if (period === "ET_HT") {
     return result(LivePhase.EtHalftime);
   }
   if (period === "HT") {
@@ -83,7 +78,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     if (minute === 90 && injury !== null && injury > 0) return result(LivePhase.SecondHalfStoppage, 90, injury);
     return result(LivePhase.SecondHalf, minute);
   }
-  if (status === "extratime" || period === "ET" || period === "AET" || period === "EXTRATIME") {
+  if (status === "extratime" || period === "ET") {
     if (minute === null) return result(LivePhase.EtFirstHalf, null);
     if (minute >= 91 && minute <= 105) {
       if (minute === 105 && injury !== null && injury > 0) {

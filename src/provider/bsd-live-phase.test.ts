@@ -56,6 +56,15 @@ describe("deriveBsdLivePhase", () => {
     ["negative minute treated as null", { status: "live", period: "1H", current_minute: -1 }, { live_phase: "first_half", display_minute: null, stoppage_time: null }],
     ["NaN minute treated as null", { status: "live", period: "2H", current_minute: Number.NaN }, { live_phase: "second_half", display_minute: null, stoppage_time: null }],
     ["Infinity minute treated as null", { status: "live", period: "1H", current_minute: Number.POSITIVE_INFINITY }, { live_phase: "first_half", display_minute: null, stoppage_time: null }],
+    ["status 1st_half with null period → first_half", { status: "1st_half", period: null, current_minute: 30 }, { live_phase: "first_half", display_minute: 30, stoppage_time: null }],
+    ["status halftime with null period → halftime", { status: "halftime", period: null }, { live_phase: "halftime", display_minute: null, stoppage_time: null }],
+    ["status 2nd_half with null period → second_half", { status: "2nd_half", period: null, current_minute: 60 }, { live_phase: "second_half", display_minute: 60, stoppage_time: null }],
+    ["BSD period 1st_half → first_half", { status: "live", period: "1st_half", current_minute: 30 }, { live_phase: "first_half", display_minute: 30, stoppage_time: null }],
+    ["BSD period halftime → halftime", { status: "live", period: "halftime" }, { live_phase: "halftime", display_minute: null, stoppage_time: null }],
+    ["BSD period 2nd_half → second_half", { status: "live", period: "2nd_half", current_minute: 72 }, { live_phase: "second_half", display_minute: 72, stoppage_time: null }],
+    ["BSD period extra_time → et_first_half", { status: "live", period: "extra_time", current_minute: 98 }, { live_phase: "et_first_half", display_minute: 98, stoppage_time: null }],
+    ["BSD period extra_time 112 → et_second_half", { status: "live", period: "extra_time", current_minute: 112 }, { live_phase: "et_second_half", display_minute: 112, stoppage_time: null }],
+    ["delayed → pre_match", { status: "delayed" }, { live_phase: "pre_match", display_minute: null, stoppage_time: null }],
   ])("%s", (_name, input, expected) => {
     expect(phase(input)).toEqual(expected);
   });
