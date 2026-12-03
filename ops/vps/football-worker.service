@@ -2,6 +2,7 @@
 Description=Football resident jobs worker (VPS realtime profile)
 After=network-online.target
 Wants=network-online.target
+PartOf=football.target
 
 [Service]
 Type=simple
@@ -18,4 +19,4 @@ NoNewPrivileges=true
 PrivateTmp=true
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target football.target

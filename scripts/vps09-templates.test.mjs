@@ -16,6 +16,8 @@ describe("VPS09 templates match compiled entries", () => {
   const workerUnit = read("ops/vps/football-worker.service");
   const periodicUnit = read("ops/vps/football-periodic.service");
   const periodicTimer = read("ops/vps/football-periodic.timer");
+  const targetUnit = read("ops/vps/football.target");
+  const logrotateConf = read("ops/vps/football.logrotate");
   const caddy = read("ops/vps/Caddyfile");
   const vpsReadme = read("ops/vps/README.md");
   const vpsEnv = read("ops/vps/football.env.example");
@@ -50,6 +52,8 @@ describe("VPS09 templates match compiled entries", () => {
     expect(apiUnit).toContain("TimeoutStopSec=30");
     expect(apiUnit).toContain("NoNewPrivileges=true");
     expect(apiUnit).toContain("PrivateTmp=true");
+    expect(apiUnit).toContain("PartOf=football.target");
+    expect(apiUnit).toContain("WantedBy=multi-user.target football.target");
     expect(apiUnit).not.toMatch(/\bPORT=/);
   });
 
@@ -96,9 +100,27 @@ describe("VPS09 templates match compiled entries", () => {
     expect(workerUnit).toContain("PrivateTmp=true");
     expect(workerUnit).toContain("Restart=on-failure");
     expect(workerUnit).toContain("RestartSec=5");
+    expect(workerUnit).toContain("PartOf=football.target");
     expect(workerUnit).toContain("[Install]");
-    expect(workerUnit).toContain("WantedBy=multi-user.target");
+    expect(workerUnit).toContain("WantedBy=multi-user.target football.target");
     expect(workerUnit).not.toContain("FOOTBALL_PG_POOL_MAX=5");
+  });
+
+  it("football.target and logrotate template match unified ops design", () => {
+    expect(targetUnit).toContain("Wants=football-api.service football-worker.service football-periodic.timer");
+    expect(targetUnit).toContain("WantedBy=multi-user.target");
+    expect(periodicTimer).toContain("PartOf=football.target");
+    expect(periodicTimer).toContain("WantedBy=timers.target football.target");
+    expect(logrotateConf).toContain("/var/log/football/*.log");
+    expect(logrotateConf).toContain("maxsize 20M");
+    expect(logrotateConf).toContain("dateext");
+    expect(logrotateConf).toContain("copytruncate");
+    expect(vpsEnv).toContain("FOOTBALL_GATEWAY_HOST");
+    expect(vpsEnv).toContain("FOOTBALL_TRUSTED_PROXIES");
+    expect(vpsReadme).toContain("football.target");
+    expect(vpsReadme).toContain("football.logrotate");
+    expect(vpsReadme).toContain("FOOTBALL_GATEWAY_HOST");
+    expect(vpsReadme).toContain("FOOTBALL_TRUSTED_PROXIES");
   });
 
   it("ops/vps/README.md documents periodic timer, chmod 600, /admin/ and --issue-login", () => {

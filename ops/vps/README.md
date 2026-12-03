@@ -14,7 +14,7 @@
 
 常驻 worker 启动时只初始化一次 `pg.Pool`，随后按自然分钟串行执行 `--mode=realtime` 的同一套调度逻辑。上一轮未结束时跳过该分钟，`SIGTERM` / `SIGINT` 会等待当前轮结束并关闭连接池。
 
-API 监听写死为 `127.0.0.1:8787`（`GATEWAY_LISTEN_HOST` / `GATEWAY_LISTEN_PORT`）。进程不读 `PORT`。SIGTERM 时 `server.close()`，`close` 事件里关闭 PostgreSQL 连接池。
+API 默认监听 `127.0.0.1:8787`（`GATEWAY_LISTEN_HOST` / `GATEWAY_LISTEN_PORT`），可通过可选环境变量 `FOOTBALL_GATEWAY_HOST` 覆盖监听地址（如 Docker 网桥 `172.18.0.1` 供容器化 Caddy 直连，免去 `socat` 桥接），并配合 `FOOTBALL_TRUSTED_PROXIES`（如 `172.18.0.0/16`）采信反代转发头 `X-Real-Ip` / `X-Forwarded-For`。进程不读 `PORT`。SIGTERM 时 `server.close()`，`close` 事件里关闭 PostgreSQL 连接池。
 
 CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/cloud-function/runtime.js`（`npm run cloudfunction:build`）。Timer 声明在 `cloudfunctions/api/config.json`：名称 `everyMinuteProviderSync`，cron `0 */10 * * * * *`。
 
@@ -28,6 +28,8 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 | `football-worker.service` | 常驻实时 worker，`Type=simple`（`Restart=on-failure`，`RestartSec=5`，`MemoryMax=256M`，`FOOTBALL_PG_POOL_MAX=2`） |
 | `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=2`，`MemoryMax=256M`，`NoNewPrivileges=true`，`PrivateTmp=true`） |
 | `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true` |
+| `football.target` | 统一管理单元（`Wants=` + `PartOf=` 纳管 API、worker 与 periodic timer，保持故障隔离） |
+| `football.logrotate` | 落盘日志切割配置（`/var/log/football/*.log`，单文件达 `20M` 或按日切割并带日期后缀） |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
 | `football.env.example` | VPS EnvironmentFile 占位，无真实凭据 |
 | `cloudbase.env.example` | 云函数环境变量占位，无腾讯云密钥 |

@@ -1,5 +1,6 @@
 [Unit]
 Description=Run Football periodic maintenance jobs every 15 minutes (VPS)
+PartOf=football.target
 
 [Timer]
 OnCalendar=*-*-* *:01/15:00
@@ -8,4 +9,4 @@ AccuracySec=10s
 Unit=football-periodic.service
 
 [Install]
-WantedBy=timers.target
+WantedBy=timers.target football.target

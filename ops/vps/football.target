@@ -1,0 +1,8 @@
+[Unit]
+Description=Football Backend Services Target (API + worker + periodic timer)
+Documentation=https://github.com/sky8neil/football
+After=network-online.target
+Wants=football-api.service football-worker.service football-periodic.timer
+
+[Install]
+WantedBy=multi-user.target

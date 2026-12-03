@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { LOCAL_PUBLIC_SOURCE, loadGatewayRuntimeConfig, parseLevelFirstEvalAsOf } from "./config.js";
+import {
+  LOCAL_PUBLIC_SOURCE,
+  isTrustedProxyAddress,
+  loadGatewayRuntimeConfig,
+  parseGatewayListenHost,
+  parseLevelFirstEvalAsOf,
+  parseTrustedProxies,
+} from "./config.js";
 
 describe("loadGatewayRuntimeConfig", () => {
   it("rejects a missing FOOTBALL_ENVIRONMENT and does not return a listen-ready config", () => {
@@ -520,5 +527,46 @@ describe("parseLevelFirstEvalAsOf calendar date", () => {
         "prod",
       ),
     ).toThrow(/FOOTBALL_LEVEL_FIRST_EVAL_AS_OF must be a valid calendar date/);
+  });
+});
+
+describe("gateway network config helpers", () => {
+  it("parseGatewayListenHost defaults to 127.0.0.1 and validates host values", () => {
+    expect(parseGatewayListenHost({})).toBe("127.0.0.1");
+    expect(parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "   " })).toBe("127.0.0.1");
+    expect(parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "172.18.0.1" })).toBe("172.18.0.1");
+    expect(parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "::1" })).toBe("::1");
+    expect(parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "localhost" })).toBe("localhost");
+    expect(() =>
+      parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "127.0.0.1:8787" }),
+    ).toThrow("FOOTBALL_GATEWAY_HOST must be a valid IP address or localhost");
+    expect(() =>
+      parseGatewayListenHost({ FOOTBALL_GATEWAY_HOST: "not a host" }),
+    ).toThrow("FOOTBALL_GATEWAY_HOST must be a valid IP address or localhost");
+  });
+
+  it("parseTrustedProxies parses exact IPs and IPv4 CIDRs and rejects malformed entries", () => {
+    expect(parseTrustedProxies({})).toEqual([]);
+    expect(parseTrustedProxies({ FOOTBALL_TRUSTED_PROXIES: "  ,  " })).toEqual([]);
+    const rules = parseTrustedProxies({
+      FOOTBALL_TRUSTED_PROXIES: "172.18.0.0/16, 10.0.0.5, ::ffff:192.168.1.10, fd00::1",
+    });
+    expect(rules).toHaveLength(4);
+    expect(isTrustedProxyAddress("127.0.0.1", [])).toBe(true);
+    expect(isTrustedProxyAddress("::1", [])).toBe(true);
+    expect(isTrustedProxyAddress("::ffff:127.0.0.1", [])).toBe(true);
+    expect(isTrustedProxyAddress("172.18.0.18", rules)).toBe(true);
+    expect(isTrustedProxyAddress("::ffff:172.18.0.18", rules)).toBe(true);
+    expect(isTrustedProxyAddress("10.0.0.5", rules)).toBe(true);
+    expect(isTrustedProxyAddress("192.168.1.10", rules)).toBe(true);
+    expect(isTrustedProxyAddress("fd00::1", rules)).toBe(true);
+    expect(isTrustedProxyAddress("172.19.0.1", rules)).toBe(false);
+    expect(isTrustedProxyAddress("198.51.100.7", rules)).toBe(false);
+
+    for (const invalid of ["172.18.0.0/33", "foo/16", "bad-ip", "fd00::/64"]) {
+      expect(() =>
+        parseTrustedProxies({ FOOTBALL_TRUSTED_PROXIES: invalid }),
+      ).toThrow(/FOOTBALL_TRUSTED_PROXIES contains invalid entry/);
+    }
   });
 });

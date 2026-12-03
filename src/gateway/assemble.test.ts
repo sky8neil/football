@@ -12,6 +12,7 @@ import type { AuthSessionRecord, AuthSessionStore } from "../infrastructure/post
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { handleGatewayRequest, type GatewayRequestInput } from "./assemble.js";
 import { LOCAL_PUBLIC_SOURCE, type GatewayRuntimeConfig } from "./config.js";
+import { parseTrustedProxies } from "./config.js";
 import { extractClientIp } from "./http.js";
 import { seedGatewayRepository } from "./seed.js";
 import type { WechatCode2SessionHttp } from "./wechat-login.js";
@@ -1524,6 +1525,22 @@ describe("public_reads rate limit isolation by client_ip and user_id", () => {
       socket: { remoteAddress: "198.51.100.7" },
       headers: { "x-forwarded-for": "1.2.3.4" },
     } as never)).toBe("198.51.100.7");
+  });
+
+  it("extractClientIp honors forwarded headers from configured trusted proxy CIDRs and ignores untrusted IPs", () => {
+    const trusted = parseTrustedProxies({ FOOTBALL_TRUSTED_PROXIES: "172.18.0.0/16" });
+    expect(extractClientIp({
+      socket: { remoteAddress: "172.18.0.18" },
+      headers: { "x-real-ip": "203.0.113.45" },
+    } as never, trusted)).toBe("203.0.113.45");
+    expect(extractClientIp({
+      socket: { remoteAddress: "::ffff:172.18.0.18" },
+      headers: { "x-forwarded-for": "198.51.100.88, 172.18.0.18" },
+    } as never, trusted)).toBe("198.51.100.88");
+    expect(extractClientIp({
+      socket: { remoteAddress: "172.19.0.18" },
+      headers: { "x-real-ip": "1.2.3.4" },
+    } as never, trusted)).toBe("172.19.0.18");
   });
 
   it("[CR-15] rejects unknown query parameters on routes that accept no query params", async () => {

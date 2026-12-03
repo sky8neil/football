@@ -1,0 +1,13 @@
+/var/log/football/*.log {
+    daily
+    maxsize 20M
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}

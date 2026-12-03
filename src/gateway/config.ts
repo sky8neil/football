@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { RANKING_FIRST_PERIOD_KEY } from "../domain/config.js";
 import { PeriodType } from "../domain/enums.js";
 import { isExistingUtcCalendarDate, isMondayLevelEvalAt, isValidPeriodKey } from "../domain/time.js";
@@ -302,4 +303,106 @@ export function loadGatewayRuntimeConfig(
     ...(adminLoginSecret !== null ? { admin_login_secret: adminLoginSecret } : {}),
     ...(adminWebPasscode !== null ? { admin_web_passcode: adminWebPasscode } : {}),
   };
+}
+
+export const DEFAULT_GATEWAY_LISTEN_HOST = "127.0.0.1";
+
+export type TrustedProxyRule =
+  | { kind: "exact"; ip: string }
+  | { kind: "ipv4_cidr"; network: number; mask: number };
+
+/** 归一化 IP 字符串，剥离 IPv4-mapped IPv6 前缀（::ffff:）。 */
+export function normalizeIpAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    const mapped = trimmed.slice(7);
+    if (isIP(mapped) === 4) {
+      return mapped;
+    }
+  }
+  return trimmed;
+}
+
+function ipv4ToUint32(ip: string): number {
+  const parts = ip.split(".");
+  return (
+    ((Number(parts[0]) << 24) |
+      (Number(parts[1]) << 16) |
+      (Number(parts[2]) << 8) |
+      Number(parts[3])) >>>
+    0
+  );
+}
+
+/** 解析网关监听地址；未配置时默认 127.0.0.1。 */
+export function parseGatewayListenHost(
+  env: Record<string, string | undefined>,
+): string {
+  const raw = env.FOOTBALL_GATEWAY_HOST;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) {
+    return DEFAULT_GATEWAY_LISTEN_HOST;
+  }
+  if (trimmed === "localhost" || isIP(trimmed) !== 0) {
+    return trimmed;
+  }
+  throw new Error("FOOTBALL_GATEWAY_HOST must be a valid IP address or localhost");
+}
+
+/** 解析受信任反向代理 IP / IPv4 CIDR 列表（逗号分隔）。 */
+export function parseTrustedProxies(
+  env: Record<string, string | undefined>,
+): TrustedProxyRule[] {
+  const raw = env.FOOTBALL_TRUSTED_PROXIES;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const rules: TrustedProxyRule[] = [];
+  for (const part of trimmed.split(",")) {
+    const entry = part.trim();
+    if (entry.length === 0) continue;
+    if (entry.includes("/")) {
+      const segments = entry.split("/");
+      const ip = segments[0] ?? "";
+      const prefixStr = segments[1] ?? "";
+      if (segments.length !== 2 || isIP(ip) !== 4 || !/^\d+$/.test(prefixStr)) {
+        throw new Error(`FOOTBALL_TRUSTED_PROXIES contains invalid entry: ${entry}`);
+      }
+      const prefix = Number(prefixStr);
+      if (prefix < 0 || prefix > 32) {
+        throw new Error(`FOOTBALL_TRUSTED_PROXIES contains invalid entry: ${entry}`);
+      }
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      const network = (ipv4ToUint32(ip) & mask) >>> 0;
+      rules.push({ kind: "ipv4_cidr", network, mask });
+    } else {
+      if (isIP(entry) === 0) {
+        throw new Error(`FOOTBALL_TRUSTED_PROXIES contains invalid entry: ${entry}`);
+      }
+      rules.push({ kind: "exact", ip: normalizeIpAddress(entry) });
+    }
+  }
+  return rules;
+}
+
+/** 判断来访地址是否属于本机回环或已配置的受信任反代。 */
+export function isTrustedProxyAddress(
+  address: string,
+  rules: ReadonlyArray<TrustedProxyRule>,
+): boolean {
+  const normalized = normalizeIpAddress(address);
+  if (normalized === "127.0.0.1" || normalized === "::1") {
+    return true;
+  }
+  for (const rule of rules) {
+    if (rule.kind === "exact") {
+      if (normalized === rule.ip) return true;
+    } else if (isIP(normalized) === 4) {
+      if (((ipv4ToUint32(normalized) & rule.mask) >>> 0) === rule.network) {
+        return true;
+      }
+    }
+  }
+  return false;
 }

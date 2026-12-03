@@ -21,8 +21,12 @@ import { createGatewayRepositoryHandle } from "./repository-factory.js";
 import { handleGatewayRequest } from "./assemble.js";
 import {
   LOCAL_PUBLIC_SOURCE,
+  isTrustedProxyAddress,
   loadGatewayRuntimeConfig,
+  parseGatewayListenHost,
+  parseTrustedProxies,
   type GatewayRuntimeConfig,
+  type TrustedProxyRule,
 } from "./config.js";
 import {
   getGatewaySeedScenario,
@@ -240,10 +244,6 @@ function writeGatewayHttpError(
   res.end(payload);
 }
 
-function isLoopbackAddress(address: string): boolean {
-  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
-
 function headerFirstValue(value: string | string[] | undefined): string | undefined {
   const raw = Array.isArray(value) ? value[0] : value;
   if (typeof raw !== "string") return undefined;
@@ -251,10 +251,13 @@ function headerFirstValue(value: string | string[] | undefined): string | undefi
   return first && first.length > 0 ? first : undefined;
 }
 
-/** 提取客户端 IP；仅在来自本机回环反代（如 Caddy）时采信转发头。 */
-export function extractClientIp(req: http.IncomingMessage): string | undefined {
+/** 提取客户端 IP；仅在来自本机回环或受信任反向代理（如 Caddy）时采信转发头。 */
+export function extractClientIp(
+  req: http.IncomingMessage,
+  trustedProxies: ReadonlyArray<TrustedProxyRule> = [],
+): string | undefined {
   const remote = req.socket?.remoteAddress?.trim();
-  if (remote && isLoopbackAddress(remote)) {
+  if (remote && isTrustedProxyAddress(remote, trustedProxies)) {
     const forwarded = headerFirstValue(req.headers["x-real-ip"])
       ?? headerFirstValue(req.headers["x-forwarded-for"]);
     if (forwarded !== undefined) return forwarded;
@@ -265,12 +268,18 @@ export function extractClientIp(req: http.IncomingMessage): string | undefined {
 export async function startGatewayServer(options: {
   env?: Record<string, string | undefined>;
   cloudbase_db?: CloudBaseDb;
+  host?: string;
   port?: number;
   wechat_http?: WechatCode2SessionHttp;
 } = {}): Promise<http.Server> {
+  const env = options.env ?? process.env;
   let config: GatewayRuntimeConfig;
+  let listenHost: string;
+  let trustedProxies: TrustedProxyRule[];
   try {
-    config = loadGatewayRuntimeConfig(options.env ?? process.env);
+    config = loadGatewayRuntimeConfig(env);
+    listenHost = options.host ?? parseGatewayListenHost(env);
+    trustedProxies = parseTrustedProxies(env);
   } catch (err) {
     const message = err instanceof Error ? err.message : "invalid gateway config";
     console.error(message);
@@ -357,7 +366,7 @@ export async function startGatewayServer(options: {
         if (["POST", "PATCH", "PUT"].includes(method)) {
           body = await readJsonBody(req);
         }
-        const clientIp = extractClientIp(req);
+        const clientIp = extractClientIp(req, trustedProxies);
         const result = await handleGatewayRequest({
           method: req.method ?? "",
           path: requestUrl.pathname,
@@ -408,10 +417,10 @@ export async function startGatewayServer(options: {
   try {
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
-      server.listen(options.port ?? GATEWAY_LISTEN_PORT, GATEWAY_LISTEN_HOST, () => {
+      server.listen(options.port ?? GATEWAY_LISTEN_PORT, listenHost, () => {
         server.off("error", rejectListen);
         const address = server.address();
-        console.log(`listening ${GATEWAY_LISTEN_HOST}:${address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT}`);
+        console.log(`listening ${listenHost}:${address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT}`);
         resolveListen();
       });
     });
