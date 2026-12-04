@@ -17,7 +17,7 @@
 | 4.7 结算延迟 | 首次结算冷却 10min → 5min |
 | 4.8 半场探针 | 中场在 +6min / +9min / +12min 各探一次 |
 | 4.8 分钟推算 | 新增 `period_started_at`，读接口按已过时间推算 `display_minute` |
-| 4.8 监控健壮性 | `bsd-match-monitor.mjs` 增加 pg client error 与 `unhandledRejection` 处理 |
+| 4.8 监控健壮性 | 统一合并到 `scripts/football-live-monitor.mjs`，包含 pg client error 与 `unhandledRejection` 处理 |
 
 ## 2. 运维执行（4.5）
 

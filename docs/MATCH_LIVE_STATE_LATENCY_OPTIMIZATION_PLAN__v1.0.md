@@ -1,7 +1,7 @@
 # 比赛状态链路时延与直播数据优化方案 v1.0
 
 - 日期：2026-12-04
-- 数据来源：`docs/monitoring/2026-12-03-copa-del-rey/`（BSD event 655555 / 655556 完整监控，344 轮采样）、`/var/log/football/worker.log`、`/var/log/football/gateway.log`
+- 数据来源：`docs/monitoring/2026-12-03-copa-del-rey/`（已合并进 `scripts/football-live-monitor.mjs`，旧采样数据已清理）、`/var/log/football/worker.log`、`/var/log/football/gateway.log`
 - 关联文档：
   - `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md`（夜间任务报错排查；其中 E7 由本文档 §2.3 补充实证，并以 §4.5 作为正式运维解法）
   - `PROVIDER_5D_RATE_LIMIT_REMEDIATION_PLAN__v1.0.md`、`WORKER_LOG_DEDUP_AND_POLL_HARDENING_DEV_PLAN__v1.0.md`（主工作区已有 19 个未提交文件落地上述两份方案，本文档 §4.3 / §4.6 与其存在重叠文件，须在其基线上增量开发，见 §7）
@@ -13,7 +13,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 监控脚本 | `scripts/bsd-match-monitor.mjs` |
+| 监控脚本 | `scripts/football-live-monitor.mjs` |
 | 监控窗口 | 2026-12-03T07:53:59Z ～ 2026-12-04T01:55:54Z |
 | 采样轮次 | 每场 344 轮（赛前 15min、开球前 1min、直播中 30s、完赛后 5min） |
 | 比赛 1 | BSD 655555，CD Atlético Paso 1:8 Sevilla，内部 `34787944-12ef-4333-b9ff-f430df9e895d` |
@@ -267,7 +267,7 @@ live_score_updated_at: Date | null;
 |---|---|
 | 半场盲区 | `HALFTIME_WAIT_MS = 12min` 期间完全不轮询；已在 +6min / +9min 各探一次，+12min 仍是原等待终点；12min 后进入 3 分钟后续间隔 |
 | BSD changes feed | 监控里 `status-changes.jsonl` 整场 0 字节、零命中；需单独验证 `/fixtures/changes/?since=…&change=status` 的 since 语义。若可用，可替代 30s 轮询，显著省额度 |
-| 监控脚本健壮性 | `bsd-match-monitor.mjs` 16:17Z 因 PG `57P01` 未捕获退出；需加 `pool.on("error")` 与 `process.on("unhandledRejection")`，否则下次取证会断 |
+| 监控脚本健壮性 | 旧 `bsd-match-monitor.mjs` 16:17Z 因 PG `57P01` 未捕获退出；已由 `football-live-monitor.mjs` 统一处理 pg client error 与 `unhandledRejection` |
 | 分钟数本地推算 | 可存 `period_started_at`，读时按已过秒数推算分钟，消除 60s 轮询带来的 1 分钟显示滞后 |
 
 ---
@@ -370,13 +370,13 @@ P0（4.1–4.3）合计约 2 人日，可在一场内测前完成。
 ## 10. 附：复现与取证命令
 
 ```bash
-# 1. 关键时延
+# 1. 关键时延（旧采样已清理；新监控输出目录用 MONITOR_OUT 指定）
 node -e "
 const fs=require('fs');
-const rows=fs.readFileSync('docs/monitoring/2026-12-03-copa-del-rey/internal-matches.jsonl','utf8')
+const rows=fs.readFileSync(process.env.MONITOR_OUT+'/internal-matches.jsonl','utf8')
   .trim().split('\n').map(JSON.parse);
-for (const r of rows) for (const m of r.matches) {
-  const d=m.document;
+for (const r of rows) {
+  const d=r.document;
   if (['finished','live'].includes(d.match_status))
     console.log(r.observed_at, d.match_status, d.live_phase, d.display_minute,
                 d.regular_home_score, d.regular_away_score);

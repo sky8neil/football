@@ -25,6 +25,7 @@
     "teams:dedup-audit": "npm run build && node scripts/team-dedup-audit.mjs",
     "recheck:backlog": "node scripts/recheck-backlog-cutoff.mjs",
     "test": "vitest run",
+    "monitor:live": "node scripts/football-live-monitor.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "deploy:preflight": "npm run build && node scripts/deploy-preflight.mjs",
