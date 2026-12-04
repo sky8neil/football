@@ -25,6 +25,8 @@
 - `DEV_PLAN_B3_C2__v1.0.md`、`DEV_PLAN_B3_C2_V0__v1.1.md`：真实平台接线与前端切片计划。
 - `H4_AUTH_OPENAPI_DEV_PLAN__v1.0.md`：可信运行时身份与 OpenAPI 计划。
 - `VPS_SELF_HOSTED_DEPLOYMENT_DEV_PLAN__v1.0.md`：自建 VPS 与 CloudBase 双部署开发合同；模板在 [`ops/vps/`](../ops/vps/)，CloudBase 操作说明在 [`src/cloud-function/DEPLOY.md`](../src/cloud-function/DEPLOY.md)。
+- `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md`：2026-12-03 夜间定时任务高频报错排查（E1–E7）与修复记录，含 ajy 评审订正。
+- `MATCH_LIVE_STATE_LATENCY_OPTIMIZATION_PLAN__v1.0.md`：基于国王杯两场真实监控数据的比赛状态链路时延治理方案（开球/完赛识别、直播比分、8m41s 中断），含前端影响声明与验收标准。
 
 ## Review、迁移与复核
 
