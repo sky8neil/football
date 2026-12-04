@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 赛事预言家 Logo Asset Manifest 生成器
+ * 一起猜球吧 Logo Asset Manifest 生成器
  *
  * 扫描 /root/football_logos（Source Asset Library）中已启用的联赛，
  * 按统一尺寸规则挑选球队/联赛 Logo，输出到 docs/design/assets/logos/，
@@ -123,7 +123,7 @@ const manifest = {
 };
 
 const jsContent = `/**
- * 赛事预言家 Logo Asset Registry（自动生成，勿手改）
+ * 一起猜球吧 Logo Asset Registry（自动生成，勿手改）
  * 生成命令：node docs/design/scripts/generate-logo-manifest.js
  * 数据源：/root/football_logos
  */

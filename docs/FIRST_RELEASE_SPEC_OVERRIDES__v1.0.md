@@ -1,4 +1,4 @@
-# 赛事预言家：首版现行口径变更与例外清单（v1.0 裁决版）
+# 一起猜球吧：首版现行口径变更与例外清单（v1.0 裁决版）
 
 > 更新日期：2026-11-28（含 2026-11-28 账号注销前端口径修订）  
 > 依据：[FIRST_RELEASE_CODE_REVIEW_PLAN__v1.0.md](review/FIRST_RELEASE_CODE_REVIEW_PLAN__v1.0.md) §2.3  

@@ -1,4 +1,4 @@
-# 赛事预言家 MVP 规范反向 Review 发现清单 v1.0
+# 一起猜球吧 MVP 规范反向 Review 发现清单 v1.0
 
 > 评审时间：2026-08-11
 > 评审方式：Claude Code + Grok 4.5（high 推理），并行两路覆盖全文

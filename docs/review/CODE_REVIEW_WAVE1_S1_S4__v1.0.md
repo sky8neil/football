@@ -1,4 +1,4 @@
-# 赛事预言家：首版全面 Code Review 报告 — Wave 1（S1 + S4）
+# 一起猜球吧：首版全面 Code Review 报告 — Wave 1（S1 + S4）
 
 > 审查日期：2026-11-24  
 > 对应计划：[FIRST_RELEASE_CODE_REVIEW_PLAN__v1.0.md](FIRST_RELEASE_CODE_REVIEW_PLAN__v1.0.md)  

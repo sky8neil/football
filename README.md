@@ -1,4 +1,4 @@
-# 赛事预言家（football）
+# 一起猜球吧（football）
 
 六大联赛（英超、西甲、意甲、德甲、法甲、中超）比分预测应用：自建 VPS 后端（TypeScript + PostgreSQL）+ 微信小程序。
 

@@ -12,8 +12,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="赛事预言家">
-  <title>赛事预言家 · 比赛 · v0.1</title>
+  <meta name="apple-mobile-web-app-title" content="一起猜球吧">
+  <title>一起猜球吧</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
@@ -1053,20 +1053,34 @@
     .contrast-boost { --ink-soft: #3b4f43; --ink-faint: #42564a; }
     .contrast-boost .hint .plus { color: #1a5c26; }
   </style>
-<link rel="stylesheet" href="ui-consistency.css">
-<link rel="stylesheet" href="theme-cc.css">
 </head>
 <body>
   <div id="app" data-screen-label="home">
-    <div class="ui-background" aria-hidden="true"></div>
-    <div class="status"><span class="num">9:41</span><svg viewBox="0 0 56 12" aria-hidden="true"><path d="M1 10V7h3v3M6 10V5h3v5M11 10V3h3v7M16 10V1h3v9" fill="currentColor"/><path d="M23 4q6-6 12 0m-10 2q4-4 8 0m-6 2q2-2 4 0" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="29" cy="10" r="1"/><rect x="39" y="2" width="14" height="8" rx="2" fill="none" stroke="currentColor"/><rect x="41" y="4" width="10" height="4" rx="1" fill="currentColor"/><path d="M55 4v4" stroke="currentColor"/></svg></div><section class="welcome" aria-label="用户身份"><img class="avatar" src="data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2280%22%20height%3D%2280%22%20viewBox%3D%220%200%2080%2080%22%3E%3Crect%20width%3D%2280%22%20height%3D%2280%22%20rx%3D%2240%22%20fill%3D%22%23e8f8df%22%2F%3E%3Cpath%20d%3D%22M12%2080V66c0-16%2013-24%2028-24s28%208%2028%2024v14%22%20fill%3D%22%232f8a3a%22%2F%3E%3Cpath%20d%3D%22M32%2043h16v14H32z%22%20fill%3D%22%23e6b98b%22%2F%3E%3Cellipse%20cx%3D%2240%22%20cy%3D%2231%22%20rx%3D%2217%22%20ry%3D%2220%22%20fill%3D%22%23f0c9a2%22%2F%3E%3Cpath%20d%3D%22M23%2030V21c0-17%2033-17%2034%200v11l-6-15c-10%208-18%206-23%203z%22%20fill%3D%22%23163024%22%2F%3E%3Ccircle%20cx%3D%2234%22%20cy%3D%2232%22%20r%3D%221.5%22%20fill%3D%22%23163024%22%2F%3E%3Ccircle%20cx%3D%2246%22%20cy%3D%2232%22%20r%3D%221.5%22%20fill%3D%22%23163024%22%2F%3E%3Cpath%20d%3D%22M35%2040q5%205%2010%200M28%2059l12%2010%2012-10%22%20fill%3D%22none%22%20stroke%3D%22%23163024%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%2F%3E%3C%2Fsvg%3E" alt="用户头像"><div class="welcome-copy"><b data-greeting>徐sir，今天看哪场？</b><small data-welcome-sub>每一次预测，都是对足球的理解</small></div><span class="welcome-id num" data-user-id>ID 102846</span></section>
+    <div class="page-bg" aria-hidden="true"></div>
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+            <circle cx="9" cy="9" r="6.2" stroke="white" stroke-width="1.5"/>
+            <path d="M9 2.8c1.7 1.8 2.6 3.9 2.6 6.2S10.7 13.4 9 15.2C7.3 13.4 6.4 11.3 6.4 9S7.3 4.6 9 2.8z" stroke="white" stroke-width="1.3"/>
+            <path d="M3.2 9h11.6" stroke="white" stroke-width="1.3"/>
+            <circle cx="9" cy="9" r="1.3" fill="#c6f36b"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <!-- 2026-09-26：改为一行连写；昵称由登录用户的微信昵称渲染（此处示例值 Sky）。
+               标点一律中文全角：逗号 U+FF0C、问号 U+FF1F。
+               超长昵称在 JS 里截断（>12 字 → 前 11 字 + …，见 miniprogram/utils/nickname.js），
+               不要用 CSS 给昵称段单独限宽 —— 那需要 inline-block，微信会上下错行。 -->
+          <span class="brand-name">Sky<span class="brand-sub">，今天看哪场？</span></span>
+        </div>
+      </div>
+    </header>
 
     <div class="leagues-wrap">
       <nav class="leagues" aria-label="联赛">
         <button class="league active" data-league="epl"><img class="league-logo" data-league-id="premier_league" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">英超</button>
         <button class="league" data-league="laliga"><img class="league-logo" data-league-id="la_liga" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">西甲</button>
-        <button class="league" data-league="seriea"><span class="league-logo" aria-hidden="true"></span>意甲</button>
-        <button class="league" data-league="bundesliga"><span class="league-logo" aria-hidden="true"></span>德甲</button>
         <button class="league" data-league="ligue1"><img class="league-logo" data-league-id="ligue_1" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">法甲</button>
         <button class="league" data-league="csl"><img class="league-logo" data-league-id="chinese_super_league" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">中超</button>
       </nav>
@@ -1096,9 +1110,31 @@
     </div>
 
     <section class="feed" id="feed"></section>
-    <div class="empty" id="empty">这一天暂无比赛<br>换个日期看看</div>
+    <div class="empty" id="empty">这一天暂无比赛<br>下拉看看别的日期</div>
 
-    <nav class="ui-nav" aria-label="主导航"><a href="赛事预言家首页-高保真-v8.6-球场背景玻璃版.html" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16M3 9h4v6H3m18-6h-4v6h4"/><circle cx="12" cy="12" r="3"/></svg><span>比赛</span></a><a href="rankings-states.html?state=R06"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10h5v10m0 0V4h6v16m0 0V13h5v7M2 20h20"/></svg><span>排行榜</span></a><a href="my-states.html?state=M01"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="3.5"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg><span>我的</span></a></nav>
+    <nav class="tabbar" aria-label="底部导航">
+      <button class="nav active">
+        <svg viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="8" width="18" height="11" rx="2.2" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M8 8V6.4A2.4 2.4 0 0 1 10.4 4h3.2A2.4 2.4 0 0 1 16 6.4V8" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M12 8v11M3 13.5h18" stroke="currentColor" stroke-width="1.7"/>
+        </svg>
+        比赛
+      </button>
+      <button class="nav">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M5 19V11M12 19V6M19 19v-8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        排行榜
+      </button>
+      <button class="nav">
+        <svg viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.7"/>
+          <path d="M5.4 19c1.3-3 3.7-4.5 6.6-4.5s5.3 1.5 6.6 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        我的
+      </button>
+    </nav>
   </div>
 <script>
 /* ---- Logo Asset Registry（内联自包含，勿手改；重新生成：python3 docs/design/scripts/inline-logo-assets.py） ---- */
@@ -1480,9 +1516,6 @@
       ]
     };
 
-    MATCHES.seriea = [];
-    MATCHES.bundesliga = [];
-
     const feed = document.getElementById("feed");
     const empty = document.getElementById("empty");
     const R = window.FootballLogoRegistry;
@@ -1492,8 +1525,6 @@
     const LEAGUE_ID_BY_TAB = {
       epl: "premier_league",
       laliga: "la_liga",
-      seriea: "serie_a",
-      bundesliga: "bundesliga",
       ligue1: "ligue_1",
       csl: "chinese_super_league",
     };
@@ -1605,7 +1636,7 @@
             </div>
           </div>
           <div class="derived ${resultCls}">即时判定 <b>${result}</b></div>
-          <div class="pred-hint">胜平负命中 +3 · 精确命中 +12</div>
+          <div class="pred-hint">赛果命中 +3 · 精确比分 +12</div>
           <div class="pred-actions">
             <button class="submit-btn" type="button" data-action="submit">提交预测</button>
             <span class="submit-note">提交后无法修改</span>
@@ -1637,7 +1668,7 @@
         return `<span class="pred">我的预测 <b>${m.pred}</b></span><span class="live-chip">预测已关闭</span>`;
       }
       if (m.foot === "hit3") {
-        return `<span class="pred">我的预测 <b>${m.pred}</b></span><span class="result hit3"><b>+3</b> 胜平负命中</span>`;
+        return `<span class="pred">我的预测 <b>${m.pred}</b></span><span class="result hit3"><b>+3</b> 赛果命中</span>`;
       }
       if (m.foot === "hit12") {
         return `<span class="pred">我的预测 <b>${m.pred}</b></span><span class="result hit12"><b>+12</b> 精确命中</span>`;
@@ -1739,12 +1770,11 @@
       const token = ++renderToken;
       const apply = () => {
         if (token !== renderToken) return;
-        const list = MATCHES[league] || [];
-        const has = day === "17" && list.length > 0;
+        const has = day === "17";
         feed.classList.toggle("hide", !has);
         empty.classList.toggle("show", !has);
-        document.querySelector('.hint').style.display = has ? '' : 'none';
         if (!has) return;
+        const list = MATCHES[league] || MATCHES.epl;
         feed.innerHTML = list.map(card).join("");
         // 初始化当前联赛/日期的 UI 状态
         list.forEach((m) => {
@@ -1881,7 +1911,20 @@
     injectLeagueLogos();
     render();
 
-
+    (function fitFrame() {
+      const app = document.getElementById("app");
+      function apply() {
+        if (window.innerWidth < 700) {
+          app.style.transform = "";
+          return;
+        }
+        const scale = Math.min(1, (window.innerHeight - 24) / 844);
+        app.style.transformOrigin = "center center";
+        app.style.transform = "scale(" + scale + ")";
+      }
+      apply();
+      window.addEventListener("resize", apply);
+    })();
   </script>
 </body>
 </html>

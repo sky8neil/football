@@ -1,4 +1,4 @@
-# 赛事预言家：M1–M9 功能与逻辑全量 Code Review 问题清单与修复计划（v4.1）
+# 一起猜球吧：M1–M9 功能与逻辑全量 Code Review 问题清单与修复计划（v4.1）
 
 > 状态：**✅ M1–M9 全量 Code Review 确认的 31 项功能与逻辑缺陷（0 P0 / 12 P1 / 19 P2）已全部修复、补充回归测试并通过独立代码审核与全量门禁（`tsc --noEmit` 0 err、`tsc -p tsconfig.build.json` 0 err、Vitest `272 passed | 11 skipped | 0 failed`，`3254 passed`）；进入 M10（切片 10）**  
 > 生成日期：2026-11-24  

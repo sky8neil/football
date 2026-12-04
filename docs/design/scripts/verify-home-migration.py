@@ -15,7 +15,7 @@ import re
 import sys
 
 ROOT = "/home/football"
-HTML = os.path.join(ROOT, "docs/design/赛事预言家首页-高保真-v8.6-球场背景玻璃版.html")
+HTML = os.path.join(ROOT, "docs/design/一起猜球吧首页-高保真-v8.6-球场背景玻璃版.html")
 WXSS = os.path.join(ROOT, "miniprogram/pages/matches/matches.wxss")
 WXML = os.path.join(ROOT, "miniprogram/pages/matches/matches.wxml")
 JS = os.path.join(ROOT, "miniprogram/pages/matches/matches.js")

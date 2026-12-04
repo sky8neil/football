@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "赛事预言家 MVP 核心领域层（阶段 1：项目骨架与纯领域层）",
+  "description": "一起猜球吧 MVP 核心领域层（阶段 1：项目骨架与纯领域层）",
   "engines": {
     "node": ">=18"
   },

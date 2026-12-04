@@ -1,4 +1,4 @@
-# 赛事预言家 · `main` 仓库 v0.3beta Code Review 与修复开发文档
+# 一起猜球吧 · `main` 仓库 v0.3beta Code Review 与修复开发文档
 
 - **审查对象**：本地 `main` 分支 `HEAD`（`e952079`，领先 `origin/main` `ae345c3` 共 2 个未 push 提交，134 个文件变更）
 - **对照基线**：`docs/SYNC_AND_SEASON_OPTIMIZATION_DEV_PLAN__v0.3beta.md`（及 `docs/SYNC_AND_SEASON_OPTIMIZATION_IMPL_STATUS.md`）

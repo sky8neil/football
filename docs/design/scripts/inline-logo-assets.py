@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent  # docs/design
-HTML = ROOT / "赛事预言家首页-高保真-v8.6-联赛无底.html"
+HTML = ROOT / "一起猜球吧首页-高保真-v8.6-联赛无底.html"
 MANIFEST = ROOT / "assets" / "logos" / "manifest.json"
 REGISTRY = ROOT / "assets" / "logos" / "logo-registry.js"
 

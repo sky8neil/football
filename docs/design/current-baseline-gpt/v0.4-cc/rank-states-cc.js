@@ -4,7 +4,7 @@
   const params = new URLSearchParams(location.search);
   const id = params.get('state') || 'R06';
   const ALL = ['week', 'career', 'strength', 'season'];
-  const HOME = '赛事预言家首页-高保真-v8.6-球场背景玻璃版.html';
+  const HOME = '一起猜球吧首页-高保真-v8.6-球场背景玻璃版.html';
   const CHEV = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
   const TICK = '<svg class="tick" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
   const INFO = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>';

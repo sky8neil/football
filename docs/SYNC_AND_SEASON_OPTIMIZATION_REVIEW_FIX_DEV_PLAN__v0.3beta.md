@@ -1,4 +1,4 @@
-# 赛事预言家 · v0.3beta Worktree Code Review 与修复开发文档
+# 一起猜球吧 · v0.3beta Worktree Code Review 与修复开发文档
 
 - **审查对象**：`/home/neilxu/football-sync-season-v03-xil5HM/worktree`（基线 `ae345c3`，88 个已修改文件 + 34 个新增文件）
 - **对照基线**：`docs/SYNC_AND_SEASON_OPTIMIZATION_PRD__v0.3beta.md`、`docs/SYNC_AND_SEASON_OPTIMIZATION_DEV_PLAN__v0.3beta.md`

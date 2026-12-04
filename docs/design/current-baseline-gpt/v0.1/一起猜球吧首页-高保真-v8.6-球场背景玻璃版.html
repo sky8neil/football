@@ -12,8 +12,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="赛事预言家">
-  <title>赛事预言家 · 比赛 · v0.1</title>
+  <meta name="apple-mobile-web-app-title" content="一起猜球吧">
+  <title>一起猜球吧 · 比赛 · v0.1</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
@@ -1054,7 +1054,6 @@
     .contrast-boost .hint .plus { color: #1a5c26; }
   </style>
 <link rel="stylesheet" href="ui-consistency.css">
-<link rel="stylesheet" href="theme-cc.css">
 </head>
 <body>
   <div id="app" data-screen-label="home">
@@ -1065,8 +1064,6 @@
       <nav class="leagues" aria-label="联赛">
         <button class="league active" data-league="epl"><img class="league-logo" data-league-id="premier_league" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">英超</button>
         <button class="league" data-league="laliga"><img class="league-logo" data-league-id="la_liga" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">西甲</button>
-        <button class="league" data-league="seriea"><span class="league-logo" aria-hidden="true"></span>意甲</button>
-        <button class="league" data-league="bundesliga"><span class="league-logo" aria-hidden="true"></span>德甲</button>
         <button class="league" data-league="ligue1"><img class="league-logo" data-league-id="ligue_1" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">法甲</button>
         <button class="league" data-league="csl"><img class="league-logo" data-league-id="chinese_super_league" src="assets/logos/placeholders/team-placeholder.png" alt="" onerror="this.style.display='none'">中超</button>
       </nav>
@@ -1098,7 +1095,7 @@
     <section class="feed" id="feed"></section>
     <div class="empty" id="empty">这一天暂无比赛<br>换个日期看看</div>
 
-    <nav class="ui-nav" aria-label="主导航"><a href="赛事预言家首页-高保真-v8.6-球场背景玻璃版.html" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16M3 9h4v6H3m18-6h-4v6h4"/><circle cx="12" cy="12" r="3"/></svg><span>比赛</span></a><a href="rankings-states.html?state=R06"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10h5v10m0 0V4h6v16m0 0V13h5v7M2 20h20"/></svg><span>排行榜</span></a><a href="my-states.html?state=M01"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="3.5"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg><span>我的</span></a></nav>
+    <nav class="ui-nav" aria-label="主导航"><a href="一起猜球吧首页-高保真-v8.6-球场背景玻璃版.html" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16M3 9h4v6H3m18-6h-4v6h4"/><circle cx="12" cy="12" r="3"/></svg><span>比赛</span></a><a href="rankings-v1.3-over50.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10h5v10m0 0V4h6v16m0 0V13h5v7M2 20h20"/></svg><span>排行榜</span></a><a href="my-growth-v3-8.html"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="3.5"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg><span>我的</span></a></nav>
   </div>
 <script>
 /* ---- Logo Asset Registry（内联自包含，勿手改；重新生成：python3 docs/design/scripts/inline-logo-assets.py） ---- */
@@ -1480,9 +1477,6 @@
       ]
     };
 
-    MATCHES.seriea = [];
-    MATCHES.bundesliga = [];
-
     const feed = document.getElementById("feed");
     const empty = document.getElementById("empty");
     const R = window.FootballLogoRegistry;
@@ -1492,8 +1486,6 @@
     const LEAGUE_ID_BY_TAB = {
       epl: "premier_league",
       laliga: "la_liga",
-      seriea: "serie_a",
-      bundesliga: "bundesliga",
       ligue1: "ligue_1",
       csl: "chinese_super_league",
     };
@@ -1739,12 +1731,11 @@
       const token = ++renderToken;
       const apply = () => {
         if (token !== renderToken) return;
-        const list = MATCHES[league] || [];
-        const has = day === "17" && list.length > 0;
+        const has = day === "17";
         feed.classList.toggle("hide", !has);
         empty.classList.toggle("show", !has);
-        document.querySelector('.hint').style.display = has ? '' : 'none';
         if (!has) return;
+        const list = MATCHES[league] || MATCHES.epl;
         feed.innerHTML = list.map(card).join("");
         // 初始化当前联赛/日期的 UI 状态
         list.forEach((m) => {
@@ -1883,6 +1874,5 @@
 
 
   </script>
-<script src="home-crowd-cc.js"></script>
 </body>
 </html>

@@ -6,7 +6,7 @@
 
 | 文件 | 来源 | 版本/用途 |
 | --- | --- | --- |
-| `赛事预言家首页-高保真-v8.6-球场背景玻璃版.html` | `docs/design/` | 首页当前配色基线（球场背景 65% 蒙层 + 玻璃卡 54%，2026-09-26 可读性修整） |
+| `一起猜球吧首页-高保真-v8.6-球场背景玻璃版.html` | `docs/design/` | 首页当前配色基线（球场背景 65% 蒙层 + 玻璃卡 54%，2026-09-26 可读性修整） |
 | `rankings-v1.3-over50.html` | `docs/design/rankings/` | 排行榜 V1.3 · 人数满 50 场（截图参照） |
 | `rankings-v1.3-under50.html` | `docs/design/rankings/` | 排行榜 V1.3 · 人数不足 50 场 |
 | `my-growth-v3-8.html` | `docs/design/my-growth-v3/` | 成长档案 V3 方案 08 · 精简升级进度 |
@@ -15,7 +15,7 @@
 
 | 文件 | MD5 |
 | --- | --- |
-| 赛事预言家首页-高保真-v8.6-球场背景玻璃版.html | `ec70ba45b7229b646ba2fa05082c167c` |
+| 一起猜球吧首页-高保真-v8.6-球场背景玻璃版.html | `ec70ba45b7229b646ba2fa05082c167c` |
 | rankings-v1.3-over50.html | `f0f6f6c97b94eafa09d20d867b0564cd` |
 | rankings-v1.3-under50.html | `af3ce217762033966e92c8ffef128de3` |
 | my-growth-v3-8.html | `7d9684f9d77ab3b51b0b18d33e0b9526` |

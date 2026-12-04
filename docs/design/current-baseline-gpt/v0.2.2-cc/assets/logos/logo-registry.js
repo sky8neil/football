@@ -1,5 +1,5 @@
 /**
- * 赛事预言家 Logo Asset Registry（统一资源查询层）
+ * 一起猜球吧 Logo Asset Registry（统一资源查询层）
  *
  * 所有页面（首页 Match Card / 预测编辑 / 排行榜 / 我的 / 历史预测 / 主队选择 / 分享卡）
  * 只通过 getTeamLogo / getLeagueLogo 取 Logo，永远不写死图片路径。

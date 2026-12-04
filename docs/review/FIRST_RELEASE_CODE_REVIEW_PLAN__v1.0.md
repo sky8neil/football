@@ -1,4 +1,4 @@
-# 赛事预言家：首版全面 Code Review 实施计划（v1.0）
+# 一起猜球吧：首版全面 Code Review 实施计划（v1.0）
 
 > 状态：**Wave 1–4 审查已全部完成，范围与口径已定稿**  
 > 基线依据：[FIRST_RELEASE_FEATURE_SCOPE__v1.0.md](../FIRST_RELEASE_FEATURE_SCOPE__v1.0.md) + [FIRST_RELEASE_SPEC_OVERRIDES__v1.0.md](../FIRST_RELEASE_SPEC_OVERRIDES__v1.0.md)  

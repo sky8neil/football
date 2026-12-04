@@ -1,8 +1,8 @@
-# **赛事预言家（football-mvp）全局深度代码审查报告**
+# **一起猜球吧（football-mvp）全局深度代码审查报告**
 
 # **一、全局拓扑测绘**
 
-本项目为「赛事预言家」足球比分预测系统，采用 **TypeScript 全栈分层架构 \+ 微信小程序原生前端**，支持自建 VPS（Node HTTP \+ PostgreSQL JSONB 文档存储）与微信云开发（CloudBase 云函数 \+ 文档库）双运行时同构部署。
+本项目为「一起猜球吧」足球比分预测系统，采用 **TypeScript 全栈分层架构 \+ 微信小程序原生前端**，支持自建 VPS（Node HTTP \+ PostgreSQL JSONB 文档存储）与微信云开发（CloudBase 云函数 \+ 文档库）双运行时同构部署。
 
 * **核心模块划分**：后端按 DDD 划分为领域层（`domain`）、应用编排层（`application`）、接口契约层（`api/v1`）、网关与云函数入口层（`gateway` / `cloud-function`）、多源赛事同步层（`provider` / `scheduler` / `runtime`）及仓储适配层（`infrastructure`）；前端分为服务层（`services`）、视图模型层（`utils`）与页面视图层（`pages`）。  
 * **主干数据流向**：定时任务拉取上游赛事数据经 `ProviderFixtureSync` 落库 `matches` → 小程序读取赛程并提交幂等预测至 `predictions` → 完场后由 `SettlementTimer` 驱动 `settlement_items` 账本原子结算，增量更新用户统计与周榜，并由周期任务生成生涯榜、实力榜、赛季榜快照及周一定级评估。

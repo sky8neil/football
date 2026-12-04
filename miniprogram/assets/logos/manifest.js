@@ -1,5 +1,5 @@
 /**
- * 赛事预言家 Logo Asset Registry（自动生成，勿手改）
+ * 一起猜球吧 Logo Asset Registry（自动生成，勿手改）
  * 生成命令：node docs/design/scripts/generate-logo-manifest.js
  * 数据源：/root/football_logos
  */
