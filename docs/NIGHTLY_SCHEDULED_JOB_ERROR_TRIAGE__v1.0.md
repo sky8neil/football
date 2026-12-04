@@ -186,9 +186,20 @@ first_seen_at: 2026-12-03T16:46:04Z   last_seen_at: 2026-12-04T01:31:05Z   occur
 
 ---
 
-### E7 gateway 数据库连接超时（低优先，记录）
+### E7 `/v1/matches/{id}` 出现 500（已用比赛监控数据定位）
 
-6 次 `Connection terminated due to connection timeout`，均落在 `/v1/matches/{id}` 读接口上，返回 500 `INTERNAL_ERROR`。同一 request 两个 match_id 交替出现，说明是连接池取连接超时而非单条慢查询。`FOOTBALL_PG_POOL_MAX` 当前由 gateway.env 指定，与 periodic/worker 的批量读（单 tick `db_ops.read` 峰值 13,675）共享同一 Postgres。本轮只记录观测，不调池参数（避免影响其他采集任务）。
+**事实（`docs/monitoring/2026-12-03-copa-del-rey/` 逐 30 秒采样，344 轮/场）**
+
+- 12-03 19:10:56Z 两场比赛的公开 API **同时返回 500**；19:13:19Z、19:15:56Z 客户端两次 `This operation was aborted`（监控 5s 超时）；19:19:37Z 恢复 200 —— **连续不可用 8 分 41 秒**。
+- `gateway.log` 中的 6 次 `500 INTERNAL_ERROR` 全部是这两个 match_id（各 3 次），与监控采样点完全对应。
+- 同一时刻 worker 的 BSD 请求 `status=0 duration_ms=21769`（21.7 秒超时）；19:09:56Z 的 worker tick 耗时 **55,121ms**，期间无 heartbeat，直到 19:19 才恢复。
+- 该 tick 的 `db_ops` 只有 8，说明卡点是 **上游 BSD 慢请求 + tick 超时重叠**，不是 DB 慢查询本身。
+
+**根因**：worker 的一分钟 tick 被 BSD 慢请求拖到 55 秒以上，tick 重叠期间 gateway 与 worker 共享同一个 `postgres-hotsearch` 连接池，gateway 取连接超过 5 秒超时 → 500。属于「上游抖动放大到对外 API」的链路问题。
+
+**处置**：本轮不调连接池、不改 gateway 超时。R1–R5 落地后 `full_schedule_verify` 不再每 15 分钟整批重跑、单 tick 负载下降，该链路会自然缓解；若后续复发，再单独评估 gateway 与 worker 分池。
+
+**附带观测（同一次监控）**：两场比赛内部状态与公开 API 全程一致（比分为 1:8、1:0，结算最终 `settled`）；状态迁移延迟：开球/半场 30–120 秒、下半场 0–91 秒，**完赛→内部 `finished` 延迟 7.5–10 分钟**，结算在完赛后约 17–18 分钟完成。完赛检测延迟属于既有轮询间隔特性，本轮不改。
 
 ---
 
