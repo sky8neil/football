@@ -391,3 +391,53 @@ grep -n "jobs_worker_tick_timeout\|jobs_worker_started\|duration_ms\":55\|status
 # 4. PG 连接上限
 docker exec postgres-hotsearch bash -lc 'psql -U admin -d weibo_hotsearch -tAc "show max_connections"'
 ```
+
+
+---
+
+## 11. `feat/nightly-job-triage` 分支 Code Review 补充优化项
+
+> **评审范围**：`042c790..feat/nightly-job-triage`（提交 `a49c33b`、`071806a`、`707bfab`）
+> **前端 UI 结论**：本次小程序直播比分改动（`match-presentation.js`、`matches.js`、`match-detail.js/wxml`）直接复用现有 `.score-bug.dark` / `.bug.dark` 设计规范，视觉层级与对比度协调，**无需额外修改 UI**。以下 4 项均为后端修复/优化项，建议在合并前补齐。
+
+### 11.1 [高] `stale-scheduled-sweep.ts` 补齐人工控制模式隔离
+
+- **位置**：`src/application/stale-scheduled-sweep.ts:31-36`（`isSweepable`）
+- **问题**：当前 `isSweepable` 未检查 `isManualControlActive(match)`。若管理员将某场异常比赛切到 `control_mode: "manual"` 且暂留 `scheduled`（如待改期或核查），超期后会被定时清扫静默覆写为 `cancelled`，违背手动控制隔离不变量。
+- **方案**：
+  1. 在 `isSweepable()` 中引入并增加 `!isManualControlActive(match)` 条件（复用 `src/application/manual-match-control.ts`）；
+  2. 在 `src/application/stale-scheduled-sweep.test.ts` 补充手动控制场次被跳过的单元测试。
+
+### 11.2 [高] 统一清扫窗口与入库守卫阈值（2 天 → 7 天），避免误杀改期场次并再生 E4 阻塞告警
+
+- **位置**：`src/application/stale-scheduled-sweep.ts:15`（`STALE_SCHEDULED_GRACE_MS`） vs `src/application/provider-schedule-sync.ts:162`（`STALE_NON_TERMINAL_FIXTURE_GRACE_MS = 7 天`）
+- **问题**：清扫阈值（2 天）远小于入库守卫（7 天）。真实比赛若因天气/改期推迟 2–3 天且上游暂未标 `PST`（仍报 `NS`/`TBD`），满 2 天就会被清扫落终态 `cancelled`；此后上游在第 3–7 天继续推 `NS` 或补赛完赛 `FT` 时，走 `provider-status-sync.ts:327` 会因 `validateMatchTransition(cancelled → scheduled/finished)` 失败，**重新触发 `blocking: true` 的 `PROVIDER_STATE_CONFLICT`（E4 告警）**，且无法自动恢复完赛。
+- **方案**：
+  1. 将 `STALE_SCHEDULED_GRACE_MS` 由 2 天调整为 **7 天**（与 `STALE_NON_TERMINAL_FIXTURE_GRACE_MS` 对齐）；
+  2. 同步更新 `src/application/stale-scheduled-sweep.test.ts` 中的时间边界用例。
+
+### 11.3 [中] `resolveDisplayMinute()` 限定仅 `live` 态推算，且离开 `live` 态统一清空 `period_started_at` 与 `live_*_score`
+
+- **位置**：
+  - `src/application/live-minute.ts:47-68`
+  - `src/application/provider-result-sync.ts:417-425`
+  - `src/application/provider-status-sync.ts`（`live → postponed/cancelled/abandoned` 分支）
+- **问题**：
+  1. `resolveDisplayMinute()` 未校验 `match_status === MatchStatus.Live`，若比赛在直播中途转 `postponed` 或 `abandoned` 且未清 `period_started_at`，读接口会继续按当前时间把分钟数一路推到 `45` 或 `90`；
+  2. `provider-result-sync.ts:417-425` 的补清分支清了 `live_home_score / live_away_score / live_score_updated_at`，但漏清了 `period_started_at: null`；`provider-status-sync.ts` 离开 `live` 转 `postponed / cancelled / abandoned` 时也未清 `live_*` 与 `period_started_at`。
+- **方案**：
+  1. `LiveMinuteState` 增加 `match_status?: MatchStatus | null`，`resolveDisplayMinute()` 仅在 `match.match_status === MatchStatus.Live` 时按 `period_started_at` 推算，非 `live` 状态直接返回 `stored`；
+  2. 在 `provider-result-sync.ts:417-425` 补齐 `period_started_at: null`；
+  3. 在 `provider-status-sync.ts` 离开 `live` 态（转 `postponed` / `cancelled` / `abandoned`）时统一清空 `live_home_score: null`、`live_away_score: null`、`live_score_updated_at: null`、`period_started_at: null`；
+  4. 补充 `live-minute.test.ts` 对非 `live` 态不推算分钟的单元测试。
+
+### 11.4 [低] `period_started_at` 增加更新阈值，消除直播期间每分钟无谓写库
+
+- **位置**：`src/application/match-poll-apply.ts:204-210`、`src/application/provider-status-sync.ts:946-949`
+- **问题**：当前每次轮询均重新计算 `now - (displayMinute - base) * 60_000` 并与旧值做毫秒级 `!==` 比较。由于轮询时刻存在几秒抖动，即便相位和比分未变，每分钟仍会触发一次无意义的 `period_started_at` 数据库写入。
+- **方案**：
+  - 仅在以下任一条件满足时才写入新的 `period_started_at`：
+    1. `match.period_started_at == null`；
+    2. `live_phase` 发生切换（如 `first_half → second_half`）；
+    3. 新旧 `period_started_at` 绝对差值 `>= 90_000ms`（说明存在明显校时或中断偏移）。
+  - 补充单测验证小幅秒级抖动时不重复触发 `period_started_at` 更新。
