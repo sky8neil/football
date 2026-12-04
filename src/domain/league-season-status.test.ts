@@ -133,6 +133,33 @@ describe("league season status", () => {
     expect(result.schedule_status).toBe("partial");
     expect(result).toMatchObject({ completion_status: "completed", reason: "final_finished", season_phase_state: "completed" });
   });
+  it("does not let a historical final predating an unfinished match close the season", () => {
+    const historicalFinal = {
+      ...finalMatch(),
+      kickoff_at: new Date("2026-05-30T00:00:00Z"),
+    };
+    const upcoming = {
+      ...match("group", "a", "b", "scheduled"),
+      kickoff_at: new Date("2026-09-15T00:00:00Z"),
+    };
+    const result = evaluateLeagueSeason(cup([upcoming, historicalFinal]));
+    expect(result.completion_status).toBe("open");
+    expect(result.reason).not.toBe("final_finished");
+  });
+  it("still closes when the confirmed final is not earlier than unfinished matches", () => {
+    const confirmedFinal = {
+      ...finalMatch(),
+      kickoff_at: new Date("2027-05-30T00:00:00Z"),
+    };
+    const upcoming = {
+      ...match("group", "a", "b", "scheduled"),
+      kickoff_at: new Date("2026-09-15T00:00:00Z"),
+    };
+    expect(evaluateLeagueSeason(cup([upcoming, confirmedFinal]))).toMatchObject({
+      completion_status: "completed",
+      reason: "final_finished",
+    });
+  });
   it("keeps a cup open when the final is finished without scores", () => {
     const result = evaluateLeagueSeason(cup([
       match("group", "a", "b", "scheduled"),

@@ -62,6 +62,7 @@ describe("formatRound", () => {
 
   it("prioritizes stage labels when stage is provided", () => {
     expect(formatRound("group-stage-1", "champions_league", "group", "Group Stage - 1")).toBe("小组赛");
+    expect(formatRound("playoff-round", "champions_league", "playoff", "playoff-round")).toBe("附加赛");
     expect(formatRound("round-of-16", "fa_cup", "round_of_16", "Round of 16")).toBe("1/8 决赛");
     expect(formatRound("quarter-finals", "fa_cup", "quarter_final", "Quarter-finals")).toBe("1/4 决赛");
     expect(formatRound("semi-finals", "fa_cup", "semi_final", "Semi-finals")).toBe("半决赛");
@@ -76,6 +77,7 @@ describe("formatRound", () => {
     expect(formatRound("group-stage-1", "fa_cup")).toBe("小组赛");
     expect(formatRound("custom-slug", "fa_cup", null, "Quarter-finals")).toBe("1/4 决赛");
     expect(formatRound(11, "champions_league")).toBe("1/8 决赛 首回合");
+    expect(formatRound(636, "champions_league")).toBe("附加赛");
     expect(formatRound("17", "champions_league", null, null)).toBe("决赛");
     expect(formatRound("01", "premier_league", null, "Regular Season - 1")).toBe("第 1 轮");
   });

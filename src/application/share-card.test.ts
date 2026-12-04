@@ -368,6 +368,39 @@ describe("ShareCardQueryService", () => {
     });
   });
 
+  it("supports non-two-digit cup round ids present in the catalog", async () => {
+    const repo = new InMemoryRepository();
+    const user = makeUser();
+    await repo.users.insert(user);
+    const match = makeMatch({
+      league_id: "champions_league",
+      season_id: "2026_2027",
+      round_id: "636",
+    });
+    await repo.matches.insert(match);
+    await repo.predictions.insert(makePrediction(user.user_id, match.match_id));
+
+    const result = await new ShareCardQueryService(repo, TEST_SHARE_SECRET).getShareCard(user.user_id, {
+      league_id: "champions_league",
+      season_id: "2026_2027",
+      round_id: "636",
+    }, NOW);
+
+    expect(result.round_id).toBe("636");
+    expect(result.matches).toHaveLength(1);
+
+    await expect(
+      new ShareCardQueryService(repo).getShareCard(user.user_id, {
+        league_id: "champions_league",
+        season_id: "2026_2027",
+        round_id: "636!",
+      }, NOW),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      details: { field: "round_id" },
+    });
+  });
+
   it("未接入赛季拒绝为 NOT_ATTACHED", async () => {
     const repo = new InMemoryRepository();
     await repo.matches.insert(makeMatch({ season_id: "2024_2025" }));

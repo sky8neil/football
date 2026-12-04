@@ -94,7 +94,8 @@ export interface PublicShareCardOptions {
 }
 
 const SHARE_CARD_QUERY_FIELDS = new Set(["league_id", "season_id", "round_id"]);
-const ROUND_ID_PATTERN = /^\d{2}$/;
+/** 两位数字轮次，或欧冠/杯赛的合法非两位标识（如 "636"、"playoff-round"）；真实值仍由目录白名单校验。 */
+const ROUND_ID_PATTERN = /^(?:\d{1,4}|[a-z][a-z0-9_-]{0,31})$/i;
 const SHARE_TOKEN_DOMAIN_PREFIX = "share-card:v1:";
 const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -116,7 +117,7 @@ function assertShareCardQueryObject(input: unknown): asserts input is ShareCardQ
     throw validationError("season_id 必须为字符串", { field: "season_id" });
   }
   if (typeof query.round_id !== "string" || !ROUND_ID_PATTERN.test(query.round_id)) {
-    throw validationError("round_id 必须是两位数字串", { field: "round_id" });
+    throw validationError("round_id 格式非法", { field: "round_id" });
   }
 }
 

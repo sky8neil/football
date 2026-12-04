@@ -252,7 +252,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
         type: "string",
         required: false,
         nullable: true,
-        enum: ["group", "round_of_16", "quarter_final", "semi_final", "final"],
+        enum: ["group", "playoff", "round_of_16", "quarter_final", "semi_final", "final"],
       },
       home_team_id: { type: "string", required: true, note: "UUID" },
       away_team_id: { type: "string", required: true, note: "UUID" },

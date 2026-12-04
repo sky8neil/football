@@ -126,6 +126,17 @@ export function mapErrorToHttp(error: unknown, requestId: string): MappedHttpErr
       },
     };
   }
+  if (isConnectionUnavailableError(error)) {
+    return {
+      status: 503,
+      body: {
+        code: "SERVICE_UNAVAILABLE",
+        message: "服务暂时不可用，请稍后重试",
+        request_id: requestId,
+      },
+      headers: { "Retry-After": "1" },
+    };
+  }
   return {
     status: 500,
     body: {

@@ -1,5 +1,6 @@
 export const MatchStage = {
   Group: "group",
+  Playoff: "playoff",
   RoundOf16: "round_of_16",
   QuarterFinal: "quarter_final",
   SemiFinal: "semi_final",
@@ -46,6 +47,9 @@ export function deriveMatchStage(roundName: string | null | undefined): MatchSta
   }
   if (spaced.includes("group")) {
     return MatchStage.Group;
+  }
+  if (/\bplay\s*-?\s*offs?\b/.test(spaced)) {
+    return MatchStage.Playoff;
   }
   if (NON_FINAL_PATTERN.test(spaced)) {
     return null;

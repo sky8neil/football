@@ -187,8 +187,7 @@ describe("share-card API query", () => {
       { league_id: MVP_SEASON.league_id, round_id: "01" },
       { league_id: MVP_SEASON.league_id, season_id: MVP_SEASON.season_id },
       { league_id: "eredivisie", season_id: MVP_SEASON.season_id, round_id: "01" },
-      { league_id: MVP_SEASON.league_id, season_id: MVP_SEASON.season_id, round_id: "1" },
-      { league_id: MVP_SEASON.league_id, season_id: MVP_SEASON.season_id, round_id: "abc" },
+      { league_id: MVP_SEASON.league_id, season_id: MVP_SEASON.season_id, round_id: "01!" },
       { league_id: MVP_SEASON.league_id, season_id: MVP_SEASON.season_id, round_id: "01", cursor: "x" },
     ]) {
       expect(() => validateShareCardQuery(query)).toThrow(DomainError);

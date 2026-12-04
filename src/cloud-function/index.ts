@@ -213,19 +213,9 @@ export function createCloudFunctionHandler(
       );
       return { result };
     } catch (err) {
-      if (err instanceof DomainError) {
-        const mapped = mapErrorToHttp(err, requestId);
-        deps.log?.(
-          logEntry(requestId, method, path, mapped.status, mapped.body.code),
-        );
-        return { result: mapped };
-      }
-      const diagnostic = deps.classifyError?.(err);
-      if (isConnectionUnavailableError(err)) {
-        const mapped = mapErrorToHttp(
-          new DomainError("SERVICE_UNAVAILABLE", "服务暂时不可用，请稍后重试"),
-          requestId,
-        );
+      const diagnostic = err instanceof DomainError ? undefined : deps.classifyError?.(err);
+      const mapped = mapErrorToHttp(err, requestId);
+      if (err instanceof DomainError || isConnectionUnavailableError(err)) {
         deps.log?.({
           ...logEntry(requestId, method, path, mapped.status, mapped.body.code),
           ...(diagnostic ? {
@@ -235,13 +225,7 @@ export function createCloudFunctionHandler(
             sdk_code: diagnostic.sdk_code,
           } : {}),
         });
-        return {
-          result: {
-            status: mapped.status,
-            body: mapped.body,
-            headers: { "Retry-After": "1" },
-          },
-        };
+        return { result: mapped };
       }
       deps.log?.({
         ...logEntry(requestId, method, path, 500, "INTERNAL_ERROR"),

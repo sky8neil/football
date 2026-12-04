@@ -348,8 +348,8 @@ describe("BsdAdapter extra scores and live phase", () => {
     });
 
     expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
-      date_from: "2026-01-01",
-      date_to: "2027-12-31",
+      date_from: "2026-07-01",
+      date_to: "2027-06-30",
     }));
   });
 
@@ -363,8 +363,8 @@ describe("BsdAdapter extra scores and live phase", () => {
     });
 
     expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
-      date_from: "2026-01-01",
-      date_to: "2027-12-31",
+      date_from: "2026-07-01",
+      date_to: "2027-06-30",
     }));
   });
 

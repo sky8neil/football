@@ -37,10 +37,12 @@ const CHAMPIONS_LEAGUE_KNOCKOUT_ROUNDS = {
   15: "半决赛 首回合",
   16: "半决赛 次回合",
   17: "决赛",
+  636: "附加赛",
 };
 
 const STAGE_LABELS = {
   group: "小组赛",
+  playoff: "附加赛",
   round_of_16: "1/8 决赛",
   quarter_final: "1/4 决赛",
   semi_final: "半决赛",

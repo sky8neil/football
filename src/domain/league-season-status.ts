@@ -21,7 +21,7 @@ export interface StatusMatchInput {
   /** provider 轮次名；决赛判定与 match-stage.ts 的 deriveMatchStage 相同。 */
   round_name?: string | null;
   /** 字面量与 match-stage.ts 的 MatchStage 一致，此处不导入该类型。 */
-  stage?: "group" | "round_of_16" | "quarter_final" | "semi_final" | "final" | null;
+  stage?: "group" | "playoff" | "round_of_16" | "quarter_final" | "semi_final" | "final" | null;
   recheck_status?: "pending" | "passed" | "changed" | "missed" | null;
   result_source?: "provider" | "admin" | null;
 }
@@ -78,6 +78,26 @@ function isConfirmedFinal(match: StatusMatchInput): boolean {
     typeof match.regular_home_score === "number" &&
     typeof match.regular_away_score === "number" &&
     (match.recheck_status != null || match.result_source === "admin");
+}
+
+/** 决赛开球早于任何未终态比赛时，视为历史/误标决赛，不允许据此收官。 */
+function isFinalBeforeNonTerminal(
+  finalMatch: StatusMatchInput,
+  matches: readonly StatusMatchInput[],
+  ignorablePostponed: (match: StatusMatchInput) => boolean,
+): boolean {
+  const finalKickoff = finalMatch.kickoff_at;
+  if (!(finalKickoff instanceof Date) || !Number.isFinite(finalKickoff.getTime())) {
+    return false;
+  }
+  return matches.some((match) => {
+    if (match === finalMatch) return false;
+    if (isTerminalSeasonMatch(match) || ignorablePostponed(match)) return false;
+    if (!(match.kickoff_at instanceof Date) || !Number.isFinite(match.kickoff_at.getTime())) {
+      return false;
+    }
+    return match.kickoff_at.getTime() > finalKickoff.getTime();
+  });
 }
 
 export interface EvaluateInput {
@@ -143,7 +163,11 @@ export function evaluateLeagueSeason(input: EvaluateInput): LeagueSeasonEvaluati
   let reason: string;
   let reopened: boolean;
   if (input.final_decides_season === true) {
-    const finalConfirmed = matches.some(isConfirmedFinal);
+    const confirmedFinals = matches.filter(isConfirmedFinal);
+    // 历史决赛（如误入本赛季的上赛季决赛）不能把仍在进行的赛季提前收官：
+    // 决赛开球时间必须不早于任何未终态比赛。
+    const finalConfirmed = confirmedFinals.some((finalMatch) =>
+      !isFinalBeforeNonTerminal(finalMatch, matches, ignorablePostponed));
     completion_status = finalConfirmed ? "completed" : "open";
     reopened = input.previous?.completion_status === "completed" && completion_status === "open";
     reason = finalConfirmed ? "final_finished" : reopened ? "reopened"

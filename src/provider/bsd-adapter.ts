@@ -1,4 +1,4 @@
-import { findSupportedLeagueById } from "../domain/config.js";
+import { findSupportedLeagueById, seasonBounds } from "../domain/config.js";
 import { ProviderDataError } from "./http.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, ProviderHttpClient } from "./adapter.js";
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
@@ -207,8 +207,18 @@ function seasonUtcBounds(league: ProviderAdapterLeague): { from: string; to: str
   if (start === null) {
     throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=season_ref");
   }
-  const end = years[1] ?? start;
-  return { from: `${start}-01-01`, to: `${end}-12-31` };
+  // 跨年赛季必须按 7 月-次年 6 月查询，否则会把上赛季春季淘汰赛（含决赛）
+  // 混进本赛季并错误贴上当前 season 标签。
+  const seasonId = years.length >= 2 ? `${years[0]}_${years[1]}` : start;
+  const bounds = seasonBounds(seasonId);
+  if (bounds === null) {
+    throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=season_ref");
+  }
+  const lastDay = new Date(bounds.end.getTime() - 86_400_000);
+  return {
+    from: bounds.start.toISOString().slice(0, 10),
+    to: lastDay.toISOString().slice(0, 10),
+  };
 }
 
 export class BsdAdapter implements ProviderAdapter {

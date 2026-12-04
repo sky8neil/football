@@ -1340,6 +1340,46 @@ describe("handleGatewayRequest internal error logging", () => {
     expect(JSON.stringify(spy.mock.calls)).toContain(assertion);
     spy.mockRestore();
   });
+
+  it("maps a pg connection timeout to 503 with Retry-After on the gateway path", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const harness = makeHarness();
+    const response = await handleGatewayRequest({
+      method: "GET",
+      path: "/v1/matches",
+      query: {},
+      body: undefined,
+      server_now: NOW,
+      config: harness.config,
+      request_id: "req-503",
+      services: {
+        session: harness.session,
+        matches: {
+          list: async () => {
+            throw new Error("Connection terminated due to connection timeout");
+          },
+          get: async () => {
+            throw new Error("unused");
+          },
+        },
+      },
+      repo: harness.repo,
+      rate_limiter: harness.rateLimiter,
+    });
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual(expect.objectContaining({
+      code: "SERVICE_UNAVAILABLE",
+      request_id: "req-503",
+    }));
+    expect(response.headers).toEqual({ "Retry-After": "1" });
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({
+      request_id: "req-503",
+      path: "/v1/matches",
+      status: 503,
+    }));
+    spy.mockRestore();
+  });
 });
 
 describe("public_reads rate limit isolation by client_ip and user_id", () => {

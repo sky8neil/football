@@ -1238,10 +1238,11 @@ export async function handleGatewayRequest(
     throw validationError("不支持的请求");
   } catch (err) {
     const mapped = mapErrorToHttp(err, requestId);
-    if (mapped.status === 500) {
+    if (mapped.status === 500 || mapped.status === 503) {
       console.error({
         request_id: requestId,
         path,
+        status: mapped.status,
         message: err instanceof Error ? err.message : String(err),
         details: err instanceof DomainError ? err.details : null,
       });
