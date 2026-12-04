@@ -2,7 +2,9 @@
 
 - 日期：2026-12-04
 - 数据来源：`docs/monitoring/2026-12-03-copa-del-rey/`（BSD event 655555 / 655556 完整监控，344 轮采样）、`/var/log/football/worker.log`、`/var/log/football/gateway.log`
-- 关联文档：`NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md`（夜间任务报错排查，E7 一节由本文档第 2.3 节补充实证）
+- 关联文档：
+  - `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md`（夜间任务报错排查；其中 E7 由本文档 §2.3 补充实证，并以 §4.5 作为正式运维解法）
+  - `PROVIDER_5D_RATE_LIMIT_REMEDIATION_PLAN__v1.0.md`、`WORKER_LOG_DEDUP_AND_POLL_HARDENING_DEV_PLAN__v1.0.md`（主工作区已有 19 个未提交文件落地上述两份方案，本文档 §4.3 / §4.6 与其存在重叠文件，须在其基线上增量开发，见 §7）
 - 结论摘要：**直播全程无比分**、**完赛识别慢 7 分钟**、**开球识别最坏 3 分钟**、**单次上游抖动造成 8 分 41 秒对外 500**。前两项是产品可感知缺陷，后两项是可靠性缺陷。
 
 ---
@@ -122,7 +124,9 @@ function scheduleNotStarted(match, observed, now) {
 ```
 
 **预期**：开球识别 ≤ 90s（60s 间隔 + tick 对齐）。
-**成本**：每场多 6–8 次 BSD 请求。当前 BSD 配额余量 7343，可忽略。
+**成本**：
+- **BSD 赛事**：每场多 6–8 次请求，当前 BSD 配额余量 7343，可忽略（建议在夜间报错排查 R1–R3 消除 `full_schedule_verify` 15 分钟重跑后再上，避免与 E5 的 `minute_limit=30` 叠加）。
+- **5d 赛事（五大联赛主源）**：5d 远端硬上限为 300 次/小时，且既有 5D 治理方案要求稳态压在 ≤ 150 次/小时。开球前 3 分钟至开球后 10 分钟加密至 60s 后，周末多场同时开球会增加分钟级窗口请求，需确保同 tick 内走 `windowRequestCache` 共享（5D 方案改动 A），并在上线后核对 5d 小时桶仍 ≤ 150。
 **风险**：低。只影响 scheduled 状态的 `next_poll_at`，不动状态机判定。
 **回滚**：常量回退即可，无数据迁移。
 
@@ -145,7 +149,7 @@ const FINISH_CONFIRM_MS = 60_000;                 // 主源 60s 二次确认
 const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS; // 备源/降级源维持 5min
 ```
 
-- `beginFinishWait()` 增加 `confirmMs` 参数；
+- `beginFinishWait()` 与 `scheduleFinishConfirmation()` 的 `dueAt` 判定（`match-poll-scheduler.ts:192,209`）**必须使用同一套 `confirmMs`**（或在 `finish_first_snapshot` 中持久化 `confirm_ms`），避免 `next_poll_at` 按 5min 排期但二次校验仍按 60s 提前冻结备源（或反之导致主源卡在 `waiting`）；
 - 主源（`bsd` / `5d` 直连、`fallback_source !== true`）用 60s；
 - `fallback_source === true` 或 provider 不是主源时仍用 5min；
 - 其余逻辑（比分一致性、`withClearedFinishSnapshot` 回退清理）保持不变。
@@ -166,11 +170,13 @@ const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS; // 备源/降级源维持 5min
 
 **改法**
 
-1. `src/jobs/worker.ts:15`：`JOBS_WORKER_TICK_TIMEOUT_MS = 60_000`。
-2. `due-match-poll-run` 增加 tick 级 deadline（默认 45s）：每场比赛前检查 `now < deadline`，超时则把剩余比赛 `defer` 到下一 tick，并记录 `due_match_poll_deferred_by_deadline`。
+1. `src/jobs/worker.ts:15`：`JOBS_WORKER_TICK_TIMEOUT_MS = 90_000`（不一步压到 60s，防止 `due-match-poll-run` 跑到 44s 进入单个 20s 慢请求后叠加 `settlement` 直接撞看门狗）；在 `onFatal` 触发前显式调用 `dedupLog.flush()`，避免看门狗杀进程时丢失日志去重方案缓冲的 `log_suppressed` 汇总。
+2. `src/application/due-match-poll-run.ts`：
+   - 增加 tick 级 deadline（默认 45s）：每场比赛前检查 `now < deadline`，超时则把剩余比赛 `defer` 到下一 tick，并记录 `due_match_poll_deferred_by_deadline`；
+   - **优先级排序**：遍历 `matches` 前，将 `live` / 开球窗口场次排在 `oneHourRecheck` 之前，防止触发 45s deadline 时复查任务挤占直播场次导致队尾饥饿。
 3. systemd：`TimeoutStopSec=150` → `20`，并保留 `Restart=on-failure`、`RestartSec=5`。
 
-**预期**：单次上游抖动的对外中断从 8m41s 收敛到 **<90s**；tick 不再触碰看门狗。
+**预期**：单次上游抖动的对外中断从 8m41s 收敛到 **<2min**；tick 不再触碰看门狗。
 **风险**：极端情况下比赛轮询被推迟一个 tick（60s），但状态最终一致，且比整机重启 8 分钟代价小得多。
 **回滚**：unit 文件保留备份 `football-worker.service.bak-20261204`，`systemctl daemon-reload` 即回退。
 
@@ -182,8 +188,9 @@ const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS; // 备源/降级源维持 5min
 
 **改法**
 
-- 在 catch 分支识别"取连接失败"类错误（message 含 `Connection terminated due to connection timeout`、`timeout exceeded when trying to connect`，或 `err.code` 属于 pg 连接类），转换为 `SERVICE_UNAVAILABLE`；
-- `src/api/v1/validation.ts` 的 `STATUS_BY_CODE` 增加 `SERVICE_UNAVAILABLE: 503`，响应头加 `Retry-After: 1`；
+- 在 `src/cloud-function/index.ts:211-230` 的 catch 分支识别"取连接失败"类错误（message 含 `Connection terminated due to connection timeout`、`timeout exceeded when trying to connect`，或 `err.code` 属于 pg 连接类），转换为 `SERVICE_UNAVAILABLE` 并**直接返回 `{ result: mapped }`（不再 `throw err`）**；
+- `src/api/v1/validation.ts` 的 `STATUS_BY_CODE` 增加 `SERVICE_UNAVAILABLE: 503`；
+- 扩展 `GatewayResponse`（`src/gateway/assemble.ts:136`）支持可选 `headers?: Record<string, string>`，并在 `src/gateway/http.ts` 中透传响应头，使 `Retry-After: 1` 实际下发到 HTTP 响应；
 - 日志保留 `diag_code`，便于统计。
 
 **预期**：客户端可自动重试；告警按 503 而非 500 分类，减少噪音。
@@ -193,7 +200,7 @@ const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS; // 备源/降级源维持 5min
 
 ### 4.5 改动五（P1，运维）：PG 连接上限与可观测性
 
-**现状**：`postgres-hotsearch` 容器 `max_connections=30`，与 `weibo_hotsearch` 共用；football 两个进程共 10 个连接额度，剩余不到 20，且 `application_name` 为空，出问题无法按进程归因。
+**现状**：`postgres-hotsearch` 容器 `max_connections=30`，与 `weibo_hotsearch` 共用；football 两个进程共 10 个连接额度，剩余不到 20，且 `application_name` 为空，出问题无法按进程归因。本项作为 `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md` 中 E7 的正式运维解法（不调 `FOOTBALL_PG_POOL_MAX`，先扩容容器上限并补观测）。
 
 **改法**
 
@@ -220,9 +227,10 @@ live_score_updated_at: Date | null;
 
 新字段可空，向后兼容，无需回填。
 
-**写入**（`src/application/due-match-observer.ts`、`match-poll-apply.ts`）
+**映射与写入**（`src/provider/fixture-mapper.ts`、`src/application/due-match-observer.ts`、`src/application/match-poll-apply.ts`）
 
-- live 阶段把 provider 当前比分写入 `live_*_score`；
+- **映射层补齐**：`fixture-mapper.ts:384-392` 当前仅在 `status.kind === "finished"` 时填充 `fixture.fulltime`，live 期间恒为 `null`。须在 `NormalizedFixture` 新增 `liveScore: { home: number; away: number } | null`，当 `status.kind === "live"` 且 `raw.score?.fulltime` 为合法整数比分时提取，并确认 `bsd` 与 `5d` 两个适配器在 live 态均已填充该字段；
+- live 阶段把 `liveScore` 写入 `live_*_score` 与 `live_score_updated_at`；
 - 冻结完赛时写 `regular_*_score` 并清空 `live_*`；
 - **明确隔离**：`live_*` 不参与 `scoring.ts` 结算、不参与 `league-season-status.ts` 的"已有结果"判定、不进 `crowd-view-model` 的 actualResult。结算链路只读 `regular_*`，因此不会污染战绩统计。
 
@@ -241,13 +249,14 @@ live_score_updated_at: Date | null;
 
 ---
 
-### 4.7 改动七（P1，配置）：结算延迟 10 分钟 → 3 分钟
+### 4.7 改动七（P1，配置）：结算延迟 10 分钟 → 5 分钟（稳妥首步）
 
 `src/application/first-settlement.ts:40`：`FINISH_TO_SETTLEMENT_DELAY_MS = 10 * 60 * 1000`。
 
-改为 `3 * 60 * 1000` 后，真实 FT 到出结果约 **5 分钟**（完赛确认 1.5min + 结算 3min）。晚到的比分修正由 `post_finish_verify` 与 `provider_reconcile` 兜底，两者已实现。
+结合 §4.2 把完赛确认缩至 60s，若此处直接降到 3 分钟，首次结算将提前到真实 FT 后 ~5 分钟，上游 VAR/赛后改分触发"已结算后修正（`correction_settlement` + `level_correction_reeval`）"的概率会明显上升。**建议本期先稳妥改为 `5 * 60 * 1000`（真实 FT 到出结果约 6.5–7 分钟）**，观察 1–2 周赛果修正率后再决定是否进一步降到 3 分钟。晚到的比分修正由 `post_finish_verify` 与 `provider_reconcile` 兜底，两者已实现。
 
-**风险**：上游 5 分钟内改比分会导致一次"已结算后修正"。若业务不接受，保留 5 分钟。
+**测试影响面**：`src/application/` 与 `src/jobs/` 下有 10+ 个单测/验收测试文件硬编码了 `10 * 60 * 1000` 冷却窗口（如 `first-settlement.test.ts`、`post-finish-settlement-service.test.ts`、`acceptance-44-g/h/i` 等），修改常量时需同步核查并更新相关断言。
+**风险**：低（5 分钟相比 3 分钟显著降低赛后立即改分冲突）。
 **回滚**：常量回退。
 
 ---
@@ -287,11 +296,13 @@ live_score_updated_at: Date | null;
 - `match-poll-scheduler.test.ts` 新增：
   - 开球前 3 分钟至开球后 10 分钟，`next_poll_at - now === 60s`；
   - 开球后 11 分钟起恢复 180s；
-  - 主源 finished 首次观测 → `next_poll_at = now + 60s`；备源 → `now + 300s`；
+  - 主源 finished 首次观测 → `next_poll_at = now + 60s` 且 60s 后可冻结；备源 → `next_poll_at = now + 300s` 且 60s 时仍返回 `waiting`（校验 `dueAt` 与 `confirmMs` 一致）；
   - finished 后比分变化 → 重建快照，不冻结。
-- `worker.test.ts`：tick 超过 deadline 时剩余比赛 `defer`，不抛 timeout。
-- `cloud-function` 错误映射：pg 连接超时 → 503 + `Retry-After`。
-- `due-match-observer`：live 写 `live_*_score`，finished 清空并写 `regular_*`。
+- `due-match-poll-run.test.ts` & `worker.test.ts`：
+  - tick 超过 45s deadline 时剩余比赛 `defer`，不抛 timeout，且 live/开球场次优先于 `oneHourRecheck`；
+  - 90s 看门狗触发 `onFatal` 前调用 `dedupLog.flush()`。
+- `cloud-function` & `gateway/http` 错误映射：pg 连接超时 → 503 + HTTP 响应头含 `Retry-After: 1`（不抛出未捕获异常）。
+- `fixture-mapper.test.ts` & `due-match-observer.test.ts`：live 态提取 `liveScore` 并写 `live_*_score`，finished 清空并写 `regular_*`。
 
 ### 6.2 回归
 
@@ -309,23 +320,23 @@ npx vitest run
 |---|---|
 | 开球 → 内部 live | ≤ 90s |
 | BSD 完赛 → 内部 finished | ≤ 120s |
-| 内部 finished → settled | ≤ 4min |
-| 上游抖动导致的对外 500 | 0（应为 503 且 60s 内恢复） |
+| 内部 finished → settled | ≤ 6min（5min 冷却 + tick 对齐） |
+| 上游抖动导致的对外 500 | 0（应为 503 且 <2min 内恢复） |
 | worker tick 时长 P95 | ≤ 20s，最大值 < 45s |
-| 5d / BSD 请求量 | 增幅 < 20% |
+| 5d / BSD 请求量 | 5d 保持 ≤ 150 次/小时（不突破 5D 方案目标），BSD 增幅 < 20% |
 | PG 连接峰值 | < 70% max_connections |
 
 ---
 
 ## 7. 分支、灰度与回滚
 
-- 分支：`feat/match-live-latency`（worktree 隔离，不碰主工作区）。
-- 拆分：
-  - PR-1：4.1 + 4.2 + 4.3（纯后端，可直接上）；
-  - PR-2：4.4 + 4.7（错误映射 + 配置）；
-  - PR-3：4.6（含前端，待产品确认）；
-  - 运维项 4.5 单独窗口执行。
-- 部署顺序：PR-1 build → 重启 worker（periodic 自然加载新 dist）→ 观察一场直播；再上 PR-2。
+- **前置基线（必须遵守）**：主工作区现有 **19 个未提交文件**（5D 限流治理 + 日志去重方案），其中 `src/jobs/worker.ts`、`src/application/due-match-poll-run.ts`、`src/domain/types.ts`、`src/schema/collections.ts` 与本方案 §4.3 / §4.6 直接重叠。**严禁从旧 `HEAD` 直接开 worktree 开发**，必须先将这 19 个未提交文件提交并合入基线后再切分支 `feat/match-live-latency`。
+- **统筹落地顺序（结合近两日 4 份文档）**：
+  1. 先提交并部署主工作区 19 个未提交文件（5D 限流 + 日志去重）；
+  2. 落地 `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md` R1–R4（止血 15 分钟重跑与 BSD `minute_limit`）；
+  3. 落地本方案 **PR-1**（4.1 + 4.2 + 4.3，纯后端）→ 观察一场直播；
+  4. 落地本方案 **PR-2**（4.4 + 4.7，错误映射 + 结算延迟）并在低峰窗口执行运维项 **4.5**（PG `max_connections` 30→100）；
+  5. 产品确认后独立实施本方案 **PR-3**（4.6，含 `fixture-mapper.ts` 改造与小程序发版）。
 - 回滚：`dist` 备份 tar + 源文件备份（沿用 `backups/football-deploy-<ts>/` 结构）；systemd unit 保留 `.bak`；PG 参数改回 30 并重启容器。
 
 ---
@@ -340,7 +351,7 @@ npx vitest run
 | 4.4 503 映射 | 0.5 人日 |
 | 4.5 PG 参数 | 0.5 人日（含窗口协调） |
 | 4.6 直播比分 | 2 人日（后端 1 + 前端 1） |
-| 4.7 结算延迟 | 0.1 人日 |
+| 4.7 结算延迟 | 0.5 人日（含同步更新 10+ 处硬编码 10min 测试用例） |
 | 4.8 P2 | 1 人日（择期） |
 
 P0（4.1–4.3）合计约 2 人日，可在一场内测前完成。
@@ -351,7 +362,7 @@ P0（4.1–4.3）合计约 2 人日，可在一场内测前完成。
 
 1. **直播比分是否本期做**：需要小程序发版，且涉及产品对"直播是否展示比分"的确认。
 2. **PG `max_connections` 调整窗口**：容器与 `weibo_hotsearch` 共用，重启会影响该服务。
-3. **结算延迟 3 分钟是否可接受**：更激进，但上游 5 分钟内改分会触发一次已结算修正。
+3. **结算延迟首步 5 分钟是否可接受**：先由 10 分钟降到 5 分钟观察 1–2 周赛后修正率，稳定后再决定是否进一步降到 3 分钟。
 4. 4.8 的 changes feed 验证是否排进本期（若可用，可长期省额度）。
 
 ---
