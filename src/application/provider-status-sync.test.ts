@@ -1155,6 +1155,34 @@ describe("ProviderStatusSyncService", () => {
       .resolves.toBeNull();
   });
 
+  it("欧冠淘汰赛 round 636 按轮次文本解析，不产生 PROVIDER_DATA_INVALID", async () => {
+    const { repo } = await setup(
+      makeMatch({ league_id: "champions_league", round_id: "636" }),
+    );
+    const service = new ProviderStatusSyncService(repo);
+
+    await expect(
+      service.applyScheduledFixture(
+        makeFixture({
+          leagueProviderId: "2",
+          round: "636",
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        { provider: "fixture", note: "champions-round-636" },
+        FIRST_NOW,
+      ),
+    ).resolves.toEqual({
+      kind: "unchanged",
+      match_id: MATCH_ID,
+      match_status: MatchStatus.Scheduled,
+    });
+
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({ round_id: "636" });
+    await expect(repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderDataInvalid}`))
+      .resolves.toBeNull();
+  });
+
   it("finished -> live 不回退状态，并保存 blocking anomaly 与冲突快照", async () => {
     const finished = makeMatch({
       match_status: MatchStatus.Finished,
@@ -1190,6 +1218,114 @@ describe("ProviderStatusSyncService", () => {
         payload: { status: "1H" },
       }),
     ]);
+  });
+
+  it("cancelled 且开球已过 30 天的比赛收到 Provider NS 时降级为非阻塞 ignored", async () => {
+    const staleKickoff = new Date("2025-10-09T01:00:00.000Z");
+    const { repo } = await setup(
+      makeMatch({
+        match_status: MatchStatus.Cancelled,
+        settlement_status: SettlementStatus.Voided,
+        kickoff_at: staleKickoff,
+      }),
+    );
+    const service = new ProviderStatusSyncService(repo);
+
+    await expect(
+      service.applyScheduledFixture(
+        makeFixture({
+          kickoffAt: staleKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        { provider: "fixture", stale: true },
+        FIRST_NOW,
+      ),
+    ).resolves.toEqual({
+      kind: "unchanged",
+      match_id: MATCH_ID,
+      match_status: MatchStatus.Cancelled,
+      ignored: true,
+    });
+
+    await expect(repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderStateConflict}`))
+      .resolves.toMatchObject({
+        status: AnomalyStatus.Open,
+        blocking: false,
+        details: expect.objectContaining({
+          reason: "stale_terminal_conflict",
+          current_match_status: MatchStatus.Cancelled,
+        }),
+      });
+  });
+
+  it("cancelled 但开球仅在 3 天前时仍保持 blocking conflict", async () => {
+    const recentKickoff = new Date("2026-08-06T00:00:00.000Z");
+    const { repo } = await setup(
+      makeMatch({
+        match_status: MatchStatus.Cancelled,
+        settlement_status: SettlementStatus.Voided,
+        kickoff_at: recentKickoff,
+      }),
+    );
+    const service = new ProviderStatusSyncService(repo);
+
+    await expect(
+      service.applyScheduledFixture(
+        makeFixture({
+          kickoffAt: recentKickoff,
+          status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+          rawStatus: "NS",
+        }),
+        { provider: "fixture", recent: true },
+        FIRST_NOW,
+      ),
+    ).resolves.toEqual({
+      kind: "conflict",
+      match_id: MATCH_ID,
+      match_status: MatchStatus.Cancelled,
+      anomaly_type: AnomalyType.ProviderStateConflict,
+    });
+
+    await expect(repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderStateConflict}`))
+      .resolves.toMatchObject({
+        status: AnomalyStatus.Open,
+        blocking: true,
+      });
+    await expect(repo.providerSnapshots.findByEntity("match", MATCH_ID)).resolves.toHaveLength(1);
+  });
+
+  it("同一 stale 终态冲突连续 apply 两次只写一条 provider_conflict 快照", async () => {
+    const staleKickoff = new Date("2025-10-09T01:00:00.000Z");
+    const { repo } = await setup(
+      makeMatch({
+        match_status: MatchStatus.Cancelled,
+        settlement_status: SettlementStatus.Voided,
+        kickoff_at: staleKickoff,
+      }),
+    );
+    const service = new ProviderStatusSyncService(repo);
+    const fixture = makeFixture({
+      kickoffAt: staleKickoff,
+      status: { kind: MatchStatus.Scheduled, kickoffConfirmed: true },
+      rawStatus: "NS",
+    });
+
+    await expect(
+      service.applyScheduledFixture(fixture, { provider: "fixture", round: 1 }, FIRST_NOW),
+    ).resolves.toMatchObject({ kind: "unchanged", ignored: true });
+    await expect(
+      service.applyScheduledFixture(fixture, { provider: "fixture", round: 2 }, SECOND_NOW),
+    ).resolves.toMatchObject({ kind: "unchanged", ignored: true });
+
+    await expect(repo.providerSnapshots.findByEntity("match", MATCH_ID)).resolves.toHaveLength(1);
+    await expect(repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.ProviderStateConflict}`))
+      .resolves.toMatchObject({
+        status: AnomalyStatus.Open,
+        blocking: false,
+        occurrence_count: 2,
+        details: expect.objectContaining({ reason: "stale_terminal_conflict" }),
+      });
   });
 });
 

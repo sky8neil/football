@@ -290,6 +290,46 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     );
   });
 
+  it("champions_league 淘汰赛 round 不再套用联赛 round_max", () => {
+    const leagueId = Number(findSupportedLeagueById("champions_league")!.provider_refs.bsd);
+
+    for (const round of ["636", "27", "28", "29"]) {
+      const result = normalizeFixture(
+        {
+          ...makeApiFixture({ leagueId, season: "2026", round }),
+          provider: "bsd" as const,
+        },
+        undefined,
+        undefined,
+        "2026_2027",
+      );
+
+      expect(result.entityFailed, round).toBe(false);
+      expect(result.anomalies, round).toEqual([]);
+      expect(result.fixture.roundId, round).toBe(round);
+    }
+  });
+
+  it("联赛轮次仍在 round_max 内正常解析，超限仍 fail-closed", () => {
+    const valid = normalizeFixture(makeApiFixture({ leagueId: 39, round: "38" }));
+    expect(valid.entityFailed).toBe(false);
+    expect(valid.fixture.roundId).toBe("38");
+
+    const invalid = normalizeFixture(makeApiFixture({ leagueId: 39, round: "39" }));
+    expect(invalid.fixture.roundId).toBeNull();
+    expect(invalid.entityFailed).toBe(true);
+    expect(invalid.anomalies).toContainEqual(
+      expect.objectContaining({
+        type: AnomalyType.ProviderDataInvalid,
+        details: {
+          field: "league.round",
+          actual: "39",
+          round_max: 38,
+        },
+      }),
+    );
+  });
+
   it("ET/P -> live，不抽取正式比分", () => {
     for (const raw of ["ET", "P"]) {
       const result = normalizeFixture(

@@ -92,6 +92,15 @@ function cupRoundId(round: string): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
+export function resolveProviderRoundId(
+  league: { is_cup: boolean; league_id: string; round_max: number },
+  round: string,
+): string | null {
+  return league.is_cup === true || league.league_id === "champions_league"
+    ? cupRoundId(round)
+    : tryParseProviderRoundId(round, league.round_max);
+}
+
 function isIntegerScore(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value);
 }
@@ -304,9 +313,7 @@ export function normalizeFixture(
     anomalies.push(dataInvalid({ field: "league.round" }));
     entityFailed = true;
   } else if (round !== null && registeredLeague !== undefined) {
-    roundId = registeredLeague.is_cup === true
-      ? cupRoundId(round)
-      : tryParseProviderRoundId(round, registeredLeague.round_max);
+    roundId = resolveProviderRoundId(registeredLeague, round);
     if (roundId === null && hasScheduleAuthority) {
       anomalies.push(
         dataInvalid({

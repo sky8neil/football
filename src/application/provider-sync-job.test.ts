@@ -6,7 +6,7 @@ import { validationError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
 import type { Match, SyncLog } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
-import { ProviderBudgetDeniedError } from "../provider/budget.js";
+import { ProviderBudgetDeferredError, ProviderBudgetDeniedError } from "../provider/budget.js";
 import { makeApiFixture } from "../provider/fixture-factory.js";
 import {
   ProviderDataError,
@@ -457,6 +457,79 @@ describe("ProviderFixtureSyncJobService", () => {
     });
   });
 
+  it("重试耗尽时预算延迟仍写 deferred，不升级为 PROVIDER_RETRY_EXHAUSTED", async () => {
+    const repo = new InMemoryRepository();
+    await repo.syncLogs.insert(makeDeferredLog({
+      job_type: SyncJobType.FullScheduleVerify,
+      league_id: "serie_a",
+      retry_attempt: 4,
+      started_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const resetAt = new Date(NOW.getTime() + 5 * 60_000);
+    const load = vi.fn(async () => {
+      throw new ProviderBudgetDeferredError("minute_limit", resetAt);
+    });
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    const outcome = await service.run(
+      SyncJobType.FullScheduleVerify,
+      singleBatch(load),
+      NOW,
+      "serie_a",
+    );
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      job_type: SyncJobType.FullScheduleVerify,
+      retry_attempt: 5,
+      last_error_code: "PROVIDER_BUDGET_DENIED",
+    });
+    if (outcome.kind !== "deferred") {
+      throw new Error("expected deferred for budget denial after retries exhausted");
+    }
+    expect(outcome.next_attempt_at.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
+
+    const latest = await repo.syncLogs.findLatestByJobType!(SyncJobType.FullScheduleVerify, {
+      leagueId: "serie_a",
+    });
+    expect(latest).toMatchObject({
+      status: "deferred",
+      retry_attempt: 5,
+      last_error_code: "PROVIDER_BUDGET_DENIED",
+    });
+    expect(latest?.next_attempt_at?.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
+  });
+
+  it("重试耗尽时普通网络错误仍抛 PROVIDER_RETRY_EXHAUSTED", async () => {
+    const repo = new InMemoryRepository();
+    await repo.syncLogs.insert(makeDeferredLog({
+      job_type: SyncJobType.FullScheduleVerify,
+      league_id: "serie_a",
+      retry_attempt: 4,
+      started_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const load = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    await expect(service.run(
+      SyncJobType.FullScheduleVerify,
+      singleBatch(load),
+      NOW,
+      "serie_a",
+    )).rejects.toMatchObject({
+      code: "PROVIDER_RETRY_EXHAUSTED",
+    });
+  });
+
   it("按现有 Provider/domain 错误分类决定是否重试", async () => {
     const cases = [
       { name: "HTTP 408", error: new ProviderHttpError(408, "timeout"), retryable: true },
@@ -724,6 +797,104 @@ describe("ProviderFixtureSyncJobService", () => {
       items_read: 1,
       items_changed: 0,
       items_failed: 1,
+    }));
+  });
+
+  it("full_schedule_verify 指定联赛时单条 fixture 实体级失败不整批退避", async () => {
+    const repo = new InMemoryRepository();
+    const syncLogs = recordingSyncLogs();
+    const failedMatchId = newUuid();
+    const applyFixture = vi.fn(async () => ({
+      kind: "failed" as const,
+      match_id: failedMatchId,
+      anomaly_types: [],
+    }));
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs },
+      { applyFixture },
+      { random: () => 0.5 },
+    );
+
+    await expect(
+      service.run(
+        SyncJobType.FullScheduleVerify,
+        singleBatch(async () => [item(makeApiFixture({ fixtureId: 1100007 }))]),
+        NOW,
+        "champions_league",
+      ),
+    ).resolves.toEqual({
+      kind: "completed",
+      job_type: SyncJobType.FullScheduleVerify,
+      items_read: 1,
+      items_changed: 0,
+      items_failed: 1,
+      failure_diagnostics: [expect.objectContaining({
+        provider_fixture_id: "1100007",
+        stage: "apply_fixture",
+        outcome: "failed",
+        match_id: failedMatchId,
+      })],
+      failure_diagnostics_omitted: 0,
+    });
+    expect(syncLogs.update).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed",
+      league_id: "champions_league",
+      items_read: 1,
+      items_failed: 1,
+      failure_diagnostics: [expect.objectContaining({
+        provider_fixture_id: "1100007",
+        match_id: failedMatchId,
+      })],
+    }));
+    const update = syncLogs.update.mock.calls.at(-1)?.[0];
+    expect(update?.next_attempt_at).toBeUndefined();
+    expect(update?.retry_attempt).toBeUndefined();
+  });
+
+  it("full_schedule_verify 指定联赛时 fixture 处理抛非实体异常仍按退避延后", async () => {
+    const repo = new InMemoryRepository();
+    const syncLogs = recordingSyncLogs();
+    const applyFixture = vi.fn(async () => {
+      throw new Error("fixture apply exploded");
+    });
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs },
+      { applyFixture },
+      { random: () => 0.5 },
+    );
+
+    await expect(
+      service.run(
+        SyncJobType.FullScheduleVerify,
+        singleBatch(async () => [item(makeApiFixture({ fixtureId: 1100008 }))]),
+        NOW,
+        "champions_league",
+      ),
+    ).resolves.toEqual({
+      kind: "deferred",
+      job_type: SyncJobType.FullScheduleVerify,
+      next_attempt_at: new Date(NOW.getTime() + 60_000),
+      retry_attempt: 0,
+      last_error_code: "PROVIDER_FIXTURE_FAILED",
+      items_read: 1,
+      items_changed: 0,
+      items_failed: 1,
+      failure_diagnostics: [expect.objectContaining({
+        provider_fixture_id: "1100008",
+        stage: "apply_fixture",
+        outcome: "exception",
+        error_code: "INTERNAL_ERROR",
+        match_id: null,
+      })],
+      failure_diagnostics_omitted: 0,
+    });
+    expect(syncLogs.update).toHaveBeenCalledWith(expect.objectContaining({
+      status: "deferred",
+      league_id: "champions_league",
+      items_read: 1,
+      items_failed: 1,
+      retry_attempt: 0,
+      next_attempt_at: new Date(NOW.getTime() + 60_000),
     }));
   });
 

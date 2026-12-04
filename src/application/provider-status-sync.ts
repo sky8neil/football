@@ -1,5 +1,6 @@
 import { resolveEffectiveMatch } from "./match-identity.js";
 import {
+  AnomalyStatus,
   AnomalyType,
   MatchStatus,
   SCHEMA_VERSION,
@@ -20,7 +21,7 @@ import { computePredictionDeadline } from "../domain/time.js";
 import type { Match, ProviderSnapshot, TeamProviderMapping } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import {
-  tryParseProviderRoundId,
+  resolveProviderRoundId,
   type NormalizedFixture,
 } from "../provider/fixture-mapper.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
@@ -38,6 +39,8 @@ export type ProviderStatusSyncOutcome =
         | typeof MatchStatus.Postponed
         | typeof MatchStatus.Cancelled
         | typeof MatchStatus.Abandoned;
+      /** 与 ProviderFixtureIgnored 对齐：终态保护下忽略过期 Provider 状态。 */
+      ignored?: true;
     }
   | {
       kind: "conflict";
@@ -53,6 +56,9 @@ export type ProviderStatusSyncOutcome =
       match_status: Match["match_status"];
       anomaly_types: [typeof AnomalyType.ProviderDataInvalid];
     };
+
+/** 终态比赛开球超过该窗口后，Provider 仍返回 scheduled 视为上游陈旧脏数据。 */
+const STALE_TERMINAL_CONFLICT_MS = 30 * 24 * 60 * 60 * 1000;
 
 export type ProviderTeamChangeOutcome =
   | {
@@ -174,7 +180,9 @@ async function recordImmutableRoundConflict(
   if (league === undefined) {
     return;
   }
-  const providerRoundId = tryParseProviderRoundId(fixture.round, league.round_max);
+  const providerRoundId = fixture.round === null
+    ? null
+    : resolveProviderRoundId(league, fixture.round);
   if (providerRoundId === null || providerRoundId === match.round_id) {
     return;
   }
@@ -325,6 +333,41 @@ export class ProviderStatusSyncService {
 
       const sameStatus = match.match_status === MatchStatus.Scheduled;
       if (!sameStatus && !validateMatchTransition(match.match_status, MatchStatus.Scheduled)) {
+        if (
+          match.match_status === MatchStatus.Cancelled &&
+          serverNow.getTime() - match.kickoff_at.getTime() > STALE_TERMINAL_CONFLICT_MS
+        ) {
+          const existing = await tx.anomalies.findByKey(
+            `${match.match_id}:${AnomalyType.ProviderStateConflict}`,
+          );
+          if (existing === null || existing.status !== AnomalyStatus.Open) {
+            await saveSnapshot(
+              tx,
+              match.match_id,
+              fixture,
+              "provider_conflict",
+              payload,
+              serverNow,
+            );
+          }
+          await persistAnomalyInTransaction(
+            tx,
+            match.match_id,
+            AnomalyType.ProviderStateConflict,
+            { open: true, blocking: false },
+            {
+              ...conflictDetails(fixture, match),
+              reason: "stale_terminal_conflict",
+            },
+            serverNow,
+          );
+          return {
+            kind: "unchanged",
+            match_id: match.match_id,
+            match_status: match.match_status,
+            ignored: true,
+          };
+        }
         await saveSnapshot(
           tx,
           match.match_id,

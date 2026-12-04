@@ -30,7 +30,7 @@ function mapStatus(status: unknown): string {
     case "postponed":
       return "PST";
     case "unresolved":
-      return "UNRESOLVED";
+      return "TBD";
     case "aet":
       return "AET";
     case "extratime":

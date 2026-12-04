@@ -483,16 +483,21 @@ export class ProviderFixtureSyncJobService {
             const retryAttempt = await this.priorRetryAttempt(jobType, runningLog.sync_job_id, leagueId);
             const delayMinutes = nextRetryDelayMinutes(retryAttempt);
             if (delayMinutes === null) {
-              throw new DomainError(
-                "PROVIDER_RETRY_EXHAUSTED",
-                `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
-              );
+              // 本地额度拒绝不是业务失败：重试序号虽已耗尽，仍按额度重置时间写 deferred。
+              if (!(error instanceof ProviderBudgetDeferredError)) {
+                throw new DomainError(
+                  "PROVIDER_RETRY_EXHAUSTED",
+                  `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
+                );
+              }
             }
-            const delayMs = applyJitter(
-              delayMinutes * 60_000,
-              SYNC_RETRY_V1.jitterPercent,
-              this.random,
-            );
+            const delayMs = delayMinutes === null
+              ? 60_000
+              : applyJitter(
+                  delayMinutes * 60_000,
+                  SYNC_RETRY_V1.jitterPercent,
+                  this.random,
+                );
             const nextAttemptAt = nextRetryAt(error, serverNow, delayMs);
             await lockRenewal.assertHeld();
             await syncLogs.update({
@@ -573,9 +578,10 @@ export class ProviderFixtureSyncJobService {
         } : {};
         if (failed > 0) {
           const suppressEntityOnlyBackoff =
-            leagueId === undefined &&
-            (jobType === SyncJobType.LiveMatch || jobType === SyncJobType.PostFinishVerify) &&
-            nonEntityFailed === 0;
+            nonEntityFailed === 0 &&
+            (jobType === SyncJobType.FullScheduleVerify ||
+              (leagueId === undefined &&
+                (jobType === SyncJobType.LiveMatch || jobType === SyncJobType.PostFinishVerify)));
           const retryAttempt = await this.priorRetryAttempt(
             jobType,
             runningLog.sync_job_id,
