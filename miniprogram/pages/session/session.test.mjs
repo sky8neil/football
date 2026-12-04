@@ -352,12 +352,12 @@ describe("会话页：隐私授权", () => {
   it("需要授权时主动弹卡，并用后台配置的协议名", () => {
     const { page, privacy } = loadSessionPage({
       result: undefined,
-      privacy: { needAuthorization: true, contractName: "《赛事预言家隐私保护指引》" },
+      privacy: { needAuthorization: true, contractName: "《一起猜球吧隐私保护指引》" },
     });
     page.onLoad({});
     expect(privacy.getCalls).toBe(1);
     expect(page.data.showPrivacy).toBe(true);
-    expect(page.data.privacyContractName).toBe("《赛事预言家隐私保护指引》");
+    expect(page.data.privacyContractName).toBe("《一起猜球吧隐私保护指引》");
   });
 
   it("已同意过就不再打扰", () => {

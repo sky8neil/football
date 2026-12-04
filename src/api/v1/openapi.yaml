@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: 赛事预言家 MVP API
+  title: 一起猜球吧 MVP API
   version: 2.0.0
   description: |
-    依据《赛事预言家 MVP 核心机器可执行规范 v2.0》第 23~30 节。
+    依据《一起猜球吧 MVP 核心机器可执行规范 v2.0》第 23~30 节。
     本文件为 MVP 2.0 API 合同基线。
     鉴权模型：业务层依赖部署网关/运行环境注入的可信 openid；见根级 x-trusted-runtime-openid。
     客户端不得在 body/query/header 中自报 openid、user_id 或 JWT。

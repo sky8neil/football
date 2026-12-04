@@ -22,7 +22,7 @@
   },
   "compileType": "miniprogram",
   "appid": "wxc94f506820248a52",
-  "projectname": "赛事预言家",
+  "projectname": "一起猜球吧",
   "miniprogramRoot": "./",
   "cloudfunctionRoot": "../cloudfunctions/",
   "condition": {},

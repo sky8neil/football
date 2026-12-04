@@ -386,7 +386,7 @@ describe("Gateway HTTP static /admin/ serving", () => {
     expect(html.status).toBe(200);
     expect(html.headers.get("content-type")).toContain("text/html");
     expect(html.headers.get("x-frame-options")).toBe("DENY");
-    expect(await html.text()).toContain("赛事预言家 · 运维管理台");
+    expect(await html.text()).toContain("一起猜球吧 · 运维管理台");
 
     const js = await fetch(`http://127.0.0.1:${port}/admin/api.js`);
     expect(js.status).toBe(200);

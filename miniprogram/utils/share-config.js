@@ -11,7 +11,7 @@
  */
 
 const HOME_PATH = "/pages/matches/matches";
-const DEFAULT_TITLE = "赛事预言家 · 一起预测五大联赛与欧冠";
+const DEFAULT_TITLE = "一起猜球吧 · 一起预测五大联赛与欧冠";
 const GROUP_SHARED_TITLE = "来一起比预测成绩";
 const INVITE_CODE_PATTERN = /^[A-Z0-9]{8}$/;
 
@@ -31,7 +31,7 @@ function defaultTimeline() {
 function matchesShare(leagueName) {
   const label = asText(leagueName);
   return {
-    title: label ? `${label}赛程 · 赛事预言家` : "今日热门比赛 · 赛事预言家",
+    title: label ? `${label}赛程 · 一起猜球吧` : "今日热门比赛 · 一起猜球吧",
     path: HOME_PATH,
   };
 }
@@ -67,7 +67,7 @@ function publicProfileShare(options) {
   const displayName = asText(options && options.displayName);
   if (!userId || !displayName) return defaultShare();
   return {
-    title: `${displayName} 的预测战绩 · 赛事预言家`,
+    title: `${displayName} 的预测战绩 · 一起猜球吧`,
     path: `/pages/public-profile/public-profile?user_id=${encodeURIComponent(userId)}`,
   };
 }
@@ -77,7 +77,7 @@ function publicProfileTimeline(options) {
   const displayName = asText(options && options.displayName);
   if (!userId) return defaultTimeline();
   return {
-    title: displayName ? `${displayName} 的预测战绩 · 赛事预言家` : DEFAULT_TITLE,
+    title: displayName ? `${displayName} 的预测战绩 · 一起猜球吧` : DEFAULT_TITLE,
     query: `user_id=${encodeURIComponent(userId)}`,
   };
 }

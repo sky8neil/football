@@ -22,7 +22,7 @@
     "condition": false
   },
   "compileType": "miniprogram",
-  "projectname": "赛事预言家",
+  "projectname": "一起猜球吧",
   "miniprogramRoot": "miniprogram/",
   "cloudfunctionRoot": "cloudfunctions/",
   "simulatorPluginLibVersion": {},

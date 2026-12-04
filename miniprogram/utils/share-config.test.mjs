@@ -20,22 +20,22 @@ const share = (() => {
 describe("share-config", () => {
   it("默认转发与朋友圈都回退品牌首页且不带参数", () => {
     expect(share.defaultShare()).toEqual({
-      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      title: "一起猜球吧 · 一起预测五大联赛与欧冠",
       path: "/pages/matches/matches",
     });
     expect(share.defaultTimeline()).toEqual({
-      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      title: "一起猜球吧 · 一起预测五大联赛与欧冠",
       query: "",
     });
   });
 
   it("首页按联赛名生成标题，缺省为今日热门比赛", () => {
     expect(share.matchesShare("英超")).toEqual({
-      title: "英超赛程 · 赛事预言家",
+      title: "英超赛程 · 一起猜球吧",
       path: "/pages/matches/matches",
     });
     expect(share.matchesShare("")).toEqual({
-      title: "今日热门比赛 · 赛事预言家",
+      title: "今日热门比赛 · 一起猜球吧",
       path: "/pages/matches/matches",
     });
     expect(share.matchesTimeline("西甲").query).toBe("");
@@ -56,21 +56,21 @@ describe("share-config", () => {
     });
     expect(share.matchDetailShare({ matchId: "" })).toEqual(share.defaultShare());
     expect(share.matchDetailTimeline({ matchId: "m1" })).toEqual({
-      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      title: "一起猜球吧 · 一起预测五大联赛与欧冠",
       query: "id=m1",
     });
   });
 
   it("公开主页编码 user_id，未加载名称时仍保留 user_id", () => {
     expect(share.publicProfileShare({ userId: "u/1", displayName: "球王" })).toEqual({
-      title: "球王 的预测战绩 · 赛事预言家",
+      title: "球王 的预测战绩 · 一起猜球吧",
       path: "/pages/public-profile/public-profile?user_id=u%2F1",
     });
     expect(share.publicProfileTimeline({ userId: "u/1", displayName: "球王" }).query).toBe(
       "user_id=u%2F1",
     );
     expect(share.publicProfileTimeline({ userId: "u1" })).toEqual({
-      title: "赛事预言家 · 一起预测五大联赛与欧冠",
+      title: "一起猜球吧 · 一起预测五大联赛与欧冠",
       query: "user_id=u1",
     });
     expect(share.publicProfileShare({ userId: "u1" })).toEqual(share.defaultShare());
