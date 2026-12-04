@@ -22,6 +22,7 @@ import { AnomalyStatus, SyncJobType } from "../domain/enums.js";
 import { buildSettlementHealth } from "../application/settlement-health.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
+import { createDedupLog } from "./log-dedup.js";
 
 export interface JobsTickHandle {
   application: ApplicationRuntime;
@@ -316,7 +317,8 @@ export async function executeJobsTick(
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
   const env = options.env ?? process.env;
   const argv = options.argv ?? process.argv.slice(2);
-  const log = options.log ?? stdoutLog;
+  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
+  const log = options.log ?? dedupLog!;
   const dryRun = hasFlag(argv, "--dry-run");
   const serverNow = (options.now ?? (() => new Date()))();
   let handle: JobsTickHandle | undefined;
@@ -337,6 +339,7 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
     return { exitCode: 1 };
   } finally {
     if (handle !== undefined) await handle.close();
+    dedupLog?.flush();
   }
 }
 

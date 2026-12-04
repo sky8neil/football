@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHAMPION_POLL_BACKOFF_MS,
   CHAMPION_POLL_INTERVAL_MS,
   CHAMPION_POLL_TIMEOUT_MS,
   applyChampionPollResult,
   isChampionPollDue,
+  nextChampionPollDelayMs,
   planChampionPoll,
   type ChampionPollState,
 } from "./champion-poll.js";
@@ -208,7 +210,7 @@ describe("applyChampionPollResult", () => {
     });
   });
 
-  it("失败但已有 poll_started_at 且未满 72 小时：保持 started_at，attempts 递增", () => {
+  it("失败但已有 poll_started_at 且未满 72 小时：保持 started_at，attempts 递增，并按阶梯退避", () => {
     const started = new Date(NOW.getTime() - 60 * 60 * 1000);
     expect(
       applyChampionPollResult(
@@ -223,7 +225,7 @@ describe("applyChampionPollResult", () => {
     ).toEqual({
       champion_status: "polling",
       champion_poll_attempts: 4,
-      champion_next_poll_at: new Date(NOW.getTime() + CHAMPION_POLL_INTERVAL_MS),
+      champion_next_poll_at: new Date(NOW.getTime() + CHAMPION_POLL_BACKOFF_MS[3]!),
     });
   });
 
@@ -237,6 +239,47 @@ describe("applyChampionPollResult", () => {
           champion_poll_attempts: 8,
         }),
         "",
+        NOW,
+      ),
+    ).toEqual({
+      champion_status: "needs_review",
+      champion_next_poll_at: null,
+    });
+  });
+});
+
+describe("nextChampionPollDelayMs", () => {
+  it("按失败次数返回 10m / 30m / 1h / 3h，之后保持 3h", () => {
+    expect(nextChampionPollDelayMs(1)).toBe(10 * 60_000);
+    expect(nextChampionPollDelayMs(2)).toBe(30 * 60_000);
+    expect(nextChampionPollDelayMs(3)).toBe(60 * 60_000);
+    expect(nextChampionPollDelayMs(4)).toBe(3 * 60 * 60_000);
+    expect(nextChampionPollDelayMs(9)).toBe(3 * 60 * 60_000);
+    expect(nextChampionPollDelayMs(0)).toBe(CHAMPION_POLL_BACKOFF_MS[0]);
+  });
+});
+
+describe("applyChampionPollResult 连续失败退避序列", () => {
+  it("连续失败依次后推 10m、30m、1h、3h", () => {
+    let attempts = 0;
+    const delays = [];
+    for (let index = 0; index < 4; index += 1) {
+      attempts += 1;
+      delays.push(nextChampionPollDelayMs(attempts));
+    }
+    expect(delays).toEqual([10 * 60_000, 30 * 60_000, 60 * 60_000, 3 * 60 * 60_000]);
+  });
+
+  it("即使 attempts 很大，72 小时超时仍优先转 needs_review", () => {
+    const started = new Date(NOW.getTime() - CHAMPION_POLL_TIMEOUT_MS - 1);
+    expect(
+      applyChampionPollResult(
+        completed({
+          champion_status: "polling",
+          champion_poll_started_at: started,
+          champion_poll_attempts: 100,
+        }),
+        null,
         NOW,
       ),
     ).toEqual({

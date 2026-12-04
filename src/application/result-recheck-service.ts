@@ -7,8 +7,21 @@
  */
 
 import { internalError } from "../domain/errors.js";
+import { AnomalyType } from "../domain/enums.js";
 import type { Match, ResultReview } from "../domain/types.js";
-import type { AppRepository } from "../infrastructure/repositories.js";
+import type { AppRepository, MatchRepository } from "../infrastructure/repositories.js";
+import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+
+/** 复查失败后的退避梯度：5min → 15min → 1h → 6h → 24h。 */
+export const RECHECK_BACKOFF_MS = [
+  5 * 60_000,
+  15 * 60_000,
+  60 * 60_000,
+  6 * 60 * 60_000,
+  24 * 60 * 60_000,
+] as const;
+/** 达到该失败次数后判 `missed` 并停止复查。 */
+export const RECHECK_MAX_ATTEMPTS = 6;
 
 export type OneHourRecheckMatchStatus =
   | "scheduled"
@@ -64,7 +77,14 @@ export interface OneHourRecheckReview {
 
 export type OneHourRecheckResult =
   | { action: "not_due" }
-  | { action: "primary_unavailable" }
+  | {
+      action: "primary_unavailable";
+      /** 本次失败后的下次复查时间；判 `missed` 时缺省。 */
+      retry_at?: Date;
+      /** 累计失败次数（含本次）。 */
+      attempts?: number;
+      recheck_status?: "missed";
+    }
   | { action: "passed"; recheck_status: "passed"; next_poll_at: null }
   | {
       action: "changed";
@@ -140,21 +160,59 @@ export async function applyOneHourRecheck(
 ): Promise<OneHourRecheckResult> {
   const result = evaluateOneHourRecheck(args.input);
 
-  if (result.action === "not_due" || result.action === "primary_unavailable") {
+  if (result.action === "not_due") {
     return result;
   }
 
   const now = args.input.now;
 
-  await repo.withTransaction(async (tx) => {
-    const match = await tx.matches.findById(args.match.match_id);
-    if (match === null) {
-      throw internalError(`match 不存在：${args.match.match_id}`);
-    }
+  if (result.action === "primary_unavailable") {
+    return repo.withTransaction(async (tx) => {
+      const match = await findRecheckMatchForUpdate(tx.matches, args.match.match_id);
+      const attempts = (match.recheck_attempts ?? 0) + 1;
 
-    await tx.matches.update({
-      ...match,
+      if (attempts >= RECHECK_MAX_ATTEMPTS) {
+        await patchRecheckMatch(tx.matches, match, {
+          recheck_status: "missed",
+          recheck_attempts: attempts,
+          next_poll_at: null,
+          updated_at: now,
+        });
+        if (tx.anomalies !== undefined) {
+          await persistAnomalyInTransaction(
+            tx,
+            match.match_id,
+            AnomalyType.ProviderDataInvalid,
+            { open: true, blocking: false },
+            {
+              reason: "recheck_abandoned",
+              recheck_attempts: attempts,
+              recheck_at: match.recheck_at?.toISOString() ?? null,
+              kickoff_at: match.kickoff_at.toISOString(),
+            },
+            now,
+          );
+        }
+        return { action: "primary_unavailable", attempts, recheck_status: "missed" };
+      }
+
+      const retryAt = new Date(now.getTime() + RECHECK_BACKOFF_MS[attempts - 1]!);
+      await patchRecheckMatch(tx.matches, match, {
+        recheck_at: retryAt,
+        recheck_attempts: attempts,
+        next_poll_at: retryAt,
+        updated_at: now,
+      });
+      return { action: "primary_unavailable", retry_at: retryAt, attempts };
+    });
+  }
+
+  await repo.withTransaction(async (tx) => {
+    const match = await findRecheckMatchForUpdate(tx.matches, args.match.match_id);
+
+    await patchRecheckMatch(tx.matches, match, {
       recheck_status: result.recheck_status,
+      ...(match.recheck_attempts === undefined ? {} : { recheck_attempts: 0 }),
       next_poll_at: null,
       updated_at: now,
     });
@@ -185,4 +243,29 @@ export async function applyOneHourRecheck(
   });
 
   return result;
+}
+
+async function findRecheckMatchForUpdate(
+  matches: MatchRepository,
+  matchId: string,
+): Promise<Match> {
+  const match = matches.findByIdForUpdate !== undefined
+    ? await matches.findByIdForUpdate(matchId)
+    : await matches.findById(matchId);
+  if (match === null) {
+    throw internalError(`match 不存在：${matchId}`);
+  }
+  return match;
+}
+
+async function patchRecheckMatch(
+  matches: MatchRepository,
+  match: Match,
+  fields: Partial<Match>,
+): Promise<void> {
+  if (matches.patchFields !== undefined) {
+    await matches.patchFields(match.match_id, fields);
+    return;
+  }
+  await matches.update({ ...match, ...fields });
 }

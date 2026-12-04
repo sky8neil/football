@@ -277,7 +277,9 @@ export interface Match extends BaseDoc {
   /** 最近一次上游只读观测快照；auto/manual 模式均可刷新。 */
   provider_last_observed?: MatchProviderLastObserved | null;
   recheck_at?: Date | null;
-  recheck_status?: "pending" | "passed" | "changed" | null;
+  recheck_status?: "pending" | "passed" | "changed" | "missed" | null;
+  /** 复查连续失败次数；成功或人工处理后清零，缺失等价于 0。 */
+  recheck_attempts?: number;
   result_provider_used?: string | null;
   result_version: number;
   settled_result_version: number;

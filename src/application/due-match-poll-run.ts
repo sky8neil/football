@@ -70,6 +70,9 @@ type DueMatchPollRunDepsCompatible = Omit<DueMatchPollRunDeps, "freeze"> & {
   freeze?: MatchPollFreeze;
 };
 
+/** 每轮最多处理的复查比赛日数量（同一天跨联赛共享一次窗口请求）。 */
+export const MAX_RECHECK_DAYS_PER_TICK = 3;
+
 export function pollDueMatches(deps: DueMatchPollRunDeps): Promise<{
   bucket: "ran" | "skipped" | "unavailable";
   due: number;
@@ -149,15 +152,21 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
     const errors: unknown[] = [];
     const recheck = emptyRecheckCounts();
     const secondConfirmCounts = emptySecondConfirmCounts();
+    const matches: Match[] = [];
     for (const matchId of result.match_ids) {
       const match = await deps.repo.matches.findById(matchId);
-      if (match === null) continue;
+      if (match !== null) matches.push(match);
+    }
+    const allowedRecheckIds = selectRecheckMatchesForTick(matches, deps);
+    for (const match of matches) {
       await lease.assertHeld();
-      if (
+      const recheckDue =
         !isManualControlActive(match) &&
         deps.oneHourRecheck !== undefined &&
-        isOneHourRecheckDue(match, deps.serverNow)
-      ) {
+        isOneHourRecheckDue(match, deps.serverNow);
+      if (recheckDue) {
+        // 本轮比赛日配额已满：不写任何字段，下一分钟重新进入候选。
+        if (!allowedRecheckIds.has(match.match_id)) continue;
         recheck.checked += 1;
         try {
           const action = await runOneHourRecheckForMatch(
@@ -295,6 +304,31 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
 
 function emptyRecheckCounts(): DueMatchPollRecheckCounts {
   return { checked: 0, passed: 0, changed: 0, errors: [] };
+}
+
+/**
+ * 按 recheck_at 升序挑选本轮要复查的场次，并只保留前 MAX_RECHECK_DAYS_PER_TICK 个比赛日。
+ * 同一天跨联赛共享窗口缓存，因此按“天”限流而不是按“场”。
+ */
+function selectRecheckMatchesForTick(
+  matches: readonly Match[],
+  deps: DueMatchPollRunDepsCompatible,
+): Set<string> {
+  if (deps.oneHourRecheck === undefined) return new Set();
+  const candidates = matches
+    .filter((match) => !isManualControlActive(match) && isOneHourRecheckDue(match, deps.serverNow))
+    .sort((left, right) =>
+      (left.recheck_at?.getTime() ?? Number.MAX_SAFE_INTEGER) -
+      (right.recheck_at?.getTime() ?? Number.MAX_SAFE_INTEGER));
+  const days = new Set<string>();
+  const allowed = new Set<string>();
+  for (const match of candidates) {
+    const day = match.kickoff_at.toISOString().slice(0, 10);
+    if (!days.has(day) && days.size >= MAX_RECHECK_DAYS_PER_TICK) continue;
+    days.add(day);
+    allowed.add(match.match_id);
+  }
+  return allowed;
 }
 
 function guardSportApiObservation(

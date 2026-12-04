@@ -22,7 +22,7 @@ export interface StatusMatchInput {
   round_name?: string | null;
   /** 字面量与 match-stage.ts 的 MatchStage 一致，此处不导入该类型。 */
   stage?: "group" | "round_of_16" | "quarter_final" | "semi_final" | "final" | null;
-  recheck_status?: "pending" | "passed" | "changed" | null;
+  recheck_status?: "pending" | "passed" | "changed" | "missed" | null;
   result_source?: "provider" | "admin" | null;
 }
 

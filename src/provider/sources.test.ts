@@ -140,7 +140,7 @@ describe("loadProviderSources", () => {
     }
   });
 
-  it("sets 5d prod hourly cap to 280 and per-minute cap to 15, with five-league kickoff/live/result primary", () => {
+  it("sets 5d prod hourly cap to 300 and per-minute cap to 15, with five-league kickoff/live/result primary", () => {
     const five = ["premier_league", "la_liga", "serie_a", "bundesliga", "ligue_1"] as const;
     const prod = loadProviderSources({
       FOOTBALL_PROVIDER_SOURCES: "5d",
@@ -151,7 +151,7 @@ describe("loadProviderSources", () => {
     const source = prod.sources[0]!;
     expect(source.max_per_minute).toBe(15);
     expect(source.api_keys[0]?.max_per_minute).toBe(15);
-    expect(source.hourly_cap).toBe(280);
+    expect(source.hourly_cap).toBe(300);
     expect(source.daily_cap).toBe(0);
     for (const leagueId of five) {
       expect(source.leagues.find((entry) => entry.league_id === leagueId)?.roles).toEqual({

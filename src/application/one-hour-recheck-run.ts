@@ -14,6 +14,8 @@ import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { ProviderSourceId } from "../provider/sources.js";
 import type { ApiFootballFixture } from "../provider/types.js";
+import { ProviderBudgetDeniedError } from "../provider/budget.js";
+import { ProviderDataError, ProviderHttpError } from "../provider/http.js";
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 import { createSecondaryScoreObserver } from "./secondary-score-observer.js";
 import {
@@ -79,8 +81,8 @@ export function createOneHourRecheckObserver(
     let observed: OneHourRecheckSources;
     try {
       observed = await observeOneHourRecheck(deps, fixturesByLeagueDay, match);
-    } catch {
-      return unavailable(deps, match.match_id, "primary_request_failed");
+    } catch (error) {
+      return unavailable(deps, match.match_id, recheckFailureReason(error), errorDetails(error));
     }
     // 副源只留档，不参与是否变化的判断。主源不可用时不请求副源。
     if (observed.primary === null || observeSecondary === null) return observed;
@@ -176,13 +178,32 @@ function unavailable(
   deps: OneHourRecheckObserverDeps,
   matchId: string,
   reason: string,
+  details: Record<string, unknown> = {},
 ): OneHourRecheckSources {
   deps.log?.({
     event: "one_hour_recheck_primary_unavailable",
     match_id: matchId,
     reason,
+    ...details,
   });
   return { primary: null, secondary: null };
+}
+
+function recheckFailureReason(error: unknown): string {
+  if (error instanceof ProviderBudgetDeniedError) return "budget_denied";
+  if (error instanceof ProviderDataError) return "provider_format";
+  if (error instanceof ProviderHttpError) return "network_error";
+  return "primary_request_failed";
+}
+
+function errorDetails(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) return { error_message: String(error) };
+  const code = (error as { code?: unknown }).code;
+  return {
+    error_name: error.name,
+    error_message: error.message,
+    ...(typeof code === "string" ? { error_code: code } : {}),
+  };
 }
 
 function loadLeagueDayFixtures(
