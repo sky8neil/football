@@ -129,7 +129,10 @@ describe("league season status", () => {
   });
 
   it("completes a partial cup schedule when the final is finished with scores", () => {
-    const result = evaluateLeagueSeason(cup([match("group", "a", "b", "scheduled"), finalMatch()]));
+    const result = evaluateLeagueSeason(cup([
+      { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date("2026-09-15T00:00:00Z") },
+      { ...finalMatch(), kickoff_at: new Date("2027-05-30T00:00:00Z") },
+    ]));
     expect(result.schedule_status).toBe("partial");
     expect(result).toMatchObject({ completion_status: "completed", reason: "final_finished", season_phase_state: "completed" });
   });
@@ -144,7 +147,35 @@ describe("league season status", () => {
     };
     const result = evaluateLeagueSeason(cup([upcoming, historicalFinal]));
     expect(result.completion_status).toBe("open");
-    expect(result.reason).not.toBe("final_finished");
+    expect(result.reason).toBe("final_before_non_terminal");
+  });
+  it("keeps the season open when the final kickoff is missing but an unfinished match exists", () => {
+    const result = evaluateLeagueSeason(cup([
+      { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date("2026-09-15T00:00:00Z") },
+      finalMatch(),
+    ]));
+    expect(result).toMatchObject({ completion_status: "open", reason: "final_kickoff_uncomparable" });
+  });
+  it("keeps the season open when an unfinished match kickoff is invalid", () => {
+    const result = evaluateLeagueSeason(cup([
+      { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date(Number.NaN) },
+      { ...finalMatch(), kickoff_at: new Date("2027-05-30T00:00:00Z") },
+    ]));
+    expect(result).toMatchObject({ completion_status: "open", reason: "final_kickoff_uncomparable" });
+  });
+  it("still completes when only the final exists and its kickoff is missing", () => {
+    expect(evaluateLeagueSeason(cup([finalMatch()]))).toMatchObject({
+      completion_status: "completed",
+      reason: "final_finished",
+    });
+  });
+  it("does not block on two objects sharing the same match_id", () => {
+    const final = { ...finalMatch(), kickoff_at: new Date("2027-05-30T00:00:00Z") };
+    const sameIdEarlier = { ...final, match_status: "scheduled" as const, kickoff_at: new Date("2026-01-01T00:00:00Z") };
+    expect(evaluateLeagueSeason(cup([final, sameIdEarlier]))).toMatchObject({
+      completion_status: "completed",
+      reason: "final_finished",
+    });
   });
   it("still closes when the confirmed final is not earlier than unfinished matches", () => {
     const confirmedFinal = {
@@ -190,12 +221,13 @@ describe("league season status", () => {
     });
   });
   it("completes from round_name Final and reopens when that final is no longer terminal", () => {
-    const byName = { ...match("final", "c", "d"), round_name: "Final", recheck_status: "pending" as const };
-    const completed = evaluateLeagueSeason(cup([match("group", "a", "b", "scheduled"), byName]));
+    const group = { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date("2026-09-15T00:00:00Z") };
+    const byName = { ...match("final", "c", "d"), round_name: "Final", recheck_status: "pending" as const, kickoff_at: new Date("2027-05-30T00:00:00Z") };
+    const completed = evaluateLeagueSeason(cup([group, byName]));
     expect(completed).toMatchObject({ completion_status: "completed", reason: "final_finished", season_phase_state: "completed" });
     const later = new Date(now.getTime() + 1000);
     const reopened = evaluateLeagueSeason(cup(
-      [match("group", "a", "b", "scheduled"), { ...byName, match_status: "scheduled", regular_home_score: null, regular_away_score: null }],
+      [group, { ...byName, match_status: "scheduled", regular_home_score: null, regular_away_score: null }],
       { previous: completed, now: later },
     ));
     expect(reopened).toMatchObject({
@@ -224,15 +256,15 @@ describe("league season status", () => {
   });
   it("completes a cup only when the final is finished, scored and rechecked", () => {
     expect(evaluateLeagueSeason(cup([
-      match("group", "a", "b", "scheduled"),
-      finalMatch("finished", { home: 2, away: 1 }),
+      { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date("2026-09-15T00:00:00Z") },
+      { ...finalMatch("finished", { home: 2, away: 1 }), kickoff_at: new Date("2027-05-30T00:00:00Z") },
     ]))).toMatchObject({ completion_status: "completed", reason: "final_finished", season_phase_state: "completed" });
   });
 
   it("completes a cup when the final has result_source admin even without recheck_status (CR-V03-11)", () => {
     expect(evaluateLeagueSeason(cup([
-      match("group", "a", "b", "scheduled"),
-      { ...finalMatch("finished", { home: 2, away: 1 }), recheck_status: null, result_source: "admin" },
+      { ...match("group", "a", "b", "scheduled"), kickoff_at: new Date("2026-09-15T00:00:00Z") },
+      { ...finalMatch("finished", { home: 2, away: 1 }), recheck_status: null, result_source: "admin", kickoff_at: new Date("2027-05-30T00:00:00Z") },
     ], { format: { kind: "custom", team_count: 2, round_count: 0 } }))).toMatchObject({
       completion_status: "completed",
       reason: "final_finished",

@@ -81,6 +81,14 @@ export class LeagueSeasonMaintenanceService {
           format, teamIds, matches: evaluatedMatches, previous, now: serverNow,
           final_decides_season: league.is_cup === true || league.league_id === "champions_league",
         });
+        if (evaluation.reason === "final_kickoff_uncomparable") {
+          this.log?.({
+            event: "league_season_final_kickoff_uncomparable",
+            league_id: league.league_id,
+            season_id: seasonId,
+            manual_override: previous.manual_override !== null,
+          });
+        }
         if (previous.manual_override !== null) {
           evaluation.completion_status = "completed";
           evaluation.season_phase_state = "completed";

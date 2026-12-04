@@ -80,24 +80,34 @@ function isConfirmedFinal(match: StatusMatchInput): boolean {
     (match.recheck_status != null || match.result_source === "admin");
 }
 
-/** 决赛开球早于任何未终态比赛时，视为历史/误标决赛，不允许据此收官。 */
-function isFinalBeforeNonTerminal(
+export type FinalKickoffOrder = "ok" | "before_non_terminal" | "kickoff_uncomparable";
+
+/**
+ * 决赛开球与同赛季未终态比赛的先后关系。
+ * - ok：决赛不早于所有未终态比赛，可据此收官；
+ * - before_non_terminal：存在开球更晚的未终态比赛，疑似历史/误标决赛；
+ * - kickoff_uncomparable：存在未终态比赛但开球时间缺失/非法，无法证明可以收官。
+ */
+export function finalKickoffOrder(
   finalMatch: StatusMatchInput,
   matches: readonly StatusMatchInput[],
   ignorablePostponed: (match: StatusMatchInput) => boolean,
-): boolean {
+): FinalKickoffOrder {
   const finalKickoff = finalMatch.kickoff_at;
-  if (!(finalKickoff instanceof Date) || !Number.isFinite(finalKickoff.getTime())) {
-    return false;
-  }
-  return matches.some((match) => {
-    if (match === finalMatch) return false;
-    if (isTerminalSeasonMatch(match) || ignorablePostponed(match)) return false;
+  const finalKickoffMs = finalKickoff instanceof Date ? finalKickoff.getTime() : Number.NaN;
+  const finalDated = Number.isFinite(finalKickoffMs);
+  let uncomparable = false;
+  for (const match of matches) {
+    if (match.match_id === finalMatch.match_id) continue;
+    if (isTerminalSeasonMatch(match) || ignorablePostponed(match)) continue;
+    if (!finalDated) return "kickoff_uncomparable";
     if (!(match.kickoff_at instanceof Date) || !Number.isFinite(match.kickoff_at.getTime())) {
-      return false;
+      uncomparable = true;
+      continue;
     }
-    return match.kickoff_at.getTime() > finalKickoff.getTime();
-  });
+    if (match.kickoff_at.getTime() > finalKickoffMs) return "before_non_terminal";
+  }
+  return uncomparable ? "kickoff_uncomparable" : "ok";
 }
 
 export interface EvaluateInput {
@@ -165,15 +175,20 @@ export function evaluateLeagueSeason(input: EvaluateInput): LeagueSeasonEvaluati
   if (input.final_decides_season === true) {
     const confirmedFinals = matches.filter(isConfirmedFinal);
     // 历史决赛（如误入本赛季的上赛季决赛）不能把仍在进行的赛季提前收官：
-    // 决赛开球时间必须不早于任何未终态比赛。
-    const finalConfirmed = confirmedFinals.some((finalMatch) =>
-      !isFinalBeforeNonTerminal(finalMatch, matches, ignorablePostponed));
+    // 决赛开球时间必须不早于任何未终态比赛；任一方开球不可比较时也不收官。
+    const orders = confirmedFinals.map((finalMatch) =>
+      finalKickoffOrder(finalMatch, matches, ignorablePostponed));
+    const finalConfirmed = orders.some((order) => order === "ok");
+    const blockedByEarlierFinal = orders.some((order) => order === "before_non_terminal");
+    const blockedByBadKickoff = orders.some((order) => order === "kickoff_uncomparable");
     completion_status = finalConfirmed ? "completed" : "open";
     reopened = input.previous?.completion_status === "completed" && completion_status === "open";
     reason = finalConfirmed ? "final_finished" : reopened ? "reopened"
-      : schedule_status === "uninitialized" ? "uninitialized"
-        : input.teamIds.length < input.format.team_count ? "missing_teams"
-          : schedule_status === "partial" ? "missing_pairs" : "cup_final_pending";
+      : blockedByBadKickoff && !blockedByEarlierFinal ? "final_kickoff_uncomparable"
+        : blockedByEarlierFinal ? "final_before_non_terminal"
+          : schedule_status === "uninitialized" ? "uninitialized"
+            : input.teamIds.length < input.format.team_count ? "missing_teams"
+              : schedule_status === "partial" ? "missing_pairs" : "cup_final_pending";
   } else {
     completion_status = schedule_status === "locked" && !duplicate && !nonTerminal ? "completed" : "open";
     reopened = input.previous?.completion_status === "completed" && completion_status === "open";
