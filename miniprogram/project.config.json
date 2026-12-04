@@ -22,7 +22,7 @@
   },
   "compileType": "miniprogram",
   "appid": "wxc94f506820248a52",
-  "projectname": "football-v0",
+  "projectname": "赛事预言家",
   "miniprogramRoot": "./",
   "cloudfunctionRoot": "../cloudfunctions/",
   "condition": {},
