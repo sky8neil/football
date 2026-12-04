@@ -1203,6 +1203,7 @@ export function dueMatchPollDidWork(
     dueMatchPoll.polled > 0 ||
     dueMatchPoll.updated > 0 ||
     dueMatchPoll.frozen > 0 ||
+    dueMatchPoll.deferred > 0 ||
     dueMatchPoll.recheck.checked > 0 ||
     dueMatchPoll.recheck.errors.length > 0 ||
     dueMatchPoll.second_confirm.checked > 0 ||

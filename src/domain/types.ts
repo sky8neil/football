@@ -209,6 +209,12 @@ export interface MatchFinishFirstSnapshot {
   home_score: number;
   away_score: number;
   seen_at: Date;
+  /**
+   * 首次完赛观测时确定的二次确认等待（毫秒）。
+   * 主源 60s、备源/非主源 5min；持久化后确保 `next_poll_at` 与
+   * `scheduleFinishConfirmation` 的 dueAt 使用同一套节奏。
+   */
+  confirm_ms?: number;
 }
 
 /** 比赛同步控制模式；未设置时语义等价于 "auto"。 */

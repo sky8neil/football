@@ -10,7 +10,7 @@ const FINISHED = MatchStatus.Finished;
 const WAITING = SettlementStatus.Waiting;
 
 const FINISH_AT = new Date("2026-08-09T20:00:00Z");
-const TEN_MINUTES_MS = 10 * 60 * 1000;
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
 function makeInput(overrides: Partial<FirstSettlementInput> = {}): FirstSettlementInput {
   return {
@@ -20,38 +20,38 @@ function makeInput(overrides: Partial<FirstSettlementInput> = {}): FirstSettleme
     result_version: 1,
     regular_home_score: 2,
     regular_away_score: 1,
-    server_now: new Date(FINISH_AT.getTime() + TEN_MINUTES_MS),
+    server_now: new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS),
     has_blocking_anomaly: false,
     ...overrides,
   };
 }
 
 describe("decideFirstSettlement - 首次结算状态决策", () => {
-  it("全部满足：finished + waiting + 无阻塞异常 + 恰好 10 分钟 -> start", () => {
+  it("全部满足：finished + waiting + 无阻塞异常 + 恰好 5 分钟 -> start", () => {
     expect(decideFirstSettlement(makeInput())).toEqual({
       kind: "start",
       code: FirstSettlementCode.Start,
     });
   });
 
-  it("恰好 10 分钟后（含边界）允许结算 -> start", () => {
+  it("恰好 5 分钟后（含边界）允许结算 -> start", () => {
     expect(
-      decideFirstSettlement(makeInput({ server_now: new Date(FINISH_AT.getTime() + TEN_MINUTES_MS) })),
+      decideFirstSettlement(makeInput({ server_now: new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS) })),
     ).toEqual({ kind: "start", code: FirstSettlementCode.Start });
   });
 
-  it("9 分 59 秒（不足 10 分钟）-> not_ready", () => {
+  it("4 分 59 秒（不足 5 分钟）-> not_ready", () => {
     expect(
       decideFirstSettlement(
-        makeInput({ server_now: new Date(FINISH_AT.getTime() + TEN_MINUTES_MS - 1000) }),
+        makeInput({ server_now: new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS - 1000) }),
       ),
     ).toEqual({ kind: "not_ready", code: FirstSettlementCode.NotReady });
   });
 
-  it("超过 10 分钟 -> start", () => {
+  it("超过 5 分钟 -> start", () => {
     expect(
       decideFirstSettlement(
-        makeInput({ server_now: new Date(FINISH_AT.getTime() + TEN_MINUTES_MS + 60_000) }),
+        makeInput({ server_now: new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS + 60_000) }),
       ),
     ).toEqual({ kind: "start", code: FirstSettlementCode.Start });
   });
@@ -156,14 +156,14 @@ describe("decideFirstSettlement - 首次结算状态决策", () => {
     ).toEqual({ kind: "not_ready", code: FirstSettlementCode.NotReady });
   });
 
-  it("无分 waiting 且已过 10 分钟保护期仍 -> not_ready", () => {
+  it("无分 waiting 且已过 5 分钟保护期仍 -> not_ready", () => {
     expect(
       decideFirstSettlement(
         makeInput({
           result_version: 0,
           regular_home_score: null,
           regular_away_score: null,
-          server_now: new Date(FINISH_AT.getTime() + TEN_MINUTES_MS + 60_000),
+          server_now: new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS + 60_000),
         }),
       ),
     ).toEqual({ kind: "not_ready", code: FirstSettlementCode.NotReady });

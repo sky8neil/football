@@ -309,6 +309,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
           home_score: { type: "int", required: true, min: 0, max: 99 },
           away_score: { type: "int", required: true, min: 0, max: 99 },
           seen_at: { type: "date", required: true },
+          confirm_ms: { type: "int", required: false },
         },
       },
       control_mode: {

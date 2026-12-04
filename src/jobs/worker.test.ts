@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  JOBS_WORKER_TICK_TIMEOUT_MS,
   WORKER_ACTIVE_INTERVAL_MS,
   WORKER_MAX_IDLE_SLEEP_MS,
   WORKER_PRE_MATCH_WINDOW_MS,
@@ -73,6 +74,10 @@ async function flush(): Promise<void> {
 }
 
 describe("jobs worker", () => {
+  it("uses a 90s default watchdog timeout", () => {
+    expect(JOBS_WORKER_TICK_TIMEOUT_MS).toBe(90_000);
+  });
+
   it("aligns ticks to the next natural minute and runs the realtime tick", async () => {
     let nowMs = Date.parse("2026-12-02T00:00:12.000Z");
     const now = () => new Date(nowMs);
@@ -262,7 +267,7 @@ describe("jobs worker", () => {
       runTick,
       setTimer: timers.setTimer,
       clearTimer: timers.clearTimer,
-      tickTimeoutMs: 150_000,
+      tickTimeoutMs: 90_000,
       setTickTimeout: tickTimers.setTimer,
       clearTickTimeout: tickTimers.clearTimer,
       onFatal,
@@ -272,7 +277,7 @@ describe("jobs worker", () => {
     timers.fire();
     await flush();
     expect(runTick).toHaveBeenCalledTimes(1);
-    expect(tickTimers.delayMs).toBe(150_000);
+    expect(tickTimers.delayMs).toBe(90_000);
 
     tickTimers.fire();
     await flush();
@@ -281,7 +286,7 @@ describe("jobs worker", () => {
     expect(onFatal.mock.calls[0]?.[0]).toBeInstanceOf(Error);
     expect(log).toHaveBeenCalledWith({
       event: "jobs_worker_tick_timeout",
-      timeout_ms: 150_000,
+      timeout_ms: 90_000,
     });
     expect(timers.clearTimer).not.toHaveBeenCalled();
     expect(timers.setTimer).toHaveBeenCalledTimes(1);
@@ -578,7 +583,7 @@ describe("jobs worker heartbeat", () => {
         didWork: true,
         settlementChecked: true,
         settlementHadWork: true,
-        dueMatchPoll: { bucket: "ran", due: 1, polled: 1, updated: 1, frozen: 1, recheckChecked: 0, errors: 0 },
+        dueMatchPoll: { bucket: "ran", due: 1, polled: 1, updated: 1, frozen: 1, deferred: 0, recheckChecked: 0, errors: 0 },
       },
     }));
     const heartbeat = log.mock.calls
@@ -605,6 +610,7 @@ describe("jobs worker heartbeat", () => {
           polled: 0,
           updated: 0,
           frozen: 0,
+          deferred: 0,
           recheckChecked: 1,
           recheckErrors: 1,
           errors: 0,
@@ -636,6 +642,7 @@ describe("jobs worker heartbeat", () => {
           polled: 1,
           updated: 1,
           frozen: 1,
+          deferred: 0,
           recheckChecked: 0,
           recheckErrors: 0,
           secondConfirmChecked: 0,
@@ -847,7 +854,7 @@ describe("jobs worker heartbeat", () => {
       runTick: vi.fn(async () => result()),
       setTimer: timers.setTimer,
       clearTimer: timers.clearTimer,
-      tickTimeoutMs: 150_000,
+      tickTimeoutMs: 90_000,
       setTickTimeout: tickTimers.setTimer,
       clearTickTimeout: tickTimers.clearTimer,
       onFatal,
@@ -857,14 +864,14 @@ describe("jobs worker heartbeat", () => {
     timers.fire();
     await flush();
 
-    expect(tickTimers.delayMs).toBe(150_000);
+    expect(tickTimers.delayMs).toBe(90_000);
     tickTimers.fire();
     await flush();
 
     expect(onFatal).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith({
       event: "jobs_worker_tick_timeout",
-      timeout_ms: 150_000,
+      timeout_ms: 90_000,
     });
     expect(timers.setTimer).toHaveBeenCalledTimes(1);
     expect(timers.clearTimer).not.toHaveBeenCalled();

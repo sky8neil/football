@@ -87,6 +87,7 @@ describe("pollDueMatches", () => {
       polled: 2,
       updated: 2,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -122,6 +123,7 @@ describe("pollDueMatches", () => {
       polled: 2,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -191,6 +193,7 @@ describe("pollDueMatches", () => {
       polled: 0,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -423,6 +426,7 @@ describe("pollDueMatches", () => {
       polled: 0,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
@@ -1572,5 +1576,103 @@ describe("pollDueMatches recheck 每轮比赛日配额", () => {
     ]);
     const skipped = await repo.matches.findById("00000000-0000-4000-8000-000000000801");
     expect(skipped).toEqual(matches[0]);
+  });
+});
+
+describe("pollDueMatches tick 预算与优先级", () => {
+  it("超过 45s deadline 时剩余比赛 defer，不抛错且不写库", async () => {
+    const repo = new InMemoryRepository();
+    const first = makeMatch("00000000-0000-4000-8000-000000000901", new Date(NOW.getTime() - 60_000));
+    const second = makeMatch("00000000-0000-4000-8000-000000000902", new Date(NOW.getTime() - 60_000));
+    first.match_status = "live";
+    second.match_status = "live";
+    await repo.matches.insert(first);
+    await repo.matches.insert(second);
+    const observed: string[] = [];
+    const observe = vi.fn(async (match: Match) => {
+      observed.push(match.match_id);
+      return IN_PLAY;
+    });
+    const log = vi.fn();
+    let clockCall = 0;
+    const clockMs = () => {
+      clockCall += 1;
+      // deadline 计算 -> 0；第一场检查 -> 1s；第二场检查 -> 已超 45s。
+      if (clockCall === 1) return 0;
+      if (clockCall === 2) return 1_000;
+      return 45_001;
+    };
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe,
+      serverNow: NOW,
+      log,
+      tickBudgetMs: 45_000,
+      clockMs,
+    });
+
+    expect(result).toMatchObject({
+      bucket: "ran",
+      due: 2,
+      polled: 1,
+      updated: 1,
+      deferred: 1,
+      errors: [],
+    });
+    expect(observed).toEqual(["00000000-0000-4000-8000-000000000901"]);
+    expect(await repo.matches.findById(second.match_id)).toEqual(second);
+    expect(log).toHaveBeenCalledWith({
+      event: "due_match_poll_deferred_by_deadline",
+      match_id: second.match_id,
+      deadline_ms: 45_000,
+    });
+  });
+
+  it("直播场次排在 oneHourRecheck 复查场次之前", async () => {
+    const repo = new InMemoryRepository();
+    const recheckMatch = makeMatch(
+      "00000000-0000-4000-8000-000000000911",
+      new Date(NOW.getTime() - 60_000),
+    );
+    recheckMatch.recheck_at = new Date(NOW.getTime() - 60_000);
+    const liveMatch = makeMatch(
+      "00000000-0000-4000-8000-000000000912",
+      new Date(NOW.getTime() - 60_000),
+    );
+    liveMatch.match_status = "live";
+    liveMatch.recheck_at = null;
+    // 故意先插入复查场次，验证排序而不是插入顺序。
+    await repo.matches.insert(recheckMatch);
+    await repo.matches.insert(liveMatch);
+    const order: string[] = [];
+    const observe = vi.fn(async (match: Match) => {
+      order.push(match.match_id);
+      return IN_PLAY;
+    });
+    const recheckObserve = vi.fn(async (match: Match) => {
+      order.push(match.match_id);
+      return {
+        primary: {
+          provider: "5dollar",
+          match_status: "finished" as const,
+          regular_home_score: 2,
+          regular_away_score: 1,
+          raw: {},
+        },
+        secondary: null,
+      };
+    });
+
+    await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe,
+      serverNow: NOW,
+      oneHourRecheck: { repo, observe: recheckObserve },
+    });
+
+    expect(order).toEqual([liveMatch.match_id, recheckMatch.match_id]);
   });
 });

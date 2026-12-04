@@ -48,6 +48,7 @@ export interface JobsTickWorkerMetadata {
     polled: number;
     updated: number;
     frozen: number;
+    deferred: number;
     recheckChecked: number;
     recheckErrors?: number;
     secondConfirmChecked?: number;
@@ -303,6 +304,7 @@ export async function executeJobsTick(
             polled: dueMatchPoll.polled,
             updated: dueMatchPoll.updated,
             frozen: dueMatchPoll.frozen,
+            deferred: dueMatchPoll.deferred,
             recheckChecked: dueMatchPoll.recheck.checked,
             recheckErrors: recheckErrors.length,
             secondConfirmChecked: dueMatchPoll.second_confirm.checked,

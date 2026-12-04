@@ -277,23 +277,25 @@ describe("applyMatchPollSchedule", () => {
 
     const stored = await repo.matches.findById(match.match_id);
     expect(result).toEqual({
-      next_poll_at: new Date("2026-12-01T21:45:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:41:00.000Z"),
       finish_first_seen_at: now,
       finish_first_snapshot: {
         provider: "5dollar",
         home_score: 2,
         away_score: 1,
         seen_at: now,
+        confirm_ms: 60_000,
       },
       finish_confirmation: "waiting",
     });
-    expect(stored?.next_poll_at).toEqual(new Date("2026-12-01T21:45:00.000Z"));
+    expect(stored?.next_poll_at).toEqual(new Date("2026-12-01T21:41:00.000Z"));
     expect(stored?.finish_first_seen_at).toEqual(now);
     expect(stored?.finish_first_snapshot).toEqual({
       provider: "5dollar",
       home_score: 2,
       away_score: 1,
       seen_at: now,
+      confirm_ms: 60_000,
     });
     expect(stored?.updated_at).toEqual(now);
     expect(stored?.regular_home_score).toBe(0);
@@ -740,7 +742,7 @@ describe("applyMatchPollSchedule", () => {
     );
     expect(freeze).not.toHaveBeenCalled();
     expect(restarted.finish_confirmation).toBe("waiting");
-    expect(restarted.next_poll_at).toEqual(new Date("2026-12-01T21:52:00.000Z"));
+    expect(restarted.next_poll_at).toEqual(new Date("2026-12-01T21:48:00.000Z"));
 
     let updatedRow = structuredClone(match);
     const updateOnlyRepo = {

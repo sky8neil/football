@@ -481,6 +481,36 @@ describe("createCloudFunctionHandler request_id and envelope", () => {
     ]);
   });
 
+  it("maps a pg connection timeout to 503 with Retry-After instead of a 500", async () => {
+    const logs: CloudFunctionLogEntry[] = [];
+    const { handler } = createHandler({
+      assemble: async () => {
+        throw new Error("Connection terminated due to connection timeout");
+      },
+      log: (entry) => {
+        logs.push(entry);
+      },
+    });
+
+    const response = await handler({ method: "GET", path: "/v1/matches" }, {});
+
+    expect(response.result.status).toBe(503);
+    expect(response.result.body).toEqual(expect.objectContaining({
+      code: "SERVICE_UNAVAILABLE",
+      request_id: expect.any(String),
+    }));
+    expect(response.result.headers).toEqual({ "Retry-After": "1" });
+    expect(logs).toEqual([
+      expect.objectContaining({
+        method: "GET",
+        path: "/v1/matches",
+        status: 503,
+        code: "SERVICE_UNAVAILABLE",
+        request_id: expect.any(String),
+      }),
+    ]);
+  });
+
   it("maps a thrown VALIDATION_ERROR the same way as mapErrorToHttp", async () => {
     const thrown = validationError("不支持的请求");
     const { handler } = createHandler({

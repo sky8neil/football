@@ -28,16 +28,32 @@ describe("computeNextPollAt", () => {
     expect(computeNextPollAt(legacy, null, due)).toEqual({ next_poll_at: due });
   });
 
-  it("schedules 3 minutes later when a pre-match poll still sees not started", () => {
+  it("polls every 60s inside the kickoff window when a pre-match poll still sees not started", () => {
     const now = new Date("2026-12-01T19:57:00.000Z");
     expect(computeNextPollAt(scheduledMatch(), { live_phase: MatchLivePhase.PreMatch }, now))
-      .toEqual({ next_poll_at: new Date("2026-12-01T20:00:00.000Z") });
+      .toEqual({ next_poll_at: new Date("2026-12-01T19:58:00.000Z") });
     expect(computeNextPollAt(scheduledMatch(), { match_status: MatchStatus.Scheduled }, now))
-      .toEqual({ next_poll_at: new Date("2026-12-01T20:00:00.000Z") });
+      .toEqual({ next_poll_at: new Date("2026-12-01T19:58:00.000Z") });
 
     const early = new Date("2026-12-01T18:00:00.000Z");
     expect(computeNextPollAt(scheduledMatch(), { match_status: MatchStatus.Scheduled }, early))
       .toEqual({ next_poll_at: new Date("2026-12-01T19:57:00.000Z") });
+  });
+
+  it("keeps 60s cadence until 10 minutes after kickoff, then falls back to 3 minutes", () => {
+    const justAfterWindow = new Date("2026-12-01T20:10:00.001Z");
+    expect(computeNextPollAt(
+      scheduledMatch({ match_status: MatchStatus.Scheduled }),
+      { match_status: MatchStatus.Scheduled },
+      justAfterWindow,
+    )).toEqual({ next_poll_at: new Date("2026-12-01T20:13:00.001Z") });
+
+    const atWindowEdge = new Date("2026-12-01T20:10:00.000Z");
+    expect(computeNextPollAt(
+      scheduledMatch({ match_status: MatchStatus.Scheduled }),
+      { match_status: MatchStatus.Scheduled },
+      atWindowEdge,
+    )).toEqual({ next_poll_at: new Date("2026-12-01T20:11:00.000Z") });
   });
 
   it.each([
@@ -116,7 +132,8 @@ describe("computeNextPollAt", () => {
   });
 
   const firstSeen = new Date("2026-12-01T21:40:00.000Z");
-  const confirmAt = new Date("2026-12-01T21:45:00.000Z");
+  const confirmAt = new Date("2026-12-01T21:41:00.000Z");
+  const fallbackConfirmAt = new Date("2026-12-01T21:45:00.000Z");
 
   function finishState(
     overrides: Partial<MatchPollScheduleState> = {},
@@ -137,8 +154,20 @@ describe("computeNextPollAt", () => {
     };
   }
 
-  function snapshot(home = 1, away = 0, provider = "5dollar", seen = firstSeen) {
-    return { provider, home_score: home, away_score: away, seen_at: seen };
+  function snapshot(
+    home = 1,
+    away = 0,
+    provider = "5dollar",
+    seen = firstSeen,
+    confirmMs = 60_000,
+  ) {
+    return {
+      provider,
+      home_score: home,
+      away_score: away,
+      seen_at: seen,
+      confirm_ms: confirmMs,
+    };
   }
 
   it.each([
@@ -186,13 +215,13 @@ describe("computeNextPollAt", () => {
     }), firstSeen).finish_first_snapshot).toEqual(snapshot(0, 0));
   });
 
-  it("keeps waiting until five minutes have passed with the same source and score", () => {
+  it("keeps waiting until one minute has passed with the same source and score", () => {
     const state = finishState({
       finish_first_seen_at: firstSeen,
       finish_first_snapshot: snapshot(),
       next_poll_at: confirmAt,
     });
-    expect(computeNextPollAt(state, observedFinish(), new Date("2026-12-01T21:44:59.999Z")))
+    expect(computeNextPollAt(state, observedFinish(), new Date("2026-12-01T21:40:59.999Z")))
       .toEqual({ next_poll_at: confirmAt, finish_confirmation: "waiting" });
     expect(computeNextPollAt(state, observedFinish(), confirmAt))
       .toEqual({ finish_confirmation: "ready_to_freeze" });
@@ -205,8 +234,33 @@ describe("computeNextPollAt", () => {
       .toEqual({ finish_confirmation: "ready_to_freeze" });
   });
 
-  it("resets the snapshot and waits another five minutes when the same source score changes", () => {
-    const early = new Date("2026-12-01T21:42:00.000Z");
+  it("uses the persisted confirm_ms so next_poll_at and the due check stay consistent", () => {
+    const state = finishState({
+      finish_first_seen_at: firstSeen,
+      finish_first_snapshot: snapshot(1, 0, "5dollar", firstSeen, 300_000),
+      next_poll_at: fallbackConfirmAt,
+    });
+    expect(computeNextPollAt(state, observedFinish(), new Date("2026-12-01T21:42:00.000Z")))
+      .toEqual({ next_poll_at: fallbackConfirmAt, finish_confirmation: "waiting" });
+    expect(computeNextPollAt(state, observedFinish(), fallbackConfirmAt))
+      .toEqual({ finish_confirmation: "ready_to_freeze" });
+  });
+
+  it("keeps the five-minute confirm for a non-main provider even without the fallback flag", () => {
+    expect(computeNextPollAt(
+      scheduledMatch({ match_status: MatchStatus.Live }),
+      observedFinish({ provider: "sportapi" }),
+      firstSeen,
+    )).toEqual({
+      next_poll_at: fallbackConfirmAt,
+      finish_first_seen_at: firstSeen,
+      finish_first_snapshot: snapshot(1, 0, "sportapi", firstSeen, 300_000),
+      finish_confirmation: "waiting",
+    });
+  });
+
+  it("resets the snapshot and waits another minute when the same source score changes", () => {
+    const early = new Date("2026-12-01T21:40:30.000Z");
     const changedAt = confirmAt;
     const state = finishState({
       finish_first_seen_at: firstSeen,
@@ -217,7 +271,7 @@ describe("computeNextPollAt", () => {
       regular_home_score: 1,
       regular_away_score: 1,
     }), early)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:41:30.000Z"),
       finish_first_seen_at: early,
       finish_first_snapshot: snapshot(1, 1, "5dollar", early),
       finish_confirmation: "waiting",
@@ -226,7 +280,7 @@ describe("computeNextPollAt", () => {
       regular_home_score: 2,
       regular_away_score: 0,
     }), changedAt)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:50:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:42:00.000Z"),
       finish_first_seen_at: changedAt,
       finish_first_snapshot: snapshot(2, 0, "5dollar", changedAt),
       finish_confirmation: "waiting",
@@ -234,9 +288,9 @@ describe("computeNextPollAt", () => {
     expect(computeNextPollAt(finishState({
       finish_first_seen_at: changedAt,
       finish_first_snapshot: snapshot(2, 0, "5dollar", changedAt),
-    }), observedFinish({ regular_home_score: 2, regular_away_score: 0 }), new Date("2026-12-01T21:49:00.000Z")))
+    }), observedFinish({ regular_home_score: 2, regular_away_score: 0 }), new Date("2026-12-01T21:41:59.999Z")))
       .toEqual({
-        next_poll_at: new Date("2026-12-01T21:50:00.000Z"),
+        next_poll_at: new Date("2026-12-01T21:42:00.000Z"),
         finish_confirmation: "waiting",
       });
   });
@@ -289,9 +343,9 @@ describe("computeNextPollAt", () => {
       provider: "bsd",
       fallback_source: true,
     }), confirmAt)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:50:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:46:00.000Z"),
       finish_first_seen_at: confirmAt,
-      finish_first_snapshot: snapshot(1, 0, "bsd", confirmAt),
+      finish_first_snapshot: snapshot(1, 0, "bsd", confirmAt, 300_000),
       finish_confirmation: "waiting",
     });
     expect(computeNextPollAt(pending, observedFinish({
@@ -304,14 +358,14 @@ describe("computeNextPollAt", () => {
 
   it("freezes fallback BSD only when the second finish repeats the same score after five minutes", () => {
     const bsdSeen = confirmAt;
-    const bsdConfirm = new Date("2026-12-01T21:50:00.000Z");
+    const bsdConfirm = new Date("2026-12-01T21:46:00.000Z");
     const state = finishState({
       finish_first_seen_at: bsdSeen,
-      finish_first_snapshot: snapshot(1, 0, "bsd", bsdSeen),
+      finish_first_snapshot: snapshot(1, 0, "bsd", bsdSeen, 300_000),
       next_poll_at: bsdConfirm,
     });
     const fallback = observedFinish({ provider: "bsd", fallback_source: true });
-    expect(computeNextPollAt(state, fallback, new Date("2026-12-01T21:49:00.000Z")))
+    expect(computeNextPollAt(state, fallback, new Date("2026-12-01T21:45:00.000Z")))
       .toEqual({ next_poll_at: bsdConfirm, finish_confirmation: "waiting" });
     expect(computeNextPollAt(state, fallback, bsdConfirm))
       .toEqual({ finish_confirmation: "ready_to_freeze" });
@@ -321,9 +375,9 @@ describe("computeNextPollAt", () => {
       regular_home_score: 3,
       regular_away_score: 2,
     }), bsdConfirm)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:55:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:51:00.000Z"),
       finish_first_seen_at: bsdConfirm,
-      finish_first_snapshot: snapshot(3, 2, "bsd", bsdConfirm),
+      finish_first_snapshot: snapshot(3, 2, "bsd", bsdConfirm, 300_000),
       finish_confirmation: "waiting",
     });
   });
@@ -340,7 +394,7 @@ describe("computeNextPollAt", () => {
       regular_home_score: 1,
       regular_away_score: 0,
     }, confirmAt)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:46:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:42:00.000Z"),
       finish_first_seen_at: null,
       finish_first_snapshot: null,
     });
@@ -372,15 +426,15 @@ describe("computeNextPollAt", () => {
       regular_home_score: 2,
       regular_away_score: 1,
     }), now)).toEqual({
-      next_poll_at: new Date("2026-12-01T21:51:00.000Z"),
+      next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
       finish_first_seen_at: now,
       finish_first_snapshot: snapshot(2, 1, "5dollar", now),
       finish_confirmation: "waiting",
     });
   });
 
-  it("keeps the original due time on a cross-source finish before five minutes", () => {
-    const now = new Date("2026-12-01T21:44:00.000Z");
+  it("keeps the original due time on a cross-source finish before one minute", () => {
+    const now = new Date("2026-12-01T21:40:30.000Z");
     const state = finishState({
       finish_first_seen_at: firstSeen,
       finish_first_snapshot: snapshot(1, 0, "bsd", firstSeen),
@@ -442,7 +496,7 @@ describe("computeNextPollAt", () => {
       expect(change.finish_confirmation).toBeUndefined();
     });
 
-    it("2 & 3. restarts a full 5-minute wait after withdrawal and only freezes once 5 minutes elapse from the new anchor", () => {
+    it("2 & 3. restarts a full 1-minute wait after withdrawal and only freezes once 60s elapse from the new anchor", () => {
       const clearedState = scheduledMatch({
         match_status: MatchStatus.Live,
         finish_first_seen_at: null,
@@ -452,13 +506,13 @@ describe("computeNextPollAt", () => {
       const reFinishAt = new Date("2026-12-01T21:47:00.000Z");
       const restarted = computeNextPollAt(clearedState, observedFinish(), reFinishAt);
       expect(restarted).toEqual({
-        next_poll_at: new Date("2026-12-01T21:52:00.000Z"),
+        next_poll_at: new Date("2026-12-01T21:48:00.000Z"),
         finish_first_seen_at: reFinishAt,
         finish_first_snapshot: snapshot(1, 0, "5dollar", reFinishAt),
         finish_confirmation: "waiting",
       });
 
-      const beforeDue = new Date("2026-12-01T21:51:59.999Z");
+      const beforeDue = new Date("2026-12-01T21:47:59.999Z");
       const waitingState = scheduledMatch({
         match_status: MatchStatus.Live,
         finish_first_seen_at: restarted.finish_first_seen_at!,
@@ -466,11 +520,11 @@ describe("computeNextPollAt", () => {
         next_poll_at: restarted.next_poll_at!,
       });
       expect(computeNextPollAt(waitingState, observedFinish(), beforeDue)).toEqual({
-        next_poll_at: new Date("2026-12-01T21:52:00.000Z"),
+        next_poll_at: new Date("2026-12-01T21:48:00.000Z"),
         finish_confirmation: "waiting",
       });
 
-      const newConfirmAt = new Date("2026-12-01T21:52:00.000Z");
+      const newConfirmAt = new Date("2026-12-01T21:48:00.000Z");
       expect(computeNextPollAt(waitingState, observedFinish(), newConfirmAt)).toEqual({
         finish_confirmation: "ready_to_freeze",
       });
@@ -526,7 +580,7 @@ describe("computeNextPollAt", () => {
         observedFinish({ regular_home_score: 2, regular_away_score: 0 }),
         withdrawnAt,
       )).toEqual({
-        next_poll_at: new Date("2026-12-01T21:51:00.000Z"),
+        next_poll_at: new Date("2026-12-01T21:47:00.000Z"),
         finish_first_seen_at: withdrawnAt,
         finish_first_snapshot: snapshot(2, 0, "5dollar", withdrawnAt),
         finish_confirmation: "waiting",

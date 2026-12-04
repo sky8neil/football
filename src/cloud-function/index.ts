@@ -13,7 +13,11 @@
  * 显式注入，不再改动 config.environment，避免 prod→dev 降级；生产身份仍只认
  * context.OPENID。
  */
-import { makeRequestId, mapErrorToHttp } from "../api/v1/validation.js";
+import {
+  isConnectionUnavailableError,
+  makeRequestId,
+  mapErrorToHttp,
+} from "../api/v1/validation.js";
 import { DomainError } from "../domain/errors.js";
 import type {
   GatewayRequestInput,
@@ -217,6 +221,28 @@ export function createCloudFunctionHandler(
         return { result: mapped };
       }
       const diagnostic = deps.classifyError?.(err);
+      if (isConnectionUnavailableError(err)) {
+        const mapped = mapErrorToHttp(
+          new DomainError("SERVICE_UNAVAILABLE", "服务暂时不可用，请稍后重试"),
+          requestId,
+        );
+        deps.log?.({
+          ...logEntry(requestId, method, path, mapped.status, mapped.body.code),
+          ...(diagnostic ? {
+            diag_code: diagnostic.diag_code,
+            layer: diagnostic.layer,
+            hint: diagnostic.hint,
+            sdk_code: diagnostic.sdk_code,
+          } : {}),
+        });
+        return {
+          result: {
+            status: mapped.status,
+            body: mapped.body,
+            headers: { "Retry-After": "1" },
+          },
+        };
+      }
       deps.log?.({
         ...logEntry(requestId, method, path, 500, "INTERNAL_ERROR"),
         ...(diagnostic ? {

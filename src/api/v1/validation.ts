@@ -23,6 +23,7 @@ export interface HttpErrorEnvelope {
 export interface MappedHttpError {
   status: number;
   body: HttpErrorEnvelope;
+  headers?: Record<string, string>;
 }
 
 export function makeRequestId(): string {
@@ -85,6 +86,7 @@ const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   GROUP_OWNED_LIMIT_REACHED: 409,
   GROUP_OWNER_CANNOT_LEAVE: 409,
   PROVIDER_UNAVAILABLE: 503,
+  SERVICE_UNAVAILABLE: 503,
   RATE_LIMITED: 429,
   INTERNAL_ERROR: 500,
 };
@@ -137,4 +139,45 @@ export function mapErrorToHttp(error: unknown, requestId: string): MappedHttpErr
 /** 预测提交成功响应状态：首次创建 201，幂等重放 200。 */
 export function submitPredictionStatus(result: { created: boolean }): 200 | 201 {
   return result.created ? 201 : 200;
+}
+
+const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ECONNABORTED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "57P01",
+  "57P02",
+  "57P03",
+  "53300",
+]);
+
+/**
+ * 判断是否为「取不到数据库连接 / 连接中断」类瞬时错误。
+ * 命中后对外返回 503 + Retry-After，而不是 500。
+ */
+export function isConnectionUnavailableError(error: unknown): boolean {
+  if (error === null || error === undefined) return false;
+  const code = typeof error === "object" && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  if (typeof code === "string") {
+    const normalized = code.trim().toUpperCase();
+    if (CONNECTION_ERROR_CODES.has(normalized) || normalized.startsWith("08")) {
+      return true;
+    }
+  }
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "string"
+      ? error
+      : "";
+  return /connection terminated due to connection timeout|timeout exceeded when trying to connect|connection terminated unexpectedly|client has encountered a connection error|server closed the connection unexpectedly/i
+    .test(message);
 }

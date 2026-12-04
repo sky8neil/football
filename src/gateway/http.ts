@@ -123,8 +123,14 @@ function writeJson(
   res: http.ServerResponse,
   status: number,
   body: unknown,
+  headers?: Record<string, string>,
 ): void {
   res.statusCode = status;
+  if (headers !== undefined) {
+    for (const [name, value] of Object.entries(headers)) {
+      res.setHeader(name, value);
+    }
+  }
   if (status === 204) {
     res.end();
     return;
@@ -393,14 +399,14 @@ export async function startGatewayServer(options: {
           ...(adminConsumedJtis !== undefined ? { admin_consumed_jtis: adminConsumedJtis } : {}),
           ...(wechatHttp !== undefined ? { wechat_http: wechatHttp } : {}),
         });
-        writeJson(res, result.status, result.body);
+        writeJson(res, result.status, result.body, result.headers);
       } catch (err) {
         if (err instanceof GatewayHttpError) {
           writeGatewayHttpError(req, res, err);
           return;
         }
         const mapped = mapErrorToHttp(err, makeRequestId());
-        writeJson(res, mapped.status, mapped.body);
+        writeJson(res, mapped.status, mapped.body, mapped.headers);
       }
     })();
   });
