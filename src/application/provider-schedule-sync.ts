@@ -31,7 +31,10 @@ export type ProviderScheduleSyncOutcome =
   | {
       kind: "skipped";
       match_id: null;
-      reason: "team_mapping_missing" | "inactive_team_mapped";
+      reason:
+        | "team_mapping_missing"
+        | "inactive_team_mapped"
+        | "stale_non_terminal_fixture";
       provider_match_id: string;
     };
 
@@ -150,7 +153,28 @@ function discoveredSnapshot(
   };
 }
 
-type ScheduleSkipReason = "team_mapping_missing" | "inactive_team_mapped";
+type ScheduleSkipReason =
+  | "team_mapping_missing"
+  | "inactive_team_mapped"
+  | "stale_non_terminal_fixture";
+
+/** 赛程发现允许建档的最长过期窗口：超过 7 天且上游仍未给出终态的 fixture 不再建档。 */
+export const STALE_NON_TERMINAL_FIXTURE_GRACE_MS = 7 * 24 * 3600 * 1000;
+
+const NON_TERMINAL_FIXTURE_STATUS_KINDS: ReadonlySet<ProviderFixture["status"]["kind"]> =
+  new Set(["scheduled", "live", "missing", "unexpected"]);
+
+/** 上游未给终态、且开球已过去超过 7 天的 fixture 会变成无法自愈的轮询对象。 */
+export function isStaleNonTerminalFixture(
+  fixture: ProviderFixture,
+  serverNow: Date,
+): boolean {
+  if (fixture.kickoffAt === null) return false;
+  if (!(fixture.kickoffAt.getTime() < serverNow.getTime() - STALE_NON_TERMINAL_FIXTURE_GRACE_MS)) {
+    return false;
+  }
+  return NON_TERMINAL_FIXTURE_STATUS_KINDS.has(fixture.status.kind);
+}
 
 /**
  * 赛程发现遇到未映射 / 指向失活球队时写非阻塞异常并单场跳过，不阻断同批其他比赛。
@@ -202,6 +226,42 @@ async function persistTeamSkipAnomaly(
     AnomalyType.ProviderDataInvalid,
     { open: true, blocking: false },
     details,
+    serverNow,
+  );
+}
+
+/**
+ * 过期非终态 fixture 不建档，但保留一条非阻塞异常供人工/后续排查。
+ * 使用确定性 UUID 作为合成 match_id，保证同一场比赛反复 sync 只维护一条异常。
+ */
+async function persistStaleNonTerminalFixtureAnomaly(
+  tx: UnitOfWork,
+  fixture: ProviderFixture,
+  leagueId: string,
+  seasonId: string | null,
+  serverNow: Date,
+): Promise<void> {
+  if (tx.anomalies === undefined) return;
+  const provider = fixture.provider ?? Provider.ApiFootball;
+  const syntheticMatchId = deterministicUuid(
+    `stale_non_terminal_fixture:${provider}:${fixture.providerMatchId}`,
+  );
+  await persistAnomalyInTransaction(
+    tx,
+    syntheticMatchId,
+    AnomalyType.ProviderDataInvalid,
+    { open: true, blocking: false },
+    {
+      entity_type: "fixture",
+      reason: "stale_non_terminal_fixture",
+      provider,
+      provider_match_id: fixture.providerMatchId,
+      kickoff_at: fixture.kickoffAt,
+      league_id: leagueId,
+      season_id: seasonId,
+      status_kind: fixture.status.kind,
+      source_league_id: fixture.leagueProviderId,
+    },
     serverNow,
   );
 }
@@ -362,6 +422,30 @@ export class ProviderScheduleSyncService {
             kind: "skipped",
             match_id: null,
             reason: "inactive_team_mapped",
+            provider_match_id: fixture.providerMatchId,
+          },
+        };
+      }
+
+      // 上游对早已过去的资格赛长期返回 unresolved/TBD：映射后是 scheduled + 未确认开球，
+      // 建档后会被 next_poll_at 兜底无限轮询且永不自愈。这里在入库前直接跳过。
+      if (isStaleNonTerminalFixture(fixture, serverNow)) {
+        await persistStaleNonTerminalFixtureAnomaly(
+          tx,
+          fixture,
+          resolvedLeagueId,
+          resolvedSeasonId,
+          serverNow,
+        );
+        return {
+          cacheKey: null,
+          seasonMatches: [],
+          match: null,
+          merge: false,
+          outcome: {
+            kind: "skipped",
+            match_id: null,
+            reason: "stale_non_terminal_fixture",
             provider_match_id: fixture.providerMatchId,
           },
         };

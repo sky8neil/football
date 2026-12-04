@@ -67,7 +67,10 @@ export interface ProviderFixtureIgnored {
 export interface ProviderFixtureSkipped {
   kind: "skipped";
   match_id: null;
-  reason: "team_mapping_missing" | "inactive_team_mapped";
+  reason:
+    | "team_mapping_missing"
+    | "inactive_team_mapped"
+    | "stale_non_terminal_fixture";
   provider_match_id: string;
 }
 
