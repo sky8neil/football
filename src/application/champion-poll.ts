@@ -8,6 +8,22 @@
 export const CHAMPION_POLL_TIMEOUT_MS = 72 * 60 * 60 * 1000;
 export const CHAMPION_POLL_INTERVAL_MS = 10 * 60 * 1000;
 
+/** 冠军轮询连续失败后的退避梯度：10min → 30min → 1h → 3h。 */
+export const CHAMPION_POLL_BACKOFF_MS = [
+  10 * 60 * 1000,
+  30 * 60 * 1000,
+  60 * 60 * 1000,
+  3 * 60 * 60 * 1000,
+] as const;
+
+export function nextChampionPollDelayMs(attemptsAfterFailure: number): number {
+  const index = Math.min(
+    Math.max(0, attemptsAfterFailure - 1),
+    CHAMPION_POLL_BACKOFF_MS.length - 1,
+  );
+  return CHAMPION_POLL_BACKOFF_MS[index]!;
+}
+
 export type ChampionPollDecision =
   | {
       action: "none";
@@ -117,10 +133,11 @@ export function applyChampionPollResult(
     };
   }
 
+  const nextAttempts = (state.champion_poll_attempts ?? 0) + 1;
   const patch: ChampionPollOutcomePatch = {
     champion_status: "polling",
-    champion_next_poll_at: new Date(now.getTime() + CHAMPION_POLL_INTERVAL_MS),
-    champion_poll_attempts: (state.champion_poll_attempts ?? 0) + 1,
+    champion_next_poll_at: new Date(now.getTime() + nextChampionPollDelayMs(nextAttempts)),
+    champion_poll_attempts: nextAttempts,
   };
   if (!(startedAt instanceof Date)) {
     patch.champion_poll_started_at = now;

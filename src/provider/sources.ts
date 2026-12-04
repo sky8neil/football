@@ -120,7 +120,7 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
     source_id: "5d", provider: Provider.FiveDollar, adapter: "fivedollar",
     base_url: "https://api.5dollarfootballapi.com/v1", key_envs: ["FOOTBALL_PROVIDER_KEY_5D"],
     url_env: "FOOTBALL_PROVIDER_URL_5D", auth: { header: "Authorization", scheme: "bearer" },
-    per_minute: 15, daily_test: 0, daily_prod: 0, hourly_test: 12, hourly_prod: 280, day_boundary: "utc",
+    per_minute: 15, daily_test: 0, daily_prod: 0, hourly_test: 12, hourly_prod: 300, day_boundary: "utc",
     default_leagues: [
       league("5d", "premier_league", "disabled", "primary", "primary", "primary", "disabled"),
       league("5d", "la_liga", "disabled", "primary", "primary", "primary", "disabled"),

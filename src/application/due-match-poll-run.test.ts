@@ -1520,3 +1520,57 @@ describe("runScheduledJobs 完赛冻结保留加时与点球", () => {
     });
   });
 });
+
+describe("pollDueMatches recheck 每轮比赛日配额", () => {
+  function recheckSources() {
+    return {
+      primary: {
+        provider: "5dollar",
+        match_status: "finished" as const,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        raw: {},
+      },
+      secondary: null,
+    };
+  }
+
+  it("按 recheck_at 升序只取前 3 个比赛日，其余场次保持原样", async () => {
+    const repo = new InMemoryRepository();
+    const days = [
+      { id: "00000000-0000-4000-8000-000000000801", kickoff: "2026-08-01", recheck: 1 },
+      { id: "00000000-0000-4000-8000-000000000802", kickoff: "2026-08-02", recheck: 2 },
+      { id: "00000000-0000-4000-8000-000000000803", kickoff: "2026-08-03", recheck: 3 },
+      { id: "00000000-0000-4000-8000-000000000804", kickoff: "2026-08-04", recheck: 5 },
+    ];
+    const matches = days.map((entry) => {
+      const match = makeMatch(entry.id, new Date(NOW.getTime() - 60_000));
+      match.kickoff_at = new Date(`${entry.kickoff}T06:00:00.000Z`);
+      match.recheck_at = new Date(NOW.getTime() - entry.recheck * 60_000);
+      return match;
+    });
+    for (const match of matches) await repo.matches.insert(match);
+    const observed: string[] = [];
+    const recheckObserve = vi.fn(async (match: Match) => {
+      observed.push(match.match_id);
+      return recheckSources();
+    });
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: vi.fn(async () => IN_PLAY),
+      serverNow: NOW,
+      oneHourRecheck: { repo, observe: recheckObserve },
+    });
+
+    expect(result.recheck).toMatchObject({ checked: 3, passed: 3, changed: 0, errors: [] });
+    expect(observed).toEqual([
+      "00000000-0000-4000-8000-000000000802",
+      "00000000-0000-4000-8000-000000000803",
+      "00000000-0000-4000-8000-000000000804",
+    ]);
+    const skipped = await repo.matches.findById("00000000-0000-4000-8000-000000000801");
+    expect(skipped).toEqual(matches[0]);
+  });
+});

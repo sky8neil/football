@@ -394,3 +394,86 @@ describe("applyOneHourRecheck - 复查结果落库", () => {
     expect(await repo.resultReviews.findById(REVIEW_ID)).toEqual(existing);
   });
 });
+
+describe("applyOneHourRecheck - 失败退避与判 missed", () => {
+  async function applyUnavailable(repo: InMemoryRepository, priorAttempts: number) {
+    await repo.matches.insert(makeStoredMatch({ recheck_attempts: priorAttempts }));
+    return applyOneHourRecheck(repo, {
+      input: makeInput({ primary: null }),
+      reviewId: REVIEW_ID,
+      match: APPLY_MATCH,
+    });
+  }
+
+  it("首次失败按 5 分钟后推并累计次数", async () => {
+    const repo = new InMemoryRepository();
+    const result = await applyUnavailable(repo, 0);
+
+    const retryAt = new Date(DUE.getTime() + 5 * 60_000);
+    expect(result).toEqual({ action: "primary_unavailable", retry_at: retryAt, attempts: 1 });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      recheck_status: "pending",
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: DUE,
+    });
+  });
+
+  it("第 5 次失败按 24 小时后推", async () => {
+    const repo = new InMemoryRepository();
+    const result = await applyUnavailable(repo, 4);
+
+    const retryAt = new Date(DUE.getTime() + 24 * 60 * 60_000);
+    expect(result).toEqual({ action: "primary_unavailable", retry_at: retryAt, attempts: 5 });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      recheck_status: "pending",
+      recheck_at: retryAt,
+      recheck_attempts: 5,
+      next_poll_at: retryAt,
+    });
+  });
+
+  it("第 6 次失败判 missed、清空 next_poll_at 并写异常", async () => {
+    const repo = new InMemoryRepository();
+    const result = await applyUnavailable(repo, 5);
+
+    expect(result).toEqual({ action: "primary_unavailable", attempts: 6, recheck_status: "missed" });
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      recheck_status: "missed",
+      recheck_attempts: 6,
+      next_poll_at: null,
+      recheck_at: RECHECK_AT,
+      updated_at: DUE,
+    });
+    const anomaly = await repo.anomalies.findByKey(`${MATCH_ID}:PROVIDER_DATA_INVALID`);
+    expect(anomaly).toMatchObject({
+      match_id: MATCH_ID,
+      type: "PROVIDER_DATA_INVALID",
+      blocking: false,
+      status: "open",
+      details: {
+        reason: "recheck_abandoned",
+        recheck_attempts: 6,
+      },
+    });
+  });
+
+  it("复查成功时把累计失败次数清零", async () => {
+    const repo = new InMemoryRepository();
+    await repo.matches.insert(makeStoredMatch({ recheck_attempts: 3 }));
+
+    const result = await applyOneHourRecheck(repo, {
+      input: makeInput(),
+      reviewId: REVIEW_ID,
+      match: APPLY_MATCH,
+    });
+
+    expect(result.action).toBe("passed");
+    expect(await repo.matches.findById(MATCH_ID)).toMatchObject({
+      recheck_status: "passed",
+      recheck_attempts: 0,
+      next_poll_at: null,
+    });
+  });
+});

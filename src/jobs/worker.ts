@@ -7,6 +7,7 @@ import {
   type JobsTickHandle,
   type JobsTickResult,
 } from "./tick.js";
+import { createDedupLog } from "./log-dedup.js";
 
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
@@ -174,7 +175,8 @@ function summaryDbOps(summary: Record<string, unknown> | undefined): number {
 export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<JobsWorkerHandle> {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
-  const log = options.log ?? stdoutLog;
+  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
+  const log = options.log ?? dedupLog!;
   const setTimer = options.setTimer
     ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
   const clearTimer = options.clearTimer
@@ -394,6 +396,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         await active.catch(() => undefined);
       }
       await closeHandle();
+      dedupLog?.flush();
       log({ event: "jobs_worker_stopped" });
     })();
     return stopPromise;

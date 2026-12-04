@@ -181,6 +181,19 @@ describe("BsdAdapter extra scores and live phase", () => {
     expect(fixtures[2]?.display_minute).toBe(72);
   });
 
+  it("maps unresolved BSD status to TBD without failing the fixture (R2)", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({ status: "unresolved" })]))
+      .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe("TBD");
+
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.fixture.status.kind).toBe("scheduled");
+    expect(normalized.fixture.kickoffConfirmed).toBe(false);
+    expect(normalized.entityFailed).not.toBe(true);
+    expect(normalized.anomalies.some((anomaly) => anomaly.type === "UNEXPECTED_PROVIDER_STATUS")).toBe(false);
+  });
+
   it("keeps unknown BSD statuses fail-closed", async () => {
     const [fixture] = await new BsdAdapter(clientFor([event({ status: "break" })]))
       .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");

@@ -192,7 +192,7 @@ describe("runOneHourRecheckForMatch", () => {
     ]);
   });
 
-  it("主源不可用时不改比赛、不写复查记录、不抛错", async () => {
+  it("主源不可用时不写复查记录、不抛错，并按退避表后推", async () => {
     const repo = new InMemoryRepository();
     const before = makeMatch("00000000-0000-4000-8000-000000000413");
     await repo.matches.insert(before);
@@ -204,8 +204,15 @@ describe("runOneHourRecheckForMatch", () => {
       newReviewId: () => REVIEW_ID,
     }, before);
 
+    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
     expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual(before);
+    expect(await repo.matches.findById(before.match_id)).toEqual({
+      ...before,
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: NOW,
+    });
     expect(await repo.resultReviews.findByMatchId(before.match_id)).toEqual([]);
   });
 });
@@ -563,7 +570,7 @@ describe("F34 一小时复查固定主源", () => {
     return { matchProviderMappings: { findByMatchId: async () => [mapping(matchId, "1100001")] } };
   }
 
-  it("5d 失败且 BSD 与冻结比分一致时仍为 primary_unavailable，不清 next_poll_at", async () => {
+  it("5d 失败且 BSD 与冻结比分一致时仍为 primary_unavailable，并按退避后推", async () => {
     const repo = new InMemoryRepository();
     const before = makeMatch("00000000-0000-4000-8000-000000000451");
     await repo.matches.insert(before);
@@ -590,8 +597,15 @@ describe("F34 一小时复查固定主源", () => {
       newReviewId: () => REVIEW_ID,
     }, before);
 
+    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
     expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual(before);
+    expect(await repo.matches.findById(before.match_id)).toEqual({
+      ...before,
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: NOW,
+    });
     expect(getFixturesFromSource).not.toHaveBeenCalledWith("bsd", expect.anything());
   });
 
@@ -622,7 +636,14 @@ describe("F34 一小时复查固定主源", () => {
     }, before);
 
     expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual(before);
+    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
+    expect(await repo.matches.findById(before.match_id)).toEqual({
+      ...before,
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: NOW,
+    });
     expect(await repo.resultReviews.findByMatchId(before.match_id)).toEqual([]);
   });
 
@@ -705,7 +726,14 @@ describe("F34 一小时复查固定主源", () => {
     }, before);
 
     expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual(before);
+    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
+    expect(await repo.matches.findById(before.match_id)).toEqual({
+      ...before,
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: NOW,
+    });
     expect(getFixturesFromSource).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith({
       event: "one_hour_recheck_primary_source_unknown",
@@ -856,7 +884,14 @@ describe("F36 一小时复查记录状态撤回", () => {
     }, before);
 
     expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual(before);
+    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
+    expect(await repo.matches.findById(before.match_id)).toEqual({
+      ...before,
+      recheck_at: retryAt,
+      recheck_attempts: 1,
+      next_poll_at: retryAt,
+      updated_at: NOW,
+    });
     expect(await repo.resultReviews.findByMatchId(before.match_id)).toEqual([]);
   });
 

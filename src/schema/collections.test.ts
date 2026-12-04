@@ -213,9 +213,11 @@ describe("S0 Collection schema（规范 §21）", () => {
     expect(fields.recheck_status).toMatchObject({
       type: "string",
       nullable: true,
-      enum: ["pending", "passed", "changed"],
+      enum: ["pending", "passed", "changed", "missed"],
     });
     expect(fields.recheck_status?.required).not.toBe(true);
+    expect(fields.recheck_attempts).toMatchObject({ type: "int", min: 0 });
+    expect(fields.recheck_attempts?.required).not.toBe(true);
     expect(fields.result_provider_used).toMatchObject({ type: "string", nullable: true });
     expect(fields.result_provider_used?.required).not.toBe(true);
     expect(fields.extra_home_score).toMatchObject({ type: "int", nullable: true });

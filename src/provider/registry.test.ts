@@ -1184,3 +1184,74 @@ describe("ProviderRegistry", () => {
   });
 
 });
+
+describe("ProviderRegistry 同轮预算拒绝熔断", () => {
+  it("5d 分片被预算拒绝后，同 tick 的其它联赛复用拒绝结果而不重复申请额度", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+      FOOTBALL_SYNC_LEAGUES: "premier_league,la_liga",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const acquire = vi.spyOn(budget, "acquire").mockResolvedValue({
+      allowed: false,
+      reason: "minute_limit",
+      retry_at: new Date("2026-10-11T12:01:00.000Z"),
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const client = new ProviderRegistry({ config, budget, fetchImpl, minimumGapMs: 0 }).asClient();
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const query = (leagueId: string) => ({
+      leagueId,
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-11",
+      jobType: SyncJobType.PostFinishVerify,
+      serverNow: now,
+    });
+
+    await expect(client.getFixtures(query("39"))).rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+    // 让首个联赛排队中的分片请求跑完，再发起同 tick 的第二个联赛。
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const acquiresAfterFirstLeague = acquire.mock.calls.length;
+    await expect(client.getFixtures(query("140"))).rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(acquire.mock.calls.length).toBe(acquiresAfterFirstLeague);
+    expect(acquiresAfterFirstLeague).toBeLessThanOrEqual(3);
+  });
+});
+
+describe("ProviderRegistry 5d LiveMatch 预算拒绝熔断", () => {
+  it("同 tick 第一个联赛被预算拒绝后，后续联赛复用拒绝结果而不重复申请额度", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "5d",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key-only",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const acquire = vi.spyOn(budget, "acquire").mockResolvedValue({
+      allowed: false,
+      reason: "minute_limit",
+      retry_at: new Date("2026-10-11T12:01:00.000Z"),
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const client = new ProviderRegistry({ config, budget, fetchImpl, minimumGapMs: 0 }).asClient();
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const query = (leagueId: string) => ({
+      leagueId,
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-11",
+      jobType: SyncJobType.LiveMatch,
+      serverNow: now,
+    });
+
+    await expect(client.getFixturesFromSource("5d", query("39")))
+      .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+    await expect(client.getFixturesFromSource("5d", query("140")))
+      .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});

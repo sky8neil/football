@@ -536,7 +536,14 @@ export class ProviderRegistry {
         try {
           allLive = await this.liveRequestCache.value;
         } catch (error) {
-          if (this.liveRequestCache?.key === cacheKey) this.liveRequestCache = null;
+          // 与 PostFinishVerify 窗口缓存一致：预算拒绝应在同 tick 内复用，
+          // 避免多联赛依次重复撞限流并刷出 status=0；其它异常仍清缓存重试。
+          if (
+            !(error instanceof ProviderBudgetDeniedError) &&
+            this.liveRequestCache?.key === cacheKey
+          ) {
+            this.liveRequestCache = null;
+          }
           throw error;
         }
         this.pendingLeagueSuccess.set(`${selected.source.source_id}|${league.league_id}|${jobType}`, {
@@ -579,7 +586,14 @@ export class ProviderRegistry {
           try {
             return await pendingWindow;
           } catch (error) {
-            if (this.windowRequestCache.get(cacheKey) === pendingWindow) this.windowRequestCache.delete(cacheKey);
+            // 同轮预算拒绝不是“这一天没数据”：保留缓存键，让同 tick 的后续分片/联赛
+            // 直接复用拒绝结果，避免每个联赛重复撞限流并刷出 status=0 日志。
+            if (
+              !(error instanceof ProviderBudgetDeniedError) &&
+              this.windowRequestCache.get(cacheKey) === pendingWindow
+            ) {
+              this.windowRequestCache.delete(cacheKey);
+            }
             throw error;
           }
         }));
