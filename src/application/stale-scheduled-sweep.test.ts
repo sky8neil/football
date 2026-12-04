@@ -66,30 +66,30 @@ describe("stale scheduled sweep", () => {
     });
   });
 
-  it("恰好 2 天不扫，超过 2 天扫并落终态", async () => {
+  it("恰好 7 天不扫，超过 7 天扫并落终态", async () => {
     const repo = new InMemoryRepository();
     const exactly = new Date(NOW.getTime() - STALE_SCHEDULED_GRACE_MS);
     const over = new Date(exactly.getTime() - 1);
-    await repo.matches.insert(makeMatch("match-exactly-2d", exactly));
-    await repo.matches.insert(makeMatch("match-over-2d", over));
+    await repo.matches.insert(makeMatch("match-exactly-7d", exactly));
+    await repo.matches.insert(makeMatch("match-over-7d", over));
 
     const result = await sweepStaleScheduledMatches(repo, NOW);
     expect(result).toEqual({ scanned: 1, updated: 1, skipped: 0 });
-    expect(await repo.matches.findById("match-exactly-2d")).toMatchObject({
+    expect(await repo.matches.findById("match-exactly-7d")).toMatchObject({
       match_status: MatchStatus.Scheduled,
     });
-    expect(await repo.matches.findById("match-over-2d")).toMatchObject({
+    expect(await repo.matches.findById("match-over-7d")).toMatchObject({
       match_status: MatchStatus.Cancelled,
       recheck_status: "missed",
       next_poll_at: null,
       updated_at: NOW,
     });
-    expect(await repo.anomalies.findByKey(sweepAnomalyKey("match-over-2d"))).toMatchObject({
+    expect(await repo.anomalies.findByKey(sweepAnomalyKey("match-over-7d"))).toMatchObject({
       blocking: false,
       status: "open",
       details: expect.objectContaining({
         reason: "stale_scheduled_swept",
-        match_id: "match-over-2d",
+        match_id: "match-over-7d",
         league_id: "premier_league",
         kickoff_at: over,
         last_status: MatchStatus.Scheduled,
@@ -101,12 +101,12 @@ describe("stale scheduled sweep", () => {
     const repo = new InMemoryRepository();
     await repo.matches.insert(makeMatch(
       "match-cancelled",
-      new Date(NOW.getTime() - 3 * DAY_MS),
+      new Date(NOW.getTime() - 8 * DAY_MS),
       { match_status: MatchStatus.Cancelled, recheck_status: "missed" },
     ));
     await repo.matches.insert(makeMatch(
       "match-rechecked",
-      new Date(NOW.getTime() - 3 * DAY_MS),
+      new Date(NOW.getTime() - 8 * DAY_MS),
       { recheck_status: "pending" },
     ));
 
@@ -123,13 +123,37 @@ describe("stale scheduled sweep", () => {
     });
   });
 
+  it("manual 控制场次即使超期也跳过，不落终态", async () => {
+    const repo = new InMemoryRepository();
+    await repo.matches.insert(makeMatch(
+      "match-manual",
+      new Date(NOW.getTime() - 8 * DAY_MS),
+      { control_mode: "manual" },
+    ));
+    await repo.matches.insert(makeMatch(
+      "match-auto",
+      new Date(NOW.getTime() - 8 * DAY_MS),
+    ));
+
+    const result = await sweepStaleScheduledMatches(repo, NOW);
+
+    expect(result).toEqual({ scanned: 2, updated: 1, skipped: 1 });
+    expect(await repo.matches.findById("match-manual")).toMatchObject({
+      match_status: MatchStatus.Scheduled,
+      control_mode: "manual",
+    });
+    expect(await repo.matches.findById("match-auto")).toMatchObject({
+      match_status: MatchStatus.Cancelled,
+    });
+  });
+
   it("单次最多处理 200 场", async () => {
     const repo = new InMemoryRepository();
     const total = STALE_SCHEDULED_SWEEP_LIMIT + 5;
     for (let index = 0; index < total; index += 1) {
       await repo.matches.insert(makeMatch(
         `match-bulk-${String(index).padStart(3, "0")}`,
-        new Date(NOW.getTime() - 3 * DAY_MS - index * 60_000),
+        new Date(NOW.getTime() - 8 * DAY_MS - index * 60_000),
       ));
     }
 
@@ -152,7 +176,7 @@ describe("stale scheduled sweep", () => {
     const repo = new InMemoryRepository();
     await repo.matches.insert(makeMatch(
       "match-idempotent",
-      new Date(NOW.getTime() - 3 * DAY_MS),
+      new Date(NOW.getTime() - 8 * DAY_MS),
     ));
 
     const first = await sweepStaleScheduledMatches(repo, NOW);
@@ -177,7 +201,7 @@ describe("stale scheduled sweep", () => {
     const repo = new InMemoryRepository();
     await repo.matches.insert(makeMatch(
       "match-log",
-      new Date(NOW.getTime() - 3 * DAY_MS),
+      new Date(NOW.getTime() - 8 * DAY_MS),
     ));
     const log = vi.fn();
     await sweepStaleScheduledMatches(repo, NOW, { log });

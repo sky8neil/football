@@ -1,4 +1,4 @@
-import { MatchLivePhase } from "../domain/enums.js";
+import { MatchLivePhase, MatchStatus } from "../domain/enums.js";
 
 /**
  * 直播分钟数本地推算。
@@ -22,9 +22,28 @@ const PHASE_END_MINUTE: Partial<Record<MatchLivePhase, number>> = {
 };
 
 export interface LiveMinuteState {
+  match_status?: MatchStatus | null;
   live_phase?: MatchLivePhase | null;
   display_minute?: number | null;
   period_started_at?: Date | null;
+}
+
+/** 直播期间 period_started_at 的允许抖动；小于该值不重复写库。 */
+export const PERIOD_START_REWRITE_THRESHOLD_MS = 90_000;
+
+/**
+ * 是否需要改写 period_started_at：
+ * 首次写入、相位切换、或新旧锚点偏差 >= 90s 时才写，避免每分钟无谓更新。
+ */
+export function shouldReplacePeriodStartedAt(
+  previous: Date | null | undefined,
+  next: Date | null,
+  phaseChanged: boolean,
+): boolean {
+  if (next === null) return false;
+  if (!(previous instanceof Date) || !Number.isFinite(previous.getTime())) return true;
+  return phaseChanged ||
+    Math.abs(next.getTime() - previous.getTime()) >= PERIOD_START_REWRITE_THRESHOLD_MS;
 }
 
 /** 由上游分钟数反推该半场开始时间；相位/分钟不适用时返回 null。 */
@@ -51,6 +70,8 @@ export function resolveDisplayMinute(
   const stored = typeof match.display_minute === "number" && Number.isFinite(match.display_minute)
     ? match.display_minute
     : null;
+  // 只有直播态才允许按时钟推算；延期/取消/腰斩后继续推算会把分钟推到半场上限。
+  if (match.match_status !== MatchStatus.Live) return stored;
   const phase = match.live_phase ?? null;
   const base = phase === null ? undefined : PHASE_BASE_MINUTE[phase];
   const started = match.period_started_at;

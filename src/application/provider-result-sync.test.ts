@@ -665,6 +665,41 @@ describe("ProviderResultSyncService", () => {
     ]);
   });
 
+  it("同分 FT 清理残留 live_* 与 period_started_at", async () => {
+    const repo = await setup(
+      {
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Settling,
+        regular_home_score: 2,
+        regular_away_score: 1,
+        result_version: 1,
+        result_source: ResultSource.Provider,
+        finish_detected_at: NOW,
+        live_home_score: 2,
+        live_away_score: 1,
+        live_score_updated_at: NOW,
+        period_started_at: new Date(NOW.getTime() - 60 * 60_000),
+      },
+      makeResult(),
+    );
+    const watched = watchMatchPatch(repo);
+    const later = new Date(NOW.getTime() + 60_000);
+
+    await new ProviderResultSyncService(watched.repo).applyFinishedFixture(
+      makeFixture(),
+      {},
+      later,
+    );
+
+    expect(watched.patches[0]).toMatchObject({
+      live_home_score: null,
+      live_away_score: null,
+      live_score_updated_at: null,
+      period_started_at: null,
+      updated_at: later,
+    });
+  });
+
   it("同分 FT 在 finish_detected_at 缺失时补齐，且不改结果账本", async () => {
     const repo = await setup(
       {

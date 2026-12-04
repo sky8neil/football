@@ -616,6 +616,27 @@ describe("ProviderStatusSyncService", () => {
     ]);
   });
 
+  it("live -> abandoned 时清空 live_* 与 period_started_at", async () => {
+    const { repo } = await setup(makeMatch({
+      match_status: MatchStatus.Live,
+      live_home_score: 1,
+      live_away_score: 0,
+      live_score_updated_at: FIRST_NOW,
+      period_started_at: new Date(FIRST_NOW.getTime() - 20 * 60_000),
+    }));
+    const service = new ProviderStatusSyncService(repo);
+
+    await service.applyAbandonedFixture(makeAbandonedFixture(), {}, FIRST_NOW);
+
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      match_status: MatchStatus.Abandoned,
+      live_home_score: null,
+      live_away_score: null,
+      live_score_updated_at: null,
+      period_started_at: null,
+    });
+  });
+
   it("延期时 anchor 未冻结且仍未关闭，可更新 kickoff 与新的 prediction deadline", async () => {
     const { repo } = await setup();
     const postponedKickoff = new Date("2026-08-09T03:00:00.000Z");

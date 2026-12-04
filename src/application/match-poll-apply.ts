@@ -8,7 +8,7 @@ import {
   type MatchPollObservation,
   type MatchPollScheduleChange,
 } from "./match-poll-scheduler.js";
-import { derivePeriodStartedAt } from "./live-minute.js";
+import { derivePeriodStartedAt, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
@@ -202,10 +202,11 @@ function applyLivePollFields(
   const effectivePhase = observed.live_phase !== undefined ? observed.live_phase : (match.live_phase ?? null);
   const effectiveMinute = observed.display_minute !== undefined ? observed.display_minute : (match.display_minute ?? null);
   const periodStartedAt = derivePeriodStartedAt(effectivePhase, effectiveMinute, now);
-  if (
-    periodStartedAt !== null &&
-    periodStartedAt.getTime() !== (match.period_started_at?.getTime() ?? null)
-  ) {
+  if (shouldReplacePeriodStartedAt(
+    match.period_started_at,
+    periodStartedAt,
+    effectivePhase !== (match.live_phase ?? null),
+  )) {
     fields.period_started_at = periodStartedAt;
   }
   if (!isExtraOrPenaltyLivePhase(effectivePhase, observed.status_code)) return;

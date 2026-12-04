@@ -417,11 +417,13 @@ export class ProviderResultSyncService {
         if (
           (match.live_home_score ?? null) !== null ||
           (match.live_away_score ?? null) !== null ||
-          (match.live_score_updated_at ?? null) !== null
+          (match.live_score_updated_at ?? null) !== null ||
+          (match.period_started_at ?? null) !== null
         ) {
           fields.live_home_score = null;
           fields.live_away_score = null;
           fields.live_score_updated_at = null;
+          fields.period_started_at = null;
         }
         if (Object.keys(fields).length > 0) {
           fields.updated_at = serverNow;

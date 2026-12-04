@@ -10,9 +10,14 @@ import { internalError } from "../domain/errors.js";
 import type { Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { isManualControlActive } from "./manual-match-control.js";
 
-/** 开球超过 2 天仍是 scheduled 且没有复查结论的场次视为脏数据。 */
-export const STALE_SCHEDULED_GRACE_MS = 2 * 24 * 60 * 60 * 1000;
+/**
+ * 开球超过 7 天仍是 scheduled 且没有复查结论的场次视为脏数据。
+ * 与入库守卫 `STALE_NON_TERMINAL_FIXTURE_GRACE_MS` 对齐，避免真实改期场次
+ * 在 2 天时被误杀后、上游继续推送时再触发 E4 阻塞冲突。
+ */
+export const STALE_SCHEDULED_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** 单轮最多处理 200 场，避免一次周期任务占用过多数据库时间。 */
 export const STALE_SCHEDULED_SWEEP_LIMIT = 200;
@@ -30,6 +35,7 @@ export interface StaleScheduledSweepOptions {
 
 function isSweepable(match: Match, cutoff: Date): boolean {
   return match.match_status === MatchStatus.Scheduled &&
+    !isManualControlActive(match) &&
     match.superseded_by == null &&
     match.recheck_status == null &&
     match.kickoff_at.getTime() < cutoff.getTime();
@@ -55,7 +61,7 @@ export async function sweepStaleScheduledMatches(
 
   const candidates = await findByKickoffWindow.call(repo.matches, {
     from: new Date(0),
-    // 查询上界含等号；减 1ms 才能严格表达 kickoff_at < now - 2 天。
+    // 查询上界含等号；减 1ms 才能严格表达 kickoff_at < now - 7 天。
     to: new Date(cutoff.getTime() - 1),
     status: MatchStatus.Scheduled,
     limit,
