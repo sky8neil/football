@@ -311,12 +311,17 @@ export async function main(args = process.argv.slice(2), env = process.env) {
     ["README.md", "本索引与摘要"],
   ].map(([name, description]) => [name, description]);
 
+  let lastError = null;
   const client = new pg.Client({ connectionString: databaseUrl });
+  client.on("error", (error) => {
+    // 空闲连接被上游/PG 断开时 pg 会 emit error；不监听会变成未捕获异常直接退出。
+    lastError = `pg: ${error instanceof Error ? error.message : String(error)}`;
+    console.error(`[bsd-match-monitor] pg client error: ${lastError}`);
+  });
   await client.connect();
 
   let pollCount = 0;
   let transitionCount = 0;
-  let lastError = null;
   let lastSummary = {};
   let lastInternal = {};
   let lastStatusKey = {};
@@ -512,6 +517,9 @@ export function renderTimeline(transitions) {
 
 const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invoked) {
+  process.on("unhandledRejection", (reason) => {
+    console.error(`[bsd-match-monitor] unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : reason}`);
+  });
   main().catch((error) => {
     console.error(error instanceof Error ? error.stack ?? error.message : error);
     process.exitCode = 1;

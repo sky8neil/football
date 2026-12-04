@@ -9,7 +9,11 @@ import { makeApiFixture } from "../provider/fixture-factory.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
-import { ProviderScheduleSyncService } from "./provider-schedule-sync.js";
+import {
+  isStaleNonTerminalFixture,
+  ProviderScheduleSyncService,
+  STALE_NON_TERMINAL_FIXTURE_GRACE_MS,
+} from "./provider-schedule-sync.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 
 const NOW = new Date("2026-08-10T12:00:00.000Z");
@@ -76,7 +80,12 @@ describe("Provider schedule discovery", () => {
   it("来源未返回赛季时发现记录使用显式目标季", async () => {
     const repo = new InMemoryRepository();
     await seedTeams(repo);
-    const raw = makeApiFixture({ fixtureId: 1190003, statusShort: "NS" });
+    const raw = makeApiFixture({
+      fixtureId: 1190003,
+      statusShort: "NS",
+      date: "2027-01-10T12:00:00.000Z",
+      timestamp: Date.parse("2027-01-10T12:00:00.000Z") / 1000,
+    });
     delete (raw.league as { season?: unknown }).season;
     const result = await new ProviderFixtureSyncService(repo).applyFixture(raw, {}, new Date("2027-01-02T00:00:00Z"), "2025_2026");
     expect(result.kind).toBe("applied");
@@ -643,5 +652,125 @@ describe("Provider schedule discovery", () => {
       round_name: "Regular Season - 14",
       stage: null,
     });
+  });
+});
+
+describe("Provider schedule stale non-terminal fixture guard", () => {
+  function staleFixture(
+    fixtureId: number,
+    ageMs: number,
+    statusShort = "NS",
+  ) {
+    const kickoff = new Date(NOW.getTime() - ageMs);
+    return makeApiFixture({
+      fixtureId,
+      statusShort,
+      date: kickoff.toISOString(),
+      timestamp: kickoff.getTime() / 1000,
+      round: "Regular Season - 1",
+    });
+  }
+
+  it.each([
+    ["恰好 7 天", STALE_NON_TERMINAL_FIXTURE_GRACE_MS, false],
+    ["超过 7 天 1 毫秒", STALE_NON_TERMINAL_FIXTURE_GRACE_MS + 1, true],
+  ])("%s 的 scheduled fixture 判定", async (_label, ageMs, blocked) => {
+    const repo = new InMemoryRepository();
+    await seedTeams(repo);
+    const raw = staleFixture(1200001, ageMs);
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    if (blocked) {
+      expect(outcome).toMatchObject({
+        kind: "skipped",
+        match_id: null,
+        reason: "stale_non_terminal_fixture",
+        provider_match_id: "1200001",
+      });
+      expect(await repo.matches.findBySeason(MVP_SEASON.season_id)).toEqual([]);
+      expect(
+        await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1200001"),
+      ).toBeNull();
+    } else {
+      expect(outcome).toMatchObject({ kind: "applied" });
+    }
+  });
+
+  it("8 天前的非终态 fixture 入库时写确定性非阻塞异常", async () => {
+    const repo = new InMemoryRepository();
+    await seedTeams(repo);
+    const raw = staleFixture(1200002, 8 * 24 * 3600 * 1000);
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      reason: "stale_non_terminal_fixture",
+    });
+    const syntheticMatchId = deterministicUuid(
+      `stale_non_terminal_fixture:${Provider.ApiFootball}:1200002`,
+    );
+    const anomaly = await repo.anomalies.findByKey(
+      `${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(anomaly).toMatchObject({
+      blocking: false,
+      status: "open",
+      details: expect.objectContaining({
+        reason: "stale_non_terminal_fixture",
+        provider: Provider.ApiFootball,
+        provider_match_id: "1200002",
+        kickoff_at: new Date(NOW.getTime() - 8 * 24 * 3600 * 1000),
+        league_id: MVP_SEASON.league_id,
+        season_id: MVP_SEASON.season_id,
+        status_kind: "scheduled",
+      }),
+    });
+
+    // 同一 fixture 重复 sync 只维护同一条异常。
+    const before = anomaly!.occurrence_count;
+    await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    const after = await repo.anomalies.findByKey(
+      `${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`,
+    );
+    expect(after!.occurrence_count).toBe(before + 1);
+  });
+
+  it("8 天前的 finished 历史场不被拦截", async () => {
+    const repo = new InMemoryRepository();
+    await seedTeams(repo);
+    const raw = staleFixture(1200003, 8 * 24 * 3600 * 1000, "FT");
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    expect(outcome.kind).not.toBe("skipped");
+    expect(
+      await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1200003"),
+    ).not.toBeNull();
+  });
+
+  it("kickoff 为 null 时守卫不拦截", () => {
+    const fixture = normalizeFixture(makeApiFixture({ fixtureId: 1200004 })).fixture;
+    fixture.kickoffAt = null;
+    expect(isStaleNonTerminalFixture(fixture, NOW)).toBe(false);
+  });
+
+  it.each([
+    ["scheduled", { kind: "scheduled", kickoffConfirmed: false } as const, true],
+    ["live", { kind: "live" } as const, true],
+    ["missing", { kind: "missing" } as const, true],
+    ["unexpected", { kind: "unexpected", raw: "BT" } as const, true],
+    ["finished", { kind: "finished" } as const, false],
+  ])("%s 状态在 8 天前是否拦截", (_label, status, blocked) => {
+    const fixture = normalizeFixture(makeApiFixture({ fixtureId: 1200005 })).fixture;
+    fixture.kickoffAt = new Date(NOW.getTime() - 8 * 24 * 3600 * 1000);
+    fixture.status = status;
+    expect(isStaleNonTerminalFixture(fixture, NOW)).toBe(blocked);
+  });
+
+  it.each([
+    ["cancelled", { kind: "cancelled" } as const],
+    ["abandoned", { kind: "abandoned" } as const],
+    ["postponed", { kind: "postponed" } as const],
+  ])("%s 历史状态不拦截", (_label, status) => {
+    const fixture = normalizeFixture(makeApiFixture({ fixtureId: 1200006 })).fixture;
+    fixture.kickoffAt = new Date(NOW.getTime() - 8 * 24 * 3600 * 1000);
+    fixture.status = status;
+    expect(isStaleNonTerminalFixture(fixture, NOW)).toBe(false);
   });
 });

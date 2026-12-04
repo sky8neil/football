@@ -8,7 +8,7 @@
  *   settling/running 及其他非 waiting 状态 -> SETTLEMENT_ALREADY_RUNNING
  * - 存在阻塞异常 -> SETTLEMENT_NOT_READY
  * - finish_detected_at 缺失 / result_version < 1 / 比分非整数 0..99 -> SETTLEMENT_NOT_READY
- * - server_now 早于 finish + 10 分钟（冷却窗口）-> SETTLEMENT_NOT_READY
+ * - server_now 早于 finish + 5 分钟（冷却窗口）-> SETTLEMENT_NOT_READY
  * - 全部满足 -> FIRST_SETTLEMENT_START
  */
 import { MatchStatus, SettlementStatus } from "../domain/enums.js";
@@ -36,8 +36,8 @@ export const FirstSettlementCode = {
   Start: "FIRST_SETTLEMENT_START",
 } as const;
 
-/** finish 检测后到允许首次结算的冷却窗口：10 分钟。 */
-const FINISH_TO_SETTLEMENT_DELAY_MS = 10 * 60 * 1000;
+/** finish 检测后到允许首次结算的冷却窗口：5 分钟。 */
+const FINISH_TO_SETTLEMENT_DELAY_MS = 5 * 60 * 1000;
 
 /** 合法比分：0..99 的整数；null / 非整数 / 越界均不合法。 */
 function isValidScore(score: number | null): boolean {

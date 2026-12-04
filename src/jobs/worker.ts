@@ -12,7 +12,7 @@ import { createDedupLog } from "./log-dedup.js";
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
 const MINUTE_BOUNDARY_OFFSET_MS = 50;
-export const JOBS_WORKER_TICK_TIMEOUT_MS = 150_000;
+export const JOBS_WORKER_TICK_TIMEOUT_MS = 90_000;
 export const WORKER_ACTIVE_INTERVAL_MS = MINUTE_MS;
 export const WORKER_MAX_IDLE_SLEEP_MS = 30 * MINUTE_MS;
 export const WORKER_PRE_MATCH_WINDOW_MS = 30 * MINUTE_MS;
@@ -236,6 +236,8 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
           timer = undefined;
         }
         log({ event: "jobs_worker_tick_timeout", timeout_ms: tickTimeoutMs });
+        // 看门狗会立即杀进程；先把日志去重缓冲的 log_suppressed 汇总补发出去。
+        dedupLog?.flush();
         onFatal(new Error(`jobs tick timed out after ${tickTimeoutMs}ms`));
         resolve(onTimeout());
       }, tickTimeoutMs);
@@ -328,6 +330,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     const poll = result.worker?.dueMatchPoll;
     const unprocessedDue = poll !== undefined && (
       poll.bucket === "skipped" ||
+      (poll.deferred ?? 0) > 0 ||
       (poll.due > 0 && poll.polled === 0 && poll.frozen === 0 && poll.recheckChecked === 0) ||
       poll.errors > 0 ||
       (poll.recheckErrors ?? 0) > 0 ||

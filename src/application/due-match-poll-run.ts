@@ -1,4 +1,4 @@
-import { AnomalyType } from "../domain/enums.js";
+import { AnomalyType, MatchStatus } from "../domain/enums.js";
 import { newUuid } from "../domain/ids.js";
 import type { Match } from "../domain/types.js";
 import type {
@@ -11,7 +11,11 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { acquireDueMatchPollLease, runDueMatchPoll } from "./due-match-poll.js";
 import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
 import { isManualControlActive } from "./manual-match-control.js";
-import type { MatchPollObservation, MatchPollScheduleChange } from "./match-poll-scheduler.js";
+import {
+  isKickoffTightWindow,
+  type MatchPollObservation,
+  type MatchPollScheduleChange,
+} from "./match-poll-scheduler.js";
 import {
   isOneHourRecheckDue,
   runOneHourRecheckForMatch,
@@ -64,6 +68,10 @@ export interface DueMatchPollRunDeps {
     repo: { resultReviews?: Pick<ResultReviewRepository, "insert"> | undefined };
     newReviewId?: () => string;
   };
+  /** tick 级时间预算（毫秒），默认 45s；超时后剩余比赛顺延到下一 tick。 */
+  tickBudgetMs?: number;
+  /** 可注入时钟（epoch ms），用于测试 deadline 行为；默认 Date.now。 */
+  clockMs?: () => number;
 }
 
 type DueMatchPollRunDepsCompatible = Omit<DueMatchPollRunDeps, "freeze"> & {
@@ -73,12 +81,16 @@ type DueMatchPollRunDepsCompatible = Omit<DueMatchPollRunDeps, "freeze"> & {
 /** 每轮最多处理的复查比赛日数量（同一天跨联赛共享一次窗口请求）。 */
 export const MAX_RECHECK_DAYS_PER_TICK = 3;
 
+/** 单个 tick 内处理 due 比赛的时间预算，超出后剩余比赛顺延到下一 tick。 */
+export const DUE_MATCH_POLL_TICK_BUDGET_MS = 45_000;
+
 export function pollDueMatches(deps: DueMatchPollRunDeps): Promise<{
   bucket: "ran" | "skipped" | "unavailable";
   due: number;
   polled: number;
   updated: number;
   frozen: number;
+  deferred: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -89,6 +101,7 @@ export function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promise<{
   polled: number;
   updated: number;
   frozen: number;
+  deferred: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -99,6 +112,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
   polled: number;
   updated: number;
   frozen: number;
+  deferred: number;
   errors: unknown[];
   recheck: DueMatchPollRecheckCounts;
   second_confirm: DueMatchPollSecondConfirmCounts;
@@ -111,6 +125,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       polled: 0,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: emptyRecheckCounts(),
       second_confirm: emptySecondConfirmCounts(),
@@ -125,6 +140,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       polled: 0,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [],
       recheck: emptyRecheckCounts(),
       second_confirm: emptySecondConfirmCounts(),
@@ -140,6 +156,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
         polled: 0,
         updated: 0,
         frozen: 0,
+        deferred: 0,
         errors: [],
         recheck: emptyRecheckCounts(),
         second_confirm: emptySecondConfirmCounts(),
@@ -149,6 +166,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
     let polled = 0;
     let updated = 0;
     let frozen = 0;
+    let deferred = 0;
     const errors: unknown[] = [];
     const recheck = emptyRecheckCounts();
     const secondConfirmCounts = emptySecondConfirmCounts();
@@ -158,8 +176,21 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       if (match !== null) matches.push(match);
     }
     const allowedRecheckIds = selectRecheckMatchesForTick(matches, deps);
-    for (const match of matches) {
+    const clockMs = deps.clockMs ?? (() => Date.now());
+    const deadlineMs = clockMs() + (deps.tickBudgetMs ?? DUE_MATCH_POLL_TICK_BUDGET_MS);
+    const orderedMatches = orderMatchesForTick(matches, deps.serverNow);
+    for (const match of orderedMatches) {
       await lease.assertHeld();
+      if (clockMs() >= deadlineMs) {
+        // tick 预算用尽：不写任何字段，比赛保持 due 状态，下一个 tick 重新进入候选。
+        deferred += 1;
+        deps.log?.({
+          event: "due_match_poll_deferred_by_deadline",
+          match_id: match.match_id,
+          deadline_ms: deadlineMs,
+        });
+        continue;
+      }
       const recheckDue =
         !isManualControlActive(match) &&
         deps.oneHourRecheck !== undefined &&
@@ -293,6 +324,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       polled,
       updated,
       frozen,
+      deferred,
       errors,
       recheck,
       second_confirm: secondConfirmCounts,
@@ -304,6 +336,25 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
 
 function emptyRecheckCounts(): DueMatchPollRecheckCounts {
   return { checked: 0, passed: 0, changed: 0, errors: [] };
+}
+
+/**
+ * tick 内处理顺序：直播 / 开球加密窗口场次优先于 oneHourRecheck，
+ * 其余场次保持原有顺序。这样触发 45s deadline 时，复查任务不会挤占
+ * 直播/开球窗口场次导致队尾饥饿。
+ */
+function orderMatchesForTick(matches: readonly Match[], now: Date): Match[] {
+  return [...matches].sort(
+    (left, right) => tickPriority(left, now) - tickPriority(right, now),
+  );
+}
+
+function tickPriority(match: Match, now: Date): number {
+  if (!isManualControlActive(match) && !isOneHourRecheckDue(match, now)) {
+    if (match.match_status === MatchStatus.Live) return 0;
+    if (isKickoffTightWindow(match.kickoff_at, now)) return 0;
+  }
+  return 1;
 }
 
 /**

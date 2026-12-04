@@ -307,6 +307,38 @@ describe("MatchQueryService", () => {
     })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
   });
 
+  it("returns live score and locally advanced display minute", async () => {
+    const repo = await seedRepository();
+    const match = makeMatch(MATCH_A, new Date("2026-08-09T11:30:00.000Z"), {
+      match_status: MatchStatus.Live,
+      live_phase: "first_half",
+      display_minute: 10,
+      period_started_at: new Date(NOW.getTime() - 12 * 60_000),
+      live_home_score: 1,
+      live_away_score: 0,
+      live_score_updated_at: new Date(NOW.getTime() - 60_000),
+      regular_home_score: null,
+      regular_away_score: null,
+    });
+    await repo.matches.insert(match);
+
+    const result = await new MatchQueryService(repo, "test-match-cursor-secret").get(
+      match.match_id,
+      USER_ID,
+      NOW,
+    );
+
+    expect(result).toMatchObject({
+      match_status: "live",
+      display_minute: 13,
+      live_home_score: 1,
+      live_away_score: 0,
+      live_score_updated_at: new Date(NOW.getTime() - 60_000).toISOString(),
+      regular_home_score: null,
+      regular_away_score: null,
+    });
+  });
+
   it("returns a single match with the authenticated user's prediction", async () => {
     const repo = await seedRepository();
     const match = makeMatch(MATCH_A, new Date("2026-08-09T13:00:00.000Z"));

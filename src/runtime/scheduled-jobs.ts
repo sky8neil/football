@@ -16,6 +16,7 @@ import { backfillMissingNextPollAt } from "../application/match-poll-backfill.js
 import { ProviderResultSyncService } from "../application/provider-result-sync.js";
 import { ProviderSyncDispatcher, type ProviderSyncJobType, type ProviderSyncOutcome } from "../application/provider-sync-dispatcher.js";
 import { DAILY_CONSISTENCY_MISMATCH_CODE } from "../application/daily-consistency-service.js";
+import { sweepStaleScheduledMatches } from "../application/stale-scheduled-sweep.js";
 import { listDueWeekPeriodKeys } from "../application/period-finalize.js";
 import { listDueSeasonFinalIds, weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import type { ProviderRegistry } from "../provider/registry.js";
@@ -139,6 +140,8 @@ export interface RunDueProviderJobsInput {
   profile: "test" | "prod";
   reconcile: ProviderReconcileService;
   staleRecovery: ProviderStaleRecoveryService;
+  /** 提供后，stale_recovery 成功一轮会顺带清扫过期 scheduled 脏数据。 */
+  repo?: AppRepository;
   serverNow: Date;
   log: (entry: Record<string, unknown>) => void;
   scope?: ProviderJobScope;
@@ -685,6 +688,20 @@ async function executeDueProviderJobDecisions(
         if (outcome.kind === "completed") {
           if (outcome.items_failed > 0) failed.push({ task: decision.task, reason: "items_failed", items_failed: outcome.items_failed });
           else ran.push(decision.task);
+          // stale_recovery 已由 sync_logs 间隔门控为每小时最多成功一轮；清扫跟随其成功路径，
+          // 不新增 SyncJobType，也不会在 deferred/锁竞争时重复执行。
+          if (input.repo !== undefined) {
+            try {
+              await sweepStaleScheduledMatches(input.repo, input.serverNow, { log: input.log });
+            } catch (error) {
+              // 兜底清扫失败不应改变 stale_recovery 本身的结果。
+              input.log({
+                event: "stale_scheduled_swept",
+                outcome: "failed",
+                message: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
         } else if (outcome.kind === "skipped") skipped.push({ task: decision.task, reason: outcome.reason });
         else deferred.push({ task: decision.task, next_attempt_at: outcome.next_attempt_at.toISOString(), retry_attempt: outcome.retry_attempt, last_error_code: outcome.last_error_code });
         input.log({ event: "provider_schedule", job_type: decision.task, outcome: outcome.kind });
@@ -1161,6 +1178,7 @@ export async function runDuePeriodicJobs(input: {
       profile: input.runtime.providerSources.sync_profile,
       reconcile: input.runtime.providerReconcile,
       staleRecovery: input.runtime.providerStaleRecovery,
+      repo: input.runtime.repo,
       serverNow: input.serverNow,
       log: input.runtime.log,
       scope: "periodic",
@@ -1203,6 +1221,7 @@ export function dueMatchPollDidWork(
     dueMatchPoll.polled > 0 ||
     dueMatchPoll.updated > 0 ||
     dueMatchPoll.frozen > 0 ||
+    dueMatchPoll.deferred > 0 ||
     dueMatchPoll.recheck.checked > 0 ||
     dueMatchPoll.recheck.errors.length > 0 ||
     dueMatchPoll.second_confirm.checked > 0 ||
@@ -1275,6 +1294,7 @@ export async function runScheduledJobs(input: {
           profile: runtime.providerSources.sync_profile,
           reconcile: runtime.providerReconcile,
           staleRecovery: runtime.providerStaleRecovery,
+          repo: runtime.repo,
           serverNow,
           log: runtime.log,
           scope: "realtime",
@@ -1298,6 +1318,7 @@ export async function runScheduledJobs(input: {
             profile: runtime.providerSources.sync_profile,
             reconcile: runtime.providerReconcile,
             staleRecovery: runtime.providerStaleRecovery,
+            repo: runtime.repo,
             serverNow,
             log: runtime.log,
             scope: "periodic",

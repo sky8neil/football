@@ -284,6 +284,9 @@ function providerResultFields(
     match_status: MatchStatus.Finished,
     regular_home_score: result.regular_home_score,
     regular_away_score: result.regular_away_score,
+    live_home_score: null,
+    live_away_score: null,
+    live_score_updated_at: null,
     result_version: result.result_version,
     result_source: ResultSource.Provider,
     result_provider: resolvedProvider,
@@ -291,6 +294,7 @@ function providerResultFields(
     compared_providers: fixture.comparedProviders ?? [(fixture.provider as Provider | undefined) ?? "api_football"],
     display_minute: null,
     stoppage_time: null,
+    period_started_at: null,
     updated_at: serverNow,
   };
   if (typeof fixture.extraScore?.home === "number") fields.extra_home_score = fixture.extraScore.home;
@@ -409,6 +413,17 @@ export class ProviderResultSyncService {
           match.regular_away_score <= 99
         ) {
           fields.finish_detected_at = serverNow;
+        }
+        if (
+          (match.live_home_score ?? null) !== null ||
+          (match.live_away_score ?? null) !== null ||
+          (match.live_score_updated_at ?? null) !== null ||
+          (match.period_started_at ?? null) !== null
+        ) {
+          fields.live_home_score = null;
+          fields.live_away_score = null;
+          fields.live_score_updated_at = null;
+          fields.period_started_at = null;
         }
         if (Object.keys(fields).length > 0) {
           fields.updated_at = serverNow;

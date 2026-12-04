@@ -2521,6 +2521,7 @@ describe("wired board_snapshot_season_final event", () => {
       bucket: "ran",
       due: 0,
       frozen: 0,
+      deferred: 0,
     });
     expect(leagueSeasonsRun).toHaveBeenCalledTimes(1);
     expect(championFetcher).toHaveBeenCalledTimes(1);
@@ -3644,6 +3645,7 @@ describe("runScheduledJobs 跨源回退匹配 + 5分钟确认 + 当轮立即结�
       polled: 0,
       updated: 0,
       frozen: 0,
+      deferred: 0,
       errors: [] as unknown[],
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] as unknown[] },
       second_confirm: { checked: 0, errors: [] as unknown[] },

@@ -53,6 +53,8 @@ describe("createDueMatchObserver", () => {
       stoppage_time: null,
       status_code: "1H",
       match_status: "live",
+      live_home_score: 2,
+      live_away_score: 1,
       primary_failure: null,
     });
     expect(client.getFixtures).toHaveBeenCalledWith({

@@ -371,12 +371,18 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     expect(result.entityFailed).toBe(false);
   });
 
-  it("1H -> live，不抽取比分", () => {
+  it("1H -> live，不抽取正式比分但提取直播比分", () => {
     const result = normalizeFixture(
       makeApiFixture({ statusShort: "1H", fulltimeHome: 1, fulltimeAway: 0 }),
     );
     expect(result.fixture.status).toEqual({ kind: "live" });
     expect(result.fixture.fulltime).toBeNull();
+    expect(result.fixture.liveScore).toEqual({ home: 1, away: 0 });
+
+    const invalid = normalizeFixture(
+      makeApiFixture({ statusShort: "2H", fulltimeHome: null, fulltimeAway: null }),
+    );
+    expect(invalid.fixture.liveScore).toBeNull();
   });
 
   it("round / league / season 透传；round 缺失时 null", () => {

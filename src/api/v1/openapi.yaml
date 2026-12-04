@@ -2093,6 +2093,17 @@ components:
           type: [integer, 'null']
           minimum: 0
           maximum: 99
+        live_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        live_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        live_score_updated_at:
+          type: [string, 'null']
+          format: date-time
         competition_name:
           type: string
         is_cup:
@@ -2226,6 +2237,17 @@ components:
           type: [integer, 'null']
           minimum: 0
           maximum: 99
+        live_home_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        live_away_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 99
+        live_score_updated_at:
+          type: [string, 'null']
+          format: date-time
         competition_name:
           type: string
         is_cup:

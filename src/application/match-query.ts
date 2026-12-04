@@ -8,6 +8,7 @@ import {
   windowSeasonIds,
 } from "../domain/config.js";
 import { fetchByIds, resolveLatestMatchView } from "./match-identity.js";
+import { resolveDisplayMinute } from "./live-minute.js";
 import { MatchStatus, SettlementStatus, UserStatus, type MatchStatus as MatchStatusValue } from "../domain/enums.js";
 import {
   canSubmitPrediction,
@@ -69,6 +70,9 @@ export interface MatchListItem {
   match_status: MatchStatusValue;
   regular_home_score: number | null;
   regular_away_score: number | null;
+  live_home_score: number | null;
+  live_away_score: number | null;
+  live_score_updated_at: string | null;
   competition_name: string;
   is_cup: boolean;
   live_phase: Match["live_phase"] | null;
@@ -401,10 +405,13 @@ function toItem(
     match_status: match.match_status,
     regular_home_score: match.regular_home_score,
     regular_away_score: match.regular_away_score,
+    live_home_score: match.live_home_score ?? null,
+    live_away_score: match.live_away_score ?? null,
+    live_score_updated_at: match.live_score_updated_at?.toISOString() ?? null,
     competition_name: findSupportedLeagueById(match.league_id)?.name ?? match.league_id,
     is_cup: findSupportedLeagueById(match.league_id)?.is_cup ?? false,
     live_phase: match.live_phase ?? null,
-    display_minute: match.display_minute ?? null,
+    display_minute: resolveDisplayMinute(match, serverNow),
     stoppage_time: match.stoppage_time ?? null,
     extra_home_score: match.extra_home_score,
     extra_away_score: match.extra_away_score,

@@ -209,6 +209,12 @@ export interface MatchFinishFirstSnapshot {
   home_score: number;
   away_score: number;
   seen_at: Date;
+  /**
+   * 首次完赛观测时确定的二次确认等待（毫秒）。
+   * 主源 60s、备源/非主源 5min；持久化后确保 `next_poll_at` 与
+   * `scheduleFinishConfirmation` 的 dueAt 使用同一套节奏。
+   */
+  confirm_ms?: number;
 }
 
 /** 比赛同步控制模式；未设置时语义等价于 "auto"。 */
@@ -259,6 +265,10 @@ export interface Match extends BaseDoc {
   settlement_status: SettlementStatus;
   regular_home_score: number | null;
   regular_away_score: number | null;
+  /** 直播中的当前比分；仅用于展示，不参与结算与赛果判定。 */
+  live_home_score?: number | null;
+  live_away_score?: number | null;
+  live_score_updated_at?: Date | null;
   extra_home_score: number | null;
   extra_away_score: number | null;
   penalty_home_score: number | null;
@@ -266,6 +276,8 @@ export interface Match extends BaseDoc {
   live_phase?: MatchLivePhase | null;
   display_minute?: number | null;
   stoppage_time?: number | null;
+  /** 当前半场开始时间，用于读接口时本地推算直播分钟。 */
+  period_started_at?: Date | null;
   next_poll_at?: Date | null;
   halftime_first_seen_at?: Date | null;
   finish_first_seen_at?: Date | null;

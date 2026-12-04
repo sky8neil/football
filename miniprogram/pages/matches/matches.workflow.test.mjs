@@ -390,6 +390,31 @@ describe("matches page gateway workflows", () => {
     expect(decorated.uiState).toBe("submitted_locked");
   });
 
+  it("prefers live score while live and regular score after finish", () => {
+    const { page } = loadPage();
+    page.setData({ selectedLeague: "premier_league", selectedDate: "2026-09-01" });
+    const live = page.decorateItem({
+      ...match("match-1"),
+      match_status: "live",
+      can_predict: false,
+      live_home_score: 1,
+      live_away_score: 2,
+    });
+    expect(live.scoreText).toBe("1 : 2");
+    expect(live.scoreSub).toBe("LIVE");
+
+    const finished = page.decorateItem({
+      ...match("match-1"),
+      match_status: "finished",
+      can_predict: false,
+      regular_home_score: 1,
+      regular_away_score: 2,
+      live_home_score: null,
+      live_away_score: null,
+    });
+    expect(finished.scoreText).toBe("1 : 2");
+  });
+
   it("does not treat leftover submittedMap as the visitor prediction when AUTH_REQUIRED", () => {
     const { page } = loadPage();
     const key = "premier_league:2026-09-01:match-1";

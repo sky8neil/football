@@ -104,7 +104,7 @@ describe("PostFinishSettlementService", () => {
 
   it("保护时间未到时不启动结算", async () => {
     const repo = await setup({
-      finish_detected_at: new Date(NOW.getTime() - 10 * 60 * 1000 + 1),
+      finish_detected_at: new Date(NOW.getTime() - 5 * 60 * 1000 + 1),
     });
 
     await expect(new PostFinishSettlementService(repo).start(MATCH_ID, NOW)).resolves.toEqual({

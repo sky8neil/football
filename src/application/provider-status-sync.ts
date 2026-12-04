@@ -18,6 +18,7 @@ import {
   recordProviderLastObserved,
 } from "./manual-match-control.js";
 import { computePredictionDeadline } from "../domain/time.js";
+import { derivePeriodStartedAt, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import type { Match, ProviderSnapshot, TeamProviderMapping } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import {
@@ -28,6 +29,20 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { computeNextPollAt, isExtraOrPenaltyLivePhase } from "./match-poll-scheduler.js";
 import { assertValidServerNow } from "./period-finalize.js";
+
+function shouldClearLiveState(match: Match): boolean {
+  return (match.live_home_score ?? null) !== null ||
+    (match.live_away_score ?? null) !== null ||
+    (match.live_score_updated_at ?? null) !== null ||
+    (match.period_started_at ?? null) !== null;
+}
+
+const LIVE_STATE_CLEAR_FIELDS: Partial<Match> = {
+  live_home_score: null,
+  live_away_score: null,
+  live_score_updated_at: null,
+  period_started_at: null,
+};
 
 export type ProviderStatusSyncOutcome =
   | {
@@ -767,11 +782,13 @@ export class ProviderStatusSyncService {
           : match.prediction_deadline_at;
       const confirmedChanged = fixture.kickoffConfirmed !== match.kickoff_confirmed;
       const nextPollChanged = match.next_poll_at != null;
+      const liveStateChanged = shouldClearLiveState(match);
       const changed =
         !sameStatus ||
         kickoffChanged ||
         confirmedChanged ||
         nextPollChanged ||
+        liveStateChanged ||
         nextDeadline?.getTime() !== match.prediction_deadline_at?.getTime() ||
         nextPredictionClosedAt?.getTime() !== match.prediction_closed_at?.getTime();
 
@@ -791,6 +808,7 @@ export class ProviderStatusSyncService {
         prediction_deadline_at: nextDeadline,
         prediction_closed_at: nextPredictionClosedAt,
         next_poll_at: null,
+        ...LIVE_STATE_CLEAR_FIELDS,
         updated_at: serverNow,
       });
       if (kickoffChanged) {
@@ -933,6 +951,21 @@ export class ProviderStatusSyncService {
       const nextLivePhase = fixture.livePhase === undefined ? (match.live_phase ?? null) : fixture.livePhase;
       const nextDisplayMinute = fixture.displayMinute === undefined ? (match.display_minute ?? null) : fixture.displayMinute;
       const nextStoppageTime = fixture.stoppageTime === undefined ? (match.stoppage_time ?? null) : fixture.stoppageTime;
+      const nextLiveHomeScore = typeof fixture.liveScore?.home === "number"
+        ? fixture.liveScore.home
+        : (match.live_home_score ?? null);
+      const nextLiveAwayScore = typeof fixture.liveScore?.away === "number"
+        ? fixture.liveScore.away
+        : (match.live_away_score ?? null);
+      const liveScoreChanged =
+        nextLiveHomeScore !== (match.live_home_score ?? null) ||
+        nextLiveAwayScore !== (match.live_away_score ?? null);
+      const nextPeriodStartedAt = derivePeriodStartedAt(nextLivePhase, nextDisplayMinute, serverNow);
+      const periodStartedChanged = shouldReplacePeriodStartedAt(
+        match.period_started_at,
+        nextPeriodStartedAt,
+        nextLivePhase !== (match.live_phase ?? null),
+      );
       const extraOrPenaltyLive = isExtraOrPenaltyLivePhase(nextLivePhase, fixture.rawStatus);
       const nextExtraHomeScore = extraOrPenaltyLive && typeof fixture.extraScore?.home === "number"
         ? fixture.extraScore.home
@@ -956,6 +989,8 @@ export class ProviderStatusSyncService {
         nextLivePhase !== (match.live_phase ?? null) ||
         nextDisplayMinute !== (match.display_minute ?? null) ||
         nextStoppageTime !== (match.stoppage_time ?? null) ||
+        liveScoreChanged ||
+        periodStartedChanged ||
         nextExtraHomeScore !== (match.extra_home_score ?? null) ||
         nextExtraAwayScore !== (match.extra_away_score ?? null) ||
         nextPenaltyHomeScore !== (match.penalty_home_score ?? null) ||
@@ -980,6 +1015,12 @@ export class ProviderStatusSyncService {
         live_phase: nextLivePhase,
         display_minute: nextDisplayMinute,
         stoppage_time: nextStoppageTime,
+        live_home_score: nextLiveHomeScore,
+        live_away_score: nextLiveAwayScore,
+        ...(liveScoreChanged ? { live_score_updated_at: serverNow } : {}),
+        ...(periodStartedChanged && nextPeriodStartedAt !== null
+          ? { period_started_at: nextPeriodStartedAt }
+          : {}),
         extra_home_score: nextExtraHomeScore,
         extra_away_score: nextExtraAwayScore,
         penalty_home_score: nextPenaltyHomeScore,
@@ -1099,8 +1140,9 @@ export class ProviderStatusSyncService {
       }
 
       const nextPollChanged = match.next_poll_at != null;
+      const liveStateChanged = shouldClearLiveState(match);
       const changed =
-        !sameStatus || match.settlement_status !== nextSettlementStatus || nextPollChanged;
+        !sameStatus || match.settlement_status !== nextSettlementStatus || nextPollChanged || liveStateChanged;
       if (!changed) {
         return {
           kind: "unchanged",
@@ -1113,6 +1155,7 @@ export class ProviderStatusSyncService {
         ...match,
         match_status: MatchStatus.Cancelled,
         next_poll_at: null,
+        ...LIVE_STATE_CLEAR_FIELDS,
         updated_at: serverNow,
       });
       await transitionMatchSettlementStatus(
@@ -1206,7 +1249,8 @@ export class ProviderStatusSyncService {
       }
 
       const nextPollChanged = match.next_poll_at != null;
-      if (sameStatus && !nextPollChanged) {
+      const liveStateChanged = shouldClearLiveState(match);
+      if (sameStatus && !nextPollChanged && !liveStateChanged) {
         return {
           kind: "unchanged",
           match_id: match.match_id,
@@ -1218,6 +1262,7 @@ export class ProviderStatusSyncService {
         ...match,
         match_status: MatchStatus.Abandoned,
         next_poll_at: null,
+        ...LIVE_STATE_CLEAR_FIELDS,
         updated_at: serverNow,
       });
       if (!sameStatus) {

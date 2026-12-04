@@ -7,12 +7,21 @@ import {
 import type { MatchFinishFirstSnapshot } from "../domain/types.js";
 
 const MINUTE_MS = 60_000;
-const PRE_MATCH_LEAD_MS = 3 * MINUTE_MS;
+export const PRE_MATCH_LEAD_MS = 3 * MINUTE_MS;
 const NOT_STARTED_GAP_MS = 3 * MINUTE_MS;
+/** 开球窗口（开球前 3min 至开球后 10min）内的加密轮询间隔。 */
+export const KICKOFF_TIGHT_GAP_MS = MINUTE_MS;
+export const KICKOFF_TIGHT_AFTER_MS = 10 * MINUTE_MS;
 const LIVE_GAP_MS = MINUTE_MS;
+const HALFTIME_PROBE_MS = 6 * MINUTE_MS;
+const HALFTIME_SECOND_PROBE_MS = 9 * MINUTE_MS;
 const HALFTIME_WAIT_MS = 12 * MINUTE_MS;
 const HALFTIME_FOLLOWUP_MS = 3 * MINUTE_MS;
-const FINISH_CONFIRM_MS = 5 * MINUTE_MS;
+/** 主源（BSD/5d 直连）完赛二次确认等待：60s。 */
+export const FINISH_CONFIRM_MS = MINUTE_MS;
+/** 备源/非主源完赛二次确认等待：维持 5min。 */
+export const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS;
+const MAIN_FINISH_PROVIDERS: ReadonlySet<string> = new Set(["bsd", "5dollar"]);
 const REGULAR_SCORE_MIN = 0;
 const REGULAR_SCORE_MAX = 99;
 
@@ -46,6 +55,9 @@ export interface MatchPollObservation {
   kickoff_at?: Date | null;
   regular_home_score?: number | null;
   regular_away_score?: number | null;
+  /** 直播中的当前比分（来自 fixture.liveScore）；仅展示用途。 */
+  live_home_score?: number | null;
+  live_away_score?: number | null;
   extra_home_score?: number | null;
   extra_away_score?: number | null;
   penalty_home_score?: number | null;
@@ -151,20 +163,38 @@ function scheduleNotStarted(
   observed: MatchPollObservation | null,
   now: Date,
 ): MatchPollScheduleChange {
-  const earliest = match.kickoff_at.getTime() - PRE_MATCH_LEAD_MS;
+  const kickoffMs = match.kickoff_at.getTime();
+  const earliest = kickoffMs - PRE_MATCH_LEAD_MS;
   if (now.getTime() < earliest) return { next_poll_at: new Date(earliest) };
   if (observed === null) return { next_poll_at: new Date(now.getTime()) };
+  // 开球窗口内即使仍为 notstarted 也保持 60s 节奏，避免开球识别被 3min
+  // 常规间隔拖慢。
+  if (now.getTime() <= kickoffMs + KICKOFF_TIGHT_AFTER_MS) {
+    return { next_poll_at: addMs(now, KICKOFF_TIGHT_GAP_MS) };
+  }
   return { next_poll_at: addMs(now, NOT_STARTED_GAP_MS) };
+}
+
+/** 是否处于开球加密窗口（开球前 3min 至开球后 10min）。 */
+export function isKickoffTightWindow(kickoffAt: Date, now: Date): boolean {
+  const kickoffMs = kickoffAt.getTime();
+  return now.getTime() >= kickoffMs - PRE_MATCH_LEAD_MS
+    && now.getTime() <= kickoffMs + KICKOFF_TIGHT_AFTER_MS;
 }
 
 function scheduleHalftime(match: MatchPollScheduleState, now: Date): MatchPollScheduleChange {
   const firstSeen = timeOf(match.halftime_first_seen_at);
   if (firstSeen === null) {
     return {
-      next_poll_at: addMs(now, HALFTIME_WAIT_MS),
+      next_poll_at: addMs(now, HALFTIME_PROBE_MS),
       halftime_first_seen_at: new Date(now.getTime()),
     };
   }
+  // 中场休整期间在 +6min / +9min 各探一次，避免下半场提前开球被漏掉。
+  const firstProbeAt = firstSeen + HALFTIME_PROBE_MS;
+  if (now.getTime() < firstProbeAt) return { next_poll_at: new Date(firstProbeAt) };
+  const secondProbeAt = firstSeen + HALFTIME_SECOND_PROBE_MS;
+  if (now.getTime() < secondProbeAt) return { next_poll_at: new Date(secondProbeAt) };
   const waitUntil = firstSeen + HALFTIME_WAIT_MS;
   if (now.getTime() < waitUntil) return { next_poll_at: new Date(waitUntil) };
   const scheduled = timeOf(match.next_poll_at);
@@ -187,11 +217,23 @@ function scheduleFinishConfirmation(
   const current = readFinishSnapshot(match);
   if (current !== null && provider !== current.provider) {
     if (observed?.fallback_source === true) {
-      return beginFinishWait(provider, home, away, now);
+      return beginFinishWait(
+        provider,
+        home,
+        away,
+        now,
+        resolveFinishConfirmMs(observed),
+      );
     }
-    const dueAt = current.anchor_ms + FINISH_CONFIRM_MS;
+    const dueAt = current.anchor_ms + current.confirm_ms;
     if (home !== current.home_score || away !== current.away_score) {
-      return beginFinishWait(provider, home, away, now);
+      return beginFinishWait(
+        provider,
+        home,
+        away,
+        now,
+        resolveFinishConfirmMs(observed),
+      );
     }
     if (now.getTime() < dueAt) {
       return { next_poll_at: new Date(dueAt), finish_confirmation: "waiting" };
@@ -203,14 +245,31 @@ function scheduleFinishConfirmation(
     home !== current.home_score ||
     away !== current.away_score
   ) {
-    return beginFinishWait(provider, home, away, now);
+    return beginFinishWait(
+      provider,
+      home,
+      away,
+      now,
+      resolveFinishConfirmMs(observed),
+    );
   }
 
-  const dueAt = current.anchor_ms + FINISH_CONFIRM_MS;
+  const dueAt = current.anchor_ms + current.confirm_ms;
   if (now.getTime() < dueAt) {
     return { next_poll_at: new Date(dueAt), finish_confirmation: "waiting" };
   }
   return { finish_confirmation: "ready_to_freeze" };
+}
+
+function resolveFinishConfirmMs(observed: MatchPollObservation | null): number {
+  if (observed === null || observed.fallback_source === true) {
+    return FINISH_CONFIRM_FALLBACK_MS;
+  }
+  const provider = normalizeProvider(observed.provider);
+  if (provider === null || !MAIN_FINISH_PROVIDERS.has(provider)) {
+    return FINISH_CONFIRM_FALLBACK_MS;
+  }
+  return FINISH_CONFIRM_MS;
 }
 
 function finishFallbackFailure(
@@ -268,16 +327,18 @@ function beginFinishWait(
   home: number,
   away: number,
   now: Date,
+  confirmMs: number,
 ): MatchPollScheduleChange {
   const seenAt = new Date(now.getTime());
   return {
-    next_poll_at: addMs(now, FINISH_CONFIRM_MS),
+    next_poll_at: addMs(now, confirmMs),
     finish_first_seen_at: seenAt,
     finish_first_snapshot: {
       provider,
       home_score: home,
       away_score: away,
       seen_at: new Date(seenAt.getTime()),
+      confirm_ms: confirmMs,
     },
     finish_confirmation: "waiting",
   };
@@ -285,7 +346,13 @@ function beginFinishWait(
 
 function readFinishSnapshot(
   match: MatchPollScheduleState,
-): { provider: string; home_score: number; away_score: number; anchor_ms: number } | null {
+): {
+  provider: string;
+  home_score: number;
+  away_score: number;
+  anchor_ms: number;
+  confirm_ms: number;
+} | null {
   const snapshot = match.finish_first_snapshot;
   if (snapshot == null) return null;
   const provider = normalizeProvider(snapshot.provider);
@@ -303,7 +370,15 @@ function readFinishSnapshot(
     home_score: snapshot.home_score,
     away_score: snapshot.away_score,
     anchor_ms: anchor,
+    confirm_ms: isValidConfirmMs(snapshot.confirm_ms)
+      ? snapshot.confirm_ms
+      // 历史快照都产生于 5 分钟确认期；缺字段时按保守的备源节奏处理。
+      : FINISH_CONFIRM_FALLBACK_MS,
   };
+}
+
+function isValidConfirmMs(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
 function normalizeProvider(value: string | null | undefined): string | null {

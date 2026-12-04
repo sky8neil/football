@@ -136,6 +136,8 @@ export interface GatewayRequestInput {
 export interface GatewayResponse {
   status: number;
   body?: unknown;
+  /** 可选：需要透传到 HTTP 响应的头（如 503 的 Retry-After）。 */
+  headers?: Record<string, string>;
 }
 
 function normalizeMethod(method: string): string {
