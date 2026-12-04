@@ -45,6 +45,8 @@ export interface NormalizedFixture {
   status: ProviderFixtureStatus;
   /** 仅 rawStatus 为 FT/AET/PEN 且 fulltime 合法整数 0..99 时非 null（31.4）。 */
   fulltime: { home: number; away: number } | null;
+  /** 直播中的当前比分；仅 status.kind === live 且上游 fulltime 为合法整数时非 null。 */
+  liveScore?: { home: number; away: number } | null;
   rawStatus: string | null;
   livePhase?: MatchLivePhase | null;
   displayMinute?: number | null;
@@ -409,6 +411,15 @@ export function normalizeFixture(
     }
   }
 
+  let liveScore: { home: number; away: number } | null = null;
+  if (status.kind === "live") {
+    const liveHome = raw.score?.fulltime?.home;
+    const liveAway = raw.score?.fulltime?.away;
+    if (isValidFinalScore(liveHome, liveAway)) {
+      liveScore = { home: liveHome as number, away: liveAway as number };
+    }
+  }
+
   if (status.kind === "missing") {
     anomalies.push(dataInvalid({ field: "status" }));
     entityFailed = true;
@@ -435,6 +446,7 @@ export function normalizeFixture(
       kickoffDeltaMs: kickoff.deltaMs,
       status,
       fulltime,
+      liveScore,
       rawStatus: typeof rawStatus === "string" ? rawStatus : null,
       livePhase: typeof raw.live_phase === "string" ? raw.live_phase : derivedDisplay.live_phase,
       displayMinute:

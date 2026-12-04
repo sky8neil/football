@@ -39,8 +39,12 @@ export function createPostgresPool(
   connectionString: string,
   env: Record<string, string | undefined> = process.env,
 ): pg.Pool {
+  const applicationName = typeof env.FOOTBALL_PG_APPLICATION_NAME === "string"
+    ? env.FOOTBALL_PG_APPLICATION_NAME.trim()
+    : "";
   const pool = new pg.Pool({
     connectionString,
+    ...(applicationName.length === 0 ? {} : { application_name: applicationName }),
     max: parsePositiveIntegerEnv(env, "FOOTBALL_PG_POOL_MAX", DEFAULT_PG_POOL_MAX),
     idleTimeoutMillis: parsePositiveIntegerEnv(
       env,

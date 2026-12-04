@@ -7,7 +7,7 @@ const { getLeagueStatus } = require("../../services/leagues.js");
 const { resolveDefaultLeagueFromStatus } = require("../../utils/matches-default-league.js");
 const { createUuidV4, submitPrediction } = require("../../services/predictions.js");
 const { COPY: CROWD_COPY } = require("../../utils/crowd-copy.js");
-const { formatRound, formatLiveLabel, formatScoreLine, formatLeagueName } = require("../../utils/match-presentation.js");
+const { formatRound, formatLiveLabel, formatScoreLine, formatLeagueName, pickDisplayScore } = require("../../utils/match-presentation.js");
 const { buildCardState } = require("../../utils/match-card-state.js");
 const { currentSeasonId } = require("../../utils/rankings-view-model.js");
 const { formatLevelSeasonLabel } = require("../../utils/level-season.js");
@@ -620,7 +620,12 @@ Page({
       if (liveLabel) cardState.stateText = liveLabel;
     }
     const scoreLine = typeof formatScoreLine === "function" ? formatScoreLine(item) : null;
-    const hasScore = item.regular_home_score !== null && item.regular_home_score !== undefined && item.regular_away_score !== null && item.regular_away_score !== undefined;
+    const displayScore = typeof pickDisplayScore === "function"
+      ? pickDisplayScore(item)
+      : (item.regular_home_score !== null && item.regular_home_score !== undefined &&
+          item.regular_away_score !== null && item.regular_away_score !== undefined
+        ? { home: item.regular_home_score, away: item.regular_away_score }
+        : null);
     let storedUi = this.uiStates[key];
     if (!submitted && storedUi === "editing" && !cardState.showPredict) {
       this.uiStates[key] = "collapsed";
@@ -656,7 +661,7 @@ Page({
       awayMissing: awayPresented.missing,
       timeText: item.display_time || (kick ? `${pad(kick.hour)}:${pad(kick.minute)}` : "--:--"),
       metaText: roundText ? `${leagueName} · ${roundText}` : leagueName,
-      scoreText: hasScore ? `${item.regular_home_score} : ${item.regular_away_score}` : "VS",
+      scoreText: displayScore ? `${displayScore.home} : ${displayScore.away}` : "VS",
       scoreLine,
       bugClass: item.match_status === "live" || item.match_status === "finished" ? "dark" : "",
       derivedResult: draft.home > draft.away ? "主胜" : draft.home < draft.away ? "客胜" : "平局",

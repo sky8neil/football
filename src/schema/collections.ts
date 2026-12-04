@@ -273,6 +273,9 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
       },
       regular_home_score: { type: "int", nullable: true, min: 0, max: 99 },
       regular_away_score: { type: "int", nullable: true, min: 0, max: 99 },
+      live_home_score: { type: "int", required: false, nullable: true, min: 0, max: 99 },
+      live_away_score: { type: "int", required: false, nullable: true, min: 0, max: 99 },
+      live_score_updated_at: { type: "date", required: false, nullable: true },
       extra_home_score: {
         type: "int",
         nullable: true,
@@ -297,6 +300,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
       },
       display_minute: { type: "int", required: false, nullable: true },
       stoppage_time: { type: "int", required: false, nullable: true },
+      period_started_at: { type: "date", required: false, nullable: true },
       next_poll_at: { type: "date", required: false, nullable: true },
       halftime_first_seen_at: { type: "date", required: false, nullable: true },
       finish_first_seen_at: { type: "date", required: false, nullable: true },

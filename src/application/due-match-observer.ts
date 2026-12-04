@@ -96,6 +96,8 @@ function toPollObservation(
     kickoff_at: fixture.kickoffAt,
     regular_home_score: fixture.fulltime?.home ?? null,
     regular_away_score: fixture.fulltime?.away ?? null,
+    live_home_score: fixture.liveScore?.home ?? null,
+    live_away_score: fixture.liveScore?.away ?? null,
     extra_home_score: fixture.extraScore?.home ?? null,
     extra_away_score: fixture.extraScore?.away ?? null,
     penalty_home_score: fixture.penaltyScore?.home ?? null,

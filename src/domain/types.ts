@@ -265,6 +265,10 @@ export interface Match extends BaseDoc {
   settlement_status: SettlementStatus;
   regular_home_score: number | null;
   regular_away_score: number | null;
+  /** 直播中的当前比分；仅用于展示，不参与结算与赛果判定。 */
+  live_home_score?: number | null;
+  live_away_score?: number | null;
+  live_score_updated_at?: Date | null;
   extra_home_score: number | null;
   extra_away_score: number | null;
   penalty_home_score: number | null;
@@ -272,6 +276,8 @@ export interface Match extends BaseDoc {
   live_phase?: MatchLivePhase | null;
   display_minute?: number | null;
   stoppage_time?: number | null;
+  /** 当前半场开始时间，用于读接口时本地推算直播分钟。 */
+  period_started_at?: Date | null;
   next_poll_at?: Date | null;
   halftime_first_seen_at?: Date | null;
   finish_first_seen_at?: Date | null;

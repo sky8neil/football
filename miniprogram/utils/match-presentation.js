@@ -211,6 +211,22 @@ function formatLiveLabel(item) {
   }
 }
 
+// 直播优先展示实时比分；没有实时比分时回落到正式比分。
+function pickDisplayScore(item) {
+  const match = item || {};
+  if (
+    match.match_status === "live" &&
+    isFiniteNumber(match.live_home_score) &&
+    isFiniteNumber(match.live_away_score)
+  ) {
+    return { home: match.live_home_score, away: match.live_away_score };
+  }
+  if (isFiniteNumber(match.regular_home_score) && isFiniteNumber(match.regular_away_score)) {
+    return { home: match.regular_home_score, away: match.regular_away_score };
+  }
+  return null;
+}
+
 // extra 是净增：常规比分已落库时换算为加时后总分；直播进行中 regular_* 为空时仅展示净增与点球实时比分。
 function formatScoreLine(item) {
   const match = item || {};
@@ -253,4 +269,5 @@ module.exports = {
   formatShanghaiDate,
   formatLiveLabel,
   formatScoreLine,
+  pickDisplayScore,
 };

@@ -427,4 +427,33 @@ describe("match detail copy-bet prefill (Q-PLAN-3)", () => {
     expect(page.data.regularScoreText).toBe("1 : 1");
     expect(page.data.scoreLine).toBe("90分钟 1 : 1 · 加时 1 : 1 · 点球 4 : 3");
   });
+
+  it("shows the live score in the score bug while the match is live", async () => {
+    const { page } = loadPage({
+      detail: async () => ({
+        statusCode: 200,
+        data: {
+          match_id: "match-live",
+          match_status: "live",
+          live_phase: "second_half",
+          display_minute: 63,
+          live_home_score: 1,
+          live_away_score: 8,
+          regular_home_score: null,
+          regular_away_score: null,
+          can_predict: false,
+          can_predict_reason: "CLOSED",
+          my_prediction: null,
+          home_team: {},
+          away_team: {},
+        },
+      }),
+    });
+    await page.onLoad({ id: "match-live" });
+    await vi.waitFor(() => expect(page.data.state).toBe("ready"));
+    expect(page.data.hasDisplayScore).toBe(true);
+    expect(page.data.displayScoreHome).toBe(1);
+    expect(page.data.displayScoreAway).toBe(8);
+    expect(page.data.regularScoreText).toBe("1 : 8");
+  });
 });

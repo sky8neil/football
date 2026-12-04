@@ -8,6 +8,7 @@ import {
   type MatchPollObservation,
   type MatchPollScheduleChange,
 } from "./match-poll-scheduler.js";
+import { derivePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
@@ -188,7 +189,25 @@ function applyLivePollFields(
   if (observed.stoppage_time !== undefined && observed.stoppage_time !== match.stoppage_time) {
     fields.stoppage_time = observed.stoppage_time;
   }
+  if (
+    typeof observed.live_home_score === "number" &&
+    typeof observed.live_away_score === "number" &&
+    (observed.live_home_score !== (match.live_home_score ?? null) ||
+      observed.live_away_score !== (match.live_away_score ?? null))
+  ) {
+    fields.live_home_score = observed.live_home_score;
+    fields.live_away_score = observed.live_away_score;
+    fields.live_score_updated_at = now;
+  }
   const effectivePhase = observed.live_phase !== undefined ? observed.live_phase : (match.live_phase ?? null);
+  const effectiveMinute = observed.display_minute !== undefined ? observed.display_minute : (match.display_minute ?? null);
+  const periodStartedAt = derivePeriodStartedAt(effectivePhase, effectiveMinute, now);
+  if (
+    periodStartedAt !== null &&
+    periodStartedAt.getTime() !== (match.period_started_at?.getTime() ?? null)
+  ) {
+    fields.period_started_at = periodStartedAt;
+  }
   if (!isExtraOrPenaltyLivePhase(effectivePhase, observed.status_code)) return;
 
   if (typeof observed.extra_home_score === "number" && observed.extra_home_score !== (match.extra_home_score ?? null)) {

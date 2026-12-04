@@ -50,6 +50,7 @@ describe("VPS09 templates match compiled entries", () => {
     expect(apiUnit).toContain("LimitNOFILE=65536");
     expect(apiUnit).toContain("MemoryMax=512M");
     expect(apiUnit).toContain("TimeoutStopSec=30");
+    expect(apiUnit).toContain("FOOTBALL_PG_APPLICATION_NAME=football-gateway");
     expect(apiUnit).toContain("NoNewPrivileges=true");
     expect(apiUnit).toContain("PrivateTmp=true");
     expect(apiUnit).toContain("PartOf=football.target");
@@ -95,6 +96,7 @@ describe("VPS09 templates match compiled entries", () => {
     expect(workerUnit).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/worker.js");
     expect(workerUnit).toContain("Type=simple");
     expect(workerUnit).toContain("Environment=FOOTBALL_PG_POOL_MAX=2");
+    expect(workerUnit).toContain("Environment=FOOTBALL_PG_APPLICATION_NAME=football-worker");
     expect(workerUnit).toContain("MemoryMax=256M");
     expect(workerUnit).toContain("NoNewPrivileges=true");
     expect(workerUnit).toContain("PrivateTmp=true");

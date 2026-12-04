@@ -4,7 +4,7 @@ const authService = require("../../services/auth.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { crowdPlan, crowdCard } = require("../../utils/crowd-view-model.js");
 const { COPY } = require("../../utils/crowd-copy.js");
-const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine, formatLeagueName } = require("../../utils/match-presentation.js");
+const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine, formatLeagueName, pickDisplayScore } = require("../../utils/match-presentation.js");
 
 function currentLoginGeneration() {
   if (!authService || typeof authService.getLoginGeneration !== "function") return 0;
@@ -112,17 +112,24 @@ function parsePrefillPair(query) {
   return { homeScore, awayScore };
 }
 
-function formatRegularScore(match) {
+function resolveDisplayScore(match) {
+  if (typeof pickDisplayScore === "function") return pickDisplayScore(match);
   if (
-    !match ||
-    match.regular_home_score === null ||
-    match.regular_home_score === undefined ||
-    match.regular_away_score === null ||
-    match.regular_away_score === undefined
+    match &&
+    match.regular_home_score !== null &&
+    match.regular_home_score !== undefined &&
+    match.regular_away_score !== null &&
+    match.regular_away_score !== undefined
   ) {
-    return "待结算/暂无比分";
+    return { home: match.regular_home_score, away: match.regular_away_score };
   }
-  return match.regular_home_score + " : " + match.regular_away_score;
+  return null;
+}
+
+function formatRegularScore(match) {
+  const score = resolveDisplayScore(match);
+  if (score === null) return "待结算/暂无比分";
+  return score.home + " : " + score.away;
 }
 
 function settlementText(value) {
@@ -149,6 +156,9 @@ Page({
     errorMessage: "",
     match: null,
     regularScoreText: "",
+    displayScoreHome: null,
+    displayScoreAway: null,
+    hasDisplayScore: false,
     myPrediction: null,
     myPredictionScore: "",
     myMatchScoreText: "",
@@ -416,6 +426,7 @@ Page({
       match.regular_home_score !== undefined &&
       match.regular_away_score !== null &&
       match.regular_away_score !== undefined;
+    const displayScore = resolveDisplayScore(match);
     const isDarkScoreBug =
       match.match_status === "live" ||
       match.match_status === "finished" ||
@@ -463,6 +474,9 @@ Page({
       state: "ready",
       match,
       regularScoreText: formatRegularScore(match),
+      displayScoreHome: displayScore === null ? null : displayScore.home,
+      displayScoreAway: displayScore === null ? null : displayScore.away,
+      hasDisplayScore: displayScore !== null,
       scoreCaption,
       scoreBugSubText,
       isDarkScoreBug,

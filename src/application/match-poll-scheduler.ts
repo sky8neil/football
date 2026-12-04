@@ -13,6 +13,8 @@ const NOT_STARTED_GAP_MS = 3 * MINUTE_MS;
 export const KICKOFF_TIGHT_GAP_MS = MINUTE_MS;
 export const KICKOFF_TIGHT_AFTER_MS = 10 * MINUTE_MS;
 const LIVE_GAP_MS = MINUTE_MS;
+const HALFTIME_PROBE_MS = 6 * MINUTE_MS;
+const HALFTIME_SECOND_PROBE_MS = 9 * MINUTE_MS;
 const HALFTIME_WAIT_MS = 12 * MINUTE_MS;
 const HALFTIME_FOLLOWUP_MS = 3 * MINUTE_MS;
 /** 主源（BSD/5d 直连）完赛二次确认等待：60s。 */
@@ -53,6 +55,9 @@ export interface MatchPollObservation {
   kickoff_at?: Date | null;
   regular_home_score?: number | null;
   regular_away_score?: number | null;
+  /** 直播中的当前比分（来自 fixture.liveScore）；仅展示用途。 */
+  live_home_score?: number | null;
+  live_away_score?: number | null;
   extra_home_score?: number | null;
   extra_away_score?: number | null;
   penalty_home_score?: number | null;
@@ -181,10 +186,15 @@ function scheduleHalftime(match: MatchPollScheduleState, now: Date): MatchPollSc
   const firstSeen = timeOf(match.halftime_first_seen_at);
   if (firstSeen === null) {
     return {
-      next_poll_at: addMs(now, HALFTIME_WAIT_MS),
+      next_poll_at: addMs(now, HALFTIME_PROBE_MS),
       halftime_first_seen_at: new Date(now.getTime()),
     };
   }
+  // 中场休整期间在 +6min / +9min 各探一次，避免下半场提前开球被漏掉。
+  const firstProbeAt = firstSeen + HALFTIME_PROBE_MS;
+  if (now.getTime() < firstProbeAt) return { next_poll_at: new Date(firstProbeAt) };
+  const secondProbeAt = firstSeen + HALFTIME_SECOND_PROBE_MS;
+  if (now.getTime() < secondProbeAt) return { next_poll_at: new Date(secondProbeAt) };
   const waitUntil = firstSeen + HALFTIME_WAIT_MS;
   if (now.getTime() < waitUntil) return { next_poll_at: new Date(waitUntil) };
   const scheduled = timeOf(match.next_poll_at);

@@ -9,6 +9,7 @@ Type=simple
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
 EnvironmentFile=/home/neilxu/football/shared/football.env
+Environment=FOOTBALL_PG_APPLICATION_NAME=football-gateway
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/gateway/http.js
 Restart=on-failure
 RestartSec=5

@@ -16,7 +16,7 @@ const presentation = (() => {
   return module.exports;
 })();
 
-const { formatRound, formatKickoff, formatShanghaiDate, formatLeagueName } = presentation;
+const { formatRound, formatKickoff, formatShanghaiDate, formatLeagueName, pickDisplayScore } = presentation;
 
 const originalLocaleString = Date.prototype.toLocaleString;
 const originalLocaleDateString = Date.prototype.toLocaleDateString;
@@ -195,6 +195,27 @@ describe("formatLiveLabel", () => {
   it("returns null when live_phase is missing", () => {
     expect(formatLiveLabel({})).toBeNull();
     expect(formatLiveLabel({ live_phase: null })).toBeNull();
+  });
+});
+
+describe("pickDisplayScore", () => {
+  it("prefers live score only while the match is live", () => {
+    expect(pickDisplayScore({
+      match_status: "live",
+      live_home_score: 1,
+      live_away_score: 2,
+      regular_home_score: null,
+      regular_away_score: null,
+    })).toEqual({ home: 1, away: 2 });
+
+    expect(pickDisplayScore({
+      match_status: "finished",
+      live_home_score: 1,
+      live_away_score: 2,
+      regular_home_score: 3,
+      regular_away_score: 2,
+    })).toEqual({ home: 3, away: 2 });
+    expect(pickDisplayScore({ match_status: "scheduled" })).toBeNull();
   });
 });
 

@@ -31,7 +31,7 @@
 
           <!-- 比分块：严格遵守 Design System V1 §6.4，实色不玻璃化 -->
           <view class="score-bug {{isDarkScoreBug ? 'dark' : ''}}">
-            <text wx:if="{{match.regular_home_score !== null && match.regular_home_score !== undefined}}" class="bug-main num">{{match.regular_home_score}} : {{match.regular_away_score}}</text>
+            <text wx:if="{{hasDisplayScore}}" class="bug-main num">{{displayScoreHome}} : {{displayScoreAway}}</text>
             <text wx:else class="bug-main num">VS</text>
             <text class="bug-sub num">{{scoreBugSubText}}</text>
           </view>

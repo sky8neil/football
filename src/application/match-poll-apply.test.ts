@@ -407,6 +407,8 @@ describe("applyMatchPollSchedule", () => {
         stoppage_time: 2,
         regular_home_score: 1,
         regular_away_score: 0,
+        live_home_score: 1,
+        live_away_score: 0,
       },
       NOW,
       noopFreeze,
@@ -419,11 +421,48 @@ describe("applyMatchPollSchedule", () => {
       live_phase: MatchLivePhase.FirstHalfStoppage,
       display_minute: 45,
       stoppage_time: 2,
+      live_home_score: 1,
+      live_away_score: 0,
+      live_score_updated_at: NOW,
       regular_home_score: null,
       regular_away_score: null,
       result_version: 0,
       next_poll_at: new Date("2026-12-01T20:11:00.000Z"),
     });
+  });
+
+  it("live 常规阶段按上游分钟反推 period_started_at 供读接口本地推算", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch("00000000-0000-4000-8000-000000000418", {
+      kickoff_at: KICKOFF,
+      match_status: "live",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_detected_at: null,
+      settled_at: null,
+    });
+    await seed(repo, match);
+
+    await applyMatchPollSchedule(
+      repo,
+      match,
+      {
+        match_status: "live",
+        live_phase: MatchLivePhase.FirstHalf,
+        display_minute: 10,
+        live_home_score: 0,
+        live_away_score: 0,
+      },
+      NOW,
+      noopFreeze,
+    );
+
+    expect((await repo.matches.findById(match.match_id))?.period_started_at)
+      .toEqual(new Date("2026-12-01T20:01:00.000Z"));
   });
 
   it("live 加时与点球阶段实时写入 extra_* 与 penalty_*，不覆盖已有锚点与 regular_*", async () => {

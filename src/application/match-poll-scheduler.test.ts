@@ -86,16 +86,32 @@ describe("computeNextPollAt", () => {
     }, now)).toEqual({ needs_bsd_fallback: "http_error" });
   });
 
-  it("waits 12 minutes on the first halftime observation", () => {
+  it("probes 6, 9 and 12 minutes after the first halftime observation", () => {
     const now = new Date("2026-12-01T20:47:00.000Z");
     const legacy = scheduledMatch({ match_status: MatchStatus.Live });
     const expected = {
-      next_poll_at: new Date("2026-12-01T20:59:00.000Z"),
+      next_poll_at: new Date("2026-12-01T20:53:00.000Z"),
       halftime_first_seen_at: now,
     };
     expect(computeNextPollAt(legacy, { live_phase: MatchLivePhase.Halftime }, now)).toEqual(expected);
     expect(computeNextPollAt(legacy, { status_code: "half" }, now)).toEqual(expected);
     expect(computeNextPollAt(legacy, { status_code: "HT" }, now)).toEqual(expected);
+
+    const seen = now;
+    expect(computeNextPollAt(scheduledMatch({
+      match_status: MatchStatus.Live,
+      halftime_first_seen_at: seen,
+      next_poll_at: new Date("2026-12-01T20:53:00.000Z"),
+    }), { live_phase: MatchLivePhase.Halftime }, new Date("2026-12-01T20:53:00.000Z"))).toEqual({
+      next_poll_at: new Date("2026-12-01T20:56:00.000Z"),
+    });
+    expect(computeNextPollAt(scheduledMatch({
+      match_status: MatchStatus.Live,
+      halftime_first_seen_at: seen,
+      next_poll_at: new Date("2026-12-01T20:56:00.000Z"),
+    }), { live_phase: MatchLivePhase.Halftime }, new Date("2026-12-01T20:56:00.000Z"))).toEqual({
+      next_poll_at: new Date("2026-12-01T20:59:00.000Z"),
+    });
   });
 
   it("waits 3 minutes when the post-halftime poll is still not in the second half", () => {
@@ -541,13 +557,13 @@ describe("computeNextPollAt", () => {
       });
     });
 
-    it("5. clears snapshot while preserving the initial 12-minute halftime wait", () => {
+    it("5. clears snapshot while preserving the initial halftime probe", () => {
       expect(computeNextPollAt(
         pendingWithStaleSnapshot({ halftime_first_seen_at: null }),
         { live_phase: MatchLivePhase.Halftime },
         withdrawnAt,
       )).toEqual({
-        next_poll_at: new Date("2026-12-01T21:58:00.000Z"),
+        next_poll_at: new Date("2026-12-01T21:52:00.000Z"),
         halftime_first_seen_at: withdrawnAt,
         finish_first_seen_at: null,
         finish_first_snapshot: null,
