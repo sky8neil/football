@@ -265,7 +265,7 @@ live_score_updated_at: Date | null;
 
 | 项 | 说明 |
 |---|---|
-| 半场盲区 | `HALFTIME_WAIT_MS = 12min` 期间完全不轮询；建议在 +6min / +9min 各探一次，防止下半场提前开球漏掉（本次两场分别为 16min、27min 中场，未触发） |
+| 半场盲区 | `HALFTIME_WAIT_MS = 12min` 期间完全不轮询；已在 +6min / +9min 各探一次，+12min 仍是原等待终点；12min 后进入 3 分钟后续间隔 |
 | BSD changes feed | 监控里 `status-changes.jsonl` 整场 0 字节、零命中；需单独验证 `/fixtures/changes/?since=…&change=status` 的 since 语义。若可用，可替代 30s 轮询，显著省额度 |
 | 监控脚本健壮性 | `bsd-match-monitor.mjs` 16:17Z 因 PG `57P01` 未捕获退出；需加 `pool.on("error")` 与 `process.on("unhandledRejection")`，否则下次取证会断 |
 | 分钟数本地推算 | 可存 `period_started_at`，读时按已过秒数推算分钟，消除 60s 轮询带来的 1 分钟显示滞后 |

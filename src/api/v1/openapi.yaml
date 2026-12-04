@@ -1990,6 +1990,7 @@ components:
       type: [string, 'null']
       enum:
         - group
+        - playoff
         - round_of_16
         - quarter_final
         - semi_final

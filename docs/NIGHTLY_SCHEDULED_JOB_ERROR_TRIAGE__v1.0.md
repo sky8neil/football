@@ -199,6 +199,8 @@ first_seen_at: 2026-12-03T16:46:04Z   last_seen_at: 2026-12-04T01:31:05Z   occur
 
 **处置**：本轮不调连接池、不改 gateway 超时。R1–R5 落地后 `full_schedule_verify` 不再每 15 分钟整批重跑、单 tick 负载下降，该链路会自然缓解；若后续复发，再单独评估 gateway 与 worker 分池。
 
+> **2026-12-04 更新**：本节「本轮不调连接池、不改 gateway 超时」已被后续方案覆盖。完赛确认已改为主源 60s；PG `max_connections` 已作为 E7 的正式运维解法扩容；gateway 连接错误已改为返回 `503 SERVICE_UNAVAILABLE` + `Retry-After: 1`。详见 `MATCH_LIVE_STATE_LATENCY_OPTIMIZATION_PLAN__v1.0.md` 与 `RECENT_DEV_LOGIC_REVIEW_SOLUTIONS__2026-12-04__v1.0.md` §1。
+
 **附带观测（同一次监控）**：两场比赛内部状态与公开 API 全程一致（比分为 1:8、1:0，结算最终 `settled`）；状态迁移延迟：开球/半场 30–120 秒、下半场 0–91 秒，**完赛→内部 `finished` 延迟 7.5–10 分钟**，结算在完赛后约 17–18 分钟完成。完赛检测延迟属于既有轮询间隔特性，本轮不改。
 
 ---
@@ -278,7 +280,7 @@ first_seen_at: 2026-12-03T16:46:04Z   last_seen_at: 2026-12-04T01:31:05Z   occur
 
 - 不改小程序、不改对外 API 字段、不改数据库 schema（R1–R5 均不需要迁移）。
 - 不重写 E1/E6 的既有实现，只跑其单测确认可用。
-- 不调整 `FOOTBALL_PG_POOL_MAX`（E7 只记录）。
+- 不调整 `FOOTBALL_PG_POOL_MAX`（E7 只记录；后续时延方案通过扩容 PG `max_connections` 处理 E7，仍未调整 pool max）。
 - 不处理 `daily_consistency_mismatch` 的 13 项差异（需单独核账，涉及积分/排行榜口径）。
 
 ---
