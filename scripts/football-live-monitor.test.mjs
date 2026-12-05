@@ -3,12 +3,16 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  changeTimestamp,
   choosePollDelayMs,
   classifyLogLine,
+  decidePostponeAction,
   diffSummary,
   extractEventSummary,
+  extractPassiveSummary,
   parseArgs,
   parseEnvFile,
+  pickChangeRow,
   readNewLines,
   statusKey,
 } from "./football-live-monitor.mjs";
@@ -85,5 +89,51 @@ describe("football-live-monitor", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("parses passive options and requires the postpone window", () => {
+    const parsed = parseArgs([
+      "--passive",
+      "--match-id", "93ca6b2d-3c4f-4ad9-9c00-b579dd202867",
+      "--manual-postpone-at", "2026-12-05T16:00:00Z",
+      "--max-until", "2026-12-06T00:00:00Z",
+      "--changes-since", "2026-12-05T14:19:00Z",
+    ]);
+    expect(parsed).toMatchObject({
+      passive: true,
+      manualPostponeAt: new Date("2026-12-05T16:00:00Z"),
+      maxUntil: new Date("2026-12-06T00:00:00Z"),
+      changesSince: new Date("2026-12-05T14:19:00Z"),
+    });
+    expect(() => parseArgs(["--passive", "--match-id", "bad", "--manual-postpone-at", "2026-12-05T16:00:00Z", "--max-until", "2026-12-06T00:00:00Z"])).toThrow();
+    expect(() => parseArgs(["--passive", "--match-id", "93ca6b2d-3c4f-4ad9-9c00-b579dd202867", "--manual-postpone-at", "2026-12-06T00:00:00Z", "--max-until", "2026-12-06T00:00:00Z"])).toThrow();
+  });
+
+  it("extracts passive match state and decides postpone actions", () => {
+    const summary = extractPassiveSummary({
+      match_status: "scheduled",
+      updated_at: "2026-12-05T14:00:00Z",
+      provider_last_observed: { match_status: "postponed", observed_at: "2026-12-05T15:30:00Z" },
+      manual_control: null,
+    });
+    expect(summary.provider_last_observed.match_status).toBe("postponed");
+    expect(decidePostponeAction(summary)).toMatchObject({ kind: "recognition_failed", upstream_postponed: true });
+    expect(decidePostponeAction({ ...summary, match_status: "postponed" })).toMatchObject({ kind: "already_recognized" });
+    expect(decidePostponeAction({ match_status: "scheduled", provider_last_observed: { match_status: "live" } }))
+      .toMatchObject({ kind: "upstream_not_postponed", upstream_postponed: false });
+  });
+
+  it("picks the event row from the BSD changes feed and parses its timestamp", () => {
+    const body = {
+      changes: [
+        { event_id: 1, status: "postponed", changed_at: "2026-12-05T15:20:00Z" },
+        { event_id: 209671, status: "postponed", changed_at: "2026-12-05T15:31:00Z" },
+      ],
+    };
+    const row = pickChangeRow(body, "209671");
+    expect(row).toMatchObject({ event_id: 209671, status: "postponed" });
+    expect(changeTimestamp(row)).toBe("2026-12-05T15:31:00.000Z");
+    expect(pickChangeRow(body, "999")).toBeNull();
+    expect(changeTimestamp({ changed_at: "not-a-date" })).toBeNull();
   });
 });

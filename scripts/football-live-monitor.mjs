@@ -29,6 +29,12 @@ import pg from "pg";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_ENV_FILE = "/etc/football/gateway.env";
 const MINUTE_MS = 60_000;
+const PASSIVE_DB_INTERVAL_MS = 10_000;
+const PASSIVE_SAMPLE_INTERVAL_MS = 60_000;
+const PASSIVE_REPORT_INTERVAL_MS = 5 * MINUTE_MS;
+const PASSIVE_STABLE_MS = 30 * MINUTE_MS;
+const PASSIVE_MANUAL_RETRY_MS = 30_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const LIVE_STATUSES = new Set([
   "1st_half", "halftime", "2nd_half", "inprogress", "extratime", "penalties", "live",
@@ -76,6 +82,18 @@ export function parseArgs(args = []) {
     once: false,
     limitMatches: 0,
     selfTest: false,
+    passive: false,
+    matchId: null,
+    bsdEventId: null,
+    manualPostponeAt: null,
+    maxUntil: null,
+    changesSince: null,
+    keepManual: false,
+  };
+  const parseDateArg = (raw, label) => {
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed)) throw new Error(`${label} 必须是有效 ISO 时间`);
+    return new Date(parsed);
   };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -88,7 +106,28 @@ export function parseArgs(args = []) {
     else if (arg === "--limit-matches") options.limitMatches = Number(value());
     else if (arg === "--once") options.once = true;
     else if (arg === "--self-test") options.selfTest = true;
+    else if (arg === "--passive") options.passive = true;
+    else if (arg === "--match-id") options.matchId = value();
+    else if (arg === "--bsd-event-id") options.bsdEventId = value();
+    else if (arg === "--manual-postpone-at") options.manualPostponeAt = parseDateArg(value(), "--manual-postpone-at");
+    else if (arg === "--max-until") options.maxUntil = parseDateArg(value(), "--max-until");
+    else if (arg === "--changes-since") options.changesSince = parseDateArg(value(), "--changes-since");
+    else if (arg === "--keep-manual") options.keepManual = true;
     else throw new Error(`未知参数: ${arg}`);
+  }
+  if (options.passive) {
+    if (typeof options.matchId !== "string" || !UUID_RE.test(options.matchId)) {
+      throw new Error("--passive 需要合法的 --match-id UUID");
+    }
+    if (!(options.manualPostponeAt instanceof Date)) {
+      throw new Error("--passive 需要 --manual-postpone-at");
+    }
+    if (!(options.maxUntil instanceof Date)) {
+      throw new Error("--passive 需要 --max-until");
+    }
+    if (options.maxUntil.getTime() <= options.manualPostponeAt.getTime()) {
+      throw new Error("--max-until 必须晚于 --manual-postpone-at");
+    }
   }
   if (!Number.isFinite(options.hours) || options.hours <= 0 || options.hours > 72) {
     throw new Error("--hours 必须是 0-72 之间的数字");
@@ -566,6 +605,880 @@ export function renderTimeline(transitions) {
   return `${lines.join("\n")}\n`;
 }
 
+export function extractPassiveSummary(document) {
+  const doc = document && typeof document === "object" ? document : {};
+  return {
+    match_status: doc.match_status ?? null,
+    kickoff_at: doc.kickoff_at ?? null,
+    updated_at: doc.updated_at ?? null,
+    next_poll_at: doc.next_poll_at ?? null,
+    control_mode: doc.control_mode === "manual" ? "manual" : "auto",
+    manual_control: doc.manual_control ?? null,
+    provider_last_observed: doc.provider_last_observed ?? null,
+    settlement_status: doc.settlement_status ?? null,
+    regular_home_score: doc.regular_home_score ?? null,
+    regular_away_score: doc.regular_away_score ?? null,
+    prediction_closed_at: doc.prediction_closed_at ?? null,
+    superseded_by: doc.superseded_by ?? null,
+  };
+}
+
+export function diffPassiveSummary(previous, current) {
+  if (!previous || !current) return [];
+  const fields = [
+    "match_status", "kickoff_at", "updated_at", "next_poll_at", "control_mode",
+    "settlement_status", "regular_home_score", "regular_away_score", "prediction_closed_at",
+  ];
+  const changes = [];
+  for (const field of fields) {
+    if (previous[field] !== current[field]) changes.push({ field, from: previous[field], to: current[field] });
+  }
+  const left = previous.provider_last_observed ?? null;
+  const right = current.provider_last_observed ?? null;
+  if ((left?.match_status ?? null) !== (right?.match_status ?? null)) {
+    changes.push({ field: "provider_last_observed.match_status", from: left?.match_status ?? null, to: right?.match_status ?? null });
+  }
+  if ((left?.observed_at ?? null) !== (right?.observed_at ?? null)) {
+    changes.push({ field: "provider_last_observed.observed_at", from: left?.observed_at ?? null, to: right?.observed_at ?? null });
+  }
+  return changes;
+}
+
+export function decidePostponeAction(summary) {
+  const internalStatus = summary?.match_status ?? null;
+  const observedStatus = summary?.provider_last_observed?.match_status ?? null;
+  if (internalStatus === "postponed") {
+    return { kind: "already_recognized", upstream_postponed: true, internal_status: internalStatus, observed_status: observedStatus };
+  }
+  if (observedStatus === "postponed") {
+    return { kind: "recognition_failed", upstream_postponed: true, internal_status: internalStatus, observed_status: observedStatus };
+  }
+  return { kind: "upstream_not_postponed", upstream_postponed: false, internal_status: internalStatus, observed_status: observedStatus };
+}
+
+export function changeStatus(row) {
+  if (!row || typeof row !== "object") return null;
+  for (const key of ["status", "new_status", "to", "match_status"]) {
+    if (typeof row[key] === "string") return row[key];
+  }
+  return null;
+}
+
+export function pickChangeRow(body, eventId) {
+  const rows = body && Array.isArray(body.changes) ? body.changes : [];
+  const wanted = String(eventId);
+  const matching = rows.filter((row) => String(row?.event_id) === wanted);
+  if (matching.length === 0) return null;
+  const byNewest = [...matching].sort((left, right) => {
+    const leftTime = Date.parse(changeTimestamp(left) ?? "") || 0;
+    const rightTime = Date.parse(changeTimestamp(right) ?? "") || 0;
+    return rightTime - leftTime;
+  });
+  return byNewest.find((row) => changeStatus(row) === "postponed") ?? byNewest[0];
+}
+
+export function changeTimestamp(row) {
+  if (!row || typeof row !== "object") return null;
+  for (const key of ["changed_at", "observed_at", "updated_at", "created_at", "timestamp", "at"]) {
+    const value = row[key];
+    if (typeof value === "string" && Number.isFinite(Date.parse(value))) return new Date(Date.parse(value)).toISOString();
+  }
+  return null;
+}
+
+function formatDelay(ms) {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  const sign = ms < 0 ? "-" : "";
+  const totalSeconds = Math.round(Math.abs(ms) / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const human = hours > 0 ? `${hours}h ${minutes}m ${seconds}s` : `${minutes}m ${seconds}s`;
+  return `${sign}${human}（${sign}${Math.round(ms / 1000)} 秒）`;
+}
+
+function renderPassiveReport(input) {
+  const {
+    state, services, health, pgStats, logErrorCounts, logGrowth, samples, timeline,
+    matchLogCount, logErrorsSample, start, outDir,
+  } = input;
+  const latest = state.lastSummary ?? {};
+  const manual = state.manual ?? {};
+  const changes = state.changes ?? {};
+  const publicFinal = state.publicFinal ?? null;
+  const autoSwitch = state.autoSwitch ?? null;
+  const upstreamChangedAt = changes.changed_at ?? null;
+  const upstreamSource = changes.changed_at_source ?? (changes.found ? "changes_feed" : "unavailable");
+  const rowStatus = changeStatus(changes.row);
+  const upstreamEverPostponed = rowStatus === "postponed"
+    || state.upstreamSeenPostponed
+    || state.preManualInternalPostponedAt !== null;
+  const postponeEvidenceAt = rowStatus === "postponed"
+    ? upstreamChangedAt
+    : (state.firstProviderPostponedObservedValue?.observed_at ?? state.preManualInternalPostponedUpdatedAt ?? null);
+  const backendFirstObservedAt = state.firstProviderPostponedObservedValue?.observed_at
+    ?? state.preManualInternalPostponedUpdatedAt
+    ?? null;
+  const preciseUpstreamTime = upstreamSource === "changes_feed" && upstreamChangedAt !== null;
+  const recognitionDelay = preciseUpstreamTime && backendFirstObservedAt
+    ? Date.parse(backendFirstObservedAt) - Date.parse(upstreamChangedAt)
+    : null;
+  const internalUpdatedAt = state.lastInternalUpdatedAt ?? latest.updated_at ?? null;
+  const internalDelay = preciseUpstreamTime && internalUpdatedAt
+    ? Date.parse(internalUpdatedAt) - Date.parse(upstreamChangedAt)
+    : null;
+  const delayLabel = (value) => (preciseUpstreamTime ? formatDelay(value) : "—（上游时间为回退值，无法精确计算）");
+
+  let upstreamFinal = "未观测到延期";
+  if (upstreamEverPostponed) upstreamFinal = rowStatus === "postponed" || state.upstreamSeenPostponed
+    ? "已延期"
+    : "曾观测到延期";
+  else if (changes.found) upstreamFinal = `未延期（changes 最新状态=${rowStatus ?? "未知"}）`;
+  else if (changes.http_status && changes.http_status !== 200) upstreamFinal = "未知（changes 查询失败）";
+
+  let recognitionFinal = "无法判定";
+  const manualAt = state.decisionAt ? Date.parse(state.decisionAt) : null;
+  if (state.preManualInternalPostponedAt) {
+    recognitionFinal = "已识别（手动前内部状态已变为 postponed）";
+  } else if (changes.found && rowStatus === "postponed" && manualAt && upstreamChangedAt && Date.parse(upstreamChangedAt) <= manualAt && manual.applied_at) {
+    recognitionFinal = "识别失败（上游已延期，内部未跟随，已人工兜底）";
+  } else if (!changes.found && state.firstProviderPostponedObservedAt && manual.applied_at) {
+    recognitionFinal = "不确定 / 疑似识别失败（changes feed 无该场，按首次后端观测推断）";
+  } else if (changes.found && rowStatus === "postponed" && manualAt && upstreamChangedAt && Date.parse(upstreamChangedAt) > manualAt) {
+    recognitionFinal = "上游在我们人工兜底之后才延期（人工先行）";
+  } else if (!upstreamEverPostponed) {
+    recognitionFinal = "上游未延期，本次为人工兜底";
+  } else if (manual.applied_at && postponeEvidenceAt && manualAt && Date.parse(postponeEvidenceAt) > manualAt) {
+    recognitionFinal = "上游在我们人工兜底之后才延期（人工先行）";
+  }
+
+  const serviceRows = Object.values(services ?? {}).map((service) => [
+    service.unit,
+    service.active_state,
+    service.sub_state,
+    service.main_pid || "—",
+    service.rss_kb == null ? "—" : `${(service.rss_kb / 1024).toFixed(1)}MB`,
+  ]);
+  const topLogErrors = Object.entries(logErrorCounts ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 30);
+  const recentTimeline = timeline.slice(-120).reverse();
+  const publicStatus = publicFinal?.data?.match_status ?? "—";
+  const publicScore = publicFinal?.data
+    ? `${publicFinal.data.regular_home_score ?? "—"}:${publicFinal.data.regular_away_score ?? "—"}`
+    : "—";
+
+  return `# 曼联 vs 考文垂 延期监控报告
+
+- 生成时间：${new Date().toISOString()}
+- 监控窗口：${start.toISOString()} → ${state.maxUntil ?? "—"}
+- 输出目录：\`${outDir}\`
+- match_id：\`${state.matchId}\`
+- BSD event_id：\`${state.bsdEventId ?? "—"}\`
+- 开球：${latest.kickoff_at ?? "—"}
+- 结束原因：${state.endReason ?? "运行中"}
+
+## 1. 结论
+
+| 项目 | 结果 |
+|---|---|
+| 上游是否延期 | ${escapeMarkdown(upstreamFinal)} |
+| 上游 changed_at | ${escapeMarkdown(upstreamChangedAt ?? "—")}（来源：${escapeMarkdown(upstreamSource)}） |
+| 后端是否识别 | ${escapeMarkdown(recognitionFinal)} |
+| 后端首次观测时间 | ${escapeMarkdown(backendFirstObservedAt ?? "—")} |
+| 内部 updated_at | ${escapeMarkdown(internalUpdatedAt ?? "—")} |
+| 识别延迟 | ${escapeMarkdown(delayLabel(recognitionDelay))} |
+| 内部更新延迟 | ${escapeMarkdown(delayLabel(internalDelay))} |
+| 是否手动改延期 | ${manual.applied_at ? `是，${manual.applied_at}` : (state.manualNeeded ? "是，但未成功" : "否")} |
+| 手动改延期结果 | ${escapeMarkdown(manual.last_result ?? "—")} |
+| 公开 API 最终状态 | ${escapeMarkdown(publicStatus)}，比分 ${escapeMarkdown(publicScore)} |
+| 是否切回 auto | ${autoSwitch ? escapeMarkdown(autoSwitch.result) : "未执行"} |
+
+## 2. 上游 changes feed（仅最后一次只读查询）
+
+- 查询时间：${changes.requested_at ?? "—"}
+- since：${changes.since ?? "—"}，change=status，limit=100
+- HTTP：${changes.http_status ?? "—"}
+- 返回条数：${changes.count ?? "—"}，是否截断：${changes.truncated ?? "—"}
+- 是否命中该场：${changes.found ? "是" : "否"}
+${changes.row ? `- 命中行：\`${escapeMarkdown(JSON.stringify(changes.row))}\`` : ""}
+${!changes.found ? `- **说明**：changes feed 未返回该场。精确上游时间回退为后端首次 \`provider_last_observed\` 时间：${escapeMarkdown(state.firstProviderPostponedObservedValue?.observed_at ?? "—")}，该回退时间不是上游真实 changed_at。` : ""}
+${changes.error ? `- 查询错误：${escapeMarkdown(changes.error)}` : ""}
+
+## 3. 关键时间线
+
+| 时间 | 事件 |
+|---|---|
+${recentTimeline.length === 0 ? "| — | 暂无 |" : recentTimeline.map((entry) => `| ${escapeMarkdown(entry.at)} | ${escapeMarkdown(entry.event)}${entry.detail ? `：${escapeMarkdown(entry.detail)}` : ""} |`).join("\n")}
+
+## 4. 手动改延期
+
+- 决策时间：${state.decisionAt ?? "—"}
+- 决策依据：${escapeMarkdown(state.decision ? JSON.stringify(state.decision) : "—")}
+- 尝试次数：${manual.attempts ?? 0}
+- 成功时间：${manual.applied_at ?? "—"}
+- 最后一次响应：${escapeMarkdown(manual.last_result ?? "—")}
+- manual_control：${escapeMarkdown(JSON.stringify(latest.manual_control ?? null))}
+
+## 5. 服务、健康与 PG
+
+| 服务 | Active | Sub | PID | RSS |
+|---|---|---|---|---|
+${serviceRows.length === 0 ? "| — | — | — | — | — |" : serviceRows.map((row) => `| ${row.join(" | ")} |`).join("\n")}
+
+- /health：${health ? `${health.status} ${escapeMarkdown(JSON.stringify(health.body ?? null))}` : "未采集"}
+- PG：${pgStats ? `${pgStats.used}/${pgStats.max_connections}（${pgStats.ratio == null ? "—" : `${(pgStats.ratio * 100).toFixed(1)}%`}）` : "未采集"}
+- PG 按应用：${pgStats ? pgStats.by_app.map((row) => `${row.app}=${row.n}`).join("，") : "—"}
+- 服务采样次数：${samples.length}
+
+## 6. 日志
+
+| 错误事件 | 次数 |
+|---|---:|
+${topLogErrors.length === 0 ? "| — | 0 |" : topLogErrors.map(([event, count]) => `| \`${escapeMarkdown(event)}\` | ${count} |`).join("\n")}
+
+- 本场相关日志行：${matchLogCount}
+- 最近错误样本：
+${logErrorsSample.length === 0 ? "- 无" : logErrorsSample.slice(-5).map((entry) => `  - ${entry.at} \`${escapeMarkdown(entry.event)}\` ${escapeMarkdown(entry.file)}`).join("\n")}
+
+## 7. 日志增长
+
+| 文件 | 起始 | 当前 | 增量 |
+|---|---:|---:|---:|
+${Object.entries(logGrowth ?? {}).map(([file, row]) => `| \`${escapeMarkdown(file)}\` | ${row.start} | ${row.current} | ${row.current - row.start} |`).join("\n")}
+
+## 8. 说明与不确定项
+
+- 被动模式：循环内只读数据库、自家 /health、systemd、PG 和日志；不轮询 BSD，不轮询公开比赛 API。
+- BSD changes 与公开比赛 API 都只在结束时各查询一次。
+- auto 模式下 \`provider_last_observed\` 可能长期为空；此时只能依据内部 \`match_status\` 和日志推断后端识别情况。
+- 若 changes feed 没有该场，报告中的“上游 changed_at”是回退值，已明确标注，不能当作精确上游时间。
+`;
+}
+
+async function resolveAdminOpenid({ merged, pool, schema, namespace }) {
+  const configured = merged.FOOTBALL_ADMIN_OPENID;
+  if (typeof configured === "string" && configured.trim().length > 0) return configured.trim();
+  const result = await pool.query(
+    `SELECT document->>'openid' AS openid FROM "${schema}"."${namespace}_admins"
+     WHERE document->>'status' = 'active' AND document->>'role' = 'admin'
+     ORDER BY document->>'updated_at' DESC NULLS LAST LIMIT 1`,
+  );
+  const openid = result.rows[0]?.openid;
+  if (typeof openid !== "string" || openid.length === 0) throw new Error("找不到可用的管理员 openid");
+  return openid;
+}
+
+async function runPassiveMonitor(input) {
+  const {
+    options, merged, schema, namespace, publicBase, bsdBase, bsdKey, pool, start, outDir,
+  } = input;
+  const monitorLogPath = join(outDir, "monitor.log");
+  const log = (entry) => {
+    const line = { ts: new Date().toISOString(), ...entry };
+    appendFileSync(monitorLogPath, `${JSON.stringify(line)}\n`);
+    console.log(JSON.stringify(line));
+  };
+  const alerts = [];
+  const alertSeen = new Map();
+  const pushAlert = (rule, severity, message, evidence = {}) => {
+    const key = `${rule}:${JSON.stringify(evidence)}`;
+    const last = alertSeen.get(key) ?? 0;
+    if (Date.now() - last < 5 * MINUTE_MS) return;
+    alertSeen.set(key, Date.now());
+    const alert = { at: new Date().toISOString(), rule, severity, message, evidence };
+    alerts.push(alert);
+    appendJsonl(join(outDir, "alerts.jsonl"), alert);
+    log({ event: "passive_alert", ...alert });
+  };
+
+  const state = {
+    matchId: options.matchId,
+    bsdEventId: options.bsdEventId ? String(options.bsdEventId) : null,
+    maxUntil: options.maxUntil.toISOString(),
+    startedAt: start.toISOString(),
+    decisionDone: false,
+    decisionAt: null,
+    decision: null,
+    manualNeeded: false,
+    manualAttempts: 0,
+    lastManualAttempt: 0,
+    manual: { attempts: 0, applied_at: null, last_result: null },
+    preManualInternalPostponedAt: null,
+    preManualInternalPostponedUpdatedAt: null,
+    firstProviderPostponedObservedAt: null,
+    firstProviderPostponedObservedValue: null,
+    upstreamSeenPostponed: false,
+    stabilityStartedAt: null,
+    stabilityEligibleFrom: null,
+    lastFingerprint: null,
+    lastSummary: null,
+    lastSnaps: [],
+    lastInternalUpdatedAt: null,
+    changes: null,
+    publicFinal: null,
+    autoSwitch: null,
+    endReason: null,
+    finalized: false,
+  };
+  const timeline = [];
+  const addTimeline = (event, detail = "") => {
+    const entry = { at: new Date().toISOString(), event, detail: typeof detail === "string" ? detail : JSON.stringify(detail) };
+    timeline.push(entry);
+    appendJsonl(join(outDir, "timeline.jsonl"), entry);
+  };
+
+  const matchTable = `"${schema}"."${namespace}_matches"`;
+  const snapTable = `"${schema}"."${namespace}_provider_snaps"`;
+  const mapTable = `"${schema}"."${namespace}_match_src_map"`;
+
+  if (state.bsdEventId === null) {
+    const mapping = await pool.query(
+      `SELECT document->>'provider_match_id' AS provider_match_id FROM ${mapTable}
+       WHERE document->>'match_id' = $1 AND document->>'provider' = 'bsd' LIMIT 1`,
+      [options.matchId],
+    );
+    state.bsdEventId = mapping.rows[0]?.provider_match_id ?? null;
+  }
+
+  const logStates = Object.fromEntries(LOG_FILES.map((file) => [file, {
+    offset: existsSync(file) ? statSync(file).size : 0,
+  }]));
+  const logGrowth = Object.fromEntries(LOG_FILES.map((file) => {
+    const size = existsSync(file) ? statSync(file).size : 0;
+    return [file, { start: size, current: size }];
+  }));
+  const logErrorCounts = {};
+  const logErrorsSample = [];
+  let matchLogCount = 0;
+  const services = {};
+  const samples = [];
+  let pgStats = null;
+  let health = null;
+
+  const sampleLogs = () => {
+    for (const file of LOG_FILES) {
+      const logState = logStates[file];
+      const lines = readNewLines(file, logState);
+      const seen = new Set();
+      for (const line of lines) {
+        const classified = classifyLogLine(line);
+        if (!classified) continue;
+        const matchRelated = line.includes(options.matchId) || (state.bsdEventId !== null && line.includes(String(state.bsdEventId)));
+        if (matchRelated) {
+          matchLogCount += 1;
+          appendJsonl(join(outDir, "match-logs.jsonl"), {
+            ts: new Date().toISOString(),
+            file,
+            event: classified.event,
+            level: classified.level,
+            errorish: classified.errorish,
+            doc: classified.doc,
+          });
+        }
+        if (classified.errorish) {
+          logErrorCounts[classified.event] = (logErrorCounts[classified.event] ?? 0) + 1;
+          const unique = `${classified.event}:${JSON.stringify(classified.doc).slice(0, 300)}`;
+          if (!seen.has(unique)) {
+            seen.add(unique);
+            const entry = {
+              at: new Date().toISOString(),
+              file,
+              event: classified.event,
+              level: classified.level,
+              doc: classified.doc,
+            };
+            logErrorsSample.push(entry);
+            if (logErrorsSample.length > 200) logErrorsSample.shift();
+            appendJsonl(join(outDir, "log-errors.jsonl"), entry);
+          }
+          if (/tick_timeout|unhandled|fatal|panic|stack_trace/i.test(classified.event)) {
+            pushAlert("log_error_critical", "critical", `${classified.event}`, { file, event: classified.event });
+          }
+        }
+      }
+    }
+  };
+
+  const sampleServices = async () => {
+    const previous = samples.at(-1);
+    for (const unit of Object.keys(SERVICES)) {
+      const current = readService(unit);
+      current.cpu_percent = computeCpuPercent(previous?.services?.[unit], current, previous ? Date.now() - previous.at : 0);
+      services[unit] = current;
+      const periodicOneshot = unit === "football-periodic.service";
+      if ((!periodicOneshot && current.active_state !== "active") || (periodicOneshot && current.active_state === "failed")) {
+        pushAlert("service_inactive", "critical", `${unit} 状态为 ${current.active_state}/${current.sub_state}`, { unit });
+      }
+      if (unit !== "football-periodic.service" && previous?.services?.[unit]?.main_pid && previous.services[unit].main_pid !== current.main_pid) {
+        pushAlert("service_pid_change", "warning", `${unit} 主 PID 变化 ${previous.services[unit].main_pid} -> ${current.main_pid}`, { unit });
+      }
+    }
+    try {
+      health = await fetchJson(`${publicBase}/health`, { timeoutMs: 5_000 });
+    } catch (error) {
+      health = { status: 0, body: null, error: error instanceof Error ? error.message : String(error) };
+    }
+    if (health.status !== 200) {
+      pushAlert("health_not_200", "critical", `gateway /health 返回 ${health.status}`, { status: health.status, error: health.error ?? null });
+    }
+    try {
+      pgStats = await readPgStats(pool);
+      if (pgStats.ratio != null && pgStats.ratio >= 0.7) {
+        pushAlert("pg_connections_high", "warning", `PG 连接 ${pgStats.used}/${pgStats.max_connections}`, { used: pgStats.used, max: pgStats.max_connections });
+      }
+    } catch (error) {
+      pushAlert("pg_stats_failed", "warning", `读取 PG 统计失败: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    for (const file of LOG_FILES) {
+      logGrowth[file].current = existsSync(file) ? statSync(file).size : 0;
+    }
+    samples.push({
+      at: Date.now(),
+      services: Object.fromEntries(Object.entries(services).map(([unit, value]) => [unit, { ...value }])),
+      health,
+      pg: pgStats,
+    });
+    appendJsonl(join(outDir, "samples.jsonl"), samples.at(-1));
+  };
+
+  const readDb = async () => {
+    const matchResult = await pool.query(`SELECT document FROM ${matchTable} WHERE document->>'match_id' = $1 LIMIT 1`, [options.matchId]);
+    const doc = matchResult.rows[0]?.document;
+    if (!doc) throw new Error(`内部库找不到 match_id=${options.matchId}`);
+    const snapResult = await pool.query(
+      `SELECT document FROM ${snapTable} WHERE document->>'entity_id' = $1 ORDER BY document->>'created_at' DESC NULLS LAST LIMIT 5`,
+      [options.matchId],
+    );
+    return {
+      doc,
+      summary: extractPassiveSummary(doc),
+      snaps: snapResult.rows.map((row) => row.document),
+    };
+  };
+
+  let adminOpenid = null;
+  let adminToken = null;
+  let adminTokenExpiresAt = 0;
+  const getAdminToken = async () => {
+    if (adminToken && Date.now() < adminTokenExpiresAt - 60_000) return adminToken;
+    if (adminOpenid === null) {
+      adminOpenid = await resolveAdminOpenid({ merged, pool, schema, namespace });
+    }
+    const passcode = merged.FOOTBALL_ADMIN_WEB_PASSCODE;
+    if (typeof passcode !== "string" || passcode.length === 0) throw new Error("FOOTBALL_ADMIN_WEB_PASSCODE 未配置");
+    const result = await fetchJson(`${publicBase}/v1/admin/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ openid: adminOpenid, passcode }),
+      timeoutMs: 10_000,
+    });
+    const data = publicData(result.body);
+    if (result.status !== 200 || typeof data?.access_token !== "string") {
+      throw new Error(`管理员登录返回 HTTP ${result.status}`);
+    }
+    adminToken = data.access_token;
+    const expires = Date.parse(data.expires_at ?? "");
+    adminTokenExpiresAt = Number.isFinite(expires) ? expires : Date.now() + 5 * MINUTE_MS;
+    log({ event: "passive_admin_login_ok", expires_at: data.expires_at ?? null });
+    return adminToken;
+  };
+
+  const attemptManualPostpone = async () => {
+    state.lastManualAttempt = Date.now();
+    state.manualAttempts += 1;
+    state.manual.attempts = state.manualAttempts;
+    const reason = "官方公告比赛延期，API 尚未同步（自动监控）";
+    try {
+      const token = await getAdminToken();
+      const result = await fetchJson(`${publicBase}/v1/admin/matches/${encodeURIComponent(options.matchId)}/manual-control`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ match_status: "postponed", reason }),
+        timeoutMs: 15_000,
+      });
+      const data = publicData(result.body);
+      const summary = {
+        http_status: result.status,
+        match_id: data?.match_id ?? null,
+        control_mode: data?.control_mode ?? null,
+        match_status: data?.match_status ?? null,
+        manual_updated_at: data?.manual_control?.updated_at ?? null,
+        audit_id: data?.audit_id ?? null,
+      };
+      state.manual.last_result = JSON.stringify(summary);
+      appendJsonl(join(outDir, "passive-manual.jsonl"), {
+        at: new Date().toISOString(),
+        attempt: state.manualAttempts,
+        request: { method: "PATCH", match_status: "postponed", reason },
+        response: summary,
+      });
+      if (result.status === 200) {
+        state.manual.applied_at = new Date().toISOString();
+        addTimeline("manual_postpone_success", summary);
+        log({ event: "passive_manual_postpone_success", ...summary });
+      } else {
+        if (result.status === 401) adminToken = null;
+        addTimeline("manual_postpone_failed", summary);
+        log({ event: "passive_manual_postpone_failed", ...summary });
+        pushAlert("manual_postpone_failed", "critical", `手动改延期失败 HTTP ${result.status}`, { status: result.status });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      state.manual.last_result = `error: ${message}`;
+      appendJsonl(join(outDir, "passive-manual.jsonl"), {
+        at: new Date().toISOString(),
+        attempt: state.manualAttempts,
+        request: { method: "PATCH", match_status: "postponed", reason },
+        error: message,
+      });
+      addTimeline("manual_postpone_error", message);
+      log({ event: "passive_manual_postpone_error", message });
+      pushAlert("manual_postpone_error", "critical", `手动改延期异常: ${message}`);
+    }
+  };
+
+  const switchAuto = async () => {
+    if (!state.manual.applied_at) {
+      state.autoSwitch = { result: "跳过（未进入 manual）", at: new Date().toISOString() };
+      return;
+    }
+    if (options.keepManual) {
+      state.autoSwitch = { result: "跳过（--keep-manual）", at: new Date().toISOString() };
+      return;
+    }
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const token = await getAdminToken();
+        const result = await fetchJson(`${publicBase}/v1/admin/matches/${encodeURIComponent(options.matchId)}/auto-mode`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "延期监控结束，记录完成后切回自动模式" }),
+          timeoutMs: 15_000,
+        });
+        const data = publicData(result.body);
+        const summary = {
+          at: new Date().toISOString(),
+          attempt,
+          http_status: result.status,
+          control_mode: data?.control_mode ?? null,
+          match_status: data?.match_status ?? null,
+          next_poll_at: data?.next_poll_at ?? null,
+          immediate_sync: data?.immediate_sync ?? null,
+        };
+        if (result.status === 200) {
+          state.autoSwitch = { ...summary, result: "已切回 auto" };
+          appendJsonl(join(outDir, "passive-auto.jsonl"), summary);
+          addTimeline("switch_auto", state.autoSwitch.result);
+          log({ event: "passive_auto_switch", ...summary });
+          return;
+        }
+        lastError = `HTTP ${result.status}`;
+        if (result.status === 401) adminToken = null;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+      if (attempt < 3) await sleep(2_000);
+    }
+    const message = lastError ?? "未知错误";
+    state.autoSwitch = { result: `失败: ${message}`, at: new Date().toISOString() };
+    addTimeline("switch_auto_failed", message);
+    log({ event: "passive_auto_switch_failed", message });
+    pushAlert("auto_switch_failed", "warning", `切回 auto 失败: ${message}`);
+  };
+
+  const writeReport = (final = false) => {
+    const report = {
+      generated_at: new Date().toISOString(),
+      passive: true,
+      start: start.toISOString(),
+      max_until: state.maxUntil,
+      end_reason: state.endReason,
+      match_id: state.matchId,
+      bsd_event_id: state.bsdEventId,
+      decision_at: state.decisionAt,
+      decision: state.decision,
+      manual: state.manual,
+      pre_manual_internal_postponed_at: state.preManualInternalPostponedAt,
+      pre_manual_internal_postponed_updated_at: state.preManualInternalPostponedUpdatedAt,
+      first_provider_postponed_observed_at: state.firstProviderPostponedObservedAt,
+      first_provider_postponed_observed_value: state.firstProviderPostponedObservedValue,
+      upstream_seen_postponed: state.upstreamSeenPostponed,
+      stability_started_at: state.stabilityStartedAt,
+      changes: state.changes,
+      public_final: state.publicFinal,
+      auto_switch: state.autoSwitch,
+      latest_internal: state.lastSummary,
+      latest_provider_snaps: state.lastSnaps,
+      alerts,
+      log_error_counts: logErrorCounts,
+      log_growth: logGrowth,
+      match_log_count: matchLogCount,
+      services,
+      health,
+      pg: pgStats,
+      samples: samples.slice(-200),
+      timeline,
+    };
+    writeAtomic(join(outDir, "report.json"), JSON.stringify(report, null, 2));
+    writeAtomic(join(outDir, "report.md"), renderPassiveReport({
+      state, services, health, pgStats, logErrorCounts, logGrowth, samples, timeline,
+      matchLogCount, logErrorsSample, start, outDir,
+    }));
+    log({
+      event: final ? "passive_report_final" : "passive_report_updated",
+      matches: 1,
+      alerts: alerts.length,
+      manual_applied: state.manual.applied_at,
+    });
+    lastReportAt = Date.now();
+  };
+
+  const recordObservation = (summary) => {
+    const now = new Date();
+    const observedStatus = summary.provider_last_observed?.match_status ?? null;
+    state.lastInternalUpdatedAt = summary.updated_at ?? state.lastInternalUpdatedAt;
+
+    if (summary.match_status === "postponed" && state.preManualInternalPostponedAt === null && state.manual.applied_at === null) {
+      state.preManualInternalPostponedAt = now.toISOString();
+      state.preManualInternalPostponedUpdatedAt = summary.updated_at ?? null;
+      addTimeline("internal_postponed_before_manual", summary.updated_at ?? "");
+    }
+
+    if (observedStatus === "postponed") {
+      state.upstreamSeenPostponed = true;
+      if (state.firstProviderPostponedObservedAt === null) {
+        state.firstProviderPostponedObservedAt = now.toISOString();
+        state.firstProviderPostponedObservedValue = summary.provider_last_observed ?? null;
+        addTimeline("provider_last_observed_postponed", summary.provider_last_observed?.observed_at ?? "");
+      }
+      if (state.lastSummary?.provider_last_observed?.match_status !== "postponed") {
+        addTimeline("upstream_postponed_observed", `observed_at=${summary.provider_last_observed?.observed_at ?? "—"}`);
+      }
+    } else if (observedStatus !== null && state.stabilityStartedAt !== null) {
+      // 只在“稳定性起点之后的新观测”明确不是 postponed 时重置；旧快照不能推翻当前稳定判断。
+      const observedAtMs = Date.parse(summary.provider_last_observed?.observed_at ?? "");
+      const stabilityMs = Date.parse(state.stabilityStartedAt);
+      if (Number.isFinite(observedAtMs) && Number.isFinite(stabilityMs) && observedAtMs > stabilityMs) {
+        addTimeline("stability_reset", `provider_last_observed=${observedStatus}, observed_at=${summary.provider_last_observed?.observed_at ?? "—"}`);
+        state.stabilityStartedAt = null;
+        state.stabilityEligibleFrom = null;
+      }
+    }
+
+    if (summary.match_status === "postponed" && observedStatus === "postponed" && state.stabilityStartedAt === null) {
+      state.stabilityStartedAt = state.stabilityEligibleFrom ?? now.toISOString();
+      addTimeline("stability_started", `from=${state.stabilityStartedAt}`);
+    }
+  };
+
+  const finalize = async (reason) => {
+    if (state.finalized) return;
+    state.finalized = true;
+    state.endReason = reason;
+    log({ event: "passive_finalizing", reason });
+
+    try {
+      const latest = await readDb();
+      state.lastSummary = latest.summary;
+      state.lastSnaps = latest.snaps;
+      state.lastInternalUpdatedAt = latest.summary.updated_at ?? state.lastInternalUpdatedAt;
+    } catch (error) {
+      log({ event: "passive_final_db_read_failed", message: error instanceof Error ? error.message : String(error) });
+    }
+
+    const since = (options.changesSince ?? new Date(start.getTime() - 60 * MINUTE_MS)).toISOString();
+    state.changes = {
+      requested_at: new Date().toISOString(),
+      since,
+      found: false,
+      http_status: null,
+      count: null,
+      truncated: null,
+      row: null,
+      changed_at: null,
+      changed_at_source: "unavailable",
+      error: null,
+    };
+    try {
+      const result = await fetchJson(
+        `${bsdBase}/fixtures/changes/?since=${encodeURIComponent(since)}&change=status&limit=100`,
+        { headers: { Authorization: `Token ${bsdKey}` }, timeoutMs: 20_000 },
+      );
+      const body = result.body;
+      const rows = body && Array.isArray(body.changes) ? body.changes : [];
+      const row = pickChangeRow(body, state.bsdEventId);
+      state.changes.http_status = result.status;
+      state.changes.count = typeof body?.count === "number" ? body.count : rows.length;
+      state.changes.truncated = body?.truncated === true;
+      state.changes.row = row;
+      state.changes.found = row !== null;
+      if (row) {
+        const changedAt = changeTimestamp(row);
+        if (changedAt) {
+          state.changes.changed_at = changedAt;
+          state.changes.changed_at_source = "changes_feed";
+        } else {
+          const fallback = state.firstProviderPostponedObservedValue?.observed_at ?? null;
+          state.changes.changed_at = fallback;
+          state.changes.changed_at_source = fallback ? "fallback_provider_last_observed" : "changes_feed_row_without_timestamp";
+        }
+        if (changeStatus(row) === "postponed") state.upstreamSeenPostponed = true;
+      }
+      if (!row) {
+        const fallback = state.firstProviderPostponedObservedValue?.observed_at ?? null;
+        state.changes.changed_at = fallback;
+        state.changes.changed_at_source = fallback ? "fallback_provider_last_observed" : "unavailable";
+      }
+      addTimeline("bsd_changes_final", `http=${result.status}, found=${row !== null}, changed_at=${state.changes.changed_at ?? "—"}`);
+    } catch (error) {
+      state.changes.error = error instanceof Error ? error.message : String(error);
+      addTimeline("bsd_changes_final_error", state.changes.error);
+    }
+
+    try {
+      const result = await fetchJson(`${publicBase}/v1/matches/${encodeURIComponent(options.matchId)}`, { timeoutMs: 10_000 });
+      state.publicFinal = {
+        checked_at: new Date().toISOString(),
+        http_status: result.status,
+        data: publicData(result.body),
+        error: result.error ?? null,
+      };
+      addTimeline("public_api_final", `http=${result.status}, status=${state.publicFinal.data?.match_status ?? "—"}`);
+    } catch (error) {
+      state.publicFinal = {
+        checked_at: new Date().toISOString(),
+        http_status: 0,
+        data: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+      addTimeline("public_api_final_error", state.publicFinal.error);
+    }
+
+    await switchAuto();
+    sampleLogs();
+    writeReport(true);
+    log({ event: "passive_monitor_stopped", reason, manual_applied: state.manual.applied_at });
+  };
+
+  let stopping = false;
+  const onSignal = () => { stopping = true; };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  log({
+    event: "passive_monitor_started",
+    out: outDir,
+    match_id: options.matchId,
+    bsd_event_id: state.bsdEventId,
+    manual_postpone_at: options.manualPostponeAt.toISOString(),
+    max_until: options.maxUntil.toISOString(),
+    changes_since: options.changesSince?.toISOString() ?? null,
+  });
+  addTimeline("monitor_started", `manual=${options.manualPostponeAt.toISOString()}, max=${options.maxUntil.toISOString()}`);
+
+  let lastDbAt = 0;
+  let lastSampleAt = 0;
+  let lastReportAt = 0;
+
+  await sampleServices();
+  lastSampleAt = Date.now();
+  sampleLogs();
+  writeReport();
+
+  while (!stopping) {
+    const now = Date.now();
+    if (now - lastDbAt >= PASSIVE_DB_INTERVAL_MS) {
+      lastDbAt = now;
+      try {
+        const latest = await readDb();
+        const fingerprint = JSON.stringify(latest.summary);
+        const changes = diffPassiveSummary(state.lastSummary, latest.summary);
+        appendJsonl(join(outDir, "passive-db.jsonl"), {
+          observed_at: new Date().toISOString(),
+          summary: latest.summary,
+          provider_snaps: latest.snaps.map((snap) => ({
+            created_at: snap.created_at ?? null,
+            event_type: snap.event_type ?? null,
+            payload: snap.payload ?? null,
+          })),
+        });
+        if (state.lastFingerprint !== null && fingerprint !== state.lastFingerprint && changes.length > 0) {
+          addTimeline("db_state_changed", changes);
+          log({ event: "passive_db_state_changed", changes });
+        }
+        state.lastFingerprint = fingerprint;
+        state.lastSummary = latest.summary;
+        state.lastSnaps = latest.snaps;
+        recordObservation(latest.summary);
+
+        if (!state.decisionDone && now >= options.manualPostponeAt.getTime()) {
+          state.decisionDone = true;
+          state.decisionAt = new Date().toISOString();
+          const decision = decidePostponeAction(latest.summary);
+          state.decision = decision;
+          if (decision.kind === "already_recognized") {
+            state.manualNeeded = false;
+            state.stabilityEligibleFrom = state.decisionAt;
+            state.stabilityStartedAt = state.stabilityStartedAt ?? state.decisionAt;
+            addTimeline("decision_skip_manual", decision);
+            addTimeline("stability_started", `from=${state.stabilityStartedAt}, reason=backend_already_postponed`);
+            log({ event: "passive_decision", action: "skip_manual", ...decision });
+          } else {
+            state.manualNeeded = true;
+            state.stabilityEligibleFrom = decision.upstream_postponed ? state.decisionAt : null;
+            addTimeline("decision_manual_required", decision);
+            log({ event: "passive_decision", action: "manual", ...decision });
+            if (decision.kind === "recognition_failed") {
+              pushAlert(
+                "backend_recognition_failed",
+                "critical",
+                "上游已延期但后端内部状态未变为 postponed，按计划手动改延期",
+                { internal_status: decision.internal_status, observed_status: decision.observed_status },
+              );
+            }
+          }
+        }
+
+        if (state.manualNeeded && state.manual.applied_at === null && now - state.lastManualAttempt >= PASSIVE_MANUAL_RETRY_MS) {
+          await attemptManualPostpone();
+          try {
+            const refreshed = await readDb();
+            state.lastSummary = refreshed.summary;
+            state.lastSnaps = refreshed.snaps;
+            state.lastInternalUpdatedAt = refreshed.summary.updated_at ?? state.lastInternalUpdatedAt;
+            recordObservation(refreshed.summary);
+          } catch { /* 下一轮再读 */ }
+        }
+      } catch (error) {
+        pushAlert("passive_db_read_failed", "critical", `读取内部库失败: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    if (now - lastSampleAt >= PASSIVE_SAMPLE_INTERVAL_MS) {
+      lastSampleAt = now;
+      await sampleServices();
+    }
+    sampleLogs();
+    if (now - lastReportAt >= PASSIVE_REPORT_INTERVAL_MS) {
+      lastReportAt = now;
+      writeReport();
+    }
+
+    const stabilityMs = state.stabilityStartedAt ? now - Date.parse(state.stabilityStartedAt) : null;
+    const stableDone = stabilityMs !== null && stabilityMs >= PASSIVE_STABLE_MS;
+    const capDone = now >= options.maxUntil.getTime() && state.stabilityStartedAt === null;
+    const hardDone = now >= options.maxUntil.getTime() + PASSIVE_STABLE_MS;
+    if (stableDone || capDone || hardDone) {
+      await finalize(stableDone ? "upstream_postponed_stable_30m" : (capDone ? "max_until_reached" : "hard_cap_reached"));
+      break;
+    }
+
+    await sleep(PASSIVE_DB_INTERVAL_MS);
+  }
+
+  if (!state.finalized) await finalize(stopping ? "signal" : "loop_exit");
+}
+
 export async function main(args = process.argv.slice(2), env = process.env) {
   const options = parseArgs(args);
   if (options.selfTest) {
@@ -590,6 +1503,28 @@ export async function main(args = process.argv.slice(2), env = process.env) {
   const defaultOutBase = existsSync("/home/neilxu") ? "/home/neilxu" : (merged.HOME ?? ROOT);
   const outDir = resolve(options.out ?? join(defaultOutBase, `football-monitor-${stamp}`));
   mkdirSync(outDir, { recursive: true });
+
+  if (options.passive) {
+    const pool = await createPool(databaseUrl);
+    try {
+      await runPassiveMonitor({
+        options,
+        merged,
+        schema,
+        namespace,
+        publicBase,
+        bsdBase,
+        bsdKey,
+        pool,
+        start,
+        outDir,
+      });
+    } finally {
+      await pool.end();
+    }
+    return;
+  }
+
   const deadline = new Date(start.getTime() + options.hours * 3600_000 + options.postMinutes * MINUTE_MS + 10 * MINUTE_MS);
 
   const monitorLogPath = join(outDir, "monitor.log");
