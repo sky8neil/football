@@ -1,5 +1,5 @@
 import { findSupportedLeagueById, seasonBounds } from "../domain/config.js";
-import { ProviderDataError } from "./http.js";
+import { ProviderDataError, ProviderHttpError } from "./http.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, ProviderHttpClient } from "./adapter.js";
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
 import { deriveBsdLivePhase } from "./bsd-live-phase.js";
@@ -11,8 +11,9 @@ function mapStatus(status: unknown): string {
   switch (normalized) {
     case "upcoming":
     case "notstarted":
-    case "delayed":
       return "NS";
+    case "delayed":
+      return "DELAYED";
     case "live":
     case "inprogress":
       return "LIVE";
@@ -290,4 +291,47 @@ export class BsdAdapter implements ProviderAdapter {
   async fetchTeams(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballTeam[]> {
     return mapTeamsFromFixtures(await this.fetchSeasonFixtures(league, options));
   }
+
+  /**
+   * 单场直查：GET events/{eventId}/。
+   * 404 或空响应返回 null；实测该接口约 250ms，适合 8 秒同步预算。
+   */
+  async fetchFixtureById(
+    eventId: string,
+    league: ProviderAdapterLeague,
+    options?: ProviderAdapterCallOptions,
+  ): Promise<ApiFootballFixture | null> {
+    const path = `events/${encodeURIComponent(eventId)}/`;
+    let response: unknown;
+    try {
+      await options?.beforeRequest?.();
+      response = await this.http.getJson(
+        path,
+        {},
+        options?.disableTransientRetry === true ? { disableTransientRetry: true } : undefined,
+      );
+    } catch (error) {
+      if (error instanceof ProviderHttpError && error.status === 404) return null;
+      throw error;
+    }
+    const event = extractSingleEvent(response);
+    return event === null ? null : mapEvent(event, league);
+  }
+}
+
+function extractSingleEvent(value: unknown): Record<string, unknown> | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const nested = asRecord(record.event);
+  if (nested !== null) return isEmptyEvent(nested) ? null : nested;
+  const results = record.results;
+  if (Array.isArray(results)) {
+    const first = asRecord(results[0]);
+    return first === null || isEmptyEvent(first) ? null : first;
+  }
+  return isEmptyEvent(record) ? null : record;
+}
+
+function isEmptyEvent(event: Record<string, unknown>): boolean {
+  return asIdentifier(event.id) === undefined && asText(event.event_date) === undefined;
 }

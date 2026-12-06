@@ -174,6 +174,15 @@ async function mountAdminApp(fetchHandler) {
   };
 }
 
+function findNodeByText(node, tagName, text) {
+  if (node.tagName === tagName.toUpperCase() && node.textContent === text) return node;
+  for (const child of node.children ?? []) {
+    const found = findNodeByText(child, tagName, text);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
 describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
   it("AdminApiClient 完整覆盖登录、鉴权头、登出及全部管理端写/读接口", async () => {
     let token = null;
@@ -236,6 +245,11 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
     await client.rebuildRankings({ board: "week", period_key: "2026-W32", reason: "重算周榜" });
     await client.rebuildRankings({ board: "career", reason: "重算生涯榜" });
     await client.listTeams({ league_id: "premier_league", missing_only: "true" });
+    await client.listTeamMappingCandidates({
+      league_id: "premier_league",
+      window_hours: 48,
+      refresh: "true",
+    });
     await client.updateTeam("00000000-0000-4000-8000-000000000013", {
       name_zh: "升班马",
       logo_url: "https://cdn.example.com/a.png",
@@ -266,6 +280,9 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
     expect(calls[2]?.url).toBe("/v1/admin/anomalies?status=open&blocking=true&limit=20");
     expect(calls[4]?.url).toBe("/v1/admin/matches/00000000-0000-4000-8000-000000000011");
     expect(calls[9]?.body).toEqual({ board: "career", reason: "重算生涯榜" });
+    expect(calls.some((call) =>
+      call.url === "/v1/admin/teams/mapping-candidates?league_id=premier_league&window_hours=48&refresh=true",
+    )).toBe(true);
     expect(calls.at(-1)).toMatchObject({ url: "/v1/admin/auth/logout", method: "POST" });
   });
 
@@ -1731,6 +1748,93 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       await el("batch-anomaly-form").trigger("submit");
       await flushTasks();
       expect(resolveCalls).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("CR43: teams 页并行加载缺失映射候选，确认绑定直接调用 upsertTeamMapping 并移除行", async () => {
+    const posted = [];
+    const teamId = "00000000-0000-4000-8000-0000000000c1";
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "GET" && url.startsWith("/v1/admin/teams/mapping-candidates")) {
+        return new Response(JSON.stringify({
+          data: {
+            generated_at: "2026-12-06T00:00:00.000Z",
+            window_hours: 48,
+            items: [{
+              team_id: teamId,
+              league_id: "premier_league",
+              name: "Coventry City FC",
+              name_zh: "考文垂",
+              upcoming_kickoff_at: "2026-12-06T12:00:00.000Z",
+              source_id: "5d",
+              provider: "5dollar",
+              recommended: {
+                provider_team_id: "119",
+                provider_team_name: "Coventry",
+                confidence: "medium",
+                score: 0.85,
+              },
+              candidates: [{
+                provider_team_id: "119",
+                provider_team_name: "Coventry",
+                confidence: "medium",
+                score: 0.85,
+              }],
+            }],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/teams")) {
+        return new Response(JSON.stringify({
+          data: {
+            items: [{
+              team_id: teamId,
+              league_id: "premier_league",
+              name: "Coventry City FC",
+              name_zh: "考文垂",
+              logo_url: null,
+              mappings: [],
+            }],
+          },
+        }), { status: 200 });
+      }
+      if (method === "POST" && url === `/v1/admin/teams/${teamId}/mappings`) {
+        posted.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({
+          data: { status: "created", audit_id: "audit-c1" },
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const teamsTab = globalThis.document
+        .querySelectorAll(".nav-tab")
+        .find((btn) => btn.dataset.tab === "teams");
+      await teamsTab.trigger("click");
+      await waitFor(
+        () => app.el("team-candidates-tbody").textContent.includes("考文垂"),
+        "mapping candidates did not render",
+      );
+      expect(app.el("team-candidates-count").textContent).toBe("1");
+
+      const confirmButton = findNodeByText(app.el("team-candidates-tbody"), "button", "确认绑定");
+      expect(confirmButton).not.toBeNull();
+      await confirmButton.trigger("click");
+      await waitFor(() => posted.length === 1, "upsertTeamMapping was not called");
+
+      expect(posted[0]).toEqual({
+        provider: "5dollar",
+        provider_team_id: "119",
+        reason: "后台候选清单确认绑定",
+      });
+      await waitFor(
+        () => app.el("team-candidates-tbody").textContent.includes("没有缺失映射"),
+        "confirmed candidate row was not removed",
+      );
     } finally {
       app.cleanup();
     }

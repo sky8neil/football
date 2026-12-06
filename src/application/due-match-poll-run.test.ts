@@ -1249,6 +1249,126 @@ describe("pollDueMatches BSD 兜底消费 needs_bsd_fallback", () => {
   });
 });
 
+describe("pollDueMatches 手动模式 P0-1 自动降级备源", () => {
+  const THREE_MINUTES_MS = 3 * 60_000;
+
+  function makeManualDue(matchId: string): Match {
+    const due = makeMatch(matchId, new Date(NOW.getTime() - 60_000));
+    due.control_mode = "manual";
+    due.match_status = "scheduled";
+    due.settlement_status = "pending";
+    due.regular_home_score = null;
+    due.regular_away_score = null;
+    due.result_version = 0;
+    due.settled_result_version = 0;
+    due.result_source = null;
+    due.finish_detected_at = null;
+    due.settled_at = null;
+    return due;
+  }
+
+  it("主源失败后调用 observeFallback 并写入 BSD 观测快照", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeManualDue("00000000-0000-4000-8000-000000000701");
+    await repo.matches.insert(due);
+    const observeFallback = vi.fn(async () => ({
+      provider: "bsd",
+      status_code: "FT",
+      match_status: "finished" as const,
+      regular_home_score: 3,
+      regular_away_score: 1,
+      primary_failure: null,
+      fallback_source: true,
+    }));
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(observeFallback).toHaveBeenCalledTimes(1);
+    expect(result.updated).toBe(1);
+    const stored = (await repo.matches.findById(due.match_id))!;
+    expect(stored.match_status).toBe("scheduled");
+    expect(stored.next_poll_at).toEqual(new Date(NOW.getTime() + THREE_MINUTES_MS));
+    expect(stored.last_polled_at).toEqual(NOW);
+    expect(stored.provider_last_observed).toMatchObject({
+      provider: "bsd",
+      raw_status: "FT",
+      regular_home_score: 3,
+      regular_away_score: 1,
+    });
+  });
+
+  it("主备源均失败（备源返回 null）仍推进 next_poll_at 与退避计数", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeManualDue("00000000-0000-4000-8000-000000000702");
+    await repo.matches.insert(due);
+    const observeFallback = vi.fn(async () => null);
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(observeFallback).toHaveBeenCalledTimes(1);
+    const stored = (await repo.matches.findById(due.match_id))!;
+    expect(stored.next_poll_at).toEqual(new Date(NOW.getTime() + THREE_MINUTES_MS));
+    expect(stored.manual_poll_unchanged_count).toBe(1);
+    expect(stored.provider_last_observed).toBeUndefined();
+  });
+
+  it("备源查询抛异常时记录错误但仍推进 next_poll_at 与退避计数", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeManualDue("00000000-0000-4000-8000-000000000704");
+    await repo.matches.insert(due);
+    const observeFallback = vi.fn(async () => {
+      throw new Error("bsd timeout");
+    });
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(observeFallback).toHaveBeenCalledTimes(1);
+    expect(result.errors).toHaveLength(1);
+    const stored = (await repo.matches.findById(due.match_id))!;
+    expect(stored.next_poll_at).toEqual(new Date(NOW.getTime() + THREE_MINUTES_MS));
+    expect(stored.manual_poll_unchanged_count).toBe(1);
+    expect(stored.provider_last_observed).toBeUndefined();
+  });
+
+  it("未配置 observeFallback 时手动模式也构造兜底失败观测推进调度", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeManualDue("00000000-0000-4000-8000-000000000703");
+    await repo.matches.insert(due);
+
+    const result = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      serverNow: NOW,
+    });
+
+    expect(result.errors).toEqual([]);
+    const stored = (await repo.matches.findById(due.match_id))!;
+    expect(stored.next_poll_at).toEqual(new Date(NOW.getTime() + THREE_MINUTES_MS));
+    expect(stored.manual_poll_unchanged_count).toBe(1);
+  });
+});
+
 describe("pollDueMatches SportAPI AET/PEN 保护", () => {
   const FIVE_MINUTES_MS = 5 * 60_000;
 

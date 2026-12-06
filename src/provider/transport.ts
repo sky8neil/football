@@ -19,9 +19,13 @@ import {
   ProviderQuotaExceededError,
   type ProviderHttpClient,
 } from "./http.js";
+import type { ProviderHttpRequestOptions } from "./adapter.js";
 
 /** 仅传输层超时，不进入业务判断（loader/sync 的 retry 与窗口仍由调用方决定）。 */
 const DEFAULT_TIMEOUT_MS = 10_000;
+
+/** P1-3：可重试的瞬时 HTTP 状态（其余 4xx/5xx 不重试）。 */
+const TRANSIENT_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 502, 503, 504, 525]);
 
 const QUOTA_RESET_HEADERS = [
   "x-ratelimit-requests-reset",
@@ -42,6 +46,14 @@ export interface FetchProviderHttpClientOptions {
   fetchImpl?: typeof fetch;
   onResponse?: (metadata: ProviderResponseMetadata) => void;
   defaultHeaders?: Record<string, string>;
+  /** 瞬时故障（超时/断连/408/502/503/504/525）最大重试次数，默认 1。 */
+  transientRetryMaxAttempts?: number;
+  /** 瞬时故障重试等待时间（毫秒），默认 5_000（5 秒）。 */
+  transientRetryDelayMs?: number;
+  /** 可注入等待函数，供测试 mock；默认 setTimeout。 */
+  sleepImpl?: (ms: number) => Promise<void>;
+  /** 重试日志回调（不得输出 apiKey）。 */
+  onRetry?: (info: { attempt: number; delay_ms: number; error: string; path: string }) => void;
 }
 
 export interface ProviderResponseMetadata {
@@ -68,6 +80,10 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
   private readonly authScheme: "raw" | "token" | "bearer";
   private readonly onResponse: ((metadata: ProviderResponseMetadata) => void) | undefined;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly transientRetryMaxAttempts: number;
+  private readonly transientRetryDelayMs: number;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly onRetry: ((info: { attempt: number; delay_ms: number; error: string; path: string }) => void) | undefined;
 
   constructor(options: FetchProviderHttpClientOptions) {
     this.apiKey = options.apiKey;
@@ -78,16 +94,51 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     this.authScheme = options.authScheme ?? "raw";
     this.onResponse = options.onResponse;
     this.defaultHeaders = options.defaultHeaders ?? {};
+    this.transientRetryMaxAttempts = Math.max(0, options.transientRetryMaxAttempts ?? 1);
+    this.transientRetryDelayMs = Math.max(0, options.transientRetryDelayMs ?? 5_000);
+    this.sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise<void>((resolve) => {
+      setTimeout(resolve, ms);
+    }));
+    this.onRetry = options.onRetry;
   }
 
-  async getJson(path: string, query: Record<string, string>): Promise<unknown> {
-    return (await this.getJsonResponse(path, query)).data;
+  async getJson(
+    path: string,
+    query: Record<string, string>,
+    options: ProviderHttpRequestOptions = {},
+  ): Promise<unknown> {
+    return (await this.getJsonResponse(path, query, {}, options)).data;
   }
 
   async getJsonResponse(
     path: string,
     query: Record<string, string>,
     extraHeaders: Record<string, string> = {},
+    options: ProviderHttpRequestOptions = {},
+  ): Promise<{ data: unknown; status: number; headers: Headers }> {
+    const maxRetries = options.disableTransientRetry === true ? 0 : this.transientRetryMaxAttempts;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await this.getJsonResponseOnce(path, query, extraHeaders);
+      } catch (error) {
+        if (!isTransientTransportError(error) || attempt >= maxRetries) throw error;
+        attempt += 1;
+        this.onRetry?.({
+          attempt,
+          delay_ms: this.transientRetryDelayMs,
+          error: transportErrorMessage(error),
+          path,
+        });
+        await this.sleepImpl(this.transientRetryDelayMs);
+      }
+    }
+  }
+
+  private async getJsonResponseOnce(
+    path: string,
+    query: Record<string, string>,
+    extraHeaders: Record<string, string>,
   ): Promise<{ data: unknown; status: number; headers: Headers }> {
     const url = buildRequestUrl(this.baseUrl, path, query);
     const response = await this.fetchResponse(url, extraHeaders);
@@ -145,6 +196,21 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
       clearTimeout(timer);
     }
   }
+}
+
+/**
+ * P1-3：判定传输层错误是否为可重试的瞬时故障。
+ * 429/数据格式错/401/403/404 等明确不可重试；普通网络/超时 Error 可重试。
+ */
+export function isTransientTransportError(error: unknown): boolean {
+  if (error instanceof ProviderQuotaExceededError) return false;
+  if (error instanceof ProviderDataError) return false;
+  if (error instanceof ProviderHttpError) return TRANSIENT_HTTP_STATUSES.has(error.status);
+  return error instanceof Error;
+}
+
+function transportErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function responseMetadata(response: Response): ProviderResponseMetadata {

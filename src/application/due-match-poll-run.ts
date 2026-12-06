@@ -236,17 +236,25 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
           observation,
           deps.serverNow,
           freeze,
+          deps.log,
         );
         let effectiveObservation = observation;
-        if (change.needs_bsd_fallback !== undefined && deps.observeFallback !== undefined) {
-          let fallbackObservation: MatchPollObservation | null;
-          try {
-            fallbackObservation = guardSportApiObservation(match, await deps.observeFallback(match));
-          } catch (error) {
-            errors.push(error);
-            continue;
+        if (change.needs_bsd_fallback !== undefined) {
+          const manualControlActive = isManualControlActive(match);
+          let fallbackObservation: MatchPollObservation | null = null;
+          if (deps.observeFallback !== undefined) {
+            try {
+              fallbackObservation = guardSportApiObservation(
+                match,
+                await deps.observeFallback(match),
+              );
+            } catch (error) {
+              // 手动模式不中断：稍后按备源失败兜底推进调度，避免每分钟死循环。
+              errors.push(error);
+              if (!manualControlActive) continue;
+            }
+            await assertLeaseHeld(lease);
           }
-          await assertLeaseHeld(lease);
           if (fallbackObservation !== null) {
             const fallbackChange = await applyMatchPollSchedule(
               applyRepo,
@@ -254,11 +262,27 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
               fallbackObservation,
               deps.serverNow,
               freeze,
+              deps.log,
             );
             if (fallbackChange.needs_bsd_fallback === undefined) {
               change = fallbackChange;
               effectiveObservation = fallbackObservation;
             }
+          } else if (isManualControlActive(match)) {
+            // 手动模式下备源不可用或返回 null：显式补一条兜底失败观测，
+            // 确保推进 next_poll_at 与退避计数，避免每分钟重复 due。
+            const effectiveFallback: MatchPollObservation = {
+              primary_failure: change.needs_bsd_fallback,
+              fallback_source: true,
+            };
+            change = await applyMatchPollSchedule(
+              applyRepo,
+              match,
+              effectiveFallback,
+              deps.serverNow,
+              freeze,
+              deps.log,
+            );
           }
         }
         const frozenByProvider =

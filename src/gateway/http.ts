@@ -35,6 +35,8 @@ import {
   seedRankingLeaderboard,
 } from "./seed.js";
 import type { WechatCode2SessionHttp } from "./wechat-login.js";
+import type { ProviderSourcesConfig } from "../provider/sources.js";
+import type { ProviderRegistry } from "../provider/registry.js";
 
 export const GATEWAY_LISTEN_HOST = "127.0.0.1";
 export const GATEWAY_LISTEN_PORT = 8787;
@@ -303,6 +305,8 @@ export async function startGatewayServer(options: {
   let adminConsumedJtis: AdminConsumedJtiStore | undefined;
   let wechatHttp: WechatCode2SessionHttp | undefined;
   let syncMatchNow: ImmediateMatchSync | undefined;
+  let providerSources: ProviderSourcesConfig | undefined;
+  let providerRegistry: ProviderRegistry | undefined;
   let healthCheck: () => Promise<boolean> = async () => true;
   let closeHandle: () => Promise<void>;
 
@@ -321,6 +325,8 @@ export async function startGatewayServer(options: {
     adminConsumedJtis = runtime.adminConsumedJtis;
     wechatHttp = runtime.wechatHttp;
     syncMatchNow = runtime.services.sync_match_now;
+    providerSources = runtime.providerSources;
+    providerRegistry = runtime.providerRegistry;
     healthCheck = () => runtime.healthCheck();
     closeHandle = () => runtime.close();
   } else {
@@ -398,6 +404,8 @@ export async function startGatewayServer(options: {
           ...(sessions !== undefined ? { sessions } : {}),
           ...(adminConsumedJtis !== undefined ? { admin_consumed_jtis: adminConsumedJtis } : {}),
           ...(wechatHttp !== undefined ? { wechat_http: wechatHttp } : {}),
+          ...(providerSources !== undefined ? { provider_sources: providerSources } : {}),
+          ...(providerRegistry !== undefined ? { provider_registry: providerRegistry } : {}),
         });
         writeJson(res, result.status, result.body, result.headers);
       } catch (err) {

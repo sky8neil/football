@@ -31,6 +31,8 @@ export interface VpsRuntime {
   adminConsumedJtis: AdminConsumedJtiStore;
   wechatHttp: WechatCode2SessionHttp;
   services: { sync_match_now: ImmediateMatchSync };
+  providerSources: ReturnType<typeof loadProviderSources>;
+  providerRegistry: ProviderRegistry;
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -99,6 +101,8 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     adminConsumedJtis,
     wechatHttp,
     services: { sync_match_now: syncMatchNow },
+    providerSources,
+    providerRegistry,
     healthCheck() {
       if (closed) return Promise.resolve(false);
       const now = Date.now();

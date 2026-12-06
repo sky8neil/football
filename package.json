@@ -22,6 +22,7 @@
     "gateway:dev": "npm run build && node scripts/gateway-dev.mjs",
     "logos:check": "node scripts/logos-check.mjs",
     "providers:map-teams": "node scripts/providers-map-teams.mjs",
+    "providers:suggest-team-mappings": "node scripts/providers-suggest-team-mappings.mjs",
     "teams:dedup-audit": "npm run build && node scripts/team-dedup-audit.mjs",
     "recheck:backlog": "node scripts/recheck-backlog-cutoff.mjs",
     "test": "vitest run",

@@ -254,6 +254,35 @@ describe("AdminManualMatchControlService", () => {
     expect(logs.some((log) => log.action === AdminAuditAction.ResumeMatchAuto)).toBe(true);
   });
 
+  it("手动接管时把手动退避计数重置为 0", async () => {
+    const repo = await seed(
+      makeMatch({ control_mode: "manual", manual_poll_unchanged_count: 5 }),
+    );
+    const service = new AdminManualMatchControlService(repo);
+    const outcome = await service.setManualControl(
+      ADMIN_OPENID,
+      MATCH_ID,
+      { match_status: "scheduled", reason: "重新接管" },
+      NOW,
+    );
+    expect(outcome.match.manual_poll_unchanged_count).toBe(0);
+    expect((await repo.matches.findById(MATCH_ID))?.manual_poll_unchanged_count).toBe(0);
+  });
+
+  it("切回自动时把手动退避计数重置为 0", async () => {
+    const repo = await seed(
+      makeMatch({
+        control_mode: "manual",
+        match_status: MatchStatus.Postponed,
+        manual_poll_unchanged_count: 4,
+      }),
+    );
+    const service = new AdminManualMatchControlService(repo);
+    const outcome = await service.resumeAuto(ADMIN_OPENID, MATCH_ID, "切回自动", NOW);
+    expect(outcome.match.manual_poll_unchanged_count).toBe(0);
+    expect((await repo.matches.findById(MATCH_ID))?.manual_poll_unchanged_count).toBe(0);
+  });
+
   it("即时同步失败时降级 deferred 且不回滚切回自动", async () => {
     const repo = await seed(makeMatch({ control_mode: "manual" }));
     const service = new AdminManualMatchControlService(repo, async () => {

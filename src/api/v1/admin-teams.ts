@@ -2,12 +2,18 @@ import { LeagueId, Provider, type TeamStatus } from "../../domain/enums.js";
 import { conflictError, validationError } from "../../domain/errors.js";
 import { isValidUuid } from "../../domain/ids.js";
 import type {
+  AdminTeamMappingCandidatesQuery,
   AdminTeamsListQuery,
   AdminTeamsService,
   AdminTeamWithMappings,
   AdminUpdateTeamInput,
   AdminUpsertTeamMappingInput,
 } from "../../application/admin-teams.js";
+import type { ProviderSourcesConfig } from "../../provider/sources.js";
+import type {
+  TeamMappingCandidateItem,
+  TeamMappingFetchTeams,
+} from "../../application/team-mapping-candidates.js";
 import { assertUnknownFields } from "./validation.js";
 import { defaultApiRateLimiter, type RateLimiter } from "./rate-limit.js";
 
@@ -105,6 +111,35 @@ export interface PostAdminTeamMappingSuccessResponse {
   };
 }
 
+export interface GetAdminTeamMappingCandidatesInput {
+  trusted_openid?: string | null;
+  query: Record<string, unknown>;
+  server_now: Date;
+  request_id: string;
+  rate_limiter?: RateLimiter;
+  sources_config?: ProviderSourcesConfig;
+  fetch_teams?: TeamMappingFetchTeams;
+  log?: (entry: Record<string, unknown>) => void;
+}
+
+export interface AdminTeamMappingCandidatesData {
+  generated_at: string;
+  window_hours: number;
+  items: TeamMappingCandidateItem[];
+  cache_cooldown_seconds?: number;
+  warning?: string;
+}
+
+export interface GetAdminTeamMappingCandidatesSuccessResponse {
+  status: 200;
+  body: {
+    data: AdminTeamMappingCandidatesData;
+    request_id: string;
+  };
+}
+
+const ADMIN_TEAM_MAPPING_CANDIDATES_FIELDS = new Set(["league_id", "window_hours", "refresh"]);
+
 async function preflightAdmin(
   service: Pick<AdminTeamsService, "authorizeAdmin">,
   value: string | null | undefined,
@@ -146,6 +181,40 @@ export function validateAdminTeamsQuery(query: Record<string, unknown>): AdminTe
     else throw validationError("missing_only 必须是 true 或 false", { field: "missing_only" });
   }
   return { league_id: leagueId, q, missing_only: missingOnly };
+}
+
+export function validateAdminTeamMappingCandidatesQuery(query: Record<string, unknown>): {
+  league_id: LeagueId | null;
+  window_hours: number;
+  refresh: boolean;
+} {
+  assertUnknownFields(query, ADMIN_TEAM_MAPPING_CANDIDATES_FIELDS);
+  let leagueId: LeagueId | null = null;
+  if (query.league_id !== undefined) {
+    if (typeof query.league_id !== "string" || !VALID_LEAGUES.has(query.league_id)) {
+      throw validationError("league_id 无效", { field: "league_id" });
+    }
+    leagueId = query.league_id as LeagueId;
+  }
+  let windowHours = 48;
+  if (query.window_hours !== undefined) {
+    const raw = query.window_hours;
+    if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+      throw validationError("window_hours 必须是整数", { field: "window_hours" });
+    }
+    const parsed = Number(raw.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 336) {
+      throw validationError("window_hours 范围必须为 1..336", { field: "window_hours" });
+    }
+    windowHours = parsed;
+  }
+  let refresh = false;
+  if (query.refresh !== undefined) {
+    if (query.refresh === "true") refresh = true;
+    else if (query.refresh === "false") refresh = false;
+    else throw validationError("refresh 必须是 true 或 false", { field: "refresh" });
+  }
+  return { league_id: leagueId, window_hours: windowHours, refresh };
 }
 
 export function validatePatchAdminTeamPayload(payload: unknown): AdminUpdateTeamInput {
@@ -234,11 +303,74 @@ export async function getAdminTeams(
   };
 }
 
+export async function getAdminTeamMappingCandidates(
+  service: Pick<AdminTeamsService, "authorizeAdmin"> & Partial<Pick<AdminTeamsService, "listTeamMappingCandidates">>,
+  input: GetAdminTeamMappingCandidatesInput,
+): Promise<GetAdminTeamMappingCandidatesSuccessResponse> {
+  const query = validateAdminTeamMappingCandidatesQuery(input.query);
+  const trustedOpenid = await preflightAdmin(service, input.trusted_openid);
+  await (input.rate_limiter ?? defaultApiRateLimiter).check(
+    "admin_apis",
+    trustedOpenid,
+    input.server_now,
+  );
+
+  if (
+    input.sources_config === undefined
+    || service.listTeamMappingCandidates === undefined
+  ) {
+    return {
+      status: 200,
+      body: {
+        data: {
+          generated_at: input.server_now.toISOString(),
+          window_hours: query.window_hours,
+          items: [],
+          warning: input.sources_config === undefined
+            ? "provider sources 未注入，候选列表为空"
+            : "provider registry 未注入，候选列表为空",
+        },
+        request_id: input.request_id,
+      },
+    };
+  }
+
+  const registryMissing = input.fetch_teams === undefined;
+  const fetchTeams: TeamMappingFetchTeams = input.fetch_teams
+    ?? (async () => {
+      throw new Error("provider registry not injected");
+    });
+  const serviceQuery: AdminTeamMappingCandidatesQuery = {
+    league_id: query.league_id,
+    window_hours: query.window_hours,
+    refresh: query.refresh,
+    sources_config: input.sources_config,
+    fetch_teams: fetchTeams,
+    server_now: input.server_now,
+    ...(input.log === undefined ? {} : { log: input.log }),
+  };
+  const result = await service.listTeamMappingCandidates(trustedOpenid, serviceQuery);
+  return {
+    status: 200,
+    body: {
+      data: {
+        generated_at: result.generated_at,
+        window_hours: result.window_hours,
+        items: result.items,
+        ...(result.cache_cooldown_seconds === undefined
+          ? {}
+          : { cache_cooldown_seconds: result.cache_cooldown_seconds }),
+        ...(registryMissing ? { warning: "provider registry 未注入，候选列表为空" } : {}),
+      },
+      request_id: input.request_id,
+    },
+  };
+}
+
 export async function patchAdminTeam(
   service: Pick<AdminTeamsService, "authorizeAdmin" | "updateTeam">,
   input: PatchAdminTeamInput,
-): Promise<PatchAdminTeamSuccessResponse> {
-  if (input.query !== undefined) {
+): Promise<PatchAdminTeamSuccessResponse> {  if (input.query !== undefined) {
     assertUnknownFields(input.query as Record<string, unknown>, new Set());
   }
   const trustedOpenid = await preflightAdmin(service, input.trusted_openid);

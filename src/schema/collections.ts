@@ -350,6 +350,14 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
           observed_at: { type: "date", required: true },
         },
       },
+      manual_poll_unchanged_count: {
+        type: "int",
+        required: false,
+        nullable: true,
+        min: 0,
+        note: "手动模式下连续无变化/失败的观测次数，用于阶梯退避",
+      },
+      last_polled_at: { type: "date", required: false, nullable: true },
       recheck_at: { type: "date", required: false, nullable: true },
       recheck_status: {
         type: "string",

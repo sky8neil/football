@@ -5,7 +5,7 @@
  * 交给 ProviderFixtureSyncService 完成权威状态转移，并校准 next_poll_at。
  */
 import { SUPPORTED_LEAGUES } from "../domain/config.js";
-import { MatchStatus, SyncJobType } from "../domain/enums.js";
+import { MatchStatus, Provider, SyncJobType } from "../domain/enums.js";
 import { notFoundError } from "../domain/errors.js";
 import { validateMatchTransition } from "../domain/match-state-machine.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
@@ -13,6 +13,7 @@ import type { Match } from "../domain/types.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import type { ProviderLeagueRefs } from "../domain/config.js";
+import type { ProviderSourceId } from "../provider/sources.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { computeNextPollAt, type MatchPollObservation } from "./match-poll-scheduler.js";
 import { findFixtureForMatch } from "./provider-cross-source.js";
@@ -23,6 +24,14 @@ export interface ImmediateMatchSyncDeps {
   repo: AppRepository;
   client: {
     getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+    getFixtureBySourceId?(
+      sourceId: ProviderSourceId,
+      externalId: string,
+      leagueId: string,
+      seasonId: string,
+      serverNow: Date,
+      options?: { disableTransientRetry?: boolean },
+    ): Promise<ApiFootballFixture | null>;
   };
   providerLeagueRefs?: ProviderLeagueRefs | undefined;
   log?: (entry: Record<string, unknown>) => void;
@@ -80,29 +89,10 @@ export function createImmediateMatchSync(
     const dayBefore = new Date(kickoffMs - 24 * 60 * 60_000).toISOString().slice(0, 10);
     const day = match.kickoff_at.toISOString().slice(0, 10);
     const dayAfter = new Date(kickoffMs + 24 * 60 * 60_000).toISOString().slice(0, 10);
-    let fixtures: readonly ApiFootballFixture[];
-    try {
-      fixtures = await deps.client.getFixtures({
-        leagueId: league.api_football_league_id,
-        leagueKey: league.league_id,
-        season,
-        seasonId: match.season_id,
-        dateFrom: dayBefore,
-        dateTo: dayAfter,
-        // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
-        jobType: SyncJobType.FutureSchedule,
-        serverNow: now,
-      });
-    } catch (error) {
-      deps.log?.({
-        event: "manual_control_immediate_sync_failed",
-        match_id: match.match_id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return deferred("读取上游数据源失败，已交由后台轮询兜底");
-    }
 
-    const raw = await findFixtureForMatch({
+    const resolveFixture = async (
+      fixtures: readonly ApiFootballFixture[],
+    ): Promise<ApiFootballFixture | undefined> => findFixtureForMatch({
       repo: deps.repo as unknown as Parameters<typeof findFixtureForMatch>[0]["repo"],
       match,
       fixtures,
@@ -111,6 +101,77 @@ export function createImmediateMatchSync(
         ? { providerLeagueRefs: deps.providerLeagueRefs }
         : {}),
     });
+
+    const fetchWindow = async (
+      dateFrom: string,
+      dateTo: string,
+    ): Promise<readonly ApiFootballFixture[]> => deps.client.getFixtures({
+      leagueId: league.api_football_league_id,
+      leagueKey: league.league_id,
+      season,
+      seasonId: match.season_id,
+      dateFrom,
+      dateTo,
+      // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    });
+
+    let raw: ApiFootballFixture | undefined;
+
+    // 1) 已绑定 BSD 外部 ID：优先单场直查（8 秒同步接口，禁用 5 秒瞬时重试）。
+    const matchMappings = deps.repo.matchProviderMappings === undefined
+      ? []
+      : await deps.repo.matchProviderMappings.findByMatchId(match.match_id);
+    const bsdMapping = matchMappings.find((mapping) => mapping.provider === Provider.Bsd);
+    if (bsdMapping !== undefined && deps.client.getFixtureBySourceId !== undefined) {
+      try {
+        const single = await deps.client.getFixtureBySourceId(
+          "bsd",
+          bsdMapping.provider_match_id,
+          match.league_id,
+          match.season_id,
+          now,
+          { disableTransientRetry: true },
+        );
+        if (single !== null) raw = await resolveFixture([single]);
+      } catch (error) {
+        deps.log?.({
+          event: "manual_control_single_fixture_sync_failed",
+          match_id: match.match_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    // 2) 当天 1 天窗口。
+    if (raw === undefined) {
+      try {
+        raw = await resolveFixture(await fetchWindow(day, day));
+      } catch (error) {
+        deps.log?.({
+          event: "manual_control_immediate_sync_failed",
+          match_id: match.match_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return deferred("读取上游数据源失败，已交由后台轮询兜底");
+      }
+    }
+
+    // 3) 仅当天未命中时回退 ±1 天（覆盖跨 UTC 零点改期）。
+    if (raw === undefined) {
+      try {
+        raw = await resolveFixture(await fetchWindow(dayBefore, dayAfter));
+      } catch (error) {
+        deps.log?.({
+          event: "manual_control_immediate_sync_failed",
+          match_id: match.match_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return deferred("读取上游数据源失败，已交由后台轮询兜底");
+      }
+    }
+
     if (raw === undefined) {
       return deferred("上游暂未返回该场次数据，已交由后台轮询兜底");
     }

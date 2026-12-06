@@ -17,6 +17,7 @@ import { ProviderResultSyncService } from "../application/provider-result-sync.j
 import { ProviderSyncDispatcher, type ProviderSyncJobType, type ProviderSyncOutcome } from "../application/provider-sync-dispatcher.js";
 import { DAILY_CONSISTENCY_MISMATCH_CODE } from "../application/daily-consistency-service.js";
 import { sweepStaleScheduledMatches } from "../application/stale-scheduled-sweep.js";
+import { auditUpcomingMatchTeamMappings } from "../application/team-mapping-audit.js";
 import { listDueWeekPeriodKeys } from "../application/period-finalize.js";
 import { listDueSeasonFinalIds, weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import type { ProviderRegistry } from "../provider/registry.js";
@@ -486,6 +487,19 @@ async function planDueCorePeriodicJobs(input: {
         : { task: MAINTENANCE_CLEANUP_CYCLE_KEY, action: "run", reason: "due" },
     );
   }
+  const teamMappingAuditCycle = await input.runtime.schedulerState.getPeriodicJobCycle(
+    TEAM_MAPPING_AUDIT_CYCLE_KEY,
+  );
+  const teamMappingAuditSkip = cycleSkip(
+    teamMappingAuditCycle?.completed_cycle_at,
+    input.serverNow,
+    TEAM_MAPPING_AUDIT_INTERVAL_MS,
+  );
+  decisions.push(
+    teamMappingAuditSkip !== undefined
+      ? { task: TEAM_MAPPING_AUDIT_CYCLE_KEY, action: "skip", reason: teamMappingAuditSkip }
+      : { task: TEAM_MAPPING_AUDIT_CYCLE_KEY, action: "run", reason: "due" },
+  );
   return decisions;
 }
 
@@ -971,8 +985,24 @@ async function runDailyConsistencyJob(
   return { bucket: "ran" };
 }
 
+async function runTeamMappingAuditJob(
+  runtime: ApplicationRuntime,
+  serverNow: Date,
+): Promise<{ bucket: "ran"; missing_match_count: number }> {
+  const result = await auditUpcomingMatchTeamMappings({
+    repo: runtime.repo,
+    sourcesConfig: runtime.providerSources,
+    serverNow,
+    log: runtime.log,
+  });
+  await markPeriodicCycle(runtime, TEAM_MAPPING_AUDIT_CYCLE_KEY, serverNow);
+  return { bucket: "ran", missing_match_count: result.missing_match_count };
+}
+
 export const MAINTENANCE_CLEANUP_CYCLE_KEY = "maintenance_cleanup";
 export const MAINTENANCE_CLEANUP_LOCK_KEY = "sync:maintenance_cleanup";
+export const TEAM_MAPPING_AUDIT_CYCLE_KEY = "team_mapping_audit";
+const TEAM_MAPPING_AUDIT_INTERVAL_MS = 24 * 60 * 60_000;
 export const LEAGUE_SEASONS_CYCLE_KEY = "league_seasons";
 export const LEAGUE_SEASONS_LOCK_KEY = "sync:league_seasons";
 export const WEEKLY_INLINE_SNAPSHOT_GRACE_MS = 60 * 60_000;
@@ -1161,6 +1191,11 @@ export async function runDuePeriodicJobs(input: {
         const outcome = await runMaintenanceCleanupJob(input.runtime, input.serverNow);
         if (outcome.bucket === "ran") ran.push(decision.task);
         else skipped.push({ task: decision.task, reason: outcome.reason ?? "skipped" });
+        continue;
+      }
+      if (decision.task === TEAM_MAPPING_AUDIT_CYCLE_KEY) {
+        await runTeamMappingAuditJob(input.runtime, input.serverNow);
+        ran.push(decision.task);
       }
     } catch (error) {
       errors.push(error);

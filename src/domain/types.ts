@@ -288,6 +288,10 @@ export interface Match extends BaseDoc {
   manual_control?: MatchManualControl | null;
   /** 最近一次上游只读观测快照；auto/manual 模式均可刷新。 */
   provider_last_observed?: MatchProviderLastObserved | null;
+  /** 手动模式下连续无变化/失败的观测次数，用于阶梯退避。 */
+  manual_poll_unchanged_count?: number | null;
+  /** 最近一次轮询执行时间（用于与业务 updated_at 区分）。 */
+  last_polled_at?: Date | null;
   recheck_at?: Date | null;
   recheck_status?: "pending" | "passed" | "changed" | "missed" | null;
   /** 复查连续失败次数；成功或人工处理后清零，缺失等价于 0。 */

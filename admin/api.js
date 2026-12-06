@@ -187,6 +187,10 @@ export function createAdminApiClient(options = {}) {
       return request("GET", "/admin/teams", { query: params });
     },
 
+    listTeamMappingCandidates(params = {}) {
+      return request("GET", "/admin/teams/mapping-candidates", { query: params });
+    },
+
     updateTeam(teamId, { name_zh, logo_url, reason }) {
       const body = { reason };
       if (name_zh !== undefined) body.name_zh = name_zh;

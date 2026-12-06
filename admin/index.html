@@ -456,6 +456,45 @@
           </div>
         </div>
 
+        <div id="team-mapping-candidates-card" class="subcard">
+          <div class="panel-header">
+            <h3>
+              缺失映射待确认清单
+              <span id="team-candidates-count" class="badge badge-hint">0</span>
+            </h3>
+            <div class="toolbar">
+              <label class="inline-field">
+                <span>联赛</span>
+                <select id="team-candidates-league-filter">
+                  <option value="">全部联赛</option>
+                </select>
+              </label>
+              <button id="team-candidates-refresh-btn" type="button" class="btn btn-primary">刷新候选</button>
+              <button id="team-candidates-toggle-btn" type="button" class="btn btn-secondary">收起</button>
+            </div>
+          </div>
+          <div id="team-candidates-body">
+            <p id="team-candidates-hint" class="hint">
+              仅展示赛前 48 小时内、已启用数据源仍缺球队映射的记录。候选由队名相似度生成，确认后才会写入映射。
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>球队</th>
+                    <th>最近开球时间</th>
+                    <th>缺失源</th>
+                    <th>推荐候选</th>
+                    <th>手动编号</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="team-candidates-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <div id="team-editor-card" class="subcard hidden">
           <div class="panel-header">
             <h3 id="team-editor-title">编辑球队</h3>

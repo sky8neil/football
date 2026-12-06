@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DomainError } from "../domain/errors.js";
 import {
   ApiFootballClient,
@@ -8,7 +8,11 @@ import {
   ProviderHttpError,
   ProviderQuotaExceededError,
 } from "./http.js";
-import { FetchProviderHttpClient, type ProviderResponseMetadata } from "./transport.js";
+import {
+  FetchProviderHttpClient,
+  isTransientTransportError,
+  type ProviderResponseMetadata,
+} from "./transport.js";
 import type { ApiFootballFixture } from "./types.js";
 
 const TEST_API_KEY = "test-api-key-not-real";
@@ -53,11 +57,20 @@ function jsonResponse(
 
 function createClient(
   fetchImpl: typeof fetch,
-  options: { baseUrl?: string; timeoutMs?: number } = {},
+  options: {
+    baseUrl?: string;
+    timeoutMs?: number;
+    transientRetryMaxAttempts?: number;
+    transientRetryDelayMs?: number;
+    sleepImpl?: (ms: number) => Promise<void>;
+    onRetry?: (info: { attempt: number; delay_ms: number; error: string; path: string }) => void;
+  } = {},
 ): FetchProviderHttpClient {
   return new FetchProviderHttpClient({
     apiKey: TEST_API_KEY,
     fetchImpl,
+    // 单元测试默认不真正等待 5 秒；重试用例可显式注入 spy。
+    sleepImpl: async () => {},
     ...options,
   });
 }
@@ -397,5 +410,111 @@ describe("FetchProviderHttpClient", () => {
     const err = await createClient(fetchImpl).getJson("fixtures", {}).catch((caught: unknown) => caught);
     expect(err).toBeInstanceOf(ProviderQuotaExceededError);
     expect((err as ProviderQuotaExceededError).resetAt).toBeNull();
+  });
+});
+
+describe("FetchProviderHttpClient 瞬时故障重试 (P1-3)", () => {
+  it("isTransientTransportError 只放行超时/断连与 408/502/503/504/525", () => {
+    expect(isTransientTransportError(new Error("provider timeout error"))).toBe(true);
+    expect(isTransientTransportError(new TypeError("fetch failed"))).toBe(true);
+    for (const status of [408, 502, 503, 504, 525]) {
+      expect(isTransientTransportError(new ProviderHttpError(status, `provider HTTP ${status}`))).toBe(true);
+    }
+    for (const status of [400, 401, 403, 404, 429, 500]) {
+      expect(isTransientTransportError(new ProviderHttpError(status, `provider HTTP ${status}`))).toBe(false);
+    }
+    expect(isTransientTransportError(new ProviderQuotaExceededError(null, null))).toBe(false);
+    expect(isTransientTransportError(new ProviderDataError("bad json"))).toBe(false);
+  });
+
+  it("超时后等待 5000ms 重试一次并成功，日志不含 apiKey", async () => {
+    const sleepImpl = vi.fn(async () => {});
+    const onRetry = vi.fn();
+    let calls = 0;
+    const { fetchImpl } = createRecordingFetch(() => {
+      calls += 1;
+      if (calls === 1) throw new DOMException("The operation was aborted", "AbortError");
+      return jsonResponse(200, { ok: true });
+    });
+    const client = createClient(fetchImpl, { sleepImpl, onRetry });
+
+    await expect(client.getJson("fixtures", {})).resolves.toEqual({ ok: true });
+
+    expect(calls).toBe(2);
+    expect(sleepImpl).toHaveBeenCalledTimes(1);
+    expect(sleepImpl).toHaveBeenCalledWith(5000);
+    expect(onRetry).toHaveBeenCalledWith({
+      attempt: 1,
+      delay_ms: 5000,
+      error: expect.stringMatching(/provider timeout/i),
+      path: "fixtures",
+    });
+    expect(JSON.stringify(onRetry.mock.calls)).not.toContain(TEST_API_KEY);
+  });
+
+  it.each([408, 502, 503, 504, 525])("HTTP %s 重试一次后成功", async (status) => {
+    const sleepImpl = vi.fn(async () => {});
+    let calls = 0;
+    const { fetchImpl } = createRecordingFetch(() => {
+      calls += 1;
+      if (calls === 1) return new Response("upstream", { status, statusText: "Upstream Error" });
+      return jsonResponse(200, { ok: true });
+    });
+    const client = createClient(fetchImpl, { sleepImpl });
+
+    await expect(client.getJson("fixtures", {})).resolves.toEqual({ ok: true });
+
+    expect(calls).toBe(2);
+    expect(sleepImpl).toHaveBeenCalledWith(5000);
+  });
+
+  it("连续 2 次超时后直接抛出，不无限重试", async () => {
+    const sleepImpl = vi.fn(async () => {});
+    let calls = 0;
+    const { fetchImpl } = createRecordingFetch(() => {
+      calls += 1;
+      throw new DOMException("The operation was aborted", "AbortError");
+    });
+    const client = createClient(fetchImpl, { sleepImpl });
+
+    const err = await client.getJson("fixtures", {}).catch((caught: unknown) => caught);
+
+    expectPlainTransportError(err);
+    expect(err.message).toMatch(/provider timeout/i);
+    expect(calls).toBe(2);
+    expect(sleepImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([429, 401, 403, 404])("HTTP %s 不重试", async (status) => {
+    const sleepImpl = vi.fn(async () => {});
+    let calls = 0;
+    const { fetchImpl } = createRecordingFetch(() => {
+      calls += 1;
+      return new Response("error", { status, statusText: "Error" });
+    });
+    const client = createClient(fetchImpl, { sleepImpl });
+
+    await client.getJson("fixtures", {}).catch(() => undefined);
+
+    expect(calls).toBe(1);
+    expect(sleepImpl).not.toHaveBeenCalled();
+  });
+
+  it("调用参数 disableTransientRetry 跳过重试", async () => {
+    const sleepImpl = vi.fn(async () => {});
+    let calls = 0;
+    const { fetchImpl } = createRecordingFetch(() => {
+      calls += 1;
+      throw new DOMException("The operation was aborted", "AbortError");
+    });
+    const client = createClient(fetchImpl, { sleepImpl });
+
+    const err = await client
+      .getJsonResponse("fixtures", {}, {}, { disableTransientRetry: true })
+      .catch((caught: unknown) => caught);
+
+    expectPlainTransportError(err);
+    expect(calls).toBe(1);
+    expect(sleepImpl).not.toHaveBeenCalled();
   });
 });

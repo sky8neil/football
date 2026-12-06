@@ -25,6 +25,7 @@ const STATUS_MAP: ReadonlyMap<string, ProviderFixtureStatus> = new Map<
   ProviderFixtureStatus
 >([
   ["TBD", { kind: "scheduled", kickoffConfirmed: false }],
+  ["DELAYED", { kind: "scheduled", kickoffConfirmed: false }],
   ["NS", { kind: "scheduled", kickoffConfirmed: true }],
   ["1H", { kind: "live" }],
   ["HT", { kind: "live" }],

@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { SyncJobType } from "../domain/enums.js";
 import { deriveMatchStage } from "../domain/match-stage.js";
 import type { ProviderHttpClient } from "./adapter.js";
 import { BsdAdapter } from "./bsd-adapter.js";
 import { normalizeFixture } from "./fixture-mapper.js";
+import { ProviderHttpError } from "./http.js";
 
 const CSL = { league_id: "chinese_super_league", source_league_ref: "52", season_ref: "2026" };
 const EPL = { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" };
@@ -143,7 +145,7 @@ describe("BsdAdapter extra scores and live phase", () => {
     expect(fixture?.live_phase).toBeNull();
   });
   it.each([
-    ["delayed", "NS", "scheduled"],
+    ["delayed", "DELAYED", "scheduled"],
     ["1st_half", "1H", "live"],
     ["halftime", "HT", "live"],
     ["2nd_half", "2H", "live"],
@@ -172,7 +174,7 @@ describe("BsdAdapter extra scores and live phase", () => {
     ])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
 
     expect(fixtures.map((fixture) => fixture.fixture.status?.short)).toEqual([
-      "1H", "HT", "2H", "ET", "P", "NS",
+      "1H", "HT", "2H", "ET", "P", "DELAYED",
     ]);
     expect(fixtures.map((fixture) => fixture.live_phase)).toEqual([
       "first_half", "halftime", "second_half", "et_first_half", "penalties", "pre_match",
@@ -192,6 +194,18 @@ describe("BsdAdapter extra scores and live phase", () => {
     expect(normalized.fixture.kickoffConfirmed).toBe(false);
     expect(normalized.entityFailed).not.toBe(true);
     expect(normalized.anomalies.some((anomaly) => anomaly.type === "UNEXPECTED_PROVIDER_STATUS")).toBe(false);
+  });
+
+  it("maps delayed BSD status to DELAYED with kickoff unconfirmed (P0-2)", async () => {
+    const [fixture] = await new BsdAdapter(clientFor([event({ status: "delayed" })]))
+      .fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe("DELAYED");
+    const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
+    expect(normalized.fixture.rawStatus).toBe("DELAYED");
+    expect(normalized.fixture.status.kind).toBe("scheduled");
+    expect(normalized.fixture.kickoffConfirmed).toBe(false);
+    expect(normalized.entityFailed).not.toBe(true);
   });
 
   it("keeps unknown BSD statuses fail-closed", async () => {
@@ -381,5 +395,40 @@ describe("BsdAdapter extra scores and live phase", () => {
       date_from: "2026-01-01",
       date_to: "2026-12-31",
     }));
+  });
+});
+
+describe("BsdAdapter.fetchFixtureById", () => {
+  it("requests events/{id}/ and normalizes the single event", async () => {
+    const getJson = vi.fn(async () => event({ id: "evt-9", status: "delayed" }));
+    const fixture = await new BsdAdapter({ getJson }).fetchFixtureById("evt-9", CSL);
+
+    expect(getJson).toHaveBeenCalledWith("events/evt-9/", {}, undefined);
+    expect(fixture?.fixture.id).toBe("evt-9");
+    expect(fixture?.fixture.status?.short).toBe("DELAYED");
+  });
+
+  it("returns null for a 404 or an empty response", async () => {
+    const notFound = vi.fn(async () => {
+      throw new ProviderHttpError(404, "provider HTTP 404 Not Found");
+    });
+    await expect(new BsdAdapter({ getJson: notFound }).fetchFixtureById("missing", CSL)).resolves.toBeNull();
+
+    const empty = vi.fn(async () => ({}));
+    await expect(new BsdAdapter({ getJson: empty }).fetchFixtureById("empty", CSL)).resolves.toBeNull();
+
+    const emptyResults = vi.fn(async () => ({ count: 0, next: null, results: [] }));
+    await expect(new BsdAdapter({ getJson: emptyResults }).fetchFixtureById("empty", CSL)).resolves.toBeNull();
+  });
+
+  it("passes disableTransientRetry through for the 8s sync budget", async () => {
+    const getJson = vi.fn(async () => event({ id: "evt-1" }));
+    await new BsdAdapter({ getJson }).fetchFixtureById("evt-1", CSL, {
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: new Date("2026-12-05T12:00:00.000Z"),
+      disableTransientRetry: true,
+    });
+
+    expect(getJson).toHaveBeenCalledWith("events/evt-1/", {}, { disableTransientRetry: true });
   });
 });

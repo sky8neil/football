@@ -7,6 +7,7 @@ import { InMemoryProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore } from "./league-state.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
+import { ProviderHttpError } from "./http.js";
 import { loadProviderSources as loadProviderSourcesBase, type ProviderSourcesConfig } from "./sources.js";
 
 function loadProviderSources(env: Record<string, string | undefined>): ProviderSourcesConfig {
@@ -310,6 +311,7 @@ describe("ProviderRegistry", () => {
       fetchImpl,
       leagueStateStore,
       minimumGapMs: 0,
+      sleepImpl: async () => {},
     });
     const client = registry.asClient();
 
@@ -1252,6 +1254,143 @@ describe("ProviderRegistry 5d LiveMatch 预算拒绝熔断", () => {
       .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
 
     expect(acquire).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
+  function bsdEvent(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "evt-1",
+      league_id: 1,
+      stage: "regular-season",
+      event_date: "2026-12-05T15:00:00Z",
+      round_number: 14,
+      home_team_id: 10,
+      away_team_id: 11,
+      home_team: "Home FC",
+      away_team: "Away FC",
+      home_score: null,
+      away_score: null,
+      status: "delayed",
+      ...overrides,
+    };
+  }
+
+  it("getFixtureBySourceId 请求 events/{id}/ 并归一化单场", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const requests: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(url);
+      return new Response(JSON.stringify(bsdEvent()), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+
+    const fixture = await registry.getFixtureBySourceId(
+      "bsd",
+      "evt-1",
+      "premier_league",
+      "2026_2027",
+      new Date("2026-12-05T12:00:00.000Z"),
+    );
+
+    expect(fixture?.fixture.id).toBe("evt-1");
+    expect(fixture?.fixture.status?.short).toBe("DELAYED");
+    expect(fixture?.provider).toBe("bsd");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain("/events/evt-1/");
+  });
+
+  it("getFixtureBySourceId 源/联赛不存在返回 null", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const now = new Date("2026-12-05T12:00:00.000Z");
+
+    await expect(registry.getFixtureBySourceId("of", "evt-1", "premier_league", "2026_2027", now))
+      .resolves.toBeNull();
+    await expect(registry.getFixtureBySourceId("bsd", "evt-1", "unknown_league", "2026_2027", now))
+      .resolves.toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("getFixtureBySourceId 支持 disableTransientRetry 跳过 5 秒重试", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+
+    await expect(registry.getFixtureBySourceId(
+      "bsd",
+      "evt-1",
+      "premier_league",
+      "2026_2027",
+      new Date("2026-12-05T12:00:00.000Z"),
+      { disableTransientRetry: true },
+    )).rejects.toBeInstanceOf(ProviderHttpError);
+    expect(calls).toBe(1);
+  });
+
+  it("fetchTeamsFromSource 聚合赛季 events 的球队", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const requests: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push(url);
+      return new Response(JSON.stringify({
+        count: 2,
+        next: null,
+        results: [
+          bsdEvent({ id: "a", home_team_id: 10, home_team: "Home FC", away_team_id: 11, away_team: "Away FC" }),
+          bsdEvent({ id: "b", home_team_id: 12, home_team: "Third FC", away_team_id: 10, away_team: "Home FC" }),
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+
+    const teams = await registry.fetchTeamsFromSource(
+      "bsd",
+      "premier_league",
+      "2026_2027",
+      new Date("2026-12-05T12:00:00.000Z"),
+    );
+
+    expect(teams.map((team) => String(team.team.id))).toEqual(["10", "11", "12"]);
+    expect(teams[0]?.provider).toBe("bsd");
+    expect(requests[0]).toContain("date_from=2026-07-01");
+    expect(requests[0]).toContain("date_to=2027-06-30");
+  });
+
+  it("fetchTeamsFromSource 源/联赛不存在返回空数组", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const registry = new ProviderRegistry({ config, fetchImpl, minimumGapMs: 0 });
+    const now = new Date("2026-12-05T12:00:00.000Z");
+
+    await expect(registry.fetchTeamsFromSource("of", "premier_league", "2026_2027", now)).resolves.toEqual([]);
+    await expect(registry.fetchTeamsFromSource("bsd", "unknown_league", "2026_2027", now)).resolves.toEqual([]);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

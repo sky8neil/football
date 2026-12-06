@@ -11,10 +11,16 @@ import { conflictError, internalError, notFoundError, validationError } from "..
 import { isValidUuid, newUuid } from "../domain/ids.js";
 import type { AdminAuditLog, Team, TeamProviderMapping } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
+import type { ProviderSourcesConfig } from "../provider/sources.js";
 import { AdminAuthorizationService, type AdminWriteAuthorizer } from "./admin.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { missingTeamMappingAnomalyKey } from "./provider-cross-source.js";
 import { teamIdentityReviewAnomalyKey } from "./provider-team-sync.js";
+import {
+  suggestTeamMappingCandidates,
+  type TeamMappingCandidatesResult,
+  type TeamMappingFetchTeams,
+} from "./team-mapping-candidates.js";
 
 export interface AdminTeamWithMappings {
   team: Team;
@@ -54,6 +60,16 @@ export interface AdminUpsertTeamMappingOutcome {
   status: "created" | "updated" | "unchanged";
   audit_log: AdminAuditLog;
   resolved_anomaly_ids: string[];
+}
+
+export interface AdminTeamMappingCandidatesQuery {
+  league_id: LeagueId | null;
+  window_hours: number;
+  refresh: boolean;
+  sources_config: ProviderSourcesConfig;
+  fetch_teams: TeamMappingFetchTeams;
+  server_now: Date;
+  log?: (entry: Record<string, unknown>) => void;
 }
 
 const VALID_LEAGUE_IDS = new Set<string>(Object.values(LeagueId));
@@ -133,6 +149,24 @@ export class AdminTeamsService implements AdminWriteAuthorizer {
 
   authorizeAdmin(trustedOpenid: string): Promise<void> {
     return this.authorization.authorizeAdmin(this.repo, trustedOpenid);
+  }
+
+  async listTeamMappingCandidates(
+    trustedOpenid: string | null | undefined,
+    query: AdminTeamMappingCandidatesQuery,
+  ): Promise<TeamMappingCandidatesResult> {
+    await this.authorization.requireActiveAdmin(this.repo, trustedOpenid);
+    assertValidServerNow(query.server_now);
+    return suggestTeamMappingCandidates({
+      repo: this.repo,
+      sourcesConfig: query.sources_config,
+      serverNow: query.server_now,
+      windowHours: query.window_hours,
+      ...(query.league_id === null ? {} : { leagueId: query.league_id }),
+      refresh: query.refresh,
+      fetchTeams: query.fetch_teams,
+      ...(query.log === undefined ? {} : { log: query.log }),
+    });
   }
 
   async listTeams(

@@ -351,7 +351,10 @@ export class AdminManualMatchControlService {
         throw conflictError("PREDICTION_REOPEN_FORBIDDEN", "仅目标为 scheduled 时允许重开预测");
       }
 
-      const fields: Partial<Match> = { control_mode: "manual" };
+      const fields: Partial<Match> = {
+        control_mode: "manual",
+        manual_poll_unchanged_count: 0,
+      };
       let settlementStatus = match.settlement_status;
       let predictionAudit: PredictionAdjustment | null = null;
 
@@ -587,6 +590,7 @@ export class AdminManualMatchControlService {
       const wasManual = isManualControlActive(match);
       const fields: Partial<Match> = {
         control_mode: "auto",
+        manual_poll_unchanged_count: 0,
         next_poll_at: serverNow,
         updated_at: serverNow,
       };

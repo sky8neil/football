@@ -26,6 +26,13 @@ describe("Provider status 映射（规范 31.3）", () => {
     expect(mapProviderStatus("PST")).toEqual({ kind: "postponed" });
   });
 
+  it("DELAYED -> scheduled, kickoff_confirmed=false（同日临场推迟）", () => {
+    expect(mapProviderStatus("DELAYED")).toEqual({
+      kind: "scheduled",
+      kickoffConfirmed: false,
+    });
+  });
+
   it("CANC / AWD / WO -> cancelled", () => {
     for (const raw of ["CANC", "AWD", "WO"]) {
       expect(mapProviderStatus(raw)).toEqual({ kind: "cancelled" });

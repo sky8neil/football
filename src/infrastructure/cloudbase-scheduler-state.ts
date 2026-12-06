@@ -48,6 +48,7 @@ const PERIODIC_JOB_STATE_IDS = new Set<string>([
   SyncJobType.BoardSnapshotSeasonFinal,
   "maintenance_cleanup",
   "league_seasons",
+  "team_mapping_audit",
   POST_FINISH_DAILY_FALLBACK_STATE_ID,
 ]);
 

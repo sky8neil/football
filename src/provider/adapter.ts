@@ -5,6 +5,13 @@ export interface ProviderAdapterCallOptions {
   jobType: ProviderBudgetJob;
   serverNow: Date;
   beforeRequest?: () => Promise<void>;
+  /** 跳过传输层瞬时故障重试（用于 8 秒同步预算的接口）。 */
+  disableTransientRetry?: boolean;
+}
+
+/** 传输层单次请求选项；目前仅用于按调用跳过瞬时故障重试。 */
+export interface ProviderHttpRequestOptions {
+  disableTransientRetry?: boolean;
 }
 
 export interface ProviderAdapterLeague {
@@ -31,11 +38,26 @@ export interface ProviderAdapter {
     options?: ProviderAdapterCallOptions,
   ): Promise<readonly ApiFootballFixture[]>;
   fetchTeams(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballTeam[]>;
+  /** 可选：按 provider 外部 ID 直查单场（目前仅 BSD 支持）。 */
+  fetchFixtureById?(
+    eventId: string,
+    league: ProviderAdapterLeague,
+    options?: ProviderAdapterCallOptions,
+  ): Promise<ApiFootballFixture | null>;
 }
 
 export interface ProviderHttpClient {
-  getJson(path: string, query: Record<string, string>): Promise<unknown>;
-  getJsonResponse?(path: string, query: Record<string, string>, headers?: Record<string, string>): Promise<ProviderHttpResponse>;
+  getJson(
+    path: string,
+    query: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<unknown>;
+  getJsonResponse?(
+    path: string,
+    query: Record<string, string>,
+    headers?: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<ProviderHttpResponse>;
 }
 
 export async function getProviderResponse(

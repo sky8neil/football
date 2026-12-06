@@ -29,7 +29,12 @@ import {
 } from "../api/v1/admin.js";
 import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
 import { getAdminLeagueSeasons, patchAdminLeagueSeason } from "../api/v1/admin-league-seasons.js";
-import { getAdminTeams, patchAdminTeam, postAdminTeamMapping } from "../api/v1/admin-teams.js";
+import {
+  getAdminTeamMappingCandidates,
+  getAdminTeams,
+  patchAdminTeam,
+  postAdminTeamMapping,
+} from "../api/v1/admin-teams.js";
 import {
   getAdminResultReviews,
   postAdminResolveResultReview,
@@ -76,6 +81,8 @@ import { AdminRebuildUserStatsService } from "../application/admin-rebuild-user-
 import { AdminRebuildRankingsService } from "../application/admin-rebuild-rankings.js";
 import { AdminLeagueSeasonsService } from "../application/admin-league-seasons.js";
 import { AdminTeamsService } from "../application/admin-teams.js";
+import type { ProviderSourceId, ProviderSourcesConfig } from "../provider/sources.js";
+import type { ProviderRegistry } from "../provider/registry.js";
 import { UserStatus } from "../domain/enums.js";
 import { DomainError, conflictError, validationError } from "../domain/errors.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
@@ -112,6 +119,10 @@ export interface GatewayRequestInput {
   sessions?: AuthSessionStore;
   admin_consumed_jtis?: AdminConsumedJtiStore | Map<string, number>;
   wechat_http?: WechatCode2SessionHttp;
+  /** 可选：provider 源配置；未注入时管理端候选接口返回空列表 + warning。 */
+  provider_sources?: ProviderSourcesConfig;
+  /** 可选：仅需按源拉取球队列表的 provider registry 能力。 */
+  provider_registry?: Pick<ProviderRegistry, "fetchTeamsFromSource">;
   services: {
     session: Pick<SessionService, "init">;
     matches: Pick<MatchQueryService, "list" | "get">;
@@ -306,6 +317,7 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/result-reviews": ["GET"],
   "/v1/admin/audit-logs": ["GET"],
   "/v1/admin/teams": ["GET"],
+  "/v1/admin/teams/mapping-candidates": ["GET"],
   "/v1/admin/matches": ["GET"],
   "/v1/admin/rebuild/rankings": ["POST"],
   "/v1/groups": ["POST"],
@@ -955,6 +967,34 @@ export async function handleGatewayRequest(
         server_now: input.server_now,
         request_id: requestId,
         rate_limiter: input.rate_limiter,
+      });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/teams/mapping-candidates") {
+      const providerRegistry = input.provider_registry;
+      const result = await getAdminTeamMappingCandidates(new AdminTeamsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+        ...(input.provider_sources === undefined
+          ? {}
+          : { sources_config: input.provider_sources }),
+        ...(providerRegistry === undefined
+          ? {}
+          : {
+              fetch_teams: (sourceId: ProviderSourceId,
+                leagueId: string,
+                seasonId: string) => providerRegistry.fetchTeamsFromSource(
+                sourceId,
+                leagueId,
+                seasonId,
+                input.server_now,
+              ),
+            }),
       });
       logGateway(requestId, path, result.status, undefined);
       return result;

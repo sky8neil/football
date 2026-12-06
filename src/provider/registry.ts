@@ -2,7 +2,7 @@ import { targetProviderSeasonRef, SUPPORTED_LEAGUES } from "../domain/config.js"
 import type { ApiFootballFixturesQuery, ApiFootballSeasonFixturesQuery, ApiFootballTeamQuery, ProviderHttpClient as LegacyProviderHttpClient } from "./http.js";
 import { ApiFootballClient, ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
-import type { ProviderAdapter, ProviderAdapterLeague, ProviderHttpClient, ProviderHttpResponse } from "./adapter.js";
+import type { ProviderAdapter, ProviderAdapterLeague, ProviderHttpClient, ProviderHttpRequestOptions, ProviderHttpResponse } from "./adapter.js";
 import { BsdAdapter } from "./bsd-adapter.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { FootballDataAdapter } from "./football-data-adapter.js";
@@ -22,6 +22,14 @@ export interface ProviderRegistryClient {
   getSeasonFixtures(query: ApiFootballSeasonFixturesQuery): Promise<readonly ApiFootballFixture[]>;
   getTeams(query: ApiFootballTeamQuery): Promise<readonly ApiFootballTeam[]>;
   getFixturesFromSource(sourceId: ProviderSourceId, query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+  getFixtureBySourceId?(
+    sourceId: ProviderSourceId,
+    externalId: string,
+    leagueId: string,
+    seasonId: string,
+    serverNow: Date,
+    options?: { disableTransientRetry?: boolean },
+  ): Promise<ApiFootballFixture | null>;
   getResultComparisonSources(leagueId: string): readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[];
   getPrimaryResultSource?(leagueId: string): ProviderSourceId | null;
   recordComparisonSkipped(sourceId: ProviderSourceId, leagueId: string, error: unknown): void;
@@ -37,6 +45,8 @@ export interface ProviderRegistryOptions {
   leagueStateStore?: ProviderLeagueStateStore;
   minimumGapMs?: number;
   log?: (entry: Record<string, unknown>) => void;
+  /** 测试可注入瞬时故障重试等待函数；生产默认 setTimeout。 */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 class PooledProviderHttpClient implements ProviderHttpClient {
@@ -67,14 +77,23 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     this.selectedKeyId = keyId;
   }
 
-  async getJson(path: string, query: Record<string, string>): Promise<unknown> {
-    return (await this.getJsonResponse(path, query)).data;
+  async getJson(
+    path: string,
+    query: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<unknown> {
+    return (await this.getJsonResponse(path, query, undefined, options)).data;
   }
 
-  async getJsonResponse(path: string, query: Record<string, string>, headers?: Record<string, string>): Promise<ProviderHttpResponse> {
+  async getJsonResponse(
+    path: string,
+    query: Record<string, string>,
+    headers?: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<ProviderHttpResponse> {
     const firstKey = this.selectedKeyId;
     try {
-      const response = await this.request(firstKey, path, query, headers);
+      const response = await this.request(firstKey, path, query, headers, options);
       const now = this.context?.serverNow ?? new Date();
       if (!await this.enforceSpMonthQuota(firstKey, response, now)) {
         await this.pool.markSuccess(firstKey, now);
@@ -98,7 +117,7 @@ class PooledProviderHttpClient implements ProviderHttpClient {
       const retryMetaStatus = providerErrorStatus(error);
       this.log?.({ event: "provider_key_failover", source_id: this.source.source_id, from_key_id: firstKey, to_key_id: secondKey, status: retryMetaStatus });
       try {
-        const response = await this.request(secondKey, path, query, headers);
+        const response = await this.request(secondKey, path, query, headers, options);
         const retryNow = this.context?.serverNow ?? new Date();
         if (!await this.enforceSpMonthQuota(secondKey, response, retryNow)) {
           await this.pool.markSuccess(secondKey, retryNow);
@@ -138,11 +157,17 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     return true;
   }
 
-  private async request(keyId: string, path: string, query: Record<string, string>, headers?: Record<string, string>): Promise<ProviderHttpResponse> {
+  private async request(
+    keyId: string,
+    path: string,
+    query: Record<string, string>,
+    headers?: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<ProviderHttpResponse> {
     const client = this.clients.get(keyId);
     if (client === undefined) throw new Error("provider key client is not configured");
     await this.beforeSend?.();
-    return client.getJsonResponse(path, query, headers);
+    return client.getJsonResponse(path, query, headers, options);
   }
 }
 
@@ -249,6 +274,7 @@ export class ProviderRegistry {
           authHeaderName: source.auth.header,
           authScheme: source.auth.scheme,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.sleepImpl ? { sleepImpl: options.sleepImpl } : {}),
           onResponse: (metadata) => this.observeProviderResponse(source.source_id, key.key_id, metadata),
         }));
       }
@@ -277,6 +303,67 @@ export class ProviderRegistry {
 
   lastRequest(sourceId: ProviderSourceId): ProviderLastRequest | null {
     return this.lastRequests.get(sourceId) ?? null;
+  }
+
+  /**
+   * P1-1：按外部 ID 单场直查（目前仅 BSD 支持，GET events/{id}/）。
+   * 走既有配额/日志封装；短超时同步接口可传 disableTransientRetry:true。
+   */
+  async getFixtureBySourceId(
+    sourceId: ProviderSourceId,
+    externalId: string,
+    leagueId: string,
+    seasonId: string,
+    serverNow: Date,
+    options?: { disableTransientRetry?: boolean },
+  ): Promise<ApiFootballFixture | null> {
+    const entry = this.entryForSource(sourceId, leagueId);
+    if (entry === null || entry.adapter.fetchFixtureById === undefined) return null;
+    const league = SUPPORTED_LEAGUES.find((row) => row.league_id === leagueId);
+    if (league === undefined) return null;
+    const jobType = SyncJobType.FutureSchedule;
+    const requestLeague = {
+      ...entry.league,
+      target_season_id: seasonId,
+      season_ref: targetProviderSeasonRef(league, sourceId, seasonId),
+    };
+    const callOptions = {
+      ...this.callOptions(entry, jobType, serverNow),
+      ...(options?.disableTransientRetry === true ? { disableTransientRetry: true } : {}),
+    };
+    return this.withRequest(
+      sourceId,
+      jobType,
+      serverNow,
+      () => entry.adapter.fetchFixtureById!(externalId, requestLeague, callOptions),
+      leagueId,
+    );
+  }
+
+  /** P0-3：按源+联赛+赛季拉取球队列表（供映射候选功能使用）。 */
+  async fetchTeamsFromSource(
+    sourceId: ProviderSourceId,
+    leagueId: string,
+    seasonId: string,
+    serverNow: Date,
+  ): Promise<readonly ApiFootballTeam[]> {
+    const entry = this.entryForSource(sourceId, leagueId);
+    if (entry === null) return [];
+    const league = SUPPORTED_LEAGUES.find((row) => row.league_id === leagueId);
+    if (league === undefined) return [];
+    const jobType = SyncJobType.FutureSchedule;
+    const requestLeague = {
+      ...entry.league,
+      target_season_id: seasonId,
+      season_ref: targetProviderSeasonRef(league, sourceId, seasonId),
+    };
+    return this.withRequest(
+      sourceId,
+      jobType,
+      serverNow,
+      () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, serverNow)),
+      leagueId,
+    );
   }
 
   async keyDiagnostics(sourceId: ProviderSourceId, now: Date): Promise<unknown[]> {
@@ -445,6 +532,8 @@ export class ProviderRegistry {
         if (!league || !this.source(sourceId)) return [];
         return this.fetchQuery(query, sourceId);
       },
+      getFixtureBySourceId: (sourceId, externalId, leagueId, seasonId, serverNow, options) =>
+        this.getFixtureBySourceId(sourceId, externalId, leagueId, seasonId, serverNow, options),
       getResultComparisonSources: (leagueId) => (this.sourceLeagues.get(leagueId) ?? []).flatMap((entry) =>
         entry.roles.result === "secondary" || entry.roles.result === "fallback"
           ? [{ sourceId: entry.source.source_id, role: entry.roles.result }] : [])

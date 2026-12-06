@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { MatchLivePhase, ResultSource } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
-import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
+import {
+  applyMatchPollSchedule,
+  computeManualObservationPollDelayMs,
+  hasManualObservationChanged,
+  type MatchPollFreeze,
+} from "./match-poll-apply.js";
 
 const LEAGUE_ID = "premier_league";
 const SEASON_ID = "2026_2027";
@@ -860,5 +865,412 @@ describe("applyMatchPollSchedule", () => {
     expect(freeze).not.toHaveBeenCalled();
     expect(updatedRow.finish_first_snapshot).toBeNull();
     expect(updatedRow.finish_first_seen_at).toBeNull();
+  });
+});
+
+const MANUAL_SNAPSHOT_KICKOFF = new Date("2026-08-08T06:00:00.000Z");
+
+function manualMatch(
+  matchId: string,
+  overrides: Partial<Match> = {},
+): Match {
+  return makeMatch(matchId, {
+    kickoff_at: KICKOFF,
+    match_status: "scheduled",
+    settlement_status: "pending",
+    control_mode: "manual",
+    regular_home_score: null,
+    regular_away_score: null,
+    result_version: 0,
+    settled_result_version: 0,
+    result_source: null,
+    finish_detected_at: null,
+    settled_at: null,
+    next_poll_at: NOW,
+    ...overrides,
+  });
+}
+
+function manualSnapshot(
+  overrides: Partial<NonNullable<Match["provider_last_observed"]>> = {},
+): NonNullable<Match["provider_last_observed"]> {
+  return {
+    provider: "bsd",
+    match_status: "scheduled",
+    raw_status: "NS",
+    kickoff_at: MANUAL_SNAPSHOT_KICKOFF,
+    live_phase: null,
+    display_minute: null,
+    regular_home_score: null,
+    regular_away_score: null,
+    observed_at: new Date("2026-08-08T05:00:00.000Z"),
+    ...overrides,
+  };
+}
+
+describe("computeManualObservationPollDelayMs / hasManualObservationChanged", () => {
+  it("按 n=1..10 返回 3/3/3/10/15/20/25/30/30/30 分钟", () => {
+    const minutes = Array.from(
+      { length: 10 },
+      (_, index) => computeManualObservationPollDelayMs(index + 1) / 60_000,
+    );
+    expect(minutes).toEqual([3, 3, 3, 10, 15, 20, 25, 30, 30, 30]);
+  });
+
+  it("任一观测字段变化即视为有变化", () => {
+    const prev = manualSnapshot();
+    expect(hasManualObservationChanged(prev, {
+      provider: "bsd",
+      status_code: "NS",
+      match_status: "scheduled",
+      kickoff_at: MANUAL_SNAPSHOT_KICKOFF,
+      live_phase: null,
+      display_minute: null,
+      regular_home_score: null,
+      regular_away_score: null,
+    })).toBe(false);
+    expect(hasManualObservationChanged(prev, {
+      provider: "bsd",
+      status_code: "NS",
+      match_status: "scheduled",
+      kickoff_at: MANUAL_SNAPSHOT_KICKOFF,
+      regular_home_score: 1,
+      regular_away_score: 0,
+    })).toBe(true);
+  });
+});
+
+describe("applyMatchPollSchedule 手动模式 P0-1 降级", () => {
+  it("主源失败时不写库并返回 needs_bsd_fallback", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000501");
+    await seed(repo, match);
+    const before = structuredClone(match);
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      { primary_failure: "not_found", fallback_source: false },
+      NOW,
+      noopFreeze,
+    );
+
+    expect(result).toEqual({ needs_bsd_fallback: "not_found" });
+    expect(await repo.matches.findById(match.match_id)).toEqual(before);
+  });
+
+  it("备源成功只更新只读快照与调度，不改状态、不 freeze", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000502");
+    await seed(repo, match);
+    const freeze = vi.fn<MatchPollFreeze>(noopFreeze);
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      {
+        provider: "bsd",
+        status_code: "FT",
+        match_status: "finished",
+        regular_home_score: 3,
+        regular_away_score: 1,
+        fallback_source: true,
+        primary_failure: null,
+      },
+      NOW,
+      freeze,
+    );
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    expect(freeze).not.toHaveBeenCalled();
+    expect(result).toEqual({ next_poll_at: new Date(NOW.getTime() + 3 * 60_000) });
+    expect(stored.match_status).toBe("scheduled");
+    expect(stored.kickoff_at).toEqual(KICKOFF);
+    expect(stored.settlement_status).toBe("pending");
+    expect(stored.next_poll_at).toEqual(new Date(NOW.getTime() + 3 * 60_000));
+    expect(stored.last_polled_at).toEqual(NOW);
+    expect(stored.manual_poll_unchanged_count).toBe(0);
+    expect(stored.provider_last_observed).toMatchObject({
+      provider: "bsd",
+      match_status: "finished",
+      raw_status: "FT",
+      regular_home_score: 3,
+      regular_away_score: 1,
+    });
+  });
+
+  it("主备源均失败时不回 needs_bsd_fallback，递增计数并推进调度", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000503", {
+      provider_last_observed: manualSnapshot(),
+    });
+    await seed(repo, match);
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      { primary_failure: "http_error", fallback_source: true },
+      NOW,
+      noopFreeze,
+    );
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    expect(result).toEqual({ next_poll_at: new Date(NOW.getTime() + 3 * 60_000) });
+    expect(stored.manual_poll_unchanged_count).toBe(1);
+    expect(stored.provider_last_observed).toEqual(match.provider_last_observed);
+    expect(stored.last_polled_at).toEqual(NOW);
+  });
+});
+
+describe("applyMatchPollSchedule 手动模式 P1-2 阶梯退避", () => {
+  it("连续无变化退避到 20 分钟后，观测变化立即归零恢复 3 分钟", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000511", {
+      provider_last_observed: manualSnapshot(),
+      manual_poll_unchanged_count: 5,
+    });
+    await seed(repo, match);
+
+    const unchangedObservation = {
+      provider: "bsd",
+      status_code: "NS",
+      match_status: "scheduled" as const,
+      kickoff_at: MANUAL_SNAPSHOT_KICKOFF,
+      live_phase: null,
+      display_minute: null,
+      regular_home_score: null,
+      regular_away_score: null,
+    };
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      unchangedObservation,
+      NOW,
+      noopFreeze,
+    );
+
+    const backedOff = (await repo.matches.findById(match.match_id))!;
+    expect(result).toEqual({ next_poll_at: new Date(NOW.getTime() + 20 * 60_000) });
+    expect(backedOff.manual_poll_unchanged_count).toBe(6);
+    expect(backedOff.next_poll_at).toEqual(new Date(NOW.getTime() + 20 * 60_000));
+    expect(backedOff.provider_last_observed).toEqual(match.provider_last_observed);
+
+    const changedAt = new Date(NOW.getTime() + 20 * 60_000);
+    await applyMatchPollSchedule(
+      repo,
+      backedOff,
+      { ...unchangedObservation, status_code: "1H", match_status: "live", regular_home_score: 1 },
+      changedAt,
+      noopFreeze,
+    );
+
+    const recovered = (await repo.matches.findById(match.match_id))!;
+    expect(recovered.manual_poll_unchanged_count).toBe(0);
+    expect(recovered.next_poll_at).toEqual(new Date(changedAt.getTime() + 3 * 60_000));
+    expect(recovered.provider_last_observed).toMatchObject({
+      raw_status: "1H",
+      regular_home_score: 1,
+    });
+  });
+
+  it("连续相同的备源观测同样递增退避，出现变化后归零", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000513", {
+      provider_last_observed: manualSnapshot(),
+      manual_poll_unchanged_count: 0,
+    });
+    await seed(repo, match);
+    const identicalFallback = {
+      provider: "bsd",
+      status_code: "NS",
+      match_status: "scheduled" as const,
+      kickoff_at: MANUAL_SNAPSHOT_KICKOFF,
+      live_phase: null,
+      display_minute: null,
+      regular_home_score: null,
+      regular_away_score: null,
+      fallback_source: true,
+      primary_failure: null,
+    };
+
+    let current = match;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await applyMatchPollSchedule(repo, current, identicalFallback, NOW, noopFreeze);
+      current = (await repo.matches.findById(match.match_id))!;
+      expect(current.manual_poll_unchanged_count, `attempt ${attempt}`).toBe(attempt);
+      expect(current.next_poll_at, `attempt ${attempt}`).toEqual(
+        new Date(NOW.getTime() + 3 * 60_000),
+      );
+      expect(current.provider_last_observed).toEqual(match.provider_last_observed);
+    }
+
+    await applyMatchPollSchedule(repo, current, identicalFallback, NOW, noopFreeze);
+    current = (await repo.matches.findById(match.match_id))!;
+    expect(current.manual_poll_unchanged_count).toBe(4);
+    expect(current.next_poll_at).toEqual(new Date(NOW.getTime() + 10 * 60_000));
+
+    await applyMatchPollSchedule(
+      repo,
+      current,
+      { ...identicalFallback, regular_home_score: 1, regular_away_score: 0 },
+      NOW,
+      noopFreeze,
+    );
+    current = (await repo.matches.findById(match.match_id))!;
+    expect(current.manual_poll_unchanged_count).toBe(0);
+    expect(current.next_poll_at).toEqual(new Date(NOW.getTime() + 3 * 60_000));
+    expect(current.provider_last_observed).toMatchObject({
+      regular_home_score: 1,
+      regular_away_score: 0,
+    });
+  });
+
+  it("未来新开球时间把 next_poll_at 钳制到 kickoff_at - 3 分钟", async () => {
+    const repo = new InMemoryRepository();
+    const futureKickoff = new Date(NOW.getTime() + 20 * 60_000);
+    const match = manualMatch("00000000-0000-4000-8000-000000000512", {
+      provider_last_observed: manualSnapshot({ kickoff_at: futureKickoff }),
+      manual_poll_unchanged_count: 7,
+    });
+    await seed(repo, match);
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      {
+        provider: "bsd",
+        status_code: "NS",
+        match_status: "scheduled",
+        kickoff_at: futureKickoff,
+        live_phase: null,
+        display_minute: null,
+        regular_home_score: null,
+        regular_away_score: null,
+      },
+      NOW,
+      noopFreeze,
+    );
+
+    expect(result).toEqual({ next_poll_at: new Date(futureKickoff.getTime() - 3 * 60_000) });
+    expect((await repo.matches.findById(match.match_id))?.next_poll_at)
+      .toEqual(new Date(futureKickoff.getTime() - 3 * 60_000));
+  });
+});
+
+describe("applyMatchPollSchedule P0-2 推迟开球时间感知", () => {
+  const OLD_KICKOFF = new Date("2026-12-01T15:00:00.000Z");
+  const NEW_KICKOFF = new Date("2026-12-01T16:35:00.000Z");
+  const DELAYED_NOW = new Date("2026-12-01T14:57:01.000Z");
+  const DEADLINE = new Date("2026-12-01T14:50:00.000Z");
+
+  function autoScheduledMatch(matchId: string): Match {
+    return makeMatch(matchId, {
+      kickoff_at: OLD_KICKOFF,
+      kickoff_confirmed: true,
+      match_status: "scheduled",
+      settlement_status: "pending",
+      prediction_deadline_at: DEADLINE,
+      prediction_closed_at: null,
+      period_anchor_at: null,
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_detected_at: null,
+      settled_at: null,
+      next_poll_at: new Date("2026-12-01T14:57:01.000Z"),
+    });
+  }
+
+  const delayedObservation = {
+    provider: "bsd",
+    status_code: "DELAYED",
+    match_status: "scheduled" as const,
+    kickoff_at: NEW_KICKOFF,
+    live_phase: null,
+    display_minute: null,
+    regular_home_score: null,
+    regular_away_score: null,
+  };
+
+  it("自动模式同步新开球时间并重算 next_poll_at，且不动预测截止", async () => {
+    const repo = new InMemoryRepository();
+    const match = autoScheduledMatch("00000000-0000-4000-8000-000000000521");
+    await seed(repo, match);
+
+    await applyMatchPollSchedule(repo, match, delayedObservation, DELAYED_NOW, noopFreeze);
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    expect(stored.kickoff_at).toEqual(NEW_KICKOFF);
+    expect(stored.kickoff_confirmed).toBe(false);
+    expect(stored.next_poll_at).toEqual(new Date("2026-12-01T16:32:00.000Z"));
+    expect(stored.prediction_deadline_at).toEqual(DEADLINE);
+    expect(stored.prediction_closed_at).toBeNull();
+    expect(stored.provider_last_observed).toMatchObject({
+      provider: "bsd",
+      raw_status: "DELAYED",
+      kickoff_at: NEW_KICKOFF,
+    });
+  });
+
+  it("首次观测 DELAYED 打结构化日志，重复观测不重复刷", async () => {
+    const repo = new InMemoryRepository();
+    const match = autoScheduledMatch("00000000-0000-4000-8000-000000000522");
+    await seed(repo, match);
+    const log = vi.fn();
+
+    await applyMatchPollSchedule(
+      repo,
+      match,
+      delayedObservation,
+      DELAYED_NOW,
+      noopFreeze,
+      log,
+    );
+
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith({
+      event: "match_kickoff_delayed_observed",
+      match_id: match.match_id,
+      provider: "bsd",
+      current_kickoff_at: OLD_KICKOFF.toISOString(),
+      observed_kickoff_at: NEW_KICKOFF.toISOString(),
+      observed_at: DELAYED_NOW.toISOString(),
+    });
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    await applyMatchPollSchedule(
+      repo,
+      stored,
+      delayedObservation,
+      new Date(DELAYED_NOW.getTime() + 60_000),
+      noopFreeze,
+      log,
+    );
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("手动模式主源失败无法写库时仍记录 DELAYED 日志", async () => {
+    const repo = new InMemoryRepository();
+    const match = manualMatch("00000000-0000-4000-8000-000000000523");
+    await seed(repo, match);
+    const log = vi.fn();
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      match,
+      { ...delayedObservation, primary_failure: "not_found", fallback_source: false },
+      DELAYED_NOW,
+      noopFreeze,
+      log,
+    );
+
+    expect(result).toEqual({ needs_bsd_fallback: "not_found" });
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]![0]).toMatchObject({
+      event: "match_kickoff_delayed_observed",
+      match_id: match.match_id,
+    });
   });
 });

@@ -20,8 +20,10 @@ const anomalyPager = createCursorPager();
 const auditPager = createCursorPager();
 let currentTab = "anomalies";
 let cachedTeams = [];
+let cachedTeamCandidates = [];
 let anomaliesRequestSerial = 0;
 let teamsRequestSerial = 0;
+let teamCandidatesRequestSerial = 0;
 let seasonsRequestSerial = 0;
 let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
@@ -201,7 +203,7 @@ const api = createAdminApiClient({
 });
 
 function populateStaticSelects() {
-  for (const selectId of ["teams-league-filter", "seasons-league-filter", "matches-league-filter"]) {
+  for (const selectId of ["teams-league-filter", "team-candidates-league-filter", "seasons-league-filter", "matches-league-filter"]) {
     const leagueSelect = el(selectId);
     for (const league of LEAGUES) {
       const opt = document.createElement("option");
@@ -247,7 +249,7 @@ function switchTab(tab) {
   if (tab === "anomalies") void loadAnomalies();
   if (tab === "reviews") void loadResultReviews();
   if (tab === "matches") void loadMatches();
-  if (tab === "teams") void loadTeams();
+  if (tab === "teams") void Promise.all([loadTeams(), loadTeamMappingCandidates()]);
   if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
 }
@@ -622,6 +624,150 @@ async function loadTeams() {
     }
   } catch (err) {
     if (requestSerial !== teamsRequestSerial) return;
+    showToast(formatApiError(err), "error");
+  }
+}
+
+const TEAM_CANDIDATES_DEFAULT_HINT =
+  "仅展示赛前 48 小时内、已启用数据源仍缺球队映射的记录。候选由队名相似度生成，确认后才会写入映射。";
+const TEAM_CANDIDATE_CONFIDENCE_TEXT = { high: "高", medium: "中", low: "低" };
+
+function candidateConfidenceLabel(confidence) {
+  return TEAM_CANDIDATE_CONFIDENCE_TEXT[confidence] ?? String(confidence ?? "—");
+}
+
+async function confirmTeamMappingCandidate(item, rawProviderTeamId, button) {
+  const providerTeamId = rawProviderTeamId.trim();
+  if (!providerTeamId) {
+    showToast("请填写外部源队名 / 队 ID", "error");
+    return;
+  }
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = "绑定中…";
+  try {
+    const payload = {
+      provider: item.provider,
+      provider_team_id: providerTeamId,
+      reason: "后台候选清单确认绑定",
+    };
+    let result;
+    try {
+      result = await api.upsertTeamMapping(item.team_id, payload);
+    } catch (err) {
+      if (err?.status !== 409) throw err;
+      const confirmed = typeof window.confirm === "function"
+        ? window.confirm(`外部编号 ${providerTeamId} 已绑定到其他球队，是否覆盖绑定到当前球队？`)
+        : false;
+      if (!confirmed) throw err;
+      result = await api.upsertTeamMapping(item.team_id, { ...payload, overwrite: true });
+    }
+    showToast(`映射已确认：${result.status}（审计 ${result.audit_id}）`);
+    cachedTeamCandidates = cachedTeamCandidates.filter((row) => row !== item);
+    renderTeamMappingCandidates(cachedTeamCandidates);
+    await loadTeams();
+  } catch (err) {
+    showToast(formatApiError(err), "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
+  }
+}
+
+function renderTeamMappingCandidates(items) {
+  cachedTeamCandidates = items;
+  el("team-candidates-count").textContent = String(items.length);
+  const tbody = el("team-candidates-tbody");
+  tbody.textContent = "";
+
+  if (items.length === 0) {
+    const tr = document.createElement("tr");
+    const td = makeCell("当前窗口内没有缺失映射，或暂无可推荐候选");
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const item of items) {
+    const tr = document.createElement("tr");
+
+    const teamTd = document.createElement("td");
+    const nameDiv = document.createElement("div");
+    nameDiv.textContent = item.name_zh
+      ? `${item.name_zh}（${item.name}）`
+      : item.name;
+    const idDiv = document.createElement("div");
+    idDiv.className = "mono";
+    idDiv.textContent = item.team_id;
+    teamTd.append(nameDiv, idDiv);
+    tr.appendChild(teamTd);
+
+    tr.appendChild(makeCell(formatIsoDate(item.upcoming_kickoff_at), "mono"));
+    tr.appendChild(makeCell(`${item.source_id} / ${item.provider}`, "mono"));
+
+    const candidateTd = document.createElement("td");
+    const select = document.createElement("select");
+    const manualOption = document.createElement("option");
+    manualOption.value = "";
+    manualOption.textContent = "手动输入";
+    select.appendChild(manualOption);
+    for (const candidate of item.candidates ?? []) {
+      const option = document.createElement("option");
+      option.value = candidate.provider_team_id;
+      option.textContent =
+        `${candidate.provider_team_name} (${candidate.provider_team_id}) · ${candidateConfidenceLabel(candidate.confidence)}`;
+      select.appendChild(option);
+    }
+    const recommendedId = item.recommended?.provider_team_id ?? "";
+    select.value = recommendedId;
+    const manualInput = document.createElement("input");
+    manualInput.type = "text";
+    manualInput.maxLength = 128;
+    manualInput.value = recommendedId;
+    manualInput.placeholder = "provider_team_id";
+    manualInput.className = "mono";
+    select.addEventListener("change", () => {
+      if (select.value) manualInput.value = select.value;
+    });
+    candidateTd.appendChild(select);
+    tr.appendChild(candidateTd);
+
+    const manualTd = document.createElement("td");
+    manualTd.appendChild(manualInput);
+    tr.appendChild(manualTd);
+
+    const opTd = document.createElement("td");
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn btn-primary btn-sm";
+    confirmBtn.textContent = "确认绑定";
+    confirmBtn.addEventListener("click", () => void confirmTeamMappingCandidate(item, manualInput.value, confirmBtn));
+    opTd.appendChild(confirmBtn);
+    tr.appendChild(opTd);
+
+    tbody.appendChild(tr);
+  }
+}
+
+async function loadTeamMappingCandidates(refresh = false) {
+  const requestSerial = ++teamCandidatesRequestSerial;
+  try {
+    const data = await api.listTeamMappingCandidates({
+      league_id: el("team-candidates-league-filter").value,
+      window_hours: "48",
+      refresh: refresh ? "true" : "false",
+    });
+    if (requestSerial !== teamCandidatesRequestSerial) return;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    el("team-candidates-hint").textContent = data?.warning
+      ? `${TEAM_CANDIDATES_DEFAULT_HINT}（${data.warning}）`
+      : typeof data?.cache_cooldown_seconds === "number"
+        ? `${TEAM_CANDIDATES_DEFAULT_HINT}（刷新冷却中，约 ${data.cache_cooldown_seconds} 秒后可重新请求上游）`
+        : TEAM_CANDIDATES_DEFAULT_HINT;
+    renderTeamMappingCandidates(items);
+  } catch (err) {
+    if (requestSerial !== teamCandidatesRequestSerial) return;
     showToast(formatApiError(err), "error");
   }
 }
@@ -1381,6 +1527,14 @@ function bindEvents() {
 
   // Teams
   el("teams-refresh-btn").addEventListener("click", () => void loadTeams());
+  el("team-candidates-refresh-btn").addEventListener("click", () => void loadTeamMappingCandidates(true));
+  el("team-candidates-league-filter").addEventListener("change", () => void loadTeamMappingCandidates());
+  el("team-candidates-toggle-btn").addEventListener("click", () => {
+    const body = el("team-candidates-body");
+    const show = body.classList.contains("hidden");
+    setVisible(body, show);
+    el("team-candidates-toggle-btn").textContent = show ? "收起" : "展开";
+  });
   el("team-editor-close").addEventListener("click", () => {
     setVisible(el("team-editor-card"), false);
   });

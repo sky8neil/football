@@ -1,6 +1,6 @@
 import { MatchStatus, ResultSource } from "../domain/enums.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
-import type { Match } from "../domain/types.js";
+import type { Match, MatchProviderLastObserved } from "../domain/types.js";
 import {
   computeNextPollAt,
   isExtraOrPenaltyLivePhase,
@@ -13,6 +13,134 @@ import { isManualControlActive } from "./manual-match-control.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
 const MANUAL_OBSERVATION_POLL_MS = 3 * 60_000;
+const MINUTE_MS = 60_000;
+/** 自动模式下上游开球时间偏差达到该阈值才视为改期/推迟。 */
+const AUTO_KICKOFF_SYNC_THRESHOLD_MS = 5 * MINUTE_MS;
+
+/** 手动模式阶梯退避：前 3 次维持 3 分钟，之后 10/15/20/25/30 分钟封顶。 */
+export function computeManualObservationPollDelayMs(consecutiveUnchanged: number): number {
+  if (consecutiveUnchanged <= 3) return MANUAL_OBSERVATION_POLL_MS;
+  const minutes = Math.min(30, 10 + (consecutiveUnchanged - 4) * 5);
+  return minutes * MINUTE_MS;
+}
+
+interface ManualObservationComparable {
+  provider: string | null;
+  match_status: string | null;
+  raw_status: string | null;
+  kickoff_at: string | null;
+  live_phase: string | null;
+  display_minute: number | null;
+  regular_home_score: number | null;
+  regular_away_score: number | null;
+}
+
+function comparableFromSnapshot(snapshot: MatchProviderLastObserved): ManualObservationComparable {
+  return {
+    provider: snapshot.provider,
+    match_status: snapshot.match_status ?? null,
+    raw_status: snapshot.raw_status ?? null,
+    kickoff_at: snapshot.kickoff_at instanceof Date ? snapshot.kickoff_at.toISOString() : null,
+    live_phase: snapshot.live_phase ?? null,
+    display_minute: snapshot.display_minute ?? null,
+    regular_home_score: snapshot.regular_home_score ?? null,
+    regular_away_score: snapshot.regular_away_score ?? null,
+  };
+}
+
+function comparableFromObservation(
+  observed: MatchPollObservation,
+  providerFallback: string | null,
+): ManualObservationComparable {
+  return {
+    provider: observed.provider ?? providerFallback ?? null,
+    match_status: observed.match_status ?? null,
+    raw_status: observed.status_code ?? null,
+    kickoff_at: observed.kickoff_at instanceof Date ? observed.kickoff_at.toISOString() : null,
+    live_phase: observed.live_phase ?? null,
+    display_minute: observed.display_minute ?? null,
+    regular_home_score: observed.regular_home_score ?? null,
+    regular_away_score: observed.regular_away_score ?? null,
+  };
+}
+
+/** 手动模式判定上游观测是否发生变化；任一项不同即视为有变化。 */
+export function hasManualObservationChanged(
+  prev: MatchProviderLastObserved | null | undefined,
+  next: MatchPollObservation | null,
+): boolean {
+  if (next === null || prev == null) return true;
+  const before = comparableFromSnapshot(prev);
+  const after = comparableFromObservation(next, prev.provider);
+  return (
+    before.provider !== after.provider
+    || before.match_status !== after.match_status
+    || before.raw_status !== after.raw_status
+    || before.kickoff_at !== after.kickoff_at
+    || before.live_phase !== after.live_phase
+    || before.display_minute !== after.display_minute
+    || before.regular_home_score !== after.regular_home_score
+    || before.regular_away_score !== after.regular_away_score
+  );
+}
+
+function buildProviderLastObserved(
+  match: Match,
+  observed: MatchPollObservation,
+  now: Date,
+): MatchProviderLastObserved {
+  return {
+    provider:
+      observed.provider ??
+      match.provider_last_observed?.provider ??
+      "unknown",
+    match_status: observed.match_status ?? match.match_status,
+    raw_status: observed.status_code ?? null,
+    kickoff_at: observed.kickoff_at ?? null,
+    live_phase: observed.live_phase ?? null,
+    display_minute: observed.display_minute ?? null,
+    regular_home_score: observed.regular_home_score ?? null,
+    regular_away_score: observed.regular_away_score ?? null,
+    observed_at: now,
+  };
+}
+
+function logDelayedKickoffObserved(
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+  log: ((entry: Record<string, unknown>) => void) | undefined,
+): void {
+  if (log === undefined) return;
+  if (observed?.status_code !== "DELAYED") return;
+  if (match.provider_last_observed?.raw_status === "DELAYED") return;
+  log({
+    event: "match_kickoff_delayed_observed",
+    match_id: match.match_id,
+    provider: observed.provider ?? null,
+    current_kickoff_at: match.kickoff_at.toISOString(),
+    observed_kickoff_at:
+      observed.kickoff_at instanceof Date ? observed.kickoff_at.toISOString() : null,
+    observed_at: now.toISOString(),
+  });
+}
+
+function clampNextPollAtForFutureKickoff(
+  now: Date,
+  delayMs: number,
+  kickoffAt: Date | null | undefined,
+): Date {
+  const nextPollAt = new Date(now.getTime() + delayMs);
+  if (!(kickoffAt instanceof Date)) return nextPollAt;
+  const kickoffMs = kickoffAt.getTime();
+  if (!Number.isFinite(kickoffMs) || kickoffMs <= now.getTime()) return nextPollAt;
+  return new Date(
+    Math.min(
+      now.getTime() + delayMs,
+      Math.max(now.getTime() + MANUAL_OBSERVATION_POLL_MS, kickoffMs - MANUAL_OBSERVATION_POLL_MS),
+    ),
+  );
+}
 
 export interface MatchPollApplyRepository {
   matches: {
@@ -46,8 +174,8 @@ async function persistMatchFields(
 }
 
 /**
- * 手动模式轮询：终态停轮询；活跃状态每 3 分钟只读记录一次观测，
- * 严禁 freeze、状态推进或时间字段覆盖。
+ * 手动模式轮询：终态停轮询；活跃状态只读记录观测并做阶梯退避，
+ * 严禁 freeze、状态推进或业务时间字段覆盖。
  */
 async function applyManualControlObservation(
   repo: MatchPollApplyRepository,
@@ -64,25 +192,43 @@ async function applyManualControlObservation(
     return { next_poll_at: null };
   }
 
-  const fields: Partial<Match> = {};
-  if (observed !== null && observed.primary_failure == null) {
-    fields.provider_last_observed = {
-      provider:
-        observed.provider ??
-        match.provider_last_observed?.provider ??
-        "unknown",
-      match_status: observed.match_status ?? match.match_status,
-      raw_status: observed.status_code ?? null,
-      kickoff_at: observed.kickoff_at ?? null,
-      live_phase: observed.live_phase ?? null,
-      display_minute: observed.display_minute ?? null,
-      regular_home_score: observed.regular_home_score ?? null,
-      regular_away_score: observed.regular_away_score ?? null,
-      observed_at: now,
-    };
+  const primaryFailed = observed === null || observed.primary_failure != null;
+  if (primaryFailed && observed?.fallback_source !== true) {
+    // 主源失败：本轮不写库，交由 due-match-poll-run 触发备用源查询。
+    return { needs_bsd_fallback: observed?.primary_failure ?? "not_found" };
   }
-  const nextPollAt = new Date(now.getTime() + MANUAL_OBSERVATION_POLL_MS);
+
+  const previous = match.provider_last_observed ?? null;
+  const success = observed !== null && observed.primary_failure == null;
+
+  const fields: Partial<Match> = {};
+  let snapshot: MatchProviderLastObserved | null = null;
+  let unchangedCount: number;
+  let delayMs: number;
+
+  if (success) {
+    // 备源成功同样只读记录；但数据与上次快照一致时仍要进入退避，不能每次都重置为 3 分钟。
+    const changed = hasManualObservationChanged(previous, observed);
+    if (changed) {
+      snapshot = buildProviderLastObserved(match, observed, now);
+      fields.provider_last_observed = snapshot;
+      unchangedCount = 0;
+      delayMs = MANUAL_OBSERVATION_POLL_MS;
+    } else {
+      unchangedCount = (match.manual_poll_unchanged_count ?? 0) + 1;
+      delayMs = computeManualObservationPollDelayMs(unchangedCount);
+    }
+  } else {
+    // 主源与备源均失败：不覆盖既有快照，只递增退避计数并推进调度。
+    unchangedCount = (match.manual_poll_unchanged_count ?? 0) + 1;
+    delayMs = computeManualObservationPollDelayMs(unchangedCount);
+  }
+
+  fields.manual_poll_unchanged_count = unchangedCount;
+  const kickoffForClamp = snapshot?.kickoff_at ?? previous?.kickoff_at ?? null;
+  const nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
   fields.next_poll_at = nextPollAt;
+  fields.last_polled_at = now;
   await persistMatchFields(repo, match.match_id, match, fields, now);
   return { next_poll_at: nextPollAt };
 }
@@ -93,7 +239,10 @@ export async function applyMatchPollSchedule(
   observed: MatchPollObservation | null,
   now: Date,
   freeze: MatchPollFreeze,
+  log?: (entry: Record<string, unknown>) => void,
 ): Promise<MatchPollScheduleChange> {
+  logDelayedKickoffObserved(match, observed, now, log);
+
   if (isManualControlActive(match)) {
     return applyManualControlObservation(repo, match, observed, now);
   }
@@ -109,6 +258,16 @@ export async function applyMatchPollSchedule(
   }
   if ("finish_first_snapshot" in change) {
     fields.finish_first_snapshot = change.finish_first_snapshot;
+  }
+
+  if (applyAutoKickoffSync(match, observed, now, fields)) {
+    // 用同步后的新开球时间重新计算轮询窗口，覆盖旧 kickoff 得出的 next_poll_at。
+    const recalced = computeNextPollAt(
+      { ...match, kickoff_at: (fields.kickoff_at as Date) },
+      observed,
+      now,
+    );
+    if ("next_poll_at" in recalced) fields.next_poll_at = recalced.next_poll_at;
   }
 
   if (change.finish_confirmation === "ready_to_freeze") {
@@ -154,6 +313,35 @@ export async function applyMatchPollSchedule(
 
   await persistMatchFields(repo, match.match_id, match, fields, now);
   return change;
+}
+
+/**
+ * 自动模式下同步上游推迟后的新开球时间（P0-2）。
+ * 仅未开赛、未锚定且偏差 ≥5 分钟的场次生效；绝不重开预测。
+ */
+function applyAutoKickoffSync(
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+  fields: Partial<Match>,
+): boolean {
+  if (observed === null || observed.primary_failure != null) return false;
+  if (!(observed.kickoff_at instanceof Date)) return false;
+  if (match.match_status !== MatchStatus.Scheduled) return false;
+  if ((match.period_anchor_at ?? null) !== null) return false;
+  const observedMs = observed.kickoff_at.getTime();
+  if (!Number.isFinite(observedMs)) return false;
+  const currentMs = match.kickoff_at.getTime();
+  if (Math.abs(observedMs - currentMs) < AUTO_KICKOFF_SYNC_THRESHOLD_MS) return false;
+  const postponed = observedMs > currentMs;
+  if (!postponed && observed.match_status !== MatchStatus.Scheduled) return false;
+
+  fields.kickoff_at = new Date(observedMs);
+  fields.kickoff_confirmed =
+    observed.status_code !== "DELAYED" && observed.status_code !== "TBD";
+  fields.provider_last_observed = buildProviderLastObserved(match, observed, now);
+  // prediction_deadline_at / prediction_closed_at 一律保持不变，不重开预测。
+  return true;
 }
 
 function applyLivePollFields(
