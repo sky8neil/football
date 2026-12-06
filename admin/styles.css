@@ -459,3 +459,40 @@ th {
   font-size: 12px;
   overflow-x: auto;
 }
+
+.cup-tier-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 8px;
+  font-size: 13px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.cup-tier-banner::before {
+  content: "只读";
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: #eef2f6;
+  border: 1px solid var(--border);
+}
+
+.cup-tier-banner.cup-tier-on {
+  border-left-color: var(--ok-text);
+  background: var(--ok-bg);
+}
+
+.cup-tier-banner.cup-tier-off {
+  border-left-color: var(--warn-text);
+  background: var(--warn-bg);
+}

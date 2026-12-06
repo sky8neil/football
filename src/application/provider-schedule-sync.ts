@@ -8,6 +8,7 @@ import {
   TeamStatus,
 } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
+import { isCupMatchEligibleByTier } from "../domain/cup-tier-policy.js";
 import { newUuid, deterministicUuid } from "../domain/ids.js";
 import { deriveMatchStage } from "../domain/match-stage.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
@@ -34,7 +35,8 @@ export type ProviderScheduleSyncOutcome =
       reason:
         | "team_mapping_missing"
         | "inactive_team_mapped"
-        | "stale_non_terminal_fixture";
+        | "stale_non_terminal_fixture"
+        | "cup_team_tier_excluded";
       provider_match_id: string;
     };
 
@@ -156,7 +158,8 @@ function discoveredSnapshot(
 type ScheduleSkipReason =
   | "team_mapping_missing"
   | "inactive_team_mapped"
-  | "stale_non_terminal_fixture";
+  | "stale_non_terminal_fixture"
+  | "cup_team_tier_excluded";
 
 /** 赛程发现允许建档的最长过期窗口：超过 7 天且上游仍未给出终态的 fixture 不再建档。 */
 export const STALE_NON_TERMINAL_FIXTURE_GRACE_MS = 7 * 24 * 3600 * 1000;
@@ -422,6 +425,23 @@ export class ProviderScheduleSyncService {
             kind: "skipped",
             match_id: null,
             reason: "inactive_team_mapped",
+            provider_match_id: fixture.providerMatchId,
+          },
+        };
+      }
+
+      // 国内杯赛级别过滤：只保留至少一方为第 2 级别及以上的比赛。
+      // 正常业务过滤，绝不能写 anomalies / persistTeamSkipAnomaly。
+      if (!isCupMatchEligibleByTier(resolvedLeagueId, homeTeam, awayTeam)) {
+        return {
+          cacheKey: null,
+          seasonMatches: [],
+          match: null,
+          merge: false,
+          outcome: {
+            kind: "skipped",
+            match_id: null,
+            reason: "cup_team_tier_excluded",
             provider_match_id: fixture.providerMatchId,
           },
         };

@@ -33,11 +33,15 @@ function makeTeam(teamId: string): Team {
   };
 }
 
-function makeTeamMapping(teamId: string, providerTeamId: string): TeamProviderMapping {
+function makeTeamMapping(
+  teamId: string,
+  providerTeamId: string,
+  provider: Provider = Provider.ApiFootball,
+): TeamProviderMapping {
   return {
     schema_version: 1,
     team_id: teamId,
-    provider: Provider.ApiFootball,
+    provider,
     provider_team_id: providerTeamId,
     created_at: NOW,
     updated_at: NOW,
@@ -772,5 +776,110 @@ describe("Provider schedule stale non-terminal fixture guard", () => {
     fixture.kickoffAt = new Date(NOW.getTime() - 8 * 24 * 3600 * 1000);
     fixture.status = status;
     expect(isStaleNonTerminalFixture(fixture, NOW)).toBe(false);
+  });
+});
+
+describe("Provider schedule cup team tier filter", () => {
+  function cupTeam(teamId: string, name: string, tier: number): Team {
+    return {
+      schema_version: 1,
+      team_id: teamId,
+      league_id: "fa_cup",
+      name,
+      name_zh: null,
+      competition_tier: tier,
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: "active",
+      created_at: NOW,
+      updated_at: NOW,
+    };
+  }
+
+  async function seedCupTeams(
+    repo: InMemoryRepository,
+    homeTier: number,
+    awayTier: number,
+  ): Promise<{ homeTeamId: string; awayTeamId: string }> {
+    const homeTeamId = newUuid();
+    const awayTeamId = newUuid();
+    await repo.teams.insert(cupTeam(homeTeamId, "Burnley", homeTier));
+    await repo.teams.insert(cupTeam(awayTeamId, "Accrington Stanley", awayTier));
+    await repo.teamProviderMappings.insert(makeTeamMapping(homeTeamId, "40", Provider.Bsd));
+    await repo.teamProviderMappings.insert(makeTeamMapping(awayTeamId, "41", Provider.Bsd));
+    return { homeTeamId, awayTeamId };
+  }
+
+  function cupFixture(fixtureId: number): ApiFootballFixture {
+    const raw = makeApiFixture({
+      fixtureId,
+      leagueId: 39,
+      statusShort: "NS",
+      round: "Round 1",
+      date: "2026-08-10T12:00:00.000Z",
+      timestamp: Date.parse("2026-08-10T12:00:00.000Z") / 1000,
+    });
+    raw.provider = Provider.Bsd;
+    return raw;
+  }
+
+  it("3 级 vs 3 级杯赛被跳过：不建 Match/Mapping，也不写 anomalies", async () => {
+    const repo = new InMemoryRepository();
+    await seedCupTeams(repo, 3, 3);
+    const raw = cupFixture(1210001);
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      raw,
+      { fixture: raw },
+      NOW,
+      "2026_2027",
+    );
+
+    expect(outcome).toEqual({
+      kind: "skipped",
+      match_id: null,
+      reason: "cup_team_tier_excluded",
+      provider_match_id: "1210001",
+    });
+    expect(await repo.matches.findBySeason("2026_2027")).toEqual([]);
+    expect(
+      await repo.matchProviderMappings.findByProviderAndExternalId(Provider.Bsd, "1210001"),
+    ).toBeNull();
+    const anomalies = await repo.anomalies.findPage({
+      status: null,
+      blocking: null,
+      after: null,
+      limit: 100,
+    });
+    expect(anomalies.items).toEqual([]);
+  });
+
+  it("2 级 vs 3 级杯赛正常入库", async () => {
+    const repo = new InMemoryRepository();
+    const teams = await seedCupTeams(repo, 2, 3);
+    const raw = cupFixture(1210002);
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      raw,
+      { fixture: raw },
+      NOW,
+      "2026_2027",
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "applied",
+      match_status: MatchStatus.Scheduled,
+    });
+    const match = await repo.matches.findById(outcome.match_id!);
+    expect(match).toMatchObject({
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: teams.homeTeamId,
+      away_team_id: teams.awayTeamId,
+    });
+    expect(
+      await repo.matchProviderMappings.findByProviderAndExternalId(Provider.Bsd, "1210002"),
+    ).not.toBeNull();
   });
 });

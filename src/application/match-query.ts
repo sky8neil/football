@@ -16,6 +16,7 @@ import {
   type PredictRejectReason,
 } from "../domain/prediction-policy.js";
 import { internalError, notFoundError, validationError } from "../domain/errors.js";
+import { getCupTierFilterConfig, isCupMatchEligibleByTier } from "../domain/cup-tier-policy.js";
 import { isValidUuid } from "../domain/ids.js";
 import { addMinutes } from "../domain/time.js";
 import type { Match, Prediction, Team, User } from "../domain/types.js";
@@ -544,13 +545,20 @@ export class MatchQueryService {
     const teams = requireTeams(this.repo);
     const teamsById = new Map<string, Team>();
     const fetchedTeamIds = new Set<string>();
-    let sortTiersByMatchId: Map<string, number> | null = null;
-    if (parentLeagueId !== null) {
-      // 仅预加载当前窗口内子杯赛涉及的球队，并在分页组装阶段复用 teamsById 避免重复查库
+
+    // 杯赛级别过滤：默认开启时，“指定联赛 Tab”与“全部 Tab”都需先批量装入杯赛球队，
+    // 供过滤判定与后续分页组装复用，避免逐场/逐页重复查库。
+    const cupTierConfig = getCupTierFilterConfig();
+    const cupMatches = filteredMatches.filter(
+      (match) => findSupportedLeagueById(match.league_id)?.is_cup === true,
+    );
+    const shouldPreloadCupTeams = parentLeagueId !== null ||
+      ((cupTierConfig.max_team_tier !== null && cupTierConfig.max_team_tier > 0) &&
+        cupMatches.length > 0);
+    if (shouldPreloadCupTeams) {
       const cupTeamIds = [
         ...new Set(
-          filteredMatches
-            .filter((match) => match.league_id !== parentLeagueId)
+          cupMatches
             .flatMap((match) => [match.home_team_id, match.away_team_id])
             .filter((teamId) => teamId.length > 0),
         ),
@@ -564,8 +572,25 @@ export class MatchQueryService {
           teamsById.set(teamId, team);
         }
       }
+    }
+
+    // 必须在排序/游标分页之前过滤，保证分页总数与游标连续性完全基于可见比赛。
+    const tierFilterEnabled = cupTierConfig.max_team_tier !== null && cupTierConfig.max_team_tier > 0;
+    const visibleMatches = tierFilterEnabled
+      ? filteredMatches.filter((match) =>
+          isCupMatchEligibleByTier(
+            match.league_id,
+            teamsById.get(match.home_team_id) ?? null,
+            teamsById.get(match.away_team_id) ?? null,
+            cupTierConfig,
+          ),
+        )
+      : filteredMatches;
+
+    let sortTiersByMatchId: Map<string, number> | null = null;
+    if (parentLeagueId !== null) {
       sortTiersByMatchId = new Map<string, number>();
-      for (const match of filteredMatches) {
+      for (const match of visibleMatches) {
         sortTiersByMatchId.set(
           match.match_id,
           computeCupSortTier(match, parentLeagueId, teamsById),
@@ -573,7 +598,7 @@ export class MatchQueryService {
       }
     }
 
-    const matches = [...filteredMatches].sort((a, b) => compareMatches(a, b, sortTiersByMatchId));
+    const matches = [...visibleMatches].sort((a, b) => compareMatches(a, b, sortTiersByMatchId));
     const remaining = cursor === null
       ? matches
       : matches.filter((match) => isMatchAfterCursor(match, cursor, sortTiersByMatchId));

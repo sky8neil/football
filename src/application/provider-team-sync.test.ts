@@ -610,4 +610,83 @@ describe("ProviderTeamSyncService", () => {
       resolution: "provider_team_sync_mapped",
     });
   });
+
+  it("新队自动打标：非杯赛联赛为 1，杯赛按二级白名单写 2/3", async () => {
+    const repo = new InMemoryRepository();
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => {
+        if (query.leagueKey === "premier_league") {
+          return [{ provider: Provider.ApiFootball, team: { id: 8401, name: "Top Flight FC" } }];
+        }
+        if (query.leagueKey === "fa_cup") {
+          return [
+            { provider: Provider.ApiFootball, team: { id: 8402, name: "Burnley" } },
+            { provider: Provider.ApiFootball, team: { id: 8403, name: "Accrington Stanley" } },
+          ];
+        }
+        return [];
+      },
+    });
+
+    await service.sync(NOW, SyncJobType.FutureSchedule, ["premier_league", "fa_cup"]);
+
+    const top = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8401");
+    const second = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8402");
+    const third = await repo.teamProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "8403");
+    expect(await repo.teams.findById(top!.team_id)).toMatchObject({
+      league_id: "premier_league",
+      competition_tier: 1,
+    });
+    expect(await repo.teams.findById(second!.team_id)).toMatchObject({
+      league_id: "fa_cup",
+      competition_tier: 2,
+    });
+    expect(await repo.teams.findById(third!.team_id)).toMatchObject({
+      league_id: "fa_cup",
+      competition_tier: 3,
+    });
+  });
+
+  it("已有映射球队缺 tier 时回填，已有值不被覆盖", async () => {
+    const repo = new InMemoryRepository();
+    const missingTierId = newUuid();
+    const manualTierId = newUuid();
+    await repo.teams.insert({
+      ...existingTeam(missingTierId, "Burnley", "fa_cup"),
+      competition_tier: null,
+    });
+    await repo.teams.insert({
+      ...existingTeam(manualTierId, "Accrington Stanley", "fa_cup"),
+      competition_tier: 2,
+    });
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: missingTierId,
+      provider: Provider.ApiFootball,
+      provider_team_id: "8404",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: manualTierId,
+      provider: Provider.ApiFootball,
+      provider_team_id: "8405",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "fa_cup"
+        ? [
+            { provider: Provider.ApiFootball, team: { id: 8404, name: "Burnley" } },
+            { provider: Provider.ApiFootball, team: { id: 8405, name: "Accrington Stanley" } },
+          ]
+        : [],
+    });
+
+    await service.sync(NOW, SyncJobType.FutureSchedule, ["fa_cup"]);
+
+    expect(await repo.teams.findById(missingTierId)).toMatchObject({ competition_tier: 2 });
+    expect(await repo.teams.findById(manualTierId)).toMatchObject({ competition_tier: 2 });
+  });
 });

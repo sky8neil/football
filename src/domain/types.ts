@@ -173,6 +173,8 @@ export interface Team extends BaseDoc {
   short_name: string | null;
   primary_color: string | null;
   secondary_color: string | null;
+  /** 球队所属联赛级别：1=顶级，2=二级，3=三级及以下；未设置时按规则动态推导。 */
+  competition_tier?: number | null;
   status: TeamStatus;
   created_at: Date;
   updated_at: Date;

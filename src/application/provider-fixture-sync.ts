@@ -70,7 +70,8 @@ export interface ProviderFixtureSkipped {
   reason:
     | "team_mapping_missing"
     | "inactive_team_mapped"
-    | "stale_non_terminal_fixture";
+    | "stale_non_terminal_fixture"
+    | "cup_team_tier_excluded";
   provider_match_id: string;
 }
 

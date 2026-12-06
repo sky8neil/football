@@ -9,6 +9,7 @@ import {
   type ApiFootballTeamQuery,
 } from "../provider/http.js";
 import type { ApiFootballTeam } from "../provider/types.js";
+import { resolveTeamCompetitionTier } from "../domain/cup-tier-policy.js";
 import type { Team, TeamProviderMapping } from "../domain/types.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 
@@ -562,6 +563,30 @@ export class ProviderTeamSyncService {
               );
               continue;
             }
+            // 存量映射球队缺级别时顺手回填；已有值（含人工修正）绝不覆盖。
+            if (existingTeam.competition_tier == null) {
+              const tier = resolveTeamCompetitionTier(
+                existingTeam,
+                batch.league.parent_league_id,
+              );
+              const updatedTeam: Team = {
+                ...existingTeam,
+                competition_tier: tier,
+                updated_at: serverNow,
+              };
+              if (tx.teams.patchFields !== undefined) {
+                await tx.teams.patchFields(existingTeam.team_id, {
+                  competition_tier: tier,
+                  updated_at: serverNow,
+                });
+              } else if (tx.teams.update !== undefined) {
+                await tx.teams.update(updatedTeam);
+              }
+              const candidateIndex = candidateTeams.findIndex(
+                (candidate) => candidate.team_id === existingTeam.team_id,
+              );
+              if (candidateIndex >= 0) candidateTeams[candidateIndex] = updatedTeam;
+            }
             await ensureSeasonTeam(existingMapping.team_id, parsed.provider, parsed.provider_team_id);
             await resolveTeamIdentityReview(
               tx,
@@ -602,6 +627,17 @@ export class ProviderTeamSyncService {
           }
 
           const teamId = newUuid();
+          const competitionTier = batch.league.is_cup === false
+            ? 1
+            : resolveTeamCompetitionTier(
+                {
+                  league_id: batch.league.league_id,
+                  name: parsed.name,
+                  name_zh: parsed.name_zh,
+                  competition_tier: null,
+                },
+                batch.league.parent_league_id,
+              );
           const team: Team = {
             schema_version: SCHEMA_VERSION,
             team_id: teamId,
@@ -612,6 +648,7 @@ export class ProviderTeamSyncService {
             short_name: null,
             primary_color: null,
             secondary_color: null,
+            competition_tier: competitionTier,
             status: TeamStatus.Active,
             created_at: serverNow,
             updated_at: serverNow,

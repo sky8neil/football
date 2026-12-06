@@ -1889,4 +1889,185 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       app.cleanup();
     }
   });
+
+  it("登录进入管理台后渲染杯赛级别过滤开启态只读状态条", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              access_token: "admin-bearer-token",
+              token_type: "Bearer",
+              admin: { admin_id: "a1", role: "admin", status: "active" },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              enabled: true,
+              max_team_tier: 2,
+              mode: "either",
+              source: "default",
+              env_keys: ["CUP_MAX_TEAM_TIER", "CUP_TIER_FILTER_MODE"],
+              readonly: true,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(
+          JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      await waitFor(
+        () => el("cup-tier-filter-banner").textContent.includes("已开启"),
+        "cup tier banner was not rendered",
+      );
+
+      const banner = el("cup-tier-filter-banner");
+      expect(banner.className).toContain("cup-tier-on");
+      expect(banner.classList.contains("hidden")).toBe(false);
+      const text = banner.textContent;
+      expect(text).toContain("保留 ≤ 2 级");
+      expect(text).toContain("至少一方达标");
+      expect(text).toContain("默认配置");
+      expect(text).toContain("CUP_MAX_TEAM_TIER");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("杯赛级别过滤关闭态渲染只读状态条", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              access_token: "admin-bearer-token",
+              token_type: "Bearer",
+              admin: { admin_id: "a1", role: "admin", status: "active" },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              enabled: false,
+              max_team_tier: null,
+              mode: "either",
+              source: "env",
+              env_keys: ["CUP_MAX_TEAM_TIER", "CUP_TIER_FILTER_MODE"],
+              readonly: true,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(
+          JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      await waitFor(
+        () => el("cup-tier-filter-banner").textContent.includes("已关闭"),
+        "cup tier banner was not rendered",
+      );
+
+      const banner = el("cup-tier-filter-banner");
+      expect(banner.className).toContain("cup-tier-off");
+      expect(banner.classList.contains("hidden")).toBe(false);
+      expect(banner.textContent).toContain("全级别生效");
+      expect(banner.textContent).toContain("环境变量");
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("杯赛级别过滤接口异常时静默降级且不阻塞其他管理模块", async () => {
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              access_token: "admin-bearer-token",
+              token_type: "Bearer",
+              admin: { admin_id: "a1", role: "admin", status: "active" },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(
+          JSON.stringify({ code: "INTERNAL_ERROR", message: "boom" }),
+          { status: 500 },
+        );
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              items: [
+                {
+                  anomaly_id: "anom-1",
+                  match_id: "match-1",
+                  type: "FINISHED_NO_SCORE",
+                  status: "open",
+                  blocking: true,
+                  occurrence_count: 1,
+                  last_seen_at: "2026-12-06T00:00:00.000Z",
+                },
+              ],
+              page: { next_cursor: null, has_more: false },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      await waitFor(
+        () => el("anomalies-tbody").textContent.includes("anom-1"),
+        "anomalies list was blocked by cup tier failure",
+      );
+
+      expect(el("cup-tier-filter-banner").classList.contains("hidden")).toBe(true);
+      expect(el("cup-tier-filter-banner").textContent).toBe("");
+      expect(el("dashboard-view").classList.contains("hidden")).toBe(false);
+    } finally {
+      app.cleanup();
+    }
+  });
 });

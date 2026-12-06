@@ -87,6 +87,10 @@ export const FIXED_CONFIG_V1 = {
   USER_MAX_GROUPS_OWNED: 5,
   GROUP_INVITE_CODE_LENGTH: 8,
   GROUP_INVITE_CODE_ALPHABET: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
+
+  /** 杯赛级别过滤：保留 <= 2 级球队；0/off 可关闭。 */
+  CUP_MAX_TEAM_TIER: 2 as number | null,
+  CUP_TIER_FILTER_MODE: "either" as "either" | "both",
 } as const;
 
 export const SUPPORTED_LEAGUES = [

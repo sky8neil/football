@@ -18,6 +18,7 @@
     "cloudbase:schema": "npm run build && node scripts/cloudbase-schema.mjs",
     "cloudbase:verify": "npm run build && node --no-deprecation scripts/cloudbase-provision.mjs --verify",
     "cloudfunction:build": "tsc -p tsconfig.cloudfunction.json && node scripts/write-cloudfunction-build-info.mjs",
+    "cups:tier-backfill": "npm run build && node scripts/cup-tier-backfill.mjs",
     "e2e:main": "node --no-deprecation scripts/miniprogram-e2e.mjs",
     "gateway:dev": "npm run build && node scripts/gateway-dev.mjs",
     "logos:check": "node scripts/logos-check.mjs",

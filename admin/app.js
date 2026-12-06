@@ -192,6 +192,41 @@ function showDashboardView(admin) {
   setVisible(el("session-bar"), true);
   setVisible(el("login-error"), false);
   el("session-admin-info").textContent = `管理员 ${admin.admin_id} (${admin.role}/${admin.status})`;
+  void loadCupTierFilter();
+}
+
+let cupTierFilterSerial = 0;
+
+const CUP_TIER_MODE_LABELS = { either: "至少一方达标", both: "双方均达标" };
+
+function renderCupTierFilterBanner(data) {
+  const banner = el("cup-tier-filter-banner");
+  const enabled = data?.enabled === true && typeof data?.max_team_tier === "number";
+  const sourceLabel = data?.source === "env" ? "环境变量" : "默认配置";
+  if (enabled) {
+    const modeLabel = CUP_TIER_MODE_LABELS[data?.mode] ?? String(data?.mode ?? "未知");
+    banner.textContent = `杯赛级别过滤：已开启（保留 ≤ ${data.max_team_tier} 级 · ${modeLabel} · 来源：${sourceLabel}；仅只读展示，调整请修改环境变量 CUP_MAX_TEAM_TIER / CUP_TIER_FILTER_MODE）`;
+    banner.className = "cup-tier-banner cup-tier-on";
+  } else {
+    banner.textContent = `杯赛级别过滤：已关闭（全级别生效 · 来源：${sourceLabel}；仅只读展示，调整请修改环境变量 CUP_MAX_TEAM_TIER）`;
+    banner.className = "cup-tier-banner cup-tier-off";
+  }
+  setVisible(banner, true);
+}
+
+/** 只读状态条加载失败时静默隐藏，绝不阻塞其他管理模块。 */
+async function loadCupTierFilter() {
+  const serial = ++cupTierFilterSerial;
+  try {
+    const data = await api.getCupTierFilter();
+    if (serial !== cupTierFilterSerial) return;
+    renderCupTierFilterBanner(data);
+  } catch {
+    if (serial !== cupTierFilterSerial) return;
+    const banner = el("cup-tier-filter-banner");
+    banner.textContent = "";
+    setVisible(banner, false);
+  }
 }
 
 const api = createAdminApiClient({

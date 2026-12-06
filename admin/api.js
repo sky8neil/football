@@ -183,6 +183,10 @@ export function createAdminApiClient(options = {}) {
       return request("GET", "/admin/audit-logs", { query: params });
     },
 
+    getCupTierFilter() {
+      return request("GET", "/admin/cup-tier-filter");
+    },
+
     listTeams(params = {}) {
       return request("GET", "/admin/teams", { query: params });
     },

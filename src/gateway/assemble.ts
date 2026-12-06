@@ -28,6 +28,7 @@ import {
   postAdminRetrySettlement,
 } from "../api/v1/admin.js";
 import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
+import { getAdminCupTierFilter } from "../api/v1/admin-cup-tier.js";
 import { getAdminLeagueSeasons, patchAdminLeagueSeason } from "../api/v1/admin-league-seasons.js";
 import {
   getAdminTeamMappingCandidates,
@@ -316,6 +317,7 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/anomalies": ["GET"],
   "/v1/admin/result-reviews": ["GET"],
   "/v1/admin/audit-logs": ["GET"],
+  "/v1/admin/cup-tier-filter": ["GET"],
   "/v1/admin/teams": ["GET"],
   "/v1/admin/teams/mapping-candidates": ["GET"],
   "/v1/admin/matches": ["GET"],
@@ -956,6 +958,18 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/cup-tier-filter") {
+      const result = await getAdminCupTierFilter(new AdminTeamsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+      });
       logGateway(requestId, path, result.status, undefined);
       return result;
     }

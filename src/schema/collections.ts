@@ -202,6 +202,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
       short_name: { type: "string", nullable: true },
       primary_color: { type: "string", nullable: true, note: "#RRGGBB" },
       secondary_color: { type: "string", nullable: true, note: "#RRGGBB" },
+      competition_tier: { type: "int", required: false, nullable: true, min: 1 },
       status: { type: "string", required: true, enum: ["active", "inactive"] },
       created_at: { type: "date", required: true },
       updated_at: { type: "date", required: true },
