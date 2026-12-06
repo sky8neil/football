@@ -127,10 +127,14 @@ export class OpenFootAdapter implements ProviderAdapter {
       }
       pageCount += 1;
       await options?.beforeRequest?.();
-      const response = asRecord(await this.http.getJson(allowedPath("matches"), {
+      const pageQuery = {
         ...query,
         ...(cursor === null ? {} : { cursor }),
-      }));
+      };
+      const payload = options?.disableTransientRetry === true
+        ? await this.http.getJson(allowedPath("matches"), pageQuery, { disableTransientRetry: true })
+        : await this.http.getJson(allowedPath("matches"), pageQuery);
+      const response = asRecord(payload);
       const meta = asRecord(response?.meta);
       if (response === null || !Array.isArray(response.data)) throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=of field=data");
       const access = asRecord(meta?.access);

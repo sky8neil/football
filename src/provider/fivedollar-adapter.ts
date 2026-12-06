@@ -211,7 +211,10 @@ export class FiveDollarAdapter implements ProviderAdapter {
       visitedCursors.add(cursorKey);
       await options?.beforeRequest?.();
       if (usage) usage.request_count += 1;
-      const body = await this.http.getJson(fixturePath(path), { ...query, page: cursorKey, per_page: "100" });
+      const pageQuery = { ...query, page: cursorKey, per_page: "100" };
+      const body = options?.disableTransientRetry === true
+        ? await this.http.getJson(fixturePath(path), pageQuery, { disableTransientRetry: true })
+        : await this.http.getJson(fixturePath(path), pageQuery);
       const parsed = parseData(body);
       output.push(...parsed.rows.map((row) => mapFixture(row, league, this.providerLeagueRefs, options?.serverNow)));
       hasMore = parsed.hasMore;

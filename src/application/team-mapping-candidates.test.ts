@@ -6,6 +6,7 @@ import type { ApiFootballTeam } from "../provider/types.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "../provider/sources.js";
 import {
   normalizeTeamName,
+  rankTeamNameCandidates,
   resetTeamMappingCandidatesCache,
   scoreTeamNameCandidate,
   suggestTeamMappingCandidates,
@@ -170,6 +171,43 @@ describe("team mapping candidates", () => {
     expect(result.items.every((item) =>
       item.candidates.every((candidate) => candidate.provider_team_id !== "999"))).toBe(true);
     expect(coventry?.name_zh).toBe("考文垂");
+  });
+
+  it("已占用编号先排除再截断 Top5，避免正确候选被前 5 名挤掉", () => {
+    const providerTeams: ApiFootballTeam[] = ["1", "2", "3", "4", "5", "6"].map((id) => ({
+      team: { id, name: "Coventry City" },
+    }));
+    const candidates = rankTeamNameCandidates(
+      "Coventry City",
+      providerTeams,
+      new Set(["1", "2", "3", "4", "5"]),
+    );
+
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({
+      provider_team_id: "6",
+      provider_team_name: "Coventry City",
+      confidence: "high",
+    });
+  });
+
+  it("没有 teams.findAll 时仍按 provider 排除已占用编号", async () => {
+    const base = await seedRepo();
+    const repo = {
+      matches: base.matches,
+      teamProviderMappings: base.teamProviderMappings,
+      teams: { findById: base.teams.findById },
+    };
+    const result = await suggestTeamMappingCandidates({
+      repo,
+      sourcesConfig: makeSources(),
+      serverNow: NOW,
+      fetchTeams: async () => PROVIDER_TEAMS,
+    });
+
+    expect(result.items.length).toBeGreaterThan(0);
+    expect(result.items.every((item) =>
+      item.candidates.every((candidate) => candidate.provider_team_id !== "999"))).toBe(true);
   });
 
   it("24 小时缓存命中不重复调用上游；refresh 在 10 分钟冷却期内继续走缓存", async () => {

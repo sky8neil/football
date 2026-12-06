@@ -1054,6 +1054,8 @@ describe("applyMatchPollSchedule 手动模式 P1-2 阶梯退避", () => {
     expect(backedOff.manual_poll_unchanged_count).toBe(6);
     expect(backedOff.next_poll_at).toEqual(new Date(NOW.getTime() + 20 * 60_000));
     expect(backedOff.provider_last_observed).toEqual(match.provider_last_observed);
+    // 仅推进调度字段，不覆写业务 updated_at。
+    expect(backedOff.updated_at).toEqual(match.updated_at);
 
     const changedAt = new Date(NOW.getTime() + 20 * 60_000);
     await applyMatchPollSchedule(
@@ -1244,6 +1246,36 @@ describe("applyMatchPollSchedule P0-2 推迟开球时间感知", () => {
       repo,
       stored,
       delayedObservation,
+      new Date(DELAYED_NOW.getTime() + 60_000),
+      noopFreeze,
+      log,
+    );
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("DELAYED 但开球时间未变时也落库 raw_status，重复轮询不再刷日志", async () => {
+    const repo = new InMemoryRepository();
+    const match = autoScheduledMatch("00000000-0000-4000-8000-000000000524");
+    await seed(repo, match);
+    const log = vi.fn();
+    const stillSameKickoff = { ...delayedObservation, kickoff_at: OLD_KICKOFF };
+
+    await applyMatchPollSchedule(repo, match, stillSameKickoff, DELAYED_NOW, noopFreeze, log);
+
+    const stored = (await repo.matches.findById(match.match_id))!;
+    expect(stored.kickoff_at).toEqual(OLD_KICKOFF);
+    expect(stored.kickoff_confirmed).toBe(false);
+    expect(stored.provider_last_observed).toMatchObject({
+      provider: "bsd",
+      raw_status: "DELAYED",
+      kickoff_at: OLD_KICKOFF,
+    });
+    expect(log).toHaveBeenCalledTimes(1);
+
+    await applyMatchPollSchedule(
+      repo,
+      stored,
+      stillSameKickoff,
       new Date(DELAYED_NOW.getTime() + 60_000),
       noopFreeze,
       log,

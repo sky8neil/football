@@ -1347,6 +1347,50 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
     expect(calls).toBe(1);
   });
 
+  it("瞬时故障重试输出 provider_transient_retry 日志且不泄露 apiKey", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-secret-key",
+    });
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+      }
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const log = vi.fn();
+    const registry = new ProviderRegistry({
+      config,
+      fetchImpl,
+      minimumGapMs: 0,
+      sleepImpl: async () => undefined,
+      log,
+    });
+
+    await registry.asClient().getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-12-05",
+      dateTo: "2026-12-05",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: new Date("2026-12-05T12:00:00.000Z"),
+    });
+
+    expect(calls).toBe(2);
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      event: "provider_transient_retry",
+      source_id: "bsd",
+      attempt: 1,
+      delay_ms: 5_000,
+    }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain("bsd-secret-key");
+  });
+
   it("fetchTeamsFromSource 聚合赛季 events 的球队", async () => {
     const config = loadProviderSources({
       FOOTBALL_PROVIDER_SOURCES: "bsd",

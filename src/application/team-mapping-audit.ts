@@ -99,7 +99,7 @@ export async function listUpcomingScheduledMatches(
     matches = await repo.matches.findByKickoffWindow({
       from,
       to,
-      status: MatchStatus.Scheduled,
+      // 状态在下方统一过滤：窗口内 Scheduled 与 Postponed 都要纳入巡检。
       ...(leagueId === undefined ? {} : { league_id: leagueId }),
       limit: MAX_MATCHES_PER_AUDIT,
     });
@@ -123,7 +123,10 @@ export async function listUpcomingScheduledMatches(
   const seen = new Set<string>();
   return matches
     .filter((match) => match.superseded_by == null)
-    .filter((match) => match.match_status === MatchStatus.Scheduled)
+    // 未来窗口内被标记 Postponed 但尚未改期的场次同样需要映射，否则恢复后立刻又缺数据。
+    .filter((match) =>
+      match.match_status === MatchStatus.Scheduled
+      || match.match_status === MatchStatus.Postponed)
     .filter((match) => leagueId === undefined || match.league_id === leagueId)
     .filter((match) => inWindow(match, from, to))
     .filter((match) => {

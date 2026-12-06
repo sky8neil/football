@@ -403,7 +403,7 @@ describe("BsdAdapter.fetchFixtureById", () => {
     const getJson = vi.fn(async () => event({ id: "evt-9", status: "delayed" }));
     const fixture = await new BsdAdapter({ getJson }).fetchFixtureById("evt-9", CSL);
 
-    expect(getJson).toHaveBeenCalledWith("events/evt-9/", {}, undefined);
+    expect(getJson).toHaveBeenCalledWith("events/evt-9/", {});
     expect(fixture?.fixture.id).toBe("evt-9");
     expect(fixture?.fixture.status?.short).toBe("DELAYED");
   });

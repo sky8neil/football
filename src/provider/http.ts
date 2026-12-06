@@ -87,6 +87,8 @@ export interface ApiFootballFixturesQuery {
   round?: string;
   jobType?: SyncJobType;
   serverNow?: Date;
+  /** 跳过传输层瞬时故障重试（用于 8 秒同步预算的接口）。 */
+  disableTransientRetry?: boolean;
 }
 
 export interface ApiFootballSeasonFixturesQuery {
@@ -97,6 +99,8 @@ export interface ApiFootballSeasonFixturesQuery {
   season: string;
   jobType?: SyncJobType;
   serverNow?: Date;
+  /** 跳过传输层瞬时故障重试（用于 8 秒同步预算的接口）。 */
+  disableTransientRetry?: boolean;
 }
 
 export interface ApiFootballTeamQuery {

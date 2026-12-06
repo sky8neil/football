@@ -164,12 +164,17 @@ async function persistMatchFields(
   baseMatch: Match,
   fields: Partial<Match>,
   now: Date,
+  touchUpdatedAt = true,
 ): Promise<void> {
-  fields.updated_at = now;
+  if (touchUpdatedAt) {
+    fields.updated_at = now;
+  } else {
+    delete fields.updated_at;
+  }
   if (repo.matches.patchFields !== undefined) {
     await repo.matches.patchFields(matchId, fields);
   } else {
-    await repo.matches.update({ ...baseMatch, ...fields, updated_at: now });
+    await repo.matches.update({ ...baseMatch, ...fields });
   }
 }
 
@@ -205,6 +210,7 @@ async function applyManualControlObservation(
   let snapshot: MatchProviderLastObserved | null = null;
   let unchangedCount: number;
   let delayMs: number;
+  let touchUpdatedAt = true;
 
   if (success) {
     // 备源成功同样只读记录；但数据与上次快照一致时仍要进入退避，不能每次都重置为 3 分钟。
@@ -217,11 +223,13 @@ async function applyManualControlObservation(
     } else {
       unchangedCount = (match.manual_poll_unchanged_count ?? 0) + 1;
       delayMs = computeManualObservationPollDelayMs(unchangedCount);
+      touchUpdatedAt = false;
     }
   } else {
     // 主源与备源均失败：不覆盖既有快照，只递增退避计数并推进调度。
     unchangedCount = (match.manual_poll_unchanged_count ?? 0) + 1;
     delayMs = computeManualObservationPollDelayMs(unchangedCount);
+    touchUpdatedAt = false;
   }
 
   fields.manual_poll_unchanged_count = unchangedCount;
@@ -229,7 +237,8 @@ async function applyManualControlObservation(
   const nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
   fields.next_poll_at = nextPollAt;
   fields.last_polled_at = now;
-  await persistMatchFields(repo, match.match_id, match, fields, now);
+  // 无变化/失败退避只推进调度字段，不覆写业务 updated_at，便于审计区分。
+  await persistMatchFields(repo, match.match_id, match, fields, now, touchUpdatedAt);
   return { next_poll_at: nextPollAt };
 }
 
@@ -268,6 +277,17 @@ export async function applyMatchPollSchedule(
       now,
     );
     if ("next_poll_at" in recalced) fields.next_poll_at = recalced.next_poll_at;
+  }
+
+  if (
+    observed !== null
+    && observed.status_code === "DELAYED"
+    && match.provider_last_observed?.raw_status !== "DELAYED"
+  ) {
+    // 上游先报 delayed、新开球时间尚未公布时也要落库，既让后台可见，
+    // 也让日志去重生效，避免每轮重复刷 match_kickoff_delayed_observed。
+    fields.kickoff_confirmed = false;
+    fields.provider_last_observed ??= buildProviderLastObserved(match, observed, now);
   }
 
   if (change.finish_confirmation === "ready_to_freeze") {

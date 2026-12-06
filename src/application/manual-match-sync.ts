@@ -115,6 +115,8 @@ export function createImmediateMatchSync(
       // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
       jobType: SyncJobType.FutureSchedule,
       serverNow: now,
+      // 8 秒同步预算：列表请求同样不能叠加 5 秒瞬时重试。
+      disableTransientRetry: true,
     });
 
     let raw: ApiFootballFixture | undefined;

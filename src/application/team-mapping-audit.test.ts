@@ -178,6 +178,21 @@ describe("auditUpcomingMatchTeamMappings", () => {
     expect(logs).toEqual([]);
   });
 
+  it("未来窗口内被标记 Postponed 的比赛同样纳入巡检", async () => {
+    const repo = new InMemoryRepository();
+    await repo.matches.insert(makeMatch({ match_status: MatchStatus.Postponed }));
+    const config = makeSources([makeSource("5d", Provider.FiveDollar, "primary")]);
+
+    const result = await auditUpcomingMatchTeamMappings({
+      repo,
+      sourcesConfig: config,
+      serverNow: NOW,
+    });
+
+    expect(result.missing_match_count).toBe(1);
+    expect(result.items[0]?.missing_sources[0]).toMatchObject({ source_id: "5d" });
+  });
+
   it("超过 48 小时、已完赛或被取代的比赛不计入巡检", async () => {
     const repo = new InMemoryRepository();
     await repo.matches.insert(makeMatch({

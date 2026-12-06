@@ -134,6 +134,7 @@ describe("createImmediateMatchSync", () => {
         jobType: "future_schedule",
         dateFrom: "2026-12-03",
         dateTo: "2026-12-03",
+        disableTransientRetry: true,
       }),
     );
     expect(result.status).toBe("applied");
@@ -184,7 +185,11 @@ describe("createImmediateMatchSync", () => {
 
     expect(getFixtures).toHaveBeenCalledTimes(1);
     expect(getFixtures).toHaveBeenCalledWith(
-      expect.objectContaining({ dateFrom: "2026-12-03", dateTo: "2026-12-03" }),
+      expect.objectContaining({
+        dateFrom: "2026-12-03",
+        dateTo: "2026-12-03",
+        disableTransientRetry: true,
+      }),
     );
   });
 
@@ -204,7 +209,11 @@ describe("createImmediateMatchSync", () => {
 
     expect(getFixtures).toHaveBeenCalledTimes(2);
     expect(getFixtures).toHaveBeenLastCalledWith(
-      expect.objectContaining({ dateFrom: "2026-12-02", dateTo: "2026-12-04" }),
+      expect.objectContaining({
+        dateFrom: "2026-12-02",
+        dateTo: "2026-12-04",
+        disableTransientRetry: true,
+      }),
     );
     expect(result.status).toBe("applied");
   });

@@ -1270,6 +1270,51 @@ paths:
           $ref: '#/components/responses/InternalError'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /admin/teams/mapping-candidates:
+    get:
+      tags: [admin]
+      summary: 查询赛前窗口内缺失球队映射与候选匹配（只读，不自动写库）
+      x-requires-trusted-openid: true
+      parameters:
+        - name: league_id
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/LeagueId'
+        - name: window_hours
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 336
+            default: 48
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['true', 'false']
+            default: 'false'
+      responses:
+        '200':
+          description: 缺失映射清单与 Top 5 候选
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTeamMappingCandidatesEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /admin/teams/{team_id}:
     patch:
       tags: [admin]
@@ -3970,6 +4015,91 @@ components:
                 $ref: '#/components/schemas/AdminTeamItem'
         request_id:
           type: string
+    AdminTeamMappingCandidate:
+      type: object
+      additionalProperties: false
+      required: [provider_team_id, provider_team_name, confidence, score]
+      properties:
+        provider_team_id:
+          type: string
+        provider_team_name:
+          type: string
+        confidence:
+          type: string
+          enum: [high, medium, low]
+        score:
+          type: number
+          minimum: 0
+          maximum: 1
+    AdminTeamMappingCandidateItem:
+      type: object
+      additionalProperties: false
+      required:
+        - team_id
+        - league_id
+        - name
+        - name_zh
+        - upcoming_kickoff_at
+        - source_id
+        - provider
+        - recommended
+        - candidates
+      properties:
+        team_id:
+          type: string
+          format: uuid
+        league_id:
+          $ref: '#/components/schemas/LeagueId'
+        name:
+          type: string
+        name_zh:
+          type: string
+          nullable: true
+        upcoming_kickoff_at:
+          type: string
+          format: date-time
+        source_id:
+          type: string
+          enum: [fd, bsd, 5d, of, sp]
+        provider:
+          type: string
+          enum: [api_football, football_data, bsd, 5dollar, openfoot, sportapi]
+        recommended:
+          anyOf:
+            - $ref: '#/components/schemas/AdminTeamMappingCandidate'
+            - type: 'null'
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminTeamMappingCandidate'
+    AdminTeamMappingCandidatesEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [generated_at, window_hours, items]
+          properties:
+            generated_at:
+              type: string
+              format: date-time
+            window_hours:
+              type: integer
+              minimum: 1
+              maximum: 336
+            cache_cooldown_seconds:
+              type: integer
+              minimum: 0
+            warning:
+              type: string
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminTeamMappingCandidateItem'
+        request_id:
+          type: string
     AdminUpdateTeamRequest:
       type: object
       additionalProperties: false
@@ -4392,6 +4522,14 @@ components:
           anyOf:
             - $ref: '#/components/schemas/AdminProviderLastObserved'
             - type: 'null'
+        manual_poll_unchanged_count:
+          type: integer
+          minimum: 0
+          nullable: true
+        last_polled_at:
+          type: string
+          format: date-time
+          nullable: true
         next_poll_at:
           type: string
           format: date-time
@@ -4675,6 +4813,14 @@ components:
           anyOf:
             - $ref: '#/components/schemas/AdminProviderLastObserved'
             - type: 'null'
+        manual_poll_unchanged_count:
+          type: integer
+          minimum: 0
+          nullable: true
+        last_polled_at:
+          type: string
+          format: date-time
+          nullable: true
         next_poll_at:
           type: string
           format: date-time

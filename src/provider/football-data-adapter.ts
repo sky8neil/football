@@ -168,10 +168,11 @@ export class FootballDataAdapter implements ProviderAdapter {
     if (league.league_id !== "champions_league") {
       query.stage = "REGULAR_SEASON";
     }
-    const matches = parseMatches(await this.http.getJson(
-      `competitions/${encodeURIComponent(league.source_league_ref)}/matches`,
-      query,
-    ));
+    const path = `competitions/${encodeURIComponent(league.source_league_ref)}/matches`;
+    const payload = options?.disableTransientRetry === true
+      ? await this.http.getJson(path, query, { disableTransientRetry: true })
+      : await this.http.getJson(path, query);
+    const matches = parseMatches(payload);
     return this.filterRegularSeasonMatches(matches, league);
   }
 
@@ -184,10 +185,12 @@ export class FootballDataAdapter implements ProviderAdapter {
     const output: ApiFootballFixture[] = [];
     for (const chunk of dateChunks(dateFrom, dateTo)) {
       await options?.beforeRequest?.();
-      const matches = parseMatches(await this.http.getJson(
-        `competitions/${encodeURIComponent(league.source_league_ref)}/matches`,
-        { dateFrom: chunk.from, dateTo: chunk.to },
-      ));
+      const path = `competitions/${encodeURIComponent(league.source_league_ref)}/matches`;
+      const query = { dateFrom: chunk.from, dateTo: chunk.to };
+      const payload = options?.disableTransientRetry === true
+        ? await this.http.getJson(path, query, { disableTransientRetry: true })
+        : await this.http.getJson(path, query);
+      const matches = parseMatches(payload);
       output.push(...this.filterRegularSeasonMatches(matches, league));
     }
     return output;

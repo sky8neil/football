@@ -117,7 +117,12 @@ class PooledProviderHttpClient implements ProviderHttpClient {
       const retryMetaStatus = providerErrorStatus(error);
       this.log?.({ event: "provider_key_failover", source_id: this.source.source_id, from_key_id: firstKey, to_key_id: secondKey, status: retryMetaStatus });
       try {
-        const response = await this.request(secondKey, path, query, headers, options);
+        // 传输层重试已在首把 Key 上消耗过一次；failover 到第二把 Key 时不再叠加 5 秒重试，
+        // 避免多 Key 源把最坏耗时放大到 4 次请求、超掉 45 秒 tick 预算。
+        const response = await this.request(secondKey, path, query, headers, {
+          ...options,
+          disableTransientRetry: true,
+        });
         const retryNow = this.context?.serverNow ?? new Date();
         if (!await this.enforceSpMonthQuota(secondKey, response, retryNow)) {
           await this.pool.markSuccess(secondKey, retryNow);
@@ -276,6 +281,12 @@ export class ProviderRegistry {
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
           ...(options.sleepImpl ? { sleepImpl: options.sleepImpl } : {}),
           onResponse: (metadata) => this.observeProviderResponse(source.source_id, key.key_id, metadata),
+          onRetry: (info) => this.log?.({
+            event: "provider_transient_retry",
+            source_id: source.source_id,
+            key_id: key.key_id,
+            ...info,
+          }),
         }));
       }
       const http = new PooledProviderHttpClient(source, transports, pool, this.log, () => this.waitForSourceGap(source.source_id));
@@ -591,7 +602,8 @@ export class ProviderRegistry {
       return [];
     }
     const trackLeagueInBudget = !(jobType === SyncJobType.LiveMatch && selected.source.source_id === "5d");
-    const callOptions = this.callOptions(selected, jobType, now, trackLeagueInBudget);
+    const disableTransientRetry = query.disableTransientRetry === true;
+    const callOptions = this.callOptions(selected, jobType, now, trackLeagueInBudget, disableTransientRetry);
     const target = query.seasonId ?? (/^\d{4}$/.test(query.season) && /^\d{4}_\d{4}$/.test(league.season_id)
       ? `${query.season}_${Number(query.season) + 1}` : query.season);
     const requestLeague = { ...selected.league, target_season_id: target, season_ref: targetProviderSeasonRef(league, selected.source.source_id, target) };
@@ -761,7 +773,7 @@ export class ProviderRegistry {
           job_type: jobType,
           reason: fallbackReason,
         });
-        const fallbackOptions = this.callOptions(fallback, jobType, now);
+        const fallbackOptions = this.callOptions(fallback, jobType, now, true, disableTransientRetry);
         const fallbackLeague = {
           ...fallback.league,
           target_season_id: target,
@@ -817,10 +829,17 @@ export class ProviderRegistry {
     return this.sources.get(sourceId) ?? null;
   }
 
-  private callOptions(entry: SourceLeagueEntry, jobType: ProviderBudgetJob, serverNow: Date, trackLeagueUsage = true) {
+  private callOptions(
+    entry: SourceLeagueEntry,
+    jobType: ProviderBudgetJob,
+    serverNow: Date,
+    trackLeagueUsage = true,
+    disableTransientRetry = false,
+  ) {
     return {
       jobType,
       serverNow,
+      ...(disableTransientRetry ? { disableTransientRetry: true } : {}),
       beforeRequest: async () => {
         await this.prepareRequest(
           entry.source.source_id,

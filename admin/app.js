@@ -752,6 +752,12 @@ function renderTeamMappingCandidates(items) {
 
 async function loadTeamMappingCandidates(refresh = false) {
   const requestSerial = ++teamCandidatesRequestSerial;
+  const refreshBtn = el("team-candidates-refresh-btn");
+  const originalRefreshText = refreshBtn.textContent;
+  if (refresh) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "刷新中…";
+  }
   try {
     const data = await api.listTeamMappingCandidates({
       league_id: el("team-candidates-league-filter").value,
@@ -769,6 +775,11 @@ async function loadTeamMappingCandidates(refresh = false) {
   } catch (err) {
     if (requestSerial !== teamCandidatesRequestSerial) return;
     showToast(formatApiError(err), "error");
+  } finally {
+    if (refresh) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = originalRefreshText;
+    }
   }
 }
 

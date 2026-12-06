@@ -261,16 +261,18 @@ export class BsdAdapter implements ProviderAdapter {
       }
       pageCount += 1;
       await options?.beforeRequest?.();
-      const response = asRecord(await this.http.getJson(
-        nextUrl === null ? "events/" : nextUrl,
-        nextUrl ? {} : {
-          league_id: league.source_league_ref,
-          date_from: dateFrom,
-          date_to: dateTo,
-          limit: "200",
-          offset: String(offset),
-        },
-      ));
+      const path = nextUrl === null ? "events/" : nextUrl;
+      const query = nextUrl ? {} : {
+        league_id: league.source_league_ref,
+        date_from: dateFrom,
+        date_to: dateTo,
+        limit: "200",
+        offset: String(offset),
+      };
+      const payload = options?.disableTransientRetry === true
+        ? await this.http.getJson(path, query, { disableTransientRetry: true })
+        : await this.http.getJson(path, query);
+      const response = asRecord(payload);
       if (response === null || !Array.isArray(response.results)) {
         throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=results");
       }
@@ -305,11 +307,9 @@ export class BsdAdapter implements ProviderAdapter {
     let response: unknown;
     try {
       await options?.beforeRequest?.();
-      response = await this.http.getJson(
-        path,
-        {},
-        options?.disableTransientRetry === true ? { disableTransientRetry: true } : undefined,
-      );
+      response = options?.disableTransientRetry === true
+        ? await this.http.getJson(path, {}, { disableTransientRetry: true })
+        : await this.http.getJson(path, {});
     } catch (error) {
       if (error instanceof ProviderHttpError && error.status === 404) return null;
       throw error;

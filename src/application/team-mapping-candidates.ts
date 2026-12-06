@@ -177,6 +177,7 @@ export function scoreTeamNameCandidate(localName: string, providerName: string):
 export function rankTeamNameCandidates(
   localName: string,
   providerTeams: readonly ApiFootballTeam[],
+  occupied?: ReadonlySet<string>,
 ): TeamMappingCandidate[] {
   const scored = providerTeams
     .map((team) => ({
@@ -185,6 +186,7 @@ export function rankTeamNameCandidates(
       score: scoreTeamNameCandidate(localName, team.team.name),
     }))
     .filter((candidate) => candidate.score >= MIN_CANDIDATE_SCORE)
+    .filter((candidate) => occupied?.has(candidate.provider_team_id) !== true)
     .sort(
       (left, right) =>
         right.score - left.score
@@ -367,11 +369,15 @@ export async function suggestTeamMappingCandidates(
       allMappings
         .filter((mapping) => mapping.provider === requirement.provider)
         .filter((mapping) => mapping.team_id !== requirement.teamId)
-        .filter((mapping) => teamIndex.get(mapping.team_id)?.league_id === requirement.leagueId)
+        // findAll 路径能拿到全量球队，按联赛收窄；findById 降级路径只加载了缺映射球队，
+        // 其余球队无法判断联赛，只能按同一 provider 全局判重，避免漏掉已占用编号。
+        .filter((mapping) => {
+          const mappedTeam = teamIndex.get(mapping.team_id);
+          return mappedTeam === undefined || mappedTeam.league_id === requirement.leagueId;
+        })
         .map((mapping) => mapping.provider_team_id),
     );
-    const candidates = rankTeamNameCandidates(localName, providerTeams)
-      .filter((candidate) => !occupied.has(candidate.provider_team_id));
+    const candidates = rankTeamNameCandidates(localName, providerTeams, occupied);
     items.push({
       team_id: requirement.teamId,
       league_id: requirement.leagueId,
