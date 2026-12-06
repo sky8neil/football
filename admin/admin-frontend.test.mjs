@@ -1753,6 +1753,56 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
     }
   });
 
+  it("队徽 URL 缺失合并为顶部一条提示，不污染缺资料筛选", async () => {
+    const app = await mountAdminApp(async (url) => {
+      if (!url.startsWith("/v1/admin/teams")) throw new Error(`Unexpected request: ${url}`);
+      return new Response(
+        JSON.stringify({
+          data: {
+            items: [
+              {
+                team_id: "team-a",
+                league_id: "premier_league",
+                name: "Team A FC",
+                name_zh: "甲队",
+                logo_url: null,
+                mappings: [{ provider: "bsd", provider_team_id: "1", updated_at: "2026-12-06T00:00:00.000Z" }],
+              },
+              {
+                team_id: "team-b",
+                league_id: "premier_league",
+                name: "NoMapping FC",
+                name_zh: "乙队",
+                logo_url: null,
+                mappings: [],
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    try {
+      await app.el("teams-refresh-btn").trigger("click");
+      await flushTasks();
+
+      expect(app.el("teams-logo-hint").textContent).toContain("2 支球队暂未配置队徽 URL");
+      expect(app.el("teams-tbody").textContent).toContain("—");
+      expect(app.el("teams-tbody").textContent).not.toContain("（缺失）");
+
+      app.el("teams-missing-only").checked = true;
+      await app.el("teams-refresh-btn").trigger("click");
+      await flushTasks();
+
+      // 缺队徽不应把两支球队都算进“缺中文名/缺映射”。
+      expect(app.el("teams-tbody").children).toHaveLength(1);
+      expect(app.el("teams-tbody").textContent).toContain("NoMapping FC");
+    } finally {
+      app.cleanup();
+    }
+  });
+
   it("CR43: teams 页并行加载缺失映射候选，确认绑定直接调用 upsertTeamMapping 并移除行", async () => {
     const posted = [];
     const teamId = "00000000-0000-4000-8000-0000000000c1";

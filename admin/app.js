@@ -557,14 +557,25 @@ async function submitBatchAnomalies(event) {
 
 async function loadTeams() {
   const requestSerial = ++teamsRequestSerial;
+  const missingOnly = el("teams-missing-only").checked;
   try {
     const data = await api.listTeams({
       league_id: el("teams-league-filter").value,
       q: el("teams-search-input").value.trim(),
-      missing_only: el("teams-missing-only").checked ? "true" : "",
     });
     if (requestSerial !== teamsRequestSerial) return;
-    cachedTeams = Array.isArray(data?.items) ? data.items : [];
+    const allTeams = Array.isArray(data?.items) ? data.items : [];
+    // 队徽 URL 暂未接入 CDN，统一在顶部提示，不再让“缺队徽”污染缺失筛选。
+    const logoMissingCount = allTeams.filter((item) => !item.logo_url).length;
+    const hint = el("teams-logo-hint");
+    if (logoMissingCount === 0) {
+      hint.textContent = "";
+    } else {
+      hint.textContent = `当前列表有 ${logoMissingCount} 支球队暂未配置队徽 URL（等待 CDN 统一补齐，不影响数据源映射与比赛同步），列表中统一显示为“—”。`;
+    }
+    cachedTeams = missingOnly
+      ? allTeams.filter((item) => !item.name_zh || item.mappings.length === 0)
+      : allTeams;
 
     const tbody = el("teams-tbody");
     tbody.textContent = "";
@@ -592,7 +603,7 @@ async function loadTeams() {
       tr.appendChild(nameTd);
 
       tr.appendChild(makeCell(item.name_zh ?? "（缺失）"));
-      tr.appendChild(makeCell(item.logo_url ?? "（缺失）", "mono"));
+      tr.appendChild(makeCell(item.logo_url ?? "—", "mono"));
 
       const mapText = item.mappings.length === 0
         ? "（无映射）"
