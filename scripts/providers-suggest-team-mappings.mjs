@@ -128,7 +128,7 @@ export async function main(args = process.argv.slice(2), deps = {}) {
   const { suggestTeamMappingCandidates } = await import("../dist/application/team-mapping-candidates.js");
 
   const sourcesConfig = loadProviderSources(env);
-  const registry = createProviderRegistry({ config: sourcesConfig });
+  const registry = createProviderRegistry(sourcesConfig);
   if (typeof registry.fetchTeamsFromSource !== "function") {
     throw new Error("provider registry does not support fetchTeamsFromSource; rebuild dist/");
   }
