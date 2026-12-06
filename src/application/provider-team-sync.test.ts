@@ -647,6 +647,32 @@ describe("ProviderTeamSyncService", () => {
     });
   });
 
+  it("杯赛队在跨赛事批次回填时按自身母联赛推导 tier", async () => {
+    const repo = new InMemoryRepository();
+    const teamId = newUuid();
+    await repo.teams.insert({
+      ...existingTeam(teamId, "Burnley", "fa_cup"),
+      competition_tier: null,
+    });
+    await repo.teamProviderMappings.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: teamId,
+      provider: Provider.ApiFootball,
+      provider_team_id: "8406",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const service = new ProviderTeamSyncService(repo, {
+      getTeams: async (query) => query.leagueKey === "champions_league"
+        ? [{ provider: Provider.ApiFootball, team: { id: 8406, name: "Burnley" } }]
+        : [],
+    });
+
+    await service.sync(NOW, SyncJobType.FutureSchedule, ["champions_league"]);
+
+    expect(await repo.teams.findById(teamId)).toMatchObject({ competition_tier: 2 });
+  });
+
   it("已有映射球队缺 tier 时回填，已有值不被覆盖", async () => {
     const repo = new InMemoryRepository();
     const missingTierId = newUuid();

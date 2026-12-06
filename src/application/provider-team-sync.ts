@@ -565,10 +565,11 @@ export class ProviderTeamSyncService {
             }
             // 存量映射球队缺级别时顺手回填；已有值（含人工修正）绝不覆盖。
             if (existingTeam.competition_tier == null) {
-              const tier = resolveTeamCompetitionTier(
-                existingTeam,
-                batch.league.parent_league_id,
-              );
+              // 优先按球队自身联赛的母联赛推导，避免杯赛队在跨赛事批次中被误标为 3 级。
+              const parentLeagueId =
+                findSupportedLeagueById(existingTeam.league_id)?.parent_league_id
+                ?? batch.league.parent_league_id;
+              const tier = resolveTeamCompetitionTier(existingTeam, parentLeagueId);
               const updatedTeam: Team = {
                 ...existingTeam,
                 competition_tier: tier,

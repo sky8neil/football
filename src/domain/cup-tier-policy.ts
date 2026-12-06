@@ -233,6 +233,9 @@ const CLUB_STOPWORDS = new Set([
 
 export function normalizeCupTeamName(value: string | null | undefined): string {
   return String(value ?? "")
+    .replace(/ß/gi, "ss")
+    .replace(/ø/gi, "o")
+    .replace(/ł/gi, "l")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
@@ -295,6 +298,8 @@ function parseMode(raw: string | undefined): CupTierFilterMode | "invalid" | und
 export function getCupTierFilterConfig(env: Record<string, string | undefined> = process.env): CupTierFilterConfig {
   const rawMax = env.CUP_MAX_TEAM_TIER;
   const rawMode = env.CUP_TIER_FILTER_MODE;
+  const hasMaxEnv = rawMax !== undefined && rawMax.trim().length > 0;
+  const hasModeEnv = rawMode !== undefined && rawMode.trim().length > 0;
   const parsedMax = parseMaxTeamTier(rawMax);
   let maxTeamTier: number | null;
   if (parsedMax === "invalid") {
@@ -311,11 +316,12 @@ export function getCupTierFilterConfig(env: Record<string, string | undefined> =
   } else {
     mode = parsedMode ?? FIXED_CONFIG_V1.CUP_TIER_FILTER_MODE;
   }
+  // 只有至少一个环境变量被成功解析并生效，才标记来源为 env；
+  // 全部非法/未设置时回退默认值，管理台不能误报“来自环境变量”。
+  const maxFromEnv = hasMaxEnv && parsedMax !== "invalid";
+  const modeFromEnv = hasModeEnv && parsedMode !== undefined && parsedMode !== "invalid";
   const source: CupTierFilterConfig["source"] =
-    (rawMax !== undefined && rawMax.trim().length > 0)
-    || (rawMode !== undefined && rawMode.trim().length > 0)
-      ? "env"
-      : "default";
+    maxFromEnv || modeFromEnv ? "env" : "default";
   return { max_team_tier: maxTeamTier, mode, source };
 }
 

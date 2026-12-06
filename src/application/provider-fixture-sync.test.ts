@@ -619,6 +619,33 @@ describe("ProviderFixtureSyncService", () => {
     }
   });
 
+  it("级别过滤跳过时不写 provider_snapshots，也不写 anomalies", async () => {
+    const repo = new InMemoryRepository();
+    const service = new ProviderFixtureSyncService(repo);
+    const fixture = makeFixture("1199101", "NS");
+    // 制造一个非致命的 mapper warning（开球时间远离赛季缓冲），确认跳过分支不会落 snapshot。
+    fixture.fixture.date = "2030-08-09T12:00:00.000Z";
+    fixture.fixture.timestamp = Date.parse("2030-08-09T12:00:00.000Z") / 1000;
+    vi.spyOn((service as unknown as { scheduleSync: { discover: () => Promise<unknown> } }).scheduleSync, "discover")
+      .mockResolvedValue({
+        kind: "skipped",
+        reason: "cup_team_tier_excluded",
+        match_id: null,
+        provider_match_id: "1199101",
+      });
+
+    const result = await service.applyFixture(fixture, {}, NOW);
+
+    expect(result).toMatchObject({ kind: "skipped", reason: "cup_team_tier_excluded" });
+    expect(await repo.providerSnapshots.findByEntity("match", null)).toEqual([]);
+    expect(await repo.anomalies.findPage({
+      status: null,
+      blocking: null,
+      after: null,
+      limit: 10,
+    })).toMatchObject({ items: [] });
+  });
+
   it("mapper 发现非法正式比分时不写分，标记 finished 并追加 snapshot 与 blocking anomaly", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch();

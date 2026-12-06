@@ -16,6 +16,9 @@ describe("cup tier policy", () => {
     expect(normalizeCupTeamName("Coventry City FC")).toBe("coventry city");
     expect(normalizeCupTeamName("FC Südtirol")).toBe("sudtirol");
     expect(normalizeCupTeamName("Stade Lavallois MFC")).toBe("lavallois mfc");
+    expect(normalizeCupTeamName("Preußen Münster")).toBe(normalizeCupTeamName("Preussen Munster"));
+    expect(normalizeCupTeamName("Malmö FF")).toBe(normalizeCupTeamName("Malmo FF"));
+    expect(normalizeCupTeamName("ŁKS Łódź")).toBe(normalizeCupTeamName("LKS Lodz"));
   });
 
   it("resolves tier 1/2/3 with explicit override and whitelist fallback", () => {
@@ -67,8 +70,10 @@ describe("cup tier policy", () => {
       .toEqual({ max_team_tier: null, mode: "either", source: "env" });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     expect(getCupTierFilterConfig({ CUP_MAX_TEAM_TIER: "abc", CUP_TIER_FILTER_MODE: "bad" }))
-      .toEqual({ max_team_tier: 2, mode: "either", source: "env" });
-    expect(warn).toHaveBeenCalledTimes(2);
+      .toEqual({ max_team_tier: 2, mode: "either", source: "default" });
+    expect(getCupTierFilterConfig({ CUP_MAX_TEAM_TIER: "abc" }))
+      .toEqual({ max_team_tier: 2, mode: "either", source: "default" });
+    expect(warn).toHaveBeenCalledTimes(3);
     warn.mockRestore();
   });
 });

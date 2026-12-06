@@ -407,6 +407,7 @@ export async function runBackfill(repo, options) {
   });
 
   let appliedUpdates = 0;
+  const appliedTeamIds = new Set();
   if (apply) {
     for (const update of teamPlan.updates) {
       try {
@@ -415,6 +416,7 @@ export async function runBackfill(repo, options) {
           updated_at: now,
         });
         appliedUpdates += 1;
+        appliedTeamIds.add(update.team_id);
       } catch (error) {
         teamPlan.summary.errors.push({
           stage: "teams.patchFields",
@@ -425,7 +427,18 @@ export async function runBackfill(repo, options) {
     }
   }
 
+  // Step B/C 必须看到本轮最新级别：
+  // dry-run 叠加全部计划更新；apply 只叠加真正成功落库的更新。
   const teamsById = new Map(teams.map((team) => [team.team_id, team]));
+  const effectiveUpdates = apply
+    ? teamPlan.updates.filter((update) => appliedTeamIds.has(update.team_id))
+    : teamPlan.updates;
+  for (const update of effectiveUpdates) {
+    const current = teamsById.get(update.team_id);
+    if (current !== undefined) {
+      teamsById.set(update.team_id, { ...current, competition_tier: update.competition_tier });
+    }
+  }
   const matchesByLeague = await loadCupMatches(repo, cupLeagues);
   const polling = await runCupPollingStop(repo, matchesByLeague, teamsById, {
     cupLeagues,

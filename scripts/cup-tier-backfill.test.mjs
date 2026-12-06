@@ -217,6 +217,41 @@ describe("runBackfill", () => {
     expect(summary.step_c.note).toContain("provider-active-window");
   });
 
+  it("--force 降级后的最新 tier 会立即用于 Step B/C（dry-run 与 apply）", async () => {
+    const teams = [
+      team("t-downgraded", "fa_cup", "Accrington Stanley", 2),
+      team("t-low", "fa_cup", "Morecambe", 3),
+    ];
+    const matches = [
+      match({ matchId: "m-downgraded", homeTeamId: "t-downgraded", awayTeamId: "t-low", canonicalMatchId: "c-downgraded" }),
+    ];
+
+    for (const apply of [false, true]) {
+      const { repo, patchMatchCalls } = makeRepo({
+        teams,
+        matchesByLeague: { fa_cup: matches },
+      });
+      const summary = await runBackfill(repo, {
+        apply,
+        force: true,
+        now: NOW,
+        config: getCupTierFilterConfig({}),
+        policy,
+      });
+
+      expect(summary.step_a.planned_updates).toBe(1);
+      expect(summary.step_a.by_country.England.tier_3.samples).toEqual(
+        expect.arrayContaining([expect.objectContaining({ team_id: "t-downgraded", computed_tier: 3 })]),
+      );
+      expect(summary.step_b.excluded).toBe(1);
+      expect(summary.step_b.next_poll_at_cleared).toBe(1);
+      expect(summary.step_c.active_window_risk_matches).toBe(1);
+      expect(patchMatchCalls.map((call) => call.match_id)).toEqual(
+        apply ? ["m-downgraded"] : [],
+      );
+    }
+  });
+
   it("过滤关闭（CUP_MAX_TEAM_TIER=0）时不清空任何 next_poll_at", async () => {
     const { repo, patchMatchCalls } = fixture();
     const summary = await runBackfill(repo, {

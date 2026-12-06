@@ -477,6 +477,10 @@ export class ProviderFixtureSyncService {
             serverNow,
             targetSeasonId,
           );
+          // 正常的级别过滤不是数据异常：不写 anomalies，也不写 provider_snapshots。
+          if (outcome.kind === "skipped" && outcome.reason === "cup_team_tier_excluded") {
+            return outcome;
+          }
           if (
             normalized.fixture.status.kind === MatchStatus.Scheduled ||
             outcome.kind === "skipped"
