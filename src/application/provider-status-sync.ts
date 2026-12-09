@@ -18,7 +18,7 @@ import {
   recordProviderLastObserved,
 } from "./manual-match-control.js";
 import { computePredictionDeadline } from "../domain/time.js";
-import { derivePeriodStartedAt, shouldReplacePeriodStartedAt } from "./live-minute.js";
+import { advanceLiveState, derivePeriodStartedAt, isLiveKickoffAllowed, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import type { Match, ProviderSnapshot, TeamProviderMapping } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import {
@@ -843,6 +843,7 @@ export class ProviderStatusSyncService {
     fixture: NormalizedFixture,
     payload: Record<string, unknown>,
     serverNow: Date,
+    options?: { enforce_kickoff_gate?: boolean },
   ): Promise<ProviderStatusSyncOutcome> {
     assertValidServerNow(serverNow);
     return this.repo.withTransaction(async (tx) => {
@@ -868,9 +869,37 @@ export class ProviderStatusSyncService {
         return manualOutcome;
       }
 
+      const sameStatus = match.match_status === MatchStatus.Live;
+
+      // 5dollar/BSD 会提前 10~13 分钟报 in_play：开球前 2 分钟之外严格拦截
+      // scheduled/postponed → live，避免提前封盘与“已开赛”假展示。
+      // 其余来源（api_football 等）的历史/回放 fixture 不按真实时钟走，保持原语义。
+      const kickoffGatedProvider = options?.enforce_kickoff_gate === true &&
+        (fixture.provider === "5dollar" || fixture.provider === "bsd");
+      if (
+        !sameStatus &&
+        kickoffGatedProvider &&
+        (match.match_status === MatchStatus.Scheduled || match.match_status === MatchStatus.Postponed) &&
+        !isLiveKickoffAllowed(match.kickoff_at, serverNow)
+      ) {
+        await saveSnapshot(
+          tx,
+          match.match_id,
+          fixture,
+          "status_changed",
+          { ...payload, ignored_reason: "live_before_kickoff" },
+          serverNow,
+        );
+        return {
+          kind: "unchanged",
+          match_id: match.match_id,
+          match_status: match.match_status,
+          ignored: true,
+        };
+      }
+
       await recordImmutableRoundConflict(tx, match, fixture, payload, serverNow);
 
-      const sameStatus = match.match_status === MatchStatus.Live;
       if (!sameStatus && !validateMatchTransition(match.match_status, MatchStatus.Live)) {
         await saveSnapshot(
           tx,
@@ -948,9 +977,22 @@ export class ProviderStatusSyncService {
           ? computePredictionDeadline(nextKickoffAt, nextKickoffConfirmed)
           : match.prediction_deadline_at;
       const nextPeriodAnchorAt = match.period_anchor_at ?? nextKickoffAt;
-      const nextLivePhase = fixture.livePhase === undefined ? (match.live_phase ?? null) : fixture.livePhase;
-      const nextDisplayMinute = fixture.displayMinute === undefined ? (match.display_minute ?? null) : fixture.displayMinute;
-      const nextStoppageTime = fixture.stoppageTime === undefined ? (match.stoppage_time ?? null) : fixture.stoppageTime;
+      const proposedLivePhase = fixture.livePhase === undefined ? (match.live_phase ?? null) : fixture.livePhase;
+      const proposedDisplayMinute = fixture.displayMinute === undefined ? (match.display_minute ?? null) : fixture.displayMinute;
+      const advanced = advanceLiveState(
+        match.live_phase ?? null,
+        match.display_minute ?? null,
+        proposedLivePhase,
+        proposedDisplayMinute,
+      );
+      const nextLivePhase = advanced.live_phase;
+      const nextDisplayMinute = advanced.display_minute;
+      const displayRejected = advanced.display_minute !== proposedDisplayMinute;
+      const nextStoppageTime = displayRejected
+        ? (match.stoppage_time ?? null)
+        : fixture.stoppageTime === undefined
+          ? (match.stoppage_time ?? null)
+          : fixture.stoppageTime;
       const nextLiveHomeScore = typeof fixture.liveScore?.home === "number"
         ? fixture.liveScore.home
         : (match.live_home_score ?? null);

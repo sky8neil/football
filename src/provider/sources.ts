@@ -19,6 +19,15 @@ export function providerForSourceId(sourceId: ProviderSourceId): Provider {
   return PROVIDER_BY_SOURCE_ID[sourceId];
 }
 
+/** Provider → source_id 反查；用于按已冻结赛果来源选择复核源。 */
+export function sourceIdForProvider(provider: string | null | undefined): ProviderSourceId | null {
+  if (provider == null) return null;
+  for (const [sourceId, candidate] of Object.entries(PROVIDER_BY_SOURCE_ID) as [ProviderSourceId, Provider][]) {
+    if (candidate === provider) return sourceId;
+  }
+  return null;
+}
+
 export interface ProviderSourceKey {
   key_id: string;
   api_key: string;

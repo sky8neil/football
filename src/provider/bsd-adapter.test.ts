@@ -38,12 +38,15 @@ describe("BsdAdapter extra scores and live phase", () => {
   it("maps extra-time and penalty shootout scores onto a finished event", async () => {
     const [fixture] = await new BsdAdapter(clientFor([event({
       status: "finished",
+      home_score: 4,
+      away_score: 3,
       extra_time_score: { home: 3, away: 2 },
       penalty_shootout: { home: 4, away: 3 },
     })])).fetchFixturesByDateRange(CSL, "2026-08-08", "2026-08-08");
 
     expect(fixture?.score?.extratime).toEqual({ home: 3, away: 2 });
     expect(fixture?.score?.penalty).toEqual({ home: 4, away: 3 });
+    expect(fixture?.score?.fulltime).toEqual({ home: 1, away: 1 });
     expect(fixture?.fixture.status?.short).toBe("PEN");
     expect(fixture?.live_phase).toBe("pen_ft");
   });
@@ -97,11 +100,14 @@ describe("BsdAdapter extra scores and live phase", () => {
       stage: "final",
       round_number: 7,
       status: "aet",
+      home_score: 4,
+      away_score: 3,
       extra_time_score: { home: 2, away: 1 },
       penalty_shootout: { home: 4, away: 3 },
     })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
 
     expect(fixture?.fixture.status?.short).toBe("AET");
+    expect(fixture?.score?.fulltime).toEqual({ home: 2, away: 2 });
 
     const normalized = normalizeFixture(fixture!, undefined, undefined, "2026_2027");
     expect(normalized.fixture.rawStatus).toBe("AET");

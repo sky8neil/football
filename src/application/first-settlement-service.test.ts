@@ -32,9 +32,9 @@ import {
   type SettlementItemWorker,
 } from "./first-settlement-service.js";
 
-const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const TEN_MINUTES_MS = 10 * 60 * 1000;
 const NOW = new Date("2026-08-09T00:00:00.000Z");
-const FINISH_AT = new Date(NOW.getTime() - FIVE_MINUTES_MS);
+const FINISH_AT = new Date(NOW.getTime() - TEN_MINUTES_MS);
 const RULE = "scoring_v1";
 
 beforeEach(() => vi.useFakeTimers({ now: NOW }));
@@ -992,10 +992,10 @@ describe("FirstSettlementService.start - 不满足条件", () => {
     });
   });
 
-  it("未到 5 分钟保护期 -> not_started SETTLEMENT_NOT_READY，无写入", async () => {
+  it("未到 10 分钟保护期 -> not_started SETTLEMENT_NOT_READY，无写入", async () => {
     const { repo, match } = await setup();
     const service = new FirstSettlementService(repo);
-    const early = new Date(FINISH_AT.getTime() + FIVE_MINUTES_MS - 1000);
+    const early = new Date(FINISH_AT.getTime() + TEN_MINUTES_MS - 1000);
 
     const outcome = await service.start(match.match_id, early, false);
 

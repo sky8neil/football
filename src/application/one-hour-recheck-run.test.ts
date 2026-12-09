@@ -254,8 +254,8 @@ describe("createOneHourRecheckObserver", () => {
       leagueKey: LEAGUE_ID,
       season: "2026",
       seasonId: SEASON_ID,
-      dateFrom: "2026-08-08",
-      dateTo: "2026-08-08",
+      dateFrom: "2026-08-07",
+      dateTo: "2026-08-09",
       jobType: SyncJobType.PostFinishVerify,
       serverNow: NOW,
     });
@@ -430,7 +430,7 @@ describe("副源留档", () => {
 
   it("注入副源方法后，复查记录留下副源原始对象，primary 仍是主源对象", async () => {
     const repo = new InMemoryRepository();
-    const before = makeMatch("00000000-0000-4000-8000-000000000441");
+    const before = makeMatch("00000000-0000-4000-8000-000000000441", { result_provider_used: null });
     await repo.matches.insert(before);
     const primaryFixture = makeApiFixture({
       fixtureId: 1100001,
@@ -466,7 +466,7 @@ describe("副源留档", () => {
 
   it("主源与冻结比分一致、副源不同时仍 passed，且不写复查记录", async () => {
     const repo = new InMemoryRepository();
-    const before = makeMatch("00000000-0000-4000-8000-000000000442");
+    const before = makeMatch("00000000-0000-4000-8000-000000000442", { result_provider_used: null });
     await repo.matches.insert(before);
     const primaryFixture = makeApiFixture({
       fixtureId: 1100001,
@@ -536,7 +536,7 @@ describe("副源留档", () => {
     });
   });
 
-  it("主源不可用时不请求副源", async () => {
+  it("主源不可用时降级到副源", async () => {
     const getFixturesFromSource = vi.fn(async (sourceId: string) => (
       sourceId === "fd" ? [] : [fiveDollarFixture(2200001, 1, 0)]
     ));
@@ -551,12 +551,14 @@ describe("副源留档", () => {
       serverNow: NOW,
     });
 
-    await expect(observe(makeMatch("m-missing"))).resolves.toEqual({ primary: null, secondary: null });
-    expect(getFixturesFromSource).not.toHaveBeenCalledWith("5d", expect.anything());
+    await expect(observe(makeMatch("m-missing", { result_provider_used: null }))).resolves.toMatchObject({
+      primary: { match_status: "finished" },
+    });
+    expect(getFixturesFromSource).toHaveBeenCalledWith("5d", expect.anything());
   });
 });
 
-describe("F34 一小时复查固定主源", () => {
+describe("F34 一小时复查按冻结/主源优先", () => {
   function primaryFixture(home: number, away: number) {
     return makeApiFixture({
       fixtureId: 1100001,
@@ -570,7 +572,7 @@ describe("F34 一小时复查固定主源", () => {
     return { matchProviderMappings: { findByMatchId: async () => [mapping(matchId, "1100001")] } };
   }
 
-  it("5d 失败且 BSD 与冻结比分一致时仍为 primary_unavailable，并按退避后推", async () => {
+  it("5d 失败且 BSD 与冻结比分一致时降级通过（passed）", async () => {
     const repo = new InMemoryRepository();
     const before = makeMatch("00000000-0000-4000-8000-000000000451");
     await repo.matches.insert(before);
@@ -597,19 +599,15 @@ describe("F34 一小时复查固定主源", () => {
       newReviewId: () => REVIEW_ID,
     }, before);
 
-    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
-    expect(action).toBe("primary_unavailable");
-    expect(await repo.matches.findById(before.match_id)).toEqual({
-      ...before,
-      recheck_at: retryAt,
-      recheck_attempts: 1,
-      next_poll_at: retryAt,
-      updated_at: NOW,
+    expect(action).toBe("passed");
+    expect(await repo.matches.findById(before.match_id)).toMatchObject({
+      recheck_status: "passed",
+      next_poll_at: null,
     });
-    expect(getFixturesFromSource).not.toHaveBeenCalledWith("bsd", expect.anything());
+    expect(getFixturesFromSource).toHaveBeenCalledWith("bsd", expect.anything());
   });
 
-  it("5d 失败且 BSD 比分不一致时也不得 passed 或 changed", async () => {
+  it("5d 失败且 BSD 比分不一致时判 changed 并记录复查", async () => {
     const repo = new InMemoryRepository();
     const before = makeMatch("00000000-0000-4000-8000-000000000452");
     await repo.matches.insert(before);
@@ -635,16 +633,10 @@ describe("F34 一小时复查固定主源", () => {
       newReviewId: () => REVIEW_ID,
     }, before);
 
-    expect(action).toBe("primary_unavailable");
-    const retryAt = new Date(NOW.getTime() + 5 * 60_000);
-    expect(await repo.matches.findById(before.match_id)).toEqual({
-      ...before,
-      recheck_at: retryAt,
-      recheck_attempts: 1,
-      next_poll_at: retryAt,
-      updated_at: NOW,
-    });
-    expect(await repo.resultReviews.findByMatchId(before.match_id)).toEqual([]);
+    expect(action).toBe("changed");
+    const reviews = await repo.resultReviews.findByMatchId(before.match_id);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]?.raw_payloads.primary).toBeTruthy();
   });
 
   it("主源 5d 可用且比分一致时判 passed", async () => {
@@ -702,7 +694,7 @@ describe("F34 一小时复查固定主源", () => {
 
   it("getPrimaryResultSource 返回 null 时不抛异常，结果为 primary_unavailable", async () => {
     const repo = new InMemoryRepository();
-    const before = makeMatch("00000000-0000-4000-8000-000000000455");
+    const before = makeMatch("00000000-0000-4000-8000-000000000455", { result_provider_used: null });
     await repo.matches.insert(before);
     const getFixturesFromSource = vi.fn(async () => [primaryFixture(2, 1)]);
     const log = vi.fn();

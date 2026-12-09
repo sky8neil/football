@@ -50,17 +50,20 @@ export function liveSyncStaleDecision(
   };
 }
 
-/** 33.2：server_now >= period_anchor_at + 150min 且仍 live -> open；无 anchor 无法判定返回 null。 */
+/** 33.2：server_now >= period_anchor_at + 阈值 且仍 live -> open；无 anchor 无法判定返回 null。 */
 export function liveTooLongDecision(
   status: MatchStatus,
   periodAnchorAt: Date | null,
   now: Date,
+  isKnockout = false,
 ): AnomalyDecision | null {
   if (periodAnchorAt === null) {
     return null;
   }
-  const tooLongMs =
-    FIXED_CONFIG_V1.LIVE_TOO_LONG_AFTER_KICKOFF_MINUTES * 60_000;
+  const thresholdMinutes = isKnockout
+    ? FIXED_CONFIG_V1.LIVE_TOO_LONG_AFTER_KICKOFF_MINUTES_KNOCKOUT
+    : FIXED_CONFIG_V1.LIVE_TOO_LONG_AFTER_KICKOFF_MINUTES;
+  const tooLongMs = thresholdMinutes * 60_000;
   const tooLong =
     now.getTime() >= periodAnchorAt.getTime() + tooLongMs;
   if (status === MatchStatus.Live && tooLong) {

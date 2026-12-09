@@ -142,7 +142,7 @@ describe("Provider schedule discovery", () => {
       const next = (await repo.matches.findById(nextMapping.match_id))!;
       expect(next.canonical_match_id).toBe(next.match_id);
       expect((await repo.matches.findById(candidate.match_id))!.superseded_by).toBeNull();
-      expect(warn).toHaveBeenCalledWith("[match_identity_needs_review]", expect.objectContaining({ reason, provider_match_id: String(id + 1), candidate_match_ids: expect.arrayContaining([candidate.match_id]) }));
+      expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual(expect.objectContaining({ event: "match_identity_needs_review", reason, provider_match_id: String(id + 1), candidate_match_ids: expect.arrayContaining([candidate.match_id]) }));
     } finally { warn.mockRestore(); }
   });
 
@@ -159,7 +159,7 @@ describe("Provider schedule discovery", () => {
         await repo.matches.update({ ...candidate, match_status: MatchStatus.Finished });
         await service.applyFixture(makeApiFixture({ fixtureId: 1190501, statusShort: "NS" }), {}, NOW);
       }
-      expect(warn.mock.calls.filter(([label]) => label === "[match_identity_needs_review]")).toHaveLength(1);
+      expect(warn.mock.calls.filter(([line]) => (JSON.parse(line as string) as { event?: string }).event === "match_identity_needs_review")).toHaveLength(1);
     } finally { warn.mockRestore(); }
   });
 
@@ -504,7 +504,7 @@ describe("Provider schedule discovery", () => {
       const afterLive = (await repo.matches.findById((await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1191011"))!.match_id))!;
       expect(afterLive.canonical_match_id).toBe(afterLive.match_id);
       expect((await repo.matches.findById(liveMatch.match_id))?.superseded_by).toBeNull();
-      expect(warn).toHaveBeenCalledWith("[match_identity_needs_review]", expect.objectContaining({ reason: "live_or_anchored_candidate" }));
+      expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual(expect.objectContaining({ event: "match_identity_needs_review", reason: "live_or_anchored_candidate" }));
     } finally {
       warn.mockRestore();
     }

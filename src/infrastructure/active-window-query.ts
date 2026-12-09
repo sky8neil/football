@@ -133,7 +133,8 @@ export function selectActiveWindow(
       for (const match of stale) {
         leagueCounts.set(match.league_id, (leagueCounts.get(match.league_id) ?? 0) + 1);
       }
-      console.warn("[live_match_stale]", {
+      console.warn(JSON.stringify({
+        event: "live_match_stale",
         count: stale.length,
         scheduled_count: stale.filter((match) => match.match_status === MatchStatus.Scheduled).length,
         live_count: stale.filter((match) => match.match_status === MatchStatus.Live).length,
@@ -144,7 +145,7 @@ export function selectActiveWindow(
           kickoff_at: match.kickoff_at.toISOString(),
         })),
         server_now: query.now.toISOString(),
-      });
+      }));
     }
   }
   const filtered = activeWindow(

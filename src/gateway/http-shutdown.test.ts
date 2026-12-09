@@ -117,7 +117,8 @@ describe("shutdownGatewayServer", () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const server = await startGatewayServer({ port: 0, env: POSTGRES_ENV });
     await expect(shutdownGatewayServer(server)).rejects.toThrow("end failed");
-    expect(logged).toHaveBeenCalledWith("end failed");
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('"event":"gateway_close_error"'));
+    expect(logged.mock.calls[0]?.[0]).toEqual(expect.stringContaining("end failed"));
     expect(server.listening).toBe(false);
   });
 });

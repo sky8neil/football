@@ -6,6 +6,7 @@ describe("normalizeBsdPeriod", () => {
     ["1H", "1H"],
     ["1h", "1H"],
     ["1st_half", "1H"],
+    ["1T", "1H"],
     [" 1st_half ", "1H"],
     ["first half", "1H"],
     ["first_half", "1H"],
@@ -13,11 +14,15 @@ describe("normalizeBsdPeriod", () => {
     ["ht", "HT"],
     ["halftime", "HT"],
     ["half-time", "HT"],
+    ["MT", "HT"],
     ["2H", "2H"],
+    ["2T", "2H"],
     ["2nd_half", "2H"],
     ["second half", "2H"],
     ["ET", "ET"],
     ["AET", "ET"],
+    ["ET1", "ET"],
+    ["ET2", "ET"],
     ["extratime", "ET"],
     ["extra_time", "ET"],
     ["extra-time", "ET"],
@@ -48,6 +53,7 @@ describe("bsdPeriodFromStatus", () => {
     expect(bsdPeriodFromStatus("1st_half")).toBe("1H");
     expect(bsdPeriodFromStatus("halftime")).toBe("HT");
     expect(bsdPeriodFromStatus("2nd_half")).toBe("2H");
+    expect(bsdPeriodFromStatus("extratime")).toBe("ET");
     expect(bsdPeriodFromStatus("inprogress")).toBeNull();
     expect(bsdPeriodFromStatus("delayed")).toBeNull();
   });

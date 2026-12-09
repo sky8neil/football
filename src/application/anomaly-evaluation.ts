@@ -1,4 +1,4 @@
-import { FIXED_CONFIG_V1 } from "../domain/config.js";
+import { FIXED_CONFIG_V1, findSupportedLeagueById } from "../domain/config.js";
 import { AnomalyType, MatchStatus } from "../domain/enums.js";
 import { notFoundError, validationError } from "../domain/errors.js";
 import type { Match } from "../domain/types.js";
@@ -131,10 +131,14 @@ export class AnomalyEvaluationService {
         ),
       );
 
+      const league = findSupportedLeagueById(match.league_id);
+      const knockout =
+        league?.is_cup === true || match.league_id === "champions_league";
       const tooLongDecision = liveTooLongDecision(
         match.match_status,
         match.period_anchor_at,
         serverNow,
+        knockout,
       );
       if (tooLongDecision !== null || manualControlActive) {
         results.push(

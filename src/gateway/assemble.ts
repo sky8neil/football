@@ -85,7 +85,7 @@ import { AdminTeamsService } from "../application/admin-teams.js";
 import type { ProviderSourceId, ProviderSourcesConfig } from "../provider/sources.js";
 import type { ProviderRegistry } from "../provider/registry.js";
 import { UserStatus } from "../domain/enums.js";
-import { DomainError, conflictError, validationError } from "../domain/errors.js";
+import { DomainError, conflictError, notFoundError, validationError } from "../domain/errors.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import {
   createInMemoryAdminConsumedJtiStore,
@@ -426,11 +426,13 @@ function logGateway(
   status: number,
   code: string | undefined,
 ): void {
-  if (code === undefined) {
-    console.log(`${requestId} ${path} ${status}`);
-    return;
-  }
-  console.log(`${requestId} ${path} ${status} ${code}`);
+  console.log(JSON.stringify({
+    event: "gateway_request",
+    request_id: requestId,
+    path,
+    status,
+    code: code ?? null,
+  }));
 }
 
 const DEFAULT_ADMIN_CONSUMED_JTIS = createInMemoryAdminConsumedJtiStore();
@@ -1289,17 +1291,19 @@ export async function handleGatewayRequest(
       return result;
     }
 
-    throw validationError("不支持的请求");
+    // 未匹配任何路由：404（不是参数校验错误，避免扫描器把 422 当“参数错误”继续探测）。
+    throw notFoundError("ROUTE");
   } catch (err) {
     const mapped = mapErrorToHttp(err, requestId);
     if (mapped.status === 500 || mapped.status === 503) {
-      console.error({
+      console.error(JSON.stringify({
+        event: "gateway_error",
         request_id: requestId,
         path,
         status: mapped.status,
         message: err instanceof Error ? err.message : String(err),
         details: err instanceof DomainError ? err.details : null,
-      });
+      }));
     }
     logGateway(requestId, path, mapped.status, mapped.body.code);
     return mapped;

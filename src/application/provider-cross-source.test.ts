@@ -160,7 +160,8 @@ describe("ensureCrossSourceMatchMapping", () => {
     await ensureWithFreshModule(repo, fixture({ providerMatchId: "provider-match-2" }), NOW);
 
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith("[team_mapping_missing]", {
+    expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual({
+      event: "team_mapping_missing",
       league_id: "4160026622",
       provider: "5dollar",
       provider_team_id: "provider-home",
@@ -180,7 +181,8 @@ describe("ensureCrossSourceMatchMapping", () => {
     await ensureWithFreshModule(repo, fixture(), NOW);
 
     expect(warn).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenNthCalledWith(1, "[team_mapping_missing]", {
+    expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual({
+      event: "team_mapping_missing",
       league_id: "4160026622",
       provider: "5dollar",
       provider_team_id: "provider-home",
@@ -189,7 +191,8 @@ describe("ensureCrossSourceMatchMapping", () => {
       provider_match_id: "provider-match-1",
       season: "2026",
     });
-    expect(warn).toHaveBeenNthCalledWith(2, "[team_mapping_missing]", {
+    expect(JSON.parse(warn.mock.calls[1]![0] as string)).toEqual({
+      event: "team_mapping_missing",
       league_id: "4160026622",
       provider: "5dollar",
       provider_team_id: "provider-away",
@@ -219,11 +222,13 @@ describe("ensureCrossSourceMatchMapping", () => {
     await ensureWithFreshModule(repo, fixture({ provider: "sportapi", leagueProviderId: "85" }), NOW);
 
     expect(warn).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenNthCalledWith(1, "[team_mapping_missing]", expect.objectContaining({
+    expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual(expect.objectContaining({
+      event: "team_mapping_missing",
       provider: "5dollar",
       provider_team_id: "provider-home",
     }));
-    expect(warn).toHaveBeenNthCalledWith(2, "[team_mapping_missing]", expect.objectContaining({
+    expect(JSON.parse(warn.mock.calls[1]![0] as string)).toEqual(expect.objectContaining({
+      event: "team_mapping_missing",
       provider: "sportapi",
       provider_team_id: "provider-home",
     }));

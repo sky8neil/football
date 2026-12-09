@@ -13,19 +13,26 @@ export function normalizeBsdPeriod(value: unknown): BsdCanonicalPeriod | null {
   const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, "_");
   switch (normalized) {
     case "1H":
+    case "1T":
     case "1ST_HALF":
     case "FIRST_HALF":
       return "1H";
     case "HT":
+    case "MT":
     case "HALF_TIME":
     case "HALFTIME":
       return "HT";
     case "2H":
+    case "2T":
     case "2ND_HALF":
     case "SECOND_HALF":
       return "2H";
     case "ET":
     case "AET":
+    case "ET1":
+    case "ET2":
+    case "ET_1":
+    case "ET_2":
     case "EXTRA_TIME":
     case "EXTRATIME":
       return "ET";
@@ -57,6 +64,10 @@ export function bsdPeriodFromStatus(status: unknown): BsdCanonicalPeriod | null 
       return "HT";
     case "2nd_half":
       return "2H";
+    case "extratime":
+    case "extra_time":
+      return "ET";
+    // 注意：inprogress 不区分上下半场/加时，交由 deriveBsdLivePhase 结合分钟推断。
     default:
       return null;
   }

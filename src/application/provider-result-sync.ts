@@ -166,6 +166,31 @@ async function resolveInvalidFinalScoreAnomaly(
   );
 }
 
+async function resolveLiveTooLongAnomaly(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: ProviderResultFixture,
+  serverNow: Date,
+): Promise<void> {
+  // 冻结 Finished 时立即关闭 LIVE_TOO_LONG，避免仍以阻塞异常身份让结算 timer 跳过、
+  // 把 worker 拖进 30 分钟空闲（等 post_finish_verify 解除已经太晚）。
+  await persistAnomalyInTransaction(
+    tx,
+    match.match_id,
+    AnomalyType.LiveTooLong,
+    {
+      open: false,
+      blocking: true,
+      resolve: {
+        resolution: "match_finished",
+        resolvedAt: serverNow,
+      },
+    },
+    providerScoreDetails(fixture, match),
+    serverNow,
+  );
+}
+
 async function resolveProviderResultConflictAnomaly(
   tx: UnitOfWork,
   match: Match,
@@ -369,6 +394,7 @@ export class ProviderResultSyncService {
 
       const latest = await tx.matchResults.findLatestByMatch(match.match_id);
       assertResultLedger(match, latest);
+      await resolveLiveTooLongAnomaly(tx, match, fixture, serverNow);
       await resolveInvalidFinalScoreAnomaly(tx, match, fixture, serverNow);
 
       if (

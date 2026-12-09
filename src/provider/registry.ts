@@ -250,6 +250,10 @@ export class ProviderRegistry {
   /** 按轮记录已失败或配额耗尽的源，防止同一 tick 内后续联赛被节流键阻断降级。 */
   private tickUnavailableByJob: Map<ProviderBudgetJob, Map<ProviderSourceId, { reason: string; error?: unknown }>> | null = null;
   private readonly slotUnavailableByJob = new Map<string, Map<ProviderSourceId, { reason: string; error?: unknown }>>();
+  /** 跨 tick 短路：5xx/网络级失败后 60s 内不再优先选中该源，避免每个 tick 反复撞墙。 */
+  private readonly crossTickUnavailable = new Map<string, { reason: string; untilMs: number }>();
+  /** 跨 tick 熔断窗口。 */
+  private static readonly CROSS_TICK_UNAVAILABLE_MS = 60_000;
   /** 请求成功只登记候选；批次满足完成条件后由 commitPendingLeagueSuccess 推进业务完成时间。 */
   private readonly pendingLeagueSuccess = new Map<string, {
     sourceId: ProviderSourceId;
@@ -748,6 +752,7 @@ export class ProviderRegistry {
       );
       if (isSourceLevelFailure) {
         this.markSourceUnavailable(jobType, now, selected.source.source_id, fallbackReason, error);
+        this.markCrossTickUnavailable(jobType, now, selected.source.source_id, fallbackReason, error);
       }
       const unavailable = this.unavailableSourcesForSlot(jobType, now);
       unavailable.set(selected.source.source_id, fallbackReason);
@@ -977,7 +982,35 @@ export class ProviderRegistry {
     if (slotMap) {
       for (const [sourceId, entry] of slotMap) unavailable.set(sourceId, entry.reason);
     }
+    const nowMs = now.getTime();
+    for (const [key, entry] of this.crossTickUnavailable) {
+      if (entry.untilMs <= nowMs) {
+        this.crossTickUnavailable.delete(key);
+        continue;
+      }
+      const separator = key.indexOf(":");
+      const keyJob = key.slice(0, separator);
+      const sourceId = key.slice(separator + 1) as ProviderSourceId;
+      if (keyJob === jobType && !unavailable.has(sourceId)) {
+        unavailable.set(sourceId, entry.reason);
+      }
+    }
     return unavailable;
+  }
+
+  private markCrossTickUnavailable(
+    jobType: ProviderBudgetJob,
+    now: Date,
+    sourceId: ProviderSourceId,
+    reason: string,
+    error?: unknown,
+  ): void {
+    // 仅对服务端级故障熔断；4xx/数据格式错误属于上游数据问题，重试意义不同。
+    if (!(error instanceof ProviderHttpError) || error.status < 500) return;
+    this.crossTickUnavailable.set(`${jobType}:${sourceId}`, {
+      reason,
+      untilMs: now.getTime() + ProviderRegistry.CROSS_TICK_UNAVAILABLE_MS,
+    });
   }
 
   private markSourceUnavailable(

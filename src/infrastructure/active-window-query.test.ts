@@ -189,7 +189,8 @@ describe("buildActiveWindowFilters", () => {
         .toEqual([exactBoundary]);
       // 滞留告警按轮聚合成一条，避免滞留场次多时刷爆日志。
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith("[live_match_stale]", {
+      expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual({
+        event: "live_match_stale",
         count: 3,
         scheduled_count: 2,
         live_count: 1,

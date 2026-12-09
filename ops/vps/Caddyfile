@@ -18,6 +18,10 @@ api.example.com {
 	@health path /health
 	respond @health 404
 
+	# 拦截扫描器常探测的敏感路径（项目公开/管理 API 前缀为 /v1/* 与 /admin/*）。
+	@blocked path /.env /.env.* /.git/* /phpinfo.php /*.php
+	respond @blocked 404
+
 	redir /admin /admin/ 308
 	@admin path /admin/*
 	handle @admin {

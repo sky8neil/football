@@ -2,12 +2,36 @@ import { describe, expect, it } from "vitest";
 import { MatchLivePhase, MatchStatus } from "../domain/enums.js";
 import {
   PERIOD_START_REWRITE_THRESHOLD_MS,
+  advanceLiveState,
   derivePeriodStartedAt,
   resolveDisplayMinute,
   shouldReplacePeriodStartedAt,
 } from "./live-minute.js";
 
 const NOW = new Date("2026-12-01T20:10:30.000Z");
+
+describe("advanceLiveState", () => {
+  it("阶段只前进、同阶段分钟不回退", () => {
+    expect(advanceLiveState(MatchLivePhase.FirstHalf, 45, MatchLivePhase.Halftime, null))
+      .toEqual({ live_phase: MatchLivePhase.Halftime, display_minute: null });
+    expect(advanceLiveState(MatchLivePhase.Halftime, null, MatchLivePhase.FirstHalf, 46))
+      .toEqual({ live_phase: MatchLivePhase.Halftime, display_minute: null });
+    expect(advanceLiveState(MatchLivePhase.EtFirstHalf, 105, MatchLivePhase.EtFirstHalf, 92))
+      .toEqual({ live_phase: MatchLivePhase.EtFirstHalf, display_minute: 105 });
+    expect(advanceLiveState(MatchLivePhase.EtFirstHalf, 105, MatchLivePhase.EtSecondHalf, 106))
+      .toEqual({ live_phase: MatchLivePhase.EtSecondHalf, display_minute: 106 });
+  });
+
+  it("null 不得覆盖已有阶段", () => {
+    expect(advanceLiveState(MatchLivePhase.SecondHalf, 72, null, null))
+      .toEqual({ live_phase: MatchLivePhase.SecondHalf, display_minute: 72 });
+  });
+
+  it("允许补时口径切换（93′ → display 90 + stoppage）", () => {
+    expect(advanceLiveState(MatchLivePhase.SecondHalf, 93, MatchLivePhase.SecondHalfStoppage, 90))
+      .toEqual({ live_phase: MatchLivePhase.SecondHalfStoppage, display_minute: 90 });
+  });
+});
 
 describe("derivePeriodStartedAt", () => {
   it("back-computes the period start from the provider minute", () => {

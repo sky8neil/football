@@ -22,7 +22,7 @@ import {
 import type { ProviderHttpRequestOptions } from "./adapter.js";
 
 /** 仅传输层超时，不进入业务判断（loader/sync 的 retry 与窗口仍由调用方决定）。 */
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 8_000;
 
 /** P1-3：可重试的瞬时 HTTP 状态（其余 4xx/5xx 不重试）。 */
 const TRANSIENT_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 502, 503, 504, 525]);
@@ -40,7 +40,7 @@ export interface FetchProviderHttpClientOptions {
   baseUrl?: string;
   authHeaderName?: string;
   authScheme?: "raw" | "token" | "bearer";
-  /** 仅传输层超时，不进入业务判断。默认 10_000ms。 */
+  /** 仅传输层超时，不进入业务判断。默认 8_000ms。 */
   timeoutMs?: number;
   /** 可注入，测试用 fake。默认 Node 内置全局 fetch。 */
   fetchImpl?: typeof fetch;
@@ -48,7 +48,7 @@ export interface FetchProviderHttpClientOptions {
   defaultHeaders?: Record<string, string>;
   /** 瞬时故障（超时/断连/408/502/503/504/525）最大重试次数，默认 1。 */
   transientRetryMaxAttempts?: number;
-  /** 瞬时故障重试等待时间（毫秒），默认 5_000（5 秒）。 */
+  /** 瞬时故障重试等待时间（毫秒），默认 1_500。 */
   transientRetryDelayMs?: number;
   /** 可注入等待函数，供测试 mock；默认 setTimeout。 */
   sleepImpl?: (ms: number) => Promise<void>;
@@ -95,7 +95,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     this.onResponse = options.onResponse;
     this.defaultHeaders = options.defaultHeaders ?? {};
     this.transientRetryMaxAttempts = Math.max(0, options.transientRetryMaxAttempts ?? 1);
-    this.transientRetryDelayMs = Math.max(0, options.transientRetryDelayMs ?? 5_000);
+    this.transientRetryDelayMs = Math.max(0, options.transientRetryDelayMs ?? 1_500);
     this.sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise<void>((resolve) => {
       setTimeout(resolve, ms);
     }));

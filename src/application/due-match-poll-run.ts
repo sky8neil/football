@@ -215,7 +215,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       polled += 1;
       let observation: MatchPollObservation | null;
       try {
-        observation = guardSportApiObservation(match, await deps.observe(match));
+        observation = guardExtraTimeObservation(match, await deps.observe(match));
       } catch (error) {
         errors.push(error);
         continue;
@@ -244,7 +244,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
           let fallbackObservation: MatchPollObservation | null = null;
           if (deps.observeFallback !== undefined) {
             try {
-              fallbackObservation = guardSportApiObservation(
+              fallbackObservation = guardExtraTimeObservation(
                 match,
                 await deps.observeFallback(match),
               );
@@ -406,15 +406,23 @@ function selectRecheckMatchesForTick(
   return allowed;
 }
 
-function guardSportApiObservation(
+function guardExtraTimeObservation(
   match: Match,
   observed: MatchPollObservation | null,
 ): MatchPollObservation | null {
-  if (observed?.provider !== "sportapi") return observed;
+  if (observed?.provider !== "sportapi" && observed?.provider !== "bsd") return observed;
   const aetPen = [observed.status_code, observed.live_phase].some(
-    (value) => typeof value === "string" && /^(AET|PENS|PEN|PEN_FT)$/i.test(value),
+    (value) => typeof value === "string" && /^(AET|PENS|PEN|PEN_FT|PENALTIES)$/i.test(value),
   );
   if (!aetPen) return observed;
+  if (
+    observed.provider === "bsd" &&
+    typeof observed.regular_home_score === "number" &&
+    typeof observed.regular_away_score === "number"
+  ) {
+    // BSD adapter 已把 120′ 总分换算为 90′ 常规比分，可直接采用。
+    return observed;
+  }
   if (typeof match.regular_home_score === "number" && typeof match.regular_away_score === "number") {
     return {
       ...observed,

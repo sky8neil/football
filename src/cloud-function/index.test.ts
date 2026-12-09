@@ -424,7 +424,7 @@ describe("createCloudFunctionHandler request_id and envelope", () => {
     expect((response.result.body as { code: string }).code).toBe("MATCH_NOT_FOUND");
   });
 
-  it("returns the same unknown-path envelope as handleGatewayRequest (422)", async () => {
+  it("returns the same unknown-path envelope as handleGatewayRequest (404)", async () => {
     const { handler } = realAssemble();
     const viaCloud = await handler(
       { method: "GET", path: "/v1/unknown" },
@@ -445,13 +445,13 @@ describe("createCloudFunctionHandler request_id and envelope", () => {
       rate_limiter: new InMemoryRateLimiter(),
     });
     expect(viaCloud.result.status).toBe(viaAssemble.status);
-    expect(viaCloud.result.status).toBe(422);
+    expect(viaCloud.result.status).toBe(404);
     expect(viaCloud.result.body).toEqual(expect.objectContaining({
-      code: "VALIDATION_ERROR",
+      code: "ROUTE_NOT_FOUND",
       request_id: expect.any(String),
     }));
     expect(viaAssemble.body).toEqual(expect.objectContaining({
-      code: "VALIDATION_ERROR",
+      code: "ROUTE_NOT_FOUND",
     }));
   });
 

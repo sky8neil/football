@@ -8,7 +8,7 @@ import {
   type MatchPollObservation,
   type MatchPollScheduleChange,
 } from "./match-poll-scheduler.js";
-import { derivePeriodStartedAt, shouldReplacePeriodStartedAt } from "./live-minute.js";
+import { advanceLiveState, derivePeriodStartedAt, isLiveKickoffAllowed, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
@@ -326,7 +326,23 @@ export async function applyMatchPollSchedule(
     (match.match_status === MatchStatus.Scheduled || match.match_status === MatchStatus.Live) &&
     isLivePollObservation(observed)
   ) {
-    applyLivePollFields(match, observed, now, fields);
+    if (match.match_status !== MatchStatus.Live && !isLiveKickoffAllowed(
+      fields.kickoff_at instanceof Date ? fields.kickoff_at : match.kickoff_at,
+      now,
+    )) {
+      // 上游假 live：只记录观测，不切 live、不提前封盘。
+      fields.provider_last_observed ??= buildProviderLastObserved(match, observed, now);
+      log?.({
+        event: "live_before_kickoff",
+        match_id: match.match_id,
+        provider: observed.provider ?? null,
+        kickoff_at: match.kickoff_at.toISOString(),
+        observed_at: now.toISOString(),
+        display_minute: observed.display_minute ?? null,
+      });
+    } else {
+      applyLivePollFields(match, observed, now, fields);
+    }
   }
 
   if (Object.keys(fields).length === 0) return change;
@@ -388,13 +404,25 @@ function applyLivePollFields(
   if ((match.period_anchor_at ?? null) === null && match.kickoff_at instanceof Date) {
     fields.period_anchor_at = match.kickoff_at;
   }
-  if (observed.live_phase !== undefined && observed.live_phase !== match.live_phase) {
-    fields.live_phase = observed.live_phase;
+  const proposedPhase = observed.live_phase !== undefined ? observed.live_phase : (match.live_phase ?? null);
+  const proposedMinute = observed.display_minute !== undefined ? observed.display_minute : (match.display_minute ?? null);
+  const advanced = advanceLiveState(
+    match.live_phase ?? null,
+    match.display_minute ?? null,
+    proposedPhase,
+    proposedMinute,
+  );
+  if (observed.live_phase !== undefined && advanced.live_phase !== match.live_phase) {
+    fields.live_phase = advanced.live_phase;
   }
-  if (observed.display_minute !== undefined && observed.display_minute !== match.display_minute) {
-    fields.display_minute = observed.display_minute;
+  if (observed.display_minute !== undefined && advanced.display_minute !== match.display_minute) {
+    fields.display_minute = advanced.display_minute;
   }
-  if (observed.stoppage_time !== undefined && observed.stoppage_time !== match.stoppage_time) {
+  if (
+    observed.stoppage_time !== undefined &&
+    advanced.display_minute === proposedMinute &&
+    observed.stoppage_time !== match.stoppage_time
+  ) {
     fields.stoppage_time = observed.stoppage_time;
   }
   if (
@@ -407,8 +435,8 @@ function applyLivePollFields(
     fields.live_away_score = observed.live_away_score;
     fields.live_score_updated_at = now;
   }
-  const effectivePhase = observed.live_phase !== undefined ? observed.live_phase : (match.live_phase ?? null);
-  const effectiveMinute = observed.display_minute !== undefined ? observed.display_minute : (match.display_minute ?? null);
+  const effectivePhase = advanced.live_phase;
+  const effectiveMinute = advanced.display_minute;
   const periodStartedAt = derivePeriodStartedAt(effectivePhase, effectiveMinute, now);
   if (shouldReplacePeriodStartedAt(
     match.period_started_at,

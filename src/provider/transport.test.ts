@@ -69,7 +69,7 @@ function createClient(
   return new FetchProviderHttpClient({
     apiKey: TEST_API_KEY,
     fetchImpl,
-    // 单元测试默认不真正等待 5 秒；重试用例可显式注入 spy。
+    // 单元测试默认不真正等待 1.5 秒；重试用例可显式注入 spy。
     sleepImpl: async () => {},
     ...options,
   });
@@ -427,7 +427,7 @@ describe("FetchProviderHttpClient 瞬时故障重试 (P1-3)", () => {
     expect(isTransientTransportError(new ProviderDataError("bad json"))).toBe(false);
   });
 
-  it("超时后等待 5000ms 重试一次并成功，日志不含 apiKey", async () => {
+  it("超时后等待 1500ms 重试一次并成功，日志不含 apiKey", async () => {
     const sleepImpl = vi.fn(async () => {});
     const onRetry = vi.fn();
     let calls = 0;
@@ -442,10 +442,10 @@ describe("FetchProviderHttpClient 瞬时故障重试 (P1-3)", () => {
 
     expect(calls).toBe(2);
     expect(sleepImpl).toHaveBeenCalledTimes(1);
-    expect(sleepImpl).toHaveBeenCalledWith(5000);
+    expect(sleepImpl).toHaveBeenCalledWith(1500);
     expect(onRetry).toHaveBeenCalledWith({
       attempt: 1,
-      delay_ms: 5000,
+      delay_ms: 1500,
       error: expect.stringMatching(/provider timeout/i),
       path: "fixtures",
     });
@@ -465,7 +465,7 @@ describe("FetchProviderHttpClient 瞬时故障重试 (P1-3)", () => {
     await expect(client.getJson("fixtures", {})).resolves.toEqual({ ok: true });
 
     expect(calls).toBe(2);
-    expect(sleepImpl).toHaveBeenCalledWith(5000);
+    expect(sleepImpl).toHaveBeenCalledWith(1500);
   });
 
   it("连续 2 次超时后直接抛出，不无限重试", async () => {

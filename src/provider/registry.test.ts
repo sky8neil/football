@@ -1386,7 +1386,7 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
       event: "provider_transient_retry",
       source_id: "bsd",
       attempt: 1,
-      delay_ms: 5_000,
+      delay_ms: 1_500,
     }));
     expect(JSON.stringify(log.mock.calls)).not.toContain("bsd-secret-key");
   });

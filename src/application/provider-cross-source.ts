@@ -199,7 +199,8 @@ function warnMissingTeamMapping(provider: Provider, fixture: NormalizedFixture, 
   if (warnedMissingTeamMappings.has(key)) return;
   warnedMissingTeamMappings.add(key);
 
-  console.warn("[team_mapping_missing]", {
+  console.warn(JSON.stringify({
+    event: "team_mapping_missing",
     league_id: fixture.leagueProviderId,
     provider,
     provider_team_id: providerTeamId,
@@ -207,7 +208,7 @@ function warnMissingTeamMapping(provider: Provider, fixture: NormalizedFixture, 
     side,
     provider_match_id: fixture.providerMatchId,
     season: fixture.season,
-  });
+  }));
 }
 
 async function persistMissingTeamMappingAnomaly(

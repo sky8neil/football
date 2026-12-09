@@ -187,21 +187,45 @@ function deriveLiveDisplay(
   kind: ProviderFixtureStatus["kind"],
   short: string | null,
   elapsed: number | null,
-): { live_phase: MatchLivePhase | null; display_minute: number | null } {
-  if (kind !== "live") return { live_phase: null, display_minute: null };
+  isKnockout: boolean,
+): { live_phase: MatchLivePhase | null; display_minute: number | null; stoppage_time: number | null } {
+  if (kind !== "live") return { live_phase: null, display_minute: null, stoppage_time: null };
   const upper = (short ?? "").toUpperCase();
   const minute = typeof elapsed === "number" && Number.isFinite(elapsed) ? elapsed : null;
-  if (upper === "HT") return { live_phase: "halftime", display_minute: null };
-  if (upper === "P") return { live_phase: "penalties", display_minute: minute };
-  if (upper === "1H") return { live_phase: "first_half", display_minute: minute };
-  if (upper === "2H") return { live_phase: "second_half", display_minute: minute };
-  if (upper === "ET") {
-    return { live_phase: minute !== null && minute > 105 ? "et_second_half" : "et_first_half", display_minute: minute };
+  if (upper === "HT") return { live_phase: "halftime", display_minute: null, stoppage_time: null };
+  if (upper === "P") return { live_phase: "penalties", display_minute: minute, stoppage_time: null };
+  if (upper === "1H") {
+    if (minute !== null && minute > 45) {
+      return { live_phase: "first_half_stoppage", display_minute: 45, stoppage_time: minute - 45 };
+    }
+    return { live_phase: "first_half", display_minute: minute, stoppage_time: null };
   }
-  if (minute === null) return { live_phase: null, display_minute: null };
-  if (minute <= 45) return { live_phase: "first_half", display_minute: minute };
-  if (minute <= 90) return { live_phase: "second_half", display_minute: minute };
-  return { live_phase: minute <= 105 ? "et_first_half" : "et_second_half", display_minute: minute };
+  if (upper === "2H") {
+    if (minute !== null && minute > 90) {
+      return { live_phase: "second_half_stoppage", display_minute: 90, stoppage_time: minute - 90 };
+    }
+    return { live_phase: "second_half", display_minute: minute, stoppage_time: null };
+  }
+  if (upper === "ET") {
+    return {
+      live_phase: minute !== null && minute > 105 ? "et_second_half" : "et_first_half",
+      display_minute: minute,
+      stoppage_time: null,
+    };
+  }
+  if (minute === null) return { live_phase: null, display_minute: null, stoppage_time: null };
+  if (minute <= 45) return { live_phase: "first_half", display_minute: minute, stoppage_time: null };
+  if (minute <= 90) return { live_phase: "second_half", display_minute: minute, stoppage_time: null };
+  // 非淘汰赛的 90+ 分钟一律是下半场补时（5dollar 联赛直播会返回 91~95）。
+  // 淘汰赛保留加时分支，兼容上游未来用 5dollar 覆盖杯赛加时。
+  if (!isKnockout) {
+    return { live_phase: "second_half_stoppage", display_minute: 90, stoppage_time: minute - 90 };
+  }
+  return {
+    live_phase: minute <= 105 ? "et_first_half" : "et_second_half",
+    display_minute: minute,
+    stoppage_time: null,
+  };
 }
 
 export function normalizeFixture(
@@ -335,6 +359,7 @@ export function normalizeFixture(
     status.kind,
     typeof rawStatus === "string" ? rawStatus : null,
     typeof elapsedRaw === "number" && Number.isFinite(elapsedRaw) ? elapsedRaw : null,
+    registeredLeague?.is_cup === true || registeredLeague?.league_id === "champions_league",
   );
 
   const kickoff = parseKickoff(
@@ -456,7 +481,7 @@ export function normalizeFixture(
       stoppageTime:
         typeof raw.stoppage_time === "number" && Number.isFinite(raw.stoppage_time)
           ? raw.stoppage_time
-          : null,
+          : derivedDisplay.stoppage_time,
       extraScore: readScorePeriod(raw.score?.extratime),
       penaltyScore: readScorePeriod(raw.score?.penalty),
     },

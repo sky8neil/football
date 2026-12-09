@@ -496,15 +496,15 @@ export class ProviderTeamSyncService {
             if (firstError === undefined) firstError = error;
             if (deferredError === undefined && error instanceof ProviderBudgetDeferredError) deferredError = error;
           }
-          console.warn(
-            req.isSecondaryProbe ? "[provider_team_sync_season_probe_failed]" : "[provider_team_sync_league_failed]",
-            {
-              job_type: jobType,
-              league_id: league.league_id,
-              season_id: req.seasonId,
-              error: error instanceof Error ? error.message : String(error),
-            },
-          );
+          console.warn(JSON.stringify({
+            event: req.isSecondaryProbe
+              ? "provider_team_sync_season_probe_failed"
+              : "provider_team_sync_league_failed",
+            job_type: jobType,
+            league_id: league.league_id,
+            season_id: req.seasonId,
+            error: error instanceof Error ? error.message : String(error),
+          }));
         }
       }
     }

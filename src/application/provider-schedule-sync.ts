@@ -533,7 +533,8 @@ export class ProviderScheduleSyncService {
         const key = `${provider}:${fixture.providerMatchId}`;
         if (!warnedMatchIdentities.has(key)) {
           warnedMatchIdentities.add(key);
-          console.warn("[match_identity_needs_review]", {
+          console.warn(JSON.stringify({
+            event: "match_identity_needs_review",
             league_id: match.league_id,
             season_id: match.season_id,
             round_id: match.round_id,
@@ -547,7 +548,7 @@ export class ProviderScheduleSyncService {
               : liveOrAnchored
                 ? "live_or_anchored_candidate"
                 : "terminal_candidate",
-          });
+          }));
         }
       }
       await tx.matches.insert(match);

@@ -13,6 +13,7 @@ import type { AppRepository } from "../infrastructure/repositories.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { ProviderSourceId } from "../provider/sources.js";
+import { sourceIdForProvider } from "../provider/sources.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { ProviderBudgetDeniedError } from "../provider/budget.js";
 import { ProviderDataError, ProviderHttpError } from "../provider/http.js";
@@ -26,6 +27,8 @@ import {
   type OneHourRecheckResult,
   type OneHourRecheckSecondary,
 } from "./result-recheck-service.js";
+
+const DAY_MS = 86_400_000;
 
 export interface OneHourRecheckSources {
   primary: OneHourRecheckPrimary | null;
@@ -130,48 +133,95 @@ async function observeOneHourRecheck(
     return unavailable(deps, match.match_id, "league_unknown");
   }
 
-  const fixtures = await loadLeagueDayFixtures(
-    deps,
-    fixturesByLeagueDay,
-    match,
-    league.api_football_league_id,
-  );
-  const raw = await findFixtureForMatch({
-    repo: deps.repo,
-    match,
-    fixtures,
-    serverNow: deps.serverNow,
-  });
-  if (raw === undefined) {
-    return unavailable(deps, match.match_id, "fixture_not_found");
+  const sources = candidateRecheckSources(deps, match, league.league_id);
+  if (sources.length === 0) {
+    deps.log?.({
+      event: "one_hour_recheck_primary_source_unknown",
+      match_id: match.match_id,
+      league_id: match.league_id,
+    });
+    return { primary: null, secondary: null };
   }
 
-  const normalized = normalizeFixture(raw, undefined, deps.serverNow, match.season_id);
-  if (normalized.entityFailed) {
-    return unavailable(deps, match.match_id, "entity_failed");
+  let firstError: unknown;
+  let failureReason: string | null = null;
+  for (const sourceId of sources) {
+    let fixtures: readonly ApiFootballFixture[];
+    try {
+      fixtures = await loadLeagueDayFixtures(
+        deps,
+        fixturesByLeagueDay,
+        match,
+        league.api_football_league_id,
+        sourceId,
+      );
+    } catch (error) {
+      if (firstError === undefined) firstError = error;
+      continue;
+    }
+    const raw = await findFixtureForMatch({
+      repo: deps.repo,
+      match,
+      fixtures,
+      serverNow: deps.serverNow,
+    });
+    if (raw === undefined) continue;
+
+    const normalized = normalizeFixture(raw, undefined, deps.serverNow, match.season_id);
+    if (normalized.entityFailed) {
+      failureReason = "entity_failed";
+      continue;
+    }
+
+    const matchStatus = recheckMatchStatus(normalized.fixture.status.kind);
+    if (matchStatus === null) {
+      failureReason = "unexpected_status";
+      continue;
+    }
+
+    const home = normalized.fixture.fulltime?.home;
+    const away = normalized.fixture.fulltime?.away;
+    if (matchStatus === "finished" && (typeof home !== "number" || typeof away !== "number")) {
+      failureReason = "missing_score";
+      continue;
+    }
+
+    return {
+      primary: {
+        provider: normalized.fixture.provider ?? "unknown",
+        match_status: matchStatus,
+        regular_home_score: typeof home === "number" ? home : null,
+        regular_away_score: typeof away === "number" ? away : null,
+        raw,
+      },
+      secondary: null,
+    };
   }
 
-  const matchStatus = recheckMatchStatus(normalized.fixture.status.kind);
-  if (matchStatus === null) {
-    return unavailable(deps, match.match_id, "unexpected_status");
-  }
+  if (firstError !== undefined) throw firstError;
+  return unavailable(deps, match.match_id, failureReason ?? "fixture_not_found");
+}
 
-  const home = normalized.fixture.fulltime?.home;
-  const away = normalized.fixture.fulltime?.away;
-  if (matchStatus === "finished" && (typeof home !== "number" || typeof away !== "number")) {
-    return unavailable(deps, match.match_id, "missing_score");
+/**
+ * 复核源优先级：先冻结赛果实际来源，再联赛 result 主源，最后有映射的 secondary/fallback。
+ * 绝不用 fd：它在 sources.ts 中是 archive_only（6 req/min）。
+ */
+function candidateRecheckSources(
+  deps: OneHourRecheckObserverDeps,
+  match: Match,
+  leagueId: string,
+): ProviderSourceId[] {
+  const ids: ProviderSourceId[] = [];
+  const frozen = sourceIdForProvider(match.result_provider_used ?? match.result_provider ?? null);
+  if (frozen !== null) ids.push(frozen);
+  const primary = deps.client.getPrimaryResultSource(leagueId);
+  if (primary !== null) ids.push(primary);
+  for (const entry of deps.client.getResultComparisonSources?.(leagueId) ?? []) {
+    if ((entry.role === "secondary" || entry.role === "fallback") && entry.sourceId !== "fd") {
+      ids.push(entry.sourceId);
+    }
   }
-
-  return {
-    primary: {
-      provider: normalized.fixture.provider ?? "unknown",
-      match_status: matchStatus,
-      regular_home_score: typeof home === "number" ? home : null,
-      regular_away_score: typeof away === "number" ? away : null,
-      raw,
-    },
-    secondary: null,
-  };
+  return [...new Set(ids)];
 }
 
 function unavailable(
@@ -211,28 +261,30 @@ function loadLeagueDayFixtures(
   fixturesByLeagueDay: Map<string, Promise<readonly ApiFootballFixture[]>>,
   match: Match,
   leagueId: string,
+  sourceId: ProviderSourceId,
 ): Promise<readonly ApiFootballFixture[]> {
-  const cacheKey = `${match.league_id}|${formatUtcDate(match.kickoff_at)}`;
+  const cacheKey = `${sourceId}|${match.league_id}|${formatUtcDate(match.kickoff_at)}`;
   const cached = fixturesByLeagueDay.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const sourceId = deps.client.getPrimaryResultSource(match.league_id) ?? null;
-  if (sourceId === null || deps.client.getFixturesFromSource === undefined) {
-    deps.log?.({ event: "one_hour_recheck_primary_source_unknown", match_id: match.match_id, league_id: match.league_id });
+  if (deps.client.getFixturesFromSource === undefined) {
     const empty: readonly ApiFootballFixture[] = [];
     fixturesByLeagueDay.set(cacheKey, Promise.resolve(empty));
     return Promise.resolve(empty);
   }
 
-  const day = formatUtcDate(match.kickoff_at);
+  // 跨 UTC 零点场次：kickoff ± 1 day 窗口（与 due-match-observer 一致）。
+  const kickoffMs = match.kickoff_at.getTime();
+  const from = formatUtcDate(new Date(kickoffMs - DAY_MS));
+  const to = formatUtcDate(new Date(kickoffMs + DAY_MS));
   const [season = match.season_id] = match.season_id.split("_");
   const pending = deps.client.getFixturesFromSource(sourceId, {
     leagueId,
     leagueKey: match.league_id,
     season,
     seasonId: match.season_id,
-    dateFrom: day,
-    dateTo: day,
+    dateFrom: from,
+    dateTo: to,
     jobType: SyncJobType.PostFinishVerify,
     serverNow: deps.serverNow,
   });

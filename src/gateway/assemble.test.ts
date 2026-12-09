@@ -468,16 +468,16 @@ describe("handleGatewayRequest matches", () => {
 });
 
 describe("handleGatewayRequest routing", () => {
-  it("returns 422 for an unknown path with code and request_id", async () => {
+  it("returns 404 for an unknown path with code and request_id", async () => {
     const harness = makeHarness();
     const response = await request(harness, {
       method: "GET",
       path: "/v1/unknown",
     });
 
-    expect(response.status).toBe(422);
+    expect(response.status).toBe(404);
     expect(response.body).toEqual(expect.objectContaining({
-      code: "VALIDATION_ERROR",
+      code: "ROUTE_NOT_FOUND",
       request_id: expect.any(String),
     }));
   });
@@ -1373,11 +1373,8 @@ describe("handleGatewayRequest internal error logging", () => {
       request_id: "req-503",
     }));
     expect(response.headers).toEqual({ "Retry-After": "1" });
-    expect(spy).toHaveBeenCalledWith(expect.objectContaining({
-      request_id: "req-503",
-      path: "/v1/matches",
-      status: 503,
-    }));
+    expect(spy).toHaveBeenCalledWith(expect.stringContaining('"event":"gateway_error"'));
+    expect(spy.mock.calls[0]?.[0]).toEqual(expect.stringContaining('"request_id":"req-503"'));
     spy.mockRestore();
   });
 });
@@ -1511,13 +1508,12 @@ describe("public_reads rate limit isolation by client_ip and user_id", () => {
     }));
   });
 
-  it("keeps an unknown path at 422", async () => {
+  it("keeps an unknown path at 404", async () => {
     const harness = makeHarness();
     const response = await request(harness, { method: "GET", path: "/v1/unknown" });
-    expect(response.status).toBe(422);
+    expect(response.status).toBe(404);
     expect(response.body).toEqual(expect.objectContaining({
-      code: "VALIDATION_ERROR",
-      message: "不支持的请求",
+      code: "ROUTE_NOT_FOUND",
     }));
   });
 

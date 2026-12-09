@@ -182,13 +182,14 @@ async function persistMapperFailure(
       return { kind: "failed", match_id: match.match_id, anomaly_types: [] };
     }
     if (!isScheduleAuthority) {
-      console.warn("[provider_secondary_mapper_failed]", {
+      console.warn(JSON.stringify({
+        event: "provider_secondary_mapper_failed",
         provider,
         provider_match_id: providerMatchId,
         match_id: match?.match_id ?? null,
         raw_status: rawStatus,
         anomalies: uniqueAnomalies.map((anomaly) => anomaly.type),
-      });
+      }));
       return {
         kind: "failed",
         match_id: match?.match_id ?? null,
@@ -436,12 +437,13 @@ export class ProviderFixtureSyncService {
     }
 
     if (normalized.anomalies.length > 0) {
-      console.warn("[provider_fixture_mapper_warning]", {
+      console.warn(JSON.stringify({
+        event: "provider_fixture_mapper_warning",
         provider,
         provider_match_id: normalized.fixture.providerMatchId,
         league_id: normalized.fixture.leagueProviderId,
         anomalies: normalized.anomalies.map((item) => ({ type: item.type, details: item.details })),
-      });
+      }));
     }
 
     let mappedMatchId: string | null = null;
@@ -532,7 +534,9 @@ export class ProviderFixtureSyncService {
           effective !== null &&
           (effective.match_status === MatchStatus.Scheduled || effective.match_status === MatchStatus.Live);
         if (canApplyFiveDollarLive) {
-          return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow);
+          return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow, {
+            enforce_kickoff_gate: options?.jobType === SyncJobType.LiveMatch,
+          });
         }
         // 非赛程/状态权威副源禁止写状态转移、作废比赛或因滞后 LIVE/HT 打开阻塞冲突。
         ignoredSecondaryObservation = true;
@@ -603,7 +607,9 @@ export class ProviderFixtureSyncService {
           serverNow,
         );
       case MatchStatus.Live:
-        return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow);
+        return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow, {
+          enforce_kickoff_gate: options?.jobType === SyncJobType.LiveMatch,
+        });
       case MatchStatus.Cancelled:
         return this.statusSync.applyCancelledFixture(
           normalized.fixture,
@@ -727,7 +733,10 @@ export class ProviderFixtureSyncService {
         settlement_status: match.settlement_status,
       };
     }
-    if (provider === Provider.SportApi && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
+    const extraTimeNeedsGuard =
+      provider === Provider.SportApi ||
+      (provider === Provider.Bsd && fixture.fulltime === null);
+    if (extraTimeNeedsGuard && (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN")) {
       if (
         match.result_version > 0 ||
         match.recheck_status != null ||
@@ -740,15 +749,18 @@ export class ProviderFixtureSyncService {
           settlement_status: match.settlement_status,
         };
       }
-      // sp 的 home_score/away_score 是 120 分钟总分，不能当作 90 分钟常规比分。
-      // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待 BSD 恢复或人工核实。
+      // sp 的 home_score/away_score 是 120 分钟总分，不能当作 90 分钟常规比分；
+      // bsd 的 120′ 总分已在 adapter 换算为 90′，只有换算失败（fulltime=null）才走到这里。
+      // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待上游恢复或人工核实。
       const hasRegularScore = match.regular_home_score !== null && match.regular_away_score !== null;
       await this.persistResultAdoptionAnomaly(
         match.match_id,
         AnomalyType.ProviderResultPending,
         false,
         {
-          reason: "sportapi_extra_time_score_not_regular",
+          reason: provider === Provider.Bsd
+            ? "bsd_extra_time_score_not_regular"
+            : "sportapi_extra_time_score_not_regular",
           raw_status: fixture.rawStatus,
           provider_score: { home: fixture.fulltime?.home ?? null, away: fixture.fulltime?.away ?? null },
           regular_score: hasRegularScore

@@ -32,6 +32,78 @@ export interface LiveMinuteState {
 export const PERIOD_START_REWRITE_THRESHOLD_MS = 90_000;
 
 /**
+ * 阶段顺序：只允许前进或停在同态，防止上游 `halftime→first_half`、
+ * `et_first_half→et_halftime` 之类的倒退把展示打回上一阶段。
+ */
+const PHASE_ORDER: Partial<Record<MatchLivePhase, number>> = {
+  [MatchLivePhase.PreMatch]: 0,
+  [MatchLivePhase.FirstHalf]: 1,
+  [MatchLivePhase.FirstHalfStoppage]: 2,
+  [MatchLivePhase.Halftime]: 3,
+  [MatchLivePhase.SecondHalf]: 4,
+  [MatchLivePhase.SecondHalfStoppage]: 5,
+  [MatchLivePhase.EtFirstHalf]: 6,
+  [MatchLivePhase.EtFirstHalfStoppage]: 7,
+  [MatchLivePhase.EtHalftime]: 8,
+  [MatchLivePhase.EtSecondHalf]: 9,
+  [MatchLivePhase.EtSecondHalfStoppage]: 10,
+  [MatchLivePhase.Penalties]: 11,
+  [MatchLivePhase.Ft]: 12,
+  [MatchLivePhase.Aet]: 12,
+  [MatchLivePhase.PenFt]: 12,
+};
+
+/** 开球前允许放行 live 的容忍窗口：2 分钟（真实早开球或时钟偏差）。 */
+export const LIVE_KICKOFF_GRACE_MS = 2 * 60_000;
+
+export interface LiveStateAdvance {
+  live_phase: MatchLivePhase | null;
+  display_minute: number | null;
+}
+
+/** scheduled → live 的硬闸门：开球前 2 分钟之外一律拒绝上游假 live。 */
+export function isLiveKickoffAllowed(kickoffAt: Date, now: Date): boolean {
+  return now.getTime() >= kickoffAt.getTime() - LIVE_KICKOFF_GRACE_MS;
+}
+
+/**
+ * 单调状态机：null 不得覆盖已有阶段；已有阶段不得倒退；
+ * 同一阶段内分钟不允许回退（例如 et_first_half 内 105→92），
+ * 但在阶段切换（含补时口径切换）时允许合法跳变。
+ */
+export function advanceLiveState(
+  previousPhase: MatchLivePhase | null | undefined,
+  previousMinute: number | null | undefined,
+  nextPhase: MatchLivePhase | null | undefined,
+  nextMinute: number | null | undefined,
+): LiveStateAdvance {
+  const prevPhase = previousPhase ?? null;
+  const next = nextPhase ?? null;
+  const prevMinute = typeof previousMinute === "number" && Number.isFinite(previousMinute)
+    ? previousMinute
+    : null;
+  const candidateMinute = typeof nextMinute === "number" && Number.isFinite(nextMinute)
+    ? nextMinute
+    : null;
+
+  if (next === null) {
+    return { live_phase: prevPhase, display_minute: candidateMinute ?? prevMinute };
+  }
+  if (prevPhase === null) {
+    return { live_phase: next, display_minute: candidateMinute };
+  }
+  const prevOrder = PHASE_ORDER[prevPhase];
+  const nextOrder = PHASE_ORDER[next];
+  if (prevOrder !== undefined && nextOrder !== undefined && nextOrder < prevOrder) {
+    return { live_phase: prevPhase, display_minute: prevMinute };
+  }
+  if (next === prevPhase && prevMinute !== null && candidateMinute !== null && candidateMinute < prevMinute) {
+    return { live_phase: prevPhase, display_minute: prevMinute };
+  }
+  return { live_phase: next, display_minute: candidateMinute };
+}
+
+/**
  * 是否需要改写 period_started_at：
  * 首次写入、相位切换、或新旧锚点偏差 >= 90s 时才写，避免每分钟无谓更新。
  */

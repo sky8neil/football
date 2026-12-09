@@ -59,6 +59,15 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
     return result(LivePhase.PreMatch);
   }
 
+  if (period === null) {
+    // period 缺失（或上游只给 inprogress）时按分钟推断：
+    // <=45 → 1H，46-90 → 2H，91-105 → ET1，>105 → ET2。
+    if (minute === null) return result(null);
+    if (minute <= 45) return result(LivePhase.FirstHalf, minute);
+    if (minute <= 90) return result(LivePhase.SecondHalf, minute);
+    if (minute <= 105) return result(LivePhase.EtFirstHalf, minute);
+    return result(LivePhase.EtSecondHalf, minute);
+  }
   if (period === "1H") {
     if (minute !== null && minute > 45) return result(LivePhase.FirstHalfStoppage, 45, minute - 45);
     if (minute === 45 && injury !== null && injury > 0) return result(LivePhase.FirstHalfStoppage, 45, injury);
@@ -80,7 +89,7 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
   }
   if (status === "extratime" || period === "ET") {
     if (minute === null) return result(LivePhase.EtFirstHalf, null);
-    if (minute >= 91 && minute <= 105) {
+    if (minute >= 90 && minute <= 105) {
       if (minute === 105 && injury !== null && injury > 0) {
         return result(LivePhase.EtFirstHalfStoppage, 105, injury);
       }

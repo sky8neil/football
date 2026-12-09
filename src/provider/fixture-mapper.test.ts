@@ -518,6 +518,11 @@ describe("fixture normalize mapper（31.3/31.4/31.5）", () => {
     expect(secondHalf.fixture.livePhase).toBe("second_half");
     expect(secondHalf.fixture.displayMinute).toBe(72);
 
+    const stoppage = normalizeFixture(fiveDollar({ short: "LIVE", elapsed: 93 }));
+    expect(stoppage.fixture.livePhase).toBe("second_half_stoppage");
+    expect(stoppage.fixture.displayMinute).toBe(90);
+    expect(stoppage.fixture.stoppageTime).toBe(3);
+
     const explicit = normalizeFixture({
       ...fiveDollar({ short: "LIVE", elapsed: 38 }),
       live_phase: "second_half",

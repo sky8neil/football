@@ -139,6 +139,28 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
     : typeof event.injuryTime === "number"
       ? event.injuryTime
       : null;
+  // BSD 在 AET/PEN 终局返回的 home_score/away_score 是 120 分钟总分，
+  // extra_time_score 才是加时阶段净进球。这里换算成 90 分钟常规比分；
+  // 没有 extra_time_score（或数据明显不自洽）时置 null，绝不猜测。
+  const totalHome = typeof event.home_score === "number" ? event.home_score : null;
+  const totalAway = typeof event.away_score === "number" ? event.away_score : null;
+  let regularHome = totalHome;
+  let regularAway = totalAway;
+  if (status === "AET" || status === "PEN") {
+    if (
+      hasExtraTimeScore &&
+      regularHome !== null &&
+      regularAway !== null &&
+      regularHome >= (extraTimeScoreRecord!.home as number) &&
+      regularAway >= (extraTimeScoreRecord!.away as number)
+    ) {
+      regularHome -= extraTimeScoreRecord!.home as number;
+      regularAway -= extraTimeScoreRecord!.away as number;
+    } else {
+      regularHome = null;
+      regularAway = null;
+    }
+  }
   const livePhase = deriveBsdLivePhase({
     status: String(event.status ?? ""),
     period: typeof event.period === "string" ? event.period : null,
@@ -170,8 +192,8 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
     },
     score: {
       fulltime: {
-        home: typeof event.home_score === "number" ? event.home_score : null,
-        away: typeof event.away_score === "number" ? event.away_score : null,
+        home: regularHome,
+        away: regularAway,
       },
       halftime: { home: null, away: null },
       extratime: mapScorePeriod(event.extra_time_score),

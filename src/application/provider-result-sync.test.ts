@@ -822,6 +822,33 @@ describe("ProviderResultSyncService", () => {
     });
   });
 
+  it("冻结 Finished 时同步解除 LIVE_TOO_LONG，避免阻塞结算", async () => {
+    const repo = await setup({ match_status: MatchStatus.Live, settlement_status: SettlementStatus.Pending });
+    await repo.anomalies.insert({
+      schema_version: 1,
+      anomaly_id: newUuid(),
+      anomaly_key: `${MATCH_ID}:${AnomalyType.LiveTooLong}`,
+      match_id: MATCH_ID,
+      type: AnomalyType.LiveTooLong,
+      blocking: true,
+      status: AnomalyStatus.Open,
+      first_seen_at: NOW,
+      last_seen_at: NOW,
+      occurrence_count: 3,
+      details: { minutes_live: 151 },
+      resolved_at: null,
+      resolution: null,
+    });
+
+    const outcome = await new ProviderResultSyncService(repo).applyFinishedFixture(makeFixture(), {}, NOW);
+
+    expect(outcome.kind).toBe("applied");
+    expect(await repo.anomalies.findByKey(`${MATCH_ID}:${AnomalyType.LiveTooLong}`)).toMatchObject({
+      status: AnomalyStatus.Resolved,
+      resolution: "match_finished",
+    });
+  });
+
   it("applyFinishedFixture 同步将有效数据源写入 result_provider 与 result_provider_used (CR-V03-09)", async () => {
     const repo = await setup();
     await repo.matchProviderMappings.insert({

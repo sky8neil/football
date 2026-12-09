@@ -128,6 +128,8 @@ function writeJson(
   headers?: Record<string, string>,
 ): void {
   res.statusCode = status;
+  // 动态 API 直读 DB、无内存缓存；显式 no-store 防止中间代理缓存造成公开/内部不一致。
+  res.setHeader("Cache-Control", "no-store");
   if (headers !== undefined) {
     for (const [name, value] of Object.entries(headers)) {
       res.setHeader(name, value);
@@ -291,12 +293,12 @@ export async function startGatewayServer(options: {
     trustedProxies = parseTrustedProxies(env);
   } catch (err) {
     const message = err instanceof Error ? err.message : "invalid gateway config";
-    console.error(message);
+    console.error(JSON.stringify({ event: "gateway_startup_error", stage: "config", message }));
     process.exit(1);
   }
 
   if (config.public_source !== LOCAL_PUBLIC_SOURCE) {
-    console.error("invalid public_source");
+    console.error(JSON.stringify({ event: "gateway_startup_error", stage: "public_source", message: "invalid public_source" }));
     process.exit(1);
   }
 
@@ -312,7 +314,7 @@ export async function startGatewayServer(options: {
 
   if (config.repository_backend === "postgres") {
     if (config.postgres_repository === null) {
-      console.error("PostgreSQL repository configuration is required");
+      console.error(JSON.stringify({ event: "gateway_startup_error", stage: "postgres_config", message: "PostgreSQL repository configuration is required" }));
       process.exit(1);
     }
     const runtime = createVpsRuntime({
@@ -334,7 +336,11 @@ export async function startGatewayServer(options: {
     try {
       handle = createGatewayRepositoryHandle(config, options.cloudbase_db);
     } catch (err) {
-      console.error(err instanceof Error ? err.message : "repository configuration failed");
+      console.error(JSON.stringify({
+        event: "gateway_startup_error",
+        stage: "repository",
+        message: err instanceof Error ? err.message : "repository configuration failed",
+      }));
       process.exit(1);
     }
     repo = handle.repo;
@@ -426,7 +432,7 @@ export async function startGatewayServer(options: {
       .then(() => closeHandle())
       .then(() => undefined, (err: unknown) => {
         const message = err instanceof Error ? err.message : "failed to close gateway resources";
-        console.error(message);
+        console.error(JSON.stringify({ event: "gateway_close_error", message }));
         throw err instanceof Error ? err : new Error(message);
       });
     return closePromise;
@@ -442,7 +448,11 @@ export async function startGatewayServer(options: {
       server.listen(options.port ?? GATEWAY_LISTEN_PORT, listenHost, () => {
         server.off("error", rejectListen);
         const address = server.address();
-        console.log(`listening ${listenHost}:${address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT}`);
+        console.log(JSON.stringify({
+          event: "gateway_listening",
+          host: listenHost,
+          port: address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT,
+        }));
         resolveListen();
       });
     });
@@ -550,7 +560,7 @@ if (isDirectRun()) {
       process.once(signal, listener);
     },
     logError: (message) => {
-      console.error(message);
+      console.error(JSON.stringify({ event: "gateway_entrypoint_error", message }));
     },
     shutdownTimeoutMs: GATEWAY_SHUTDOWN_TIMEOUT_MS,
   });

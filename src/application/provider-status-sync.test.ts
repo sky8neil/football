@@ -20,6 +20,8 @@ import type { NormalizedFixture } from "../provider/fixture-mapper.js";
 import { ProviderStatusSyncService } from "./provider-status-sync.js";
 
 const FIRST_NOW = new Date("2026-08-09T00:00:00.000Z");
+const LIVE_NOW = new Date("2026-08-09T01:00:00.000Z");
+const LIVE_NOW_LATER = new Date("2026-08-09T01:03:00.000Z");
 const SECOND_NOW = new Date("2026-08-09T00:03:00.000Z");
 const MATCH_ID = "00000000-0000-4000-8000-000000000010";
 const PROVIDER_MATCH_ID = "1100001";
@@ -224,7 +226,7 @@ describe("ProviderStatusSyncService", () => {
     const effectiveId = newUuid();
     await repo.matches.insert({ ...match, match_id: effectiveId });
     await repo.matches.update({ ...match, superseded_by: effectiveId });
-    const outcome = await new ProviderStatusSyncService(repo).applyLiveFixture(makeFixture(), {}, SECOND_NOW);
+    const outcome = await new ProviderStatusSyncService(repo).applyLiveFixture(makeFixture(), {}, LIVE_NOW);
     expect(outcome).toMatchObject({ kind: "applied", match_id: effectiveId });
     expect(await repo.matches.findById(effectiveId)).toMatchObject({ match_status: MatchStatus.Live });
     expect(await repo.matches.findById(MATCH_ID)).toEqual({ ...match, superseded_by: effectiveId });
@@ -726,12 +728,71 @@ describe("ProviderStatusSyncService", () => {
     await expect(repo.providerSnapshots.findByEntity("match", MATCH_ID)).resolves.toHaveLength(1);
   });
 
+  it("5d 开球前 10 分钟报 live 时按闸门拦截：不切 live、不提前封盘，只留观测快照", async () => {
+    const { repo } = await setup();
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: MATCH_ID,
+      provider: Provider.FiveDollar,
+      provider_match_id: PROVIDER_MATCH_ID,
+      created_at: FIRST_NOW,
+      updated_at: FIRST_NOW,
+    });
+    const service = new ProviderStatusSyncService(repo);
+    const early = new Date("2026-08-09T00:50:00.000Z");
+
+    await expect(
+      service.applyLiveFixture(
+        makeFixture({ provider: "5dollar" }),
+        {},
+        early,
+        { enforce_kickoff_gate: true },
+      ),
+    ).resolves.toMatchObject({
+      kind: "unchanged",
+      ignored: true,
+      match_status: MatchStatus.Scheduled,
+    });
+
+    const stored = await repo.matches.findById(MATCH_ID);
+    expect(stored?.match_status).toBe(MatchStatus.Scheduled);
+    expect(stored?.prediction_closed_at).toBeNull();
+    const snapshots = await repo.providerSnapshots.findByEntity("match", MATCH_ID);
+    expect(snapshots[0]?.payload).toMatchObject({ ignored_reason: "live_before_kickoff" });
+  });
+
+  it("5d 开球前 2 分钟内报 live 时放行（容忍真实早开球）", async () => {
+    const { repo } = await setup();
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: MATCH_ID,
+      provider: Provider.FiveDollar,
+      provider_match_id: PROVIDER_MATCH_ID,
+      created_at: FIRST_NOW,
+      updated_at: FIRST_NOW,
+    });
+    const service = new ProviderStatusSyncService(repo);
+    const nearKickoff = new Date("2026-08-09T00:59:00.000Z");
+
+    await expect(
+      service.applyLiveFixture(
+        makeFixture({ provider: "5dollar" }),
+        {},
+        nearKickoff,
+        { enforce_kickoff_gate: true },
+      ),
+    ).resolves.toMatchObject({
+      kind: "applied",
+      match_status: MatchStatus.Live,
+    });
+  });
+
   it("scheduled -> live 时冻结首次周期锚点并永久关闭预测", async () => {
     const { repo, match } = await setup();
     const service = new ProviderStatusSyncService(repo);
 
     await expect(
-      service.applyLiveFixture(makeFixture(), { provider: "fixture" }, FIRST_NOW),
+      service.applyLiveFixture(makeFixture(), { provider: "fixture" }, LIVE_NOW),
     ).resolves.toEqual({
       kind: "applied",
       match_id: MATCH_ID,
@@ -742,8 +803,8 @@ describe("ProviderStatusSyncService", () => {
       ...match,
       match_status: MatchStatus.Live,
       period_anchor_at: match.kickoff_at,
-      prediction_closed_at: FIRST_NOW,
-      updated_at: FIRST_NOW,
+      prediction_closed_at: LIVE_NOW,
+      updated_at: LIVE_NOW,
     });
     await expect(repo.providerSnapshots.findByEntity("match", MATCH_ID)).resolves.toEqual([
       expect.objectContaining({
@@ -763,7 +824,7 @@ describe("ProviderStatusSyncService", () => {
       new ProviderStatusSyncService(repo).applyLiveFixture(
         makeFixture({ kickoffAt: providerKickoff }),
         { provider: "fixture", kickoff_changed: true },
-        FIRST_NOW,
+        LIVE_NOW,
       ),
     ).resolves.toEqual({
       kind: "applied",
@@ -776,7 +837,7 @@ describe("ProviderStatusSyncService", () => {
       prediction_deadline_at: new Date("2026-08-09T01:20:00.000Z"),
       period_anchor_at: providerKickoff,
       match_status: MatchStatus.Live,
-      prediction_closed_at: FIRST_NOW,
+      prediction_closed_at: LIVE_NOW,
     });
   });
 
@@ -785,8 +846,8 @@ describe("ProviderStatusSyncService", () => {
     const service = new ProviderStatusSyncService(repo);
     const fixture = makeFixture();
 
-    await service.applyLiveFixture(fixture, {}, FIRST_NOW);
-    await expect(service.applyLiveFixture(fixture, {}, SECOND_NOW)).resolves.toEqual({
+    await service.applyLiveFixture(fixture, {}, LIVE_NOW);
+    await expect(service.applyLiveFixture(fixture, {}, LIVE_NOW_LATER)).resolves.toEqual({
       kind: "unchanged",
       match_id: MATCH_ID,
       match_status: MatchStatus.Live,
@@ -795,8 +856,8 @@ describe("ProviderStatusSyncService", () => {
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
       match_status: MatchStatus.Live,
       period_anchor_at: new Date("2026-08-09T01:00:00.000Z"),
-      prediction_closed_at: FIRST_NOW,
-      updated_at: FIRST_NOW,
+      prediction_closed_at: LIVE_NOW,
+      updated_at: LIVE_NOW,
     });
     await expect(repo.providerSnapshots.findByEntity("match", MATCH_ID)).resolves.toHaveLength(1);
   });
@@ -1360,7 +1421,7 @@ describe("applyLiveFixture live phase", () => {
       stoppageTime: 3,
     });
 
-    await expect(service.applyLiveFixture(fixture, {}, FIRST_NOW)).resolves.toMatchObject({
+    await expect(service.applyLiveFixture(fixture, {}, LIVE_NOW)).resolves.toMatchObject({
       kind: "applied",
     });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
@@ -1369,7 +1430,7 @@ describe("applyLiveFixture live phase", () => {
       stoppage_time: 3,
     });
 
-    await expect(service.applyLiveFixture(fixture, {}, SECOND_NOW)).resolves.toMatchObject({
+    await expect(service.applyLiveFixture(fixture, {}, LIVE_NOW_LATER)).resolves.toMatchObject({
       kind: "unchanged",
     });
 
@@ -1381,7 +1442,7 @@ describe("applyLiveFixture live phase", () => {
           stoppageTime: 4,
         }),
         {},
-        SECOND_NOW,
+        LIVE_NOW_LATER,
       ),
     ).resolves.toMatchObject({ kind: "applied" });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
@@ -1400,10 +1461,10 @@ describe("applyLiveFixture live phase", () => {
         stoppageTime: 3,
       }),
       {},
-      FIRST_NOW,
+      LIVE_NOW,
     );
     await expect(
-      service.applyLiveFixture(makeFixture(), {}, SECOND_NOW),
+      service.applyLiveFixture(makeFixture(), {}, LIVE_NOW_LATER),
     ).resolves.toMatchObject({ kind: "unchanged" });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
       live_phase: "second_half_stoppage",
@@ -1425,7 +1486,7 @@ describe("applyLiveFixture live phase", () => {
           extraScore: { home: 9, away: 9 },
         }),
         {},
-        FIRST_NOW,
+        LIVE_NOW,
       ),
     ).resolves.toMatchObject({ kind: "applied" });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
@@ -1441,7 +1502,7 @@ describe("applyLiveFixture live phase", () => {
       displayMinute: 98,
       extraScore: { home: 1, away: 0 },
     });
-    await expect(service.applyLiveFixture(etFixture, {}, SECOND_NOW)).resolves.toMatchObject({
+    await expect(service.applyLiveFixture(etFixture, {}, LIVE_NOW_LATER)).resolves.toMatchObject({
       kind: "applied",
     });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
@@ -1452,7 +1513,7 @@ describe("applyLiveFixture live phase", () => {
       penalty_home_score: null,
       penalty_away_score: null,
     });
-    await expect(service.applyLiveFixture(etFixture, {}, SECOND_NOW)).resolves.toMatchObject({
+    await expect(service.applyLiveFixture(etFixture, {}, LIVE_NOW_LATER)).resolves.toMatchObject({
       kind: "unchanged",
     });
 
@@ -1466,7 +1527,7 @@ describe("applyLiveFixture live phase", () => {
           penaltyScore: { home: 4, away: 3 },
         }),
         {},
-        new Date(SECOND_NOW.getTime() + 60_000),
+        new Date(LIVE_NOW_LATER.getTime() + 60_000),
       ),
     ).resolves.toMatchObject({ kind: "applied" });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({

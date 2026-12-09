@@ -200,15 +200,15 @@ async function loadFixturesForSupportedLeagues(
           if (firstError === undefined) firstError = error;
           if (deferredError === undefined && error instanceof ProviderBudgetDeferredError) deferredError = error;
         }
-        console.warn(
-          entry.isSecondaryProbe ? "[provider_fixture_loader_season_probe_failed]" : "[provider_fixture_loader_league_failed]",
-          {
-            job_type: jobType,
-            league_id: league.league_id,
-            ...(entry.seasonId === undefined ? {} : { season_id: entry.seasonId }),
-            error: error instanceof Error ? error.message : String(error),
-          },
-        );
+        console.warn(JSON.stringify({
+          event: entry.isSecondaryProbe
+            ? "provider_fixture_loader_season_probe_failed"
+            : "provider_fixture_loader_league_failed",
+          job_type: jobType,
+          league_id: league.league_id,
+          ...(entry.seasonId === undefined ? {} : { season_id: entry.seasonId }),
+          error: error instanceof Error ? error.message : String(error),
+        }));
       }
     }
   }

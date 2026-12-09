@@ -45,6 +45,12 @@ describe("LIVE_TOO_LONG（33.2）", () => {
     expect(d?.open).toBe(true);
   });
 
+  it("淘汰赛阈值放宽到 180min：151min 未触发，181min 触发", () => {
+    expect(liveTooLongDecision(Live, min(151), NOW, true)?.open).toBe(false);
+    expect(liveTooLongDecision(Live, min(179), NOW, true)?.open).toBe(false);
+    expect(liveTooLongDecision(Live, min(181), NOW, true)?.open).toBe(true);
+  });
+
   it("live 且未超过 150min -> resolve（触发条件消失）", () => {
     const d = liveTooLongDecision(Live, min(149), NOW);
     expect(d?.open).toBe(false);

@@ -1156,9 +1156,8 @@ describe("ProviderFixtureSyncService", () => {
       await expect(service.applyFixture(fiveDFixture, { fixture: fiveDFixture }, NOW))
         .resolves.toMatchObject({ kind: "applied", match_id: outOfBufferMatch.match_id });
 
-      expect(warn).toHaveBeenCalledWith(
-        "[provider_fixture_mapper_warning]",
-        expect.objectContaining({ provider: "5dollar", provider_match_id: "1199200" }),
+      expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual(
+        expect.objectContaining({ event: "provider_fixture_mapper_warning", provider: "5dollar", provider_match_id: "1199200" }),
       );
       expect(await repo.anomalies.findByKey(`${outOfBufferMatch.match_id}:${AnomalyType.ProviderDataInvalid}`)).toMatchObject({
         status: AnomalyStatus.Open,

@@ -197,11 +197,12 @@ export async function loadActiveWindowFixtures(
       }
       if (firstError === undefined) firstError = error;
       if (deferredError === undefined && error instanceof ProviderBudgetDeferredError) deferredError = error;
-      console.warn("[provider_window_league_failed]", {
+      console.warn(JSON.stringify({
+        event: "provider_window_league_failed",
         job_type: jobType,
         league_id: league.league_id,
         error: error instanceof Error ? error.message : String(error),
-      });
+      }));
     }
   }
   if (attemptedLeagues > 0 && succeededLeagues === 0) {
