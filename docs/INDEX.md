@@ -7,6 +7,8 @@
 - [MINIPROGRAM_UX_REQUIREMENTS__v1.0.md](MINIPROGRAM_UX_REQUIREMENTS__v1.0.md)：2026-11-17 小程序截图与测试报告整改需求，含 112 支球队两站一致中文定名、验收条件和暂缓范围。
 - [MINIPROGRAM_UX_DEV_PLAN__v1.0.md](MINIPROGRAM_UX_DEV_PLAN__v1.0.md)：对应逐项开发方案、调用链核查、测试矩阵与实施边界。
 - [TEAM_NAME_EVIDENCE__v1.0.md](TEAM_NAME_EVIDENCE__v1.0.md)：112 支球队中文定名的取证记录，含证据网站、URL、页面标题与查询日期。
+- `TEAM_NAME_EVIDENCE_CHAMPIONS_LEAGUE__2026-12-06.md`：欧冠 49 支缺 `name_zh` 球队的中文名取证（47 支双站确认，含并行译法备注）。
+- `TEAM_NAME_EVIDENCE_CUPS_73__2026-12-06.tsv`：国内杯赛 73 支球队中文名取证表（61 支双站确认 + 12 支单站取短名），字段含英文名、中文名、状态与两处证据 URL。
 
 - `MVP__v1.0.md`：业务规则唯一来源，包含冻结决策。
 - `PROJECT_REQUIREMENTS__v1.0.md`：阶段需求与门禁基线。
@@ -27,6 +29,8 @@
 - `VPS_SELF_HOSTED_DEPLOYMENT_DEV_PLAN__v1.0.md`：自建 VPS 与 CloudBase 双部署开发合同；模板在 [`ops/vps/`](../ops/vps/)，CloudBase 操作说明在 [`src/cloud-function/DEPLOY.md`](../src/cloud-function/DEPLOY.md)。
 - `NIGHTLY_SCHEDULED_JOB_ERROR_TRIAGE__v1.0.md`：2026-12-03 夜间定时任务高频报错排查（E1–E7）与修复记录，含 ajy 评审订正。
 - `MATCH_LIVE_STATE_LATENCY_OPTIMIZATION_PLAN__v1.0.md`：基于国王杯两场真实监控数据的比赛状态链路时延治理方案（开球/完赛识别、直播比分、8m41s 中断），含前端影响声明与验收标准。
+- `CUP_TEAM_TIER_FILTER_DEV_PLAN__v1.0.md`：国内杯赛球队级别过滤开发方案（配置开关可控 + 源头拦截 + 管理台只读状态，小程序前端零改动）。
+- `SERVER_OPTIMIZATION_FROM_DELAY_MONITOR__2026-12-06.md`：由延期监控数据推导的服务端优化实现规范（provider/application/domain/runtime 分层改动与验收口径）。
 
 ## Review、迁移与复核
 
@@ -35,6 +39,9 @@
 - `REVERSE_REVIEW__v1.0.md`：反向 Review 结论与产品裁决记录。
 - `SEC49_DIFF_REVIEW__v1.0.md`、`SEC49_FIX_RECHECK__v1.0.md`：第 49 节差异 Review 与复核。
 - `MIGRATION__D-P1__deleted_openid_mappings__v1.0.md`：注销身份映射迁移、回滚与验证边界。
+- `SERVER_OPTIMIZATION_CODE_REVIEW__5e50c28.md`：服务端延期监控优化（Commit `5e50c28`）Code Review 报告，含问题清单与修复建议。
+- `FULL_CHAIN_MONITOR_INVESTIGATION__2026-12-09.md`：18 小时全链路监控排查报告（24 场 / 6078 次轮询），定位轮询时延与状态识别问题。
+- `MAN_UTD_VS_COVENTRY_DELAY_ANALYSIS__2026-12-05.md`：曼联 vs 考文垂延期实况与各数据源 API 状态更新时间分析。
 
 ## 阅读顺序
 
