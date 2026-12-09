@@ -1153,7 +1153,9 @@ describe("ProviderFixtureSyncService", () => {
       fiveDFixture.fixture.date = "2028-06-01T12:00:00.000Z";
       fiveDFixture.fixture.timestamp = Date.parse("2028-06-01T12:00:00.000Z") / 1000;
       const service = new ProviderFixtureSyncService(repo);
-      await expect(service.applyFixture(fiveDFixture, { fixture: fiveDFixture }, NOW))
+      await expect(service.applyFixture(fiveDFixture, { fixture: fiveDFixture }, NOW, undefined, {
+        enforce_kickoff_gate: false,
+      }))
         .resolves.toMatchObject({ kind: "applied", match_id: outOfBufferMatch.match_id });
 
       expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual(

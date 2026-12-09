@@ -746,7 +746,6 @@ describe("ProviderStatusSyncService", () => {
         makeFixture({ provider: "5dollar" }),
         {},
         early,
-        { enforce_kickoff_gate: true },
       ),
     ).resolves.toMatchObject({
       kind: "unchanged",
@@ -779,7 +778,6 @@ describe("ProviderStatusSyncService", () => {
         makeFixture({ provider: "5dollar" }),
         {},
         nearKickoff,
-        { enforce_kickoff_gate: true },
       ),
     ).resolves.toMatchObject({
       kind: "applied",
@@ -1447,6 +1445,28 @@ describe("applyLiveFixture live phase", () => {
     ).resolves.toMatchObject({ kind: "applied" });
     await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
       stoppage_time: 4,
+    });
+  });
+
+  it("阶段倒退被拦截时不覆盖 stoppage_time", async () => {
+    const { repo } = await setup();
+    const service = new ProviderStatusSyncService(repo);
+
+    await service.applyLiveFixture(
+      makeFixture({ livePhase: "first_half_stoppage", displayMinute: 45, stoppageTime: 3 }),
+      {},
+      LIVE_NOW,
+    );
+    await service.applyLiveFixture(
+      makeFixture({ livePhase: "first_half", displayMinute: 45, stoppageTime: null }),
+      {},
+      LIVE_NOW_LATER,
+    );
+
+    await expect(repo.matches.findById(MATCH_ID)).resolves.toMatchObject({
+      live_phase: "first_half_stoppage",
+      display_minute: 45,
+      stoppage_time: 3,
     });
   });
 

@@ -2969,7 +2969,7 @@ describe("runScheduledJobs 端到端 1 小时复查接线 (CR-V03-01)", () => {
       next_poll_at: null,
     });
     expect(reviews).toEqual([]);
-    expect(requestCount).toBe(3);
+    expect(requestCount).toBe(1);
     expect(second.providerData.due_match_poll).toMatchObject({ bucket: "ran", due: 0 });
   });
 
@@ -2995,7 +2995,7 @@ describe("runScheduledJobs 端到端 1 小时复查接线 (CR-V03-01)", () => {
       kind: "one_hour_recheck_changed",
       observed_score: { home: 3, away: 1, provider: "5dollar", status: "finished" },
     });
-    expect(requestCount).toBe(3);
+    expect(requestCount).toBe(1);
     expect(second.providerData.due_match_poll).toMatchObject({ bucket: "ran", due: 0 });
   });
 });

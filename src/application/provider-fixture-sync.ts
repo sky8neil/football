@@ -406,7 +406,7 @@ export class ProviderFixtureSyncService {
     payload: Record<string, unknown>,
     serverNow: Date,
     seasonId?: string,
-    options?: { jobType?: SyncJobType },
+    options?: { jobType?: SyncJobType; enforce_kickoff_gate?: boolean },
   ): Promise<ProviderFixtureSyncOutcome> {
     assertValidServerNow(serverNow);
     const league = findSupportedLeagueByProviderId(String(rawFixture?.league?.id ?? ""), rawFixture?.provider ?? Provider.ApiFootball, this.providerLeagueRefs);
@@ -535,7 +535,9 @@ export class ProviderFixtureSyncService {
           (effective.match_status === MatchStatus.Scheduled || effective.match_status === MatchStatus.Live);
         if (canApplyFiveDollarLive) {
           return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow, {
-            enforce_kickoff_gate: options?.jobType === SyncJobType.LiveMatch,
+            ...(options?.enforce_kickoff_gate === undefined
+              ? {}
+              : { enforce_kickoff_gate: options.enforce_kickoff_gate }),
           });
         }
         // 非赛程/状态权威副源禁止写状态转移、作废比赛或因滞后 LIVE/HT 打开阻塞冲突。
@@ -608,7 +610,9 @@ export class ProviderFixtureSyncService {
         );
       case MatchStatus.Live:
         return this.statusSync.applyLiveFixture(normalized.fixture, payload, serverNow, {
-          enforce_kickoff_gate: options?.jobType === SyncJobType.LiveMatch,
+          ...(options?.enforce_kickoff_gate === undefined
+            ? {}
+            : { enforce_kickoff_gate: options.enforce_kickoff_gate }),
         });
       case MatchStatus.Cancelled:
         return this.statusSync.applyCancelledFixture(

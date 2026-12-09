@@ -254,8 +254,8 @@ describe("createOneHourRecheckObserver", () => {
       leagueKey: LEAGUE_ID,
       season: "2026",
       seasonId: SEASON_ID,
-      dateFrom: "2026-08-07",
-      dateTo: "2026-08-09",
+      dateFrom: "2026-08-08",
+      dateTo: "2026-08-08",
       jobType: SyncJobType.PostFinishVerify,
       serverNow: NOW,
     });
@@ -310,6 +310,41 @@ describe("createOneHourRecheckObserver", () => {
       { event: "one_hour_recheck_primary_unavailable", match_id: "unknown", reason: "league_unknown" },
       { event: "one_hour_recheck_primary_unavailable", match_id: "missing", reason: "fixture_not_found" },
       { event: "one_hour_recheck_primary_unavailable", match_id: "broken", reason: "entity_failed" },
+    ]);
+  });
+
+  it("复核窗口按 UTC 时刻按需扩窗，避免 5d 配额翻 3 倍", async () => {
+    const calls: Array<[string, string]> = [];
+    const observe = createOneHourRecheckObserver({
+      repo: { matchProviderMappings: { findByMatchId: async () => [] } },
+      client: {
+        getFixtures: async () => [],
+        getPrimaryResultSource: () => "5d" as const,
+        getFixturesFromSource: async (_sourceId, query) => {
+          calls.push([query.dateFrom ?? "", query.dateTo ?? ""]);
+          return [];
+        },
+      },
+      serverNow: NOW,
+    });
+
+    await observe(makeMatch("m-early", {
+      kickoff_at: new Date("2026-08-08T02:00:00.000Z"),
+      result_provider_used: null,
+    }));
+    await observe(makeMatch("m-midday", {
+      kickoff_at: new Date("2026-08-09T14:00:00.000Z"),
+      result_provider_used: null,
+    }));
+    await observe(makeMatch("m-night", {
+      kickoff_at: new Date("2026-08-10T22:00:00.000Z"),
+      result_provider_used: null,
+    }));
+
+    expect(calls).toEqual([
+      ["2026-08-07", "2026-08-08"],
+      ["2026-08-09", "2026-08-09"],
+      ["2026-08-10", "2026-08-11"],
     ]);
   });
 

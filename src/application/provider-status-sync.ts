@@ -874,7 +874,7 @@ export class ProviderStatusSyncService {
       // 5dollar/BSD 会提前 10~13 分钟报 in_play：开球前 2 分钟之外严格拦截
       // scheduled/postponed → live，避免提前封盘与“已开赛”假展示。
       // 其余来源（api_football 等）的历史/回放 fixture 不按真实时钟走，保持原语义。
-      const kickoffGatedProvider = options?.enforce_kickoff_gate === true &&
+      const kickoffGatedProvider = options?.enforce_kickoff_gate !== false &&
         (fixture.provider === "5dollar" || fixture.provider === "bsd");
       if (
         !sameStatus &&
@@ -987,7 +987,9 @@ export class ProviderStatusSyncService {
       );
       const nextLivePhase = advanced.live_phase;
       const nextDisplayMinute = advanced.display_minute;
-      const displayRejected = advanced.display_minute !== proposedDisplayMinute;
+      const displayRejected =
+    advanced.live_phase !== proposedLivePhase ||
+    advanced.display_minute !== proposedDisplayMinute;
       const nextStoppageTime = displayRejected
         ? (match.stoppage_time ?? null)
         : fixture.stoppageTime === undefined

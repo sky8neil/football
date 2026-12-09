@@ -250,7 +250,7 @@ export class ProviderRegistry {
   /** 按轮记录已失败或配额耗尽的源，防止同一 tick 内后续联赛被节流键阻断降级。 */
   private tickUnavailableByJob: Map<ProviderBudgetJob, Map<ProviderSourceId, { reason: string; error?: unknown }>> | null = null;
   private readonly slotUnavailableByJob = new Map<string, Map<ProviderSourceId, { reason: string; error?: unknown }>>();
-  /** 跨 tick 短路：5xx/网络级失败后 60s 内不再优先选中该源，避免每个 tick 反复撞墙。 */
+  /** 跨 tick 熔断：仅 5xx 服务端故障后 60s 内不再优先选中该源。 */
   private readonly crossTickUnavailable = new Map<string, { reason: string; untilMs: number }>();
   /** 跨 tick 熔断窗口。 */
   private static readonly CROSS_TICK_UNAVAILABLE_MS = 60_000;

@@ -25,6 +25,10 @@ describe("advanceLiveState", () => {
   it("null 不得覆盖已有阶段", () => {
     expect(advanceLiveState(MatchLivePhase.SecondHalf, 72, null, null))
       .toEqual({ live_phase: MatchLivePhase.SecondHalf, display_minute: 72 });
+    expect(advanceLiveState(MatchLivePhase.EtFirstHalf, 105, null, 92))
+      .toEqual({ live_phase: MatchLivePhase.EtFirstHalf, display_minute: 105 });
+    expect(advanceLiveState(MatchLivePhase.Halftime, null, null, 92))
+      .toEqual({ live_phase: MatchLivePhase.Halftime, display_minute: null });
   });
 
   it("允许补时口径切换（93′ → display 90 + stoppage）", () => {

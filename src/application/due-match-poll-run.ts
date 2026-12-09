@@ -216,6 +216,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       let observation: MatchPollObservation | null;
       try {
         observation = guardExtraTimeObservation(match, await deps.observe(match));
+        await persistBsdExtraTimePending(deps, match, observation);
       } catch (error) {
         errors.push(error);
         continue;
@@ -248,6 +249,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
                 match,
                 await deps.observeFallback(match),
               );
+              await persistBsdExtraTimePending(deps, match, fallbackObservation);
             } catch (error) {
               // 手动模式不中断：稍后按备源失败兜底推进调度，避免每分钟死循环。
               errors.push(error);
@@ -404,6 +406,48 @@ function selectRecheckMatchesForTick(
     allowed.add(match.match_id);
   }
   return allowed;
+}
+
+async function persistBsdExtraTimePending(
+  deps: DueMatchPollRunDepsCompatible,
+  match: Match,
+  observed: MatchPollObservation | null,
+): Promise<void> {
+  if (observed === null || observed.provider !== "bsd") return;
+  const aetPen = [observed.status_code, observed.live_phase].some(
+    (value) => typeof value === "string" && /^(AET|PENS|PEN|PEN_FT|PENALTIES)$/i.test(value),
+  );
+  if (!aetPen) return;
+  if (
+    typeof observed.regular_home_score === "number" &&
+    typeof observed.regular_away_score === "number"
+  ) {
+    return;
+  }
+  try {
+    if (deps.repo.withTransaction === undefined) return;
+    await deps.repo.withTransaction(async (tx) => {
+      await persistAnomalyInTransaction(
+        tx,
+        match.match_id,
+        AnomalyType.ProviderResultPending,
+        { open: true, blocking: false },
+        {
+          reason: "bsd_extra_time_score_not_regular",
+          provider: "bsd",
+          raw_status: observed.status_code ?? null,
+          regular_score: null,
+        },
+        deps.serverNow,
+      );
+    });
+  } catch (error) {
+    deps.log?.({
+      event: "bsd_extra_time_pending_persist_failed",
+      match_id: match.match_id,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 function guardExtraTimeObservation(

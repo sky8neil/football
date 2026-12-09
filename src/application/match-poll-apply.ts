@@ -418,9 +418,11 @@ function applyLivePollFields(
   if (observed.display_minute !== undefined && advanced.display_minute !== match.display_minute) {
     fields.display_minute = advanced.display_minute;
   }
+  const liveStateAccepted =
+    advanced.live_phase === proposedPhase && advanced.display_minute === proposedMinute;
   if (
     observed.stoppage_time !== undefined &&
-    advanced.display_minute === proposedMinute &&
+    liveStateAccepted &&
     observed.stoppage_time !== match.stoppage_time
   ) {
     fields.stoppage_time = observed.stoppage_time;

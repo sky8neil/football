@@ -87,6 +87,14 @@ export function advanceLiveState(
     : null;
 
   if (next === null) {
+    // 阶段不变时也要走分钟防回退：上游把 105→92 与 phase=null 一起发来时，
+    // 不能绕过同阶段的单调校验。
+    if (prevPhase === MatchLivePhase.Halftime || prevPhase === MatchLivePhase.EtHalftime) {
+      return { live_phase: prevPhase, display_minute: prevMinute };
+    }
+    if (prevMinute !== null && candidateMinute !== null && candidateMinute < prevMinute) {
+      return { live_phase: prevPhase, display_minute: prevMinute };
+    }
     return { live_phase: prevPhase, display_minute: candidateMinute ?? prevMinute };
   }
   if (prevPhase === null) {

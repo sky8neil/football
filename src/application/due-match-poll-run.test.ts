@@ -1413,6 +1413,49 @@ describe("pollDueMatches SportAPI AET/PEN 保护", () => {
     expect(freeze).not.toHaveBeenCalled();
   });
 
+  it("BSD AET 且常规比分缺失时不采纳总分，并落 ProviderResultPending 异常", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeMatch(
+      "00000000-0000-4000-8000-000000000603",
+      new Date(NOW.getTime() - 60_000),
+    );
+    due.regular_home_score = null;
+    due.regular_away_score = null;
+    due.result_version = 0;
+    due.settled_result_version = 0;
+    due.result_source = null;
+    due.finish_detected_at = null;
+    due.settled_at = null;
+    due.settlement_status = "pending";
+    due.match_status = "live";
+    await repo.matches.insert(due);
+    const freeze = vi.fn<MatchPollFreeze>(async ({ match }) => match);
+
+    await pollDueMatches({
+      repo,
+      freeze,
+      observe: async () => ({
+        provider: "bsd",
+        status_code: "AET",
+        live_phase: MatchLivePhase.Aet,
+        regular_home_score: null,
+        regular_away_score: null,
+      }),
+      serverNow: NOW,
+    });
+
+    const stored = await repo.matches.findById(due.match_id);
+    expect(stored?.regular_home_score).toBeNull();
+    expect(stored?.regular_away_score).toBeNull();
+    expect(freeze).not.toHaveBeenCalled();
+    expect(await repo.anomalies.findByKey(`${due.match_id}:${AnomalyType.ProviderResultPending}`))
+      .toMatchObject({
+        status: AnomalyStatus.Open,
+        blocking: false,
+        details: { reason: "bsd_extra_time_score_not_regular" },
+      });
+  });
+
   it("已有常规比分 2:2 时 sp AET 3:2 冻结仍保留 2:2", async () => {
     const repo = new InMemoryRepository();
     const due = makeMatch(

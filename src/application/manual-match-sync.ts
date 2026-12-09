@@ -190,7 +190,10 @@ export function createImmediateMatchSync(
       deps.repo,
       undefined,
       deps.providerLeagueRefs,
-    ).applyFixture(raw, raw as unknown as Record<string, unknown>, now, match.season_id);
+    ).applyFixture(raw, raw as unknown as Record<string, unknown>, now, match.season_id, {
+      // 手动“立即同步”由运营显式触发，不受自动链路开球闸门限制。
+      enforce_kickoff_gate: false,
+    });
 
     const latest = (await deps.repo.matches.findById(matchId)) ?? match;
     try {

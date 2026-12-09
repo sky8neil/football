@@ -60,9 +60,15 @@ export function deriveBsdLivePhase(input: BsdLivePhaseInput): BsdLivePhaseResult
   }
 
   if (period === null) {
-    // period 缺失（或上游只给 inprogress）时按分钟推断：
+    // 仅对真正的进行中状态做分钟兜底；postponed/cancelled/abandoned 等即使带
+    // 残留 current_minute 也不得推断出直播阶段。
+    const inProgress =
+      status === "live" ||
+      status === "inprogress" ||
+      status === "in_play" ||
+      status === "playing";
+    if (!inProgress || minute === null) return result(null);
     // <=45 → 1H，46-90 → 2H，91-105 → ET1，>105 → ET2。
-    if (minute === null) return result(null);
     if (minute <= 45) return result(LivePhase.FirstHalf, minute);
     if (minute <= 90) return result(LivePhase.SecondHalf, minute);
     if (minute <= 105) return result(LivePhase.EtFirstHalf, minute);

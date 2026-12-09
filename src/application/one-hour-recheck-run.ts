@@ -273,23 +273,37 @@ function loadLeagueDayFixtures(
     return Promise.resolve(empty);
   }
 
-  // 跨 UTC 零点场次：kickoff ± 1 day 窗口（与 due-match-observer 一致）。
-  const kickoffMs = match.kickoff_at.getTime();
-  const from = formatUtcDate(new Date(kickoffMs - DAY_MS));
-  const to = formatUtcDate(new Date(kickoffMs + DAY_MS));
+  // 跨 UTC 零点场次按需扩窗，避免 5d 等按天请求的源把复核配额翻 3 倍。
+  const range = recheckDateRange(match.kickoff_at);
   const [season = match.season_id] = match.season_id.split("_");
   const pending = deps.client.getFixturesFromSource(sourceId, {
     leagueId,
     leagueKey: match.league_id,
     season,
     seasonId: match.season_id,
-    dateFrom: from,
-    dateTo: to,
+    dateFrom: range.from,
+    dateTo: range.to,
     jobType: SyncJobType.PostFinishVerify,
     serverNow: deps.serverNow,
   });
   fixturesByLeagueDay.set(cacheKey, pending);
   return pending;
+}
+
+/**
+ * 复核查询窗口：UTC 凌晨场次向前补 1 天、深夜场次向后补 1 天，
+ * 其余时段只查当天，兼顾跨零点匹配与 5dollar 的按天配额。
+ */
+function recheckDateRange(kickoffAt: Date): { from: string; to: string } {
+  const day = formatUtcDate(kickoffAt);
+  const hour = kickoffAt.getUTCHours();
+  if (hour < 3) {
+    return { from: formatUtcDate(new Date(kickoffAt.getTime() - DAY_MS)), to: day };
+  }
+  if (hour >= 21) {
+    return { from: day, to: formatUtcDate(new Date(kickoffAt.getTime() + DAY_MS)) };
+  }
+  return { from: day, to: day };
 }
 
 function recheckMatchStatus(kind: NormalizedFixture["status"]["kind"]): OneHourRecheckMatchStatus | null {
