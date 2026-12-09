@@ -6,14 +6,20 @@ import {
   changeTimestamp,
   choosePollDelayMs,
   classifyLogLine,
+  comparePublicAndInternal,
+  createServiceTracker,
   decidePostponeAction,
   diffSummary,
+  evaluateServiceSample,
   extractEventSummary,
   extractPassiveSummary,
   parseArgs,
   parseEnvFile,
   pickChangeRow,
   readNewLines,
+  readService,
+  renderReport,
+  runCommand,
   statusKey,
 } from "./football-live-monitor.mjs";
 
@@ -135,5 +141,210 @@ describe("football-live-monitor", () => {
     expect(changeTimestamp(row)).toBe("2026-12-05T15:31:00.000Z");
     expect(pickChangeRow(body, "999")).toBeNull();
     expect(changeTimestamp({ changed_at: "not-a-date" })).toBeNull();
+  });
+
+  it("runCommand and readService mark sample_error on command failure without faking unknown/0", () => {
+    const fail = runCommand("systemctl", ["show"], () => {
+      throw new Error("ETIMEDOUT");
+    });
+    expect(fail).toEqual({ ok: false, stdout: "", error: "ETIMEDOUT" });
+
+    const ok = runCommand("systemctl", ["show"], () => "ActiveState=active\n");
+    expect(ok).toEqual({ ok: true, stdout: "ActiveState=active" });
+
+    const errored = readService("football-gateway.service", () => {
+      throw new Error("ETIMEDOUT");
+    });
+    expect(errored).toMatchObject({
+      unit: "football-gateway.service",
+      sample_error: true,
+      active_state: null,
+      sub_state: null,
+      main_pid: null,
+    });
+  });
+
+  it("evaluateServiceSample skips sample_error, requires 2 consecutive valid failures, and checks valid PIDs", () => {
+    const tracker = createServiceTracker();
+    const logs = [];
+    const alerts = [];
+    const deps = {
+      log: (entry) => logs.push(entry),
+      pushAlert: (rule, severity, message, evidence) => alerts.push({ rule, severity, message, evidence }),
+    };
+
+    evaluateServiceSample(tracker, "football-gateway.service", {
+      unit: "football-gateway.service",
+      sample_error: false,
+      active_state: "active",
+      sub_state: "running",
+      main_pid: 100,
+    }, deps);
+    evaluateServiceSample(tracker, "football-gateway.service", {
+      unit: "football-gateway.service",
+      sample_error: true,
+      error: "ETIMEDOUT",
+      active_state: null,
+      sub_state: null,
+      main_pid: null,
+    }, deps);
+    expect(logs).toEqual([{ event: "monitor_sample_error", unit: "football-gateway.service", error: "ETIMEDOUT" }]);
+    expect(alerts).toEqual([]);
+
+    // 1st valid inactive does not alert immediately and does not emit pid_change to 0
+    evaluateServiceSample(tracker, "football-gateway.service", {
+      unit: "football-gateway.service",
+      sample_error: false,
+      active_state: "inactive",
+      sub_state: "dead",
+      main_pid: 0,
+    }, deps);
+    expect(alerts).toEqual([]);
+
+    // 2nd consecutive valid inactive triggers service_inactive
+    evaluateServiceSample(tracker, "football-gateway.service", {
+      unit: "football-gateway.service",
+      sample_error: false,
+      active_state: "inactive",
+      sub_state: "dead",
+      main_pid: 0,
+    }, deps);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ rule: "service_inactive", evidence: { unit: "football-gateway.service" } });
+
+    // Recovery resets failure count and valid positive PID change triggers warning
+    evaluateServiceSample(tracker, "football-worker.service", {
+      unit: "football-worker.service",
+      sample_error: false,
+      active_state: "active",
+      sub_state: "running",
+      main_pid: 200,
+    }, deps);
+    evaluateServiceSample(tracker, "football-worker.service", {
+      unit: "football-worker.service",
+      sample_error: false,
+      active_state: "active",
+      sub_state: "running",
+      main_pid: 201,
+    }, deps);
+    expect(alerts.at(-1)).toMatchObject({ rule: "service_pid_change", evidence: { unit: "football-worker.service" } });
+  });
+
+  it("whitelists benign events while preserving hard error classification", () => {
+    expect(classifyLogLine('{"event":"stale_scheduled_swept","scanned":2,"updated":1}')).toMatchObject({
+      event: "stale_scheduled_swept",
+      errorish: false,
+    });
+    expect(classifyLogLine('{"event":"log_suppressed","suppressed_count":5}')).toMatchObject({
+      event: "log_suppressed",
+      errorish: false,
+    });
+    expect(classifyLogLine('{"event":"provider_comparison_skipped","reason":"provider_unavailable"}')).toMatchObject({
+      event: "provider_comparison_skipped",
+      errorish: false,
+    });
+    expect(classifyLogLine('{"event":"stale_scheduled_swept","level":"error"}')).toMatchObject({
+      event: "stale_scheduled_swept",
+      errorish: true,
+    });
+    expect(classifyLogLine('{"event":"log_suppressed","level":"fatal"}')).toMatchObject({
+      event: "log_suppressed",
+      errorish: true,
+    });
+  });
+
+  it("renderReport formats oneshot periodic service clearly and excludes it from inactive hints", () => {
+    const md = renderReport({
+      start: NOW,
+      now: NOW,
+      deadline: NOW,
+      states: new Map(),
+      alerts: [
+        { at: NOW.toISOString(), rule: "service_inactive", severity: "critical", message: "periodic", evidence: { unit: "football-periodic.service" } },
+      ],
+      logErrorCounts: {},
+      samples: [],
+      pgStats: null,
+      services: {
+        "football-gateway.service": { unit: "football-gateway.service", sample_error: false, active_state: "active", sub_state: "running", main_pid: 100, rss_kb: 10240 },
+        "football-periodic.service": { unit: "football-periodic.service", sample_error: false, active_state: "inactive", sub_state: "dead", main_pid: 0, rss_kb: null },
+      },
+      logGrowth: {},
+    });
+    expect(md).toContain("| football-periodic.service | oneshot (inactive 正常) | dead |");
+    expect(md).not.toContain("有服务不处于 active");
+  });
+
+  it("comparePublicAndInternal filters snapshot skew via live_score_updated_at while catching real mismatches", () => {
+    // Public API has a newer live_score_updated_at -> snapshot skew, no false mismatch
+    expect(comparePublicAndInternal(
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 1,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:25:00.000Z",
+        display_minute: 50,
+      },
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 2,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:26:00.000Z",
+        display_minute: 51,
+      },
+    )).toEqual({ snapshotSkew: true, mismatches: [], displayMinuteRegression: false });
+
+    // Same timestamp with different score -> real mismatch
+    expect(comparePublicAndInternal(
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 2,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:26:00.000Z",
+        display_minute: 51,
+      },
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 1,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:26:00.000Z",
+        display_minute: 50,
+      },
+    )).toEqual({
+      snapshotSkew: false,
+      mismatches: [["live_home_score", 2, 1]],
+      displayMinuteRegression: true,
+    });
+
+    // Internal is newer than public (gateway lag) -> must still report mismatch
+    expect(comparePublicAndInternal(
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 2,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:26:00.000Z",
+      },
+      {
+        match_status: "live",
+        regular_home_score: null,
+        regular_away_score: null,
+        live_home_score: 1,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-06T13:25:00.000Z",
+      },
+    )).toMatchObject({
+      snapshotSkew: false,
+      mismatches: [["live_home_score", 2, 1]],
+    });
   });
 });

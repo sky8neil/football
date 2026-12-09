@@ -988,8 +988,8 @@ export class ProviderStatusSyncService {
       const nextLivePhase = advanced.live_phase;
       const nextDisplayMinute = advanced.display_minute;
       const displayRejected =
-    advanced.live_phase !== proposedLivePhase ||
-    advanced.display_minute !== proposedDisplayMinute;
+        advanced.live_phase !== proposedLivePhase ||
+        advanced.display_minute !== proposedDisplayMinute;
       const nextStoppageTime = displayRejected
         ? (match.stoppage_time ?? null)
         : fixture.stoppageTime === undefined

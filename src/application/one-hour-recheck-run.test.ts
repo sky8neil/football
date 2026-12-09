@@ -372,6 +372,39 @@ describe("createOneHourRecheckObserver", () => {
 
     expect(client.getFixturesFromSource).toHaveBeenCalledTimes(1);
   });
+
+  it("同联赛同 UTC 日不同扩窗（15:00Z 与 22:00Z）不共享缓存，后者查 [day, day+1]", async () => {
+    const calls: Array<[string, string]> = [];
+    const getFixturesFromSource = vi.fn(async (_sourceId: string, query: { dateFrom?: string; dateTo?: string }) => {
+      calls.push([query.dateFrom ?? "", query.dateTo ?? ""]);
+      return [
+        makeApiFixture({ fixtureId: 1, statusShort: "FT", fulltimeHome: 1, fulltimeAway: 0 }),
+        makeApiFixture({ fixtureId: 2, statusShort: "FT", fulltimeHome: 2, fulltimeAway: 1 }),
+      ];
+    });
+    const observe = createOneHourRecheckObserver({
+      repo: {
+        matchProviderMappings: {
+          findByMatchId: async (matchId: string) => [mapping(matchId, matchId === "m-day" ? "1" : "2")],
+        },
+      },
+      client: {
+        getFixtures: async () => [],
+        getPrimaryResultSource: () => "5d" as const,
+        getFixturesFromSource,
+      },
+      serverNow: NOW,
+    });
+
+    await observe(makeMatch("m-day", { kickoff_at: new Date("2026-08-08T15:00:00.000Z") }));
+    await observe(makeMatch("m-night", { kickoff_at: new Date("2026-08-08T22:00:00.000Z") }));
+
+    expect(getFixturesFromSource).toHaveBeenCalledTimes(2);
+    expect(calls).toEqual([
+      ["2026-08-08", "2026-08-08"],
+      ["2026-08-08", "2026-08-09"],
+    ]);
+  });
 });
 
 describe("pollDueMatches 复查分支", () => {

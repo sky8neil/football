@@ -50,6 +50,8 @@ const SERVICES = {
   "football.target": "target(聚合单元)",
 };
 
+const ONESHOT_SERVICES = new Set(["football-periodic.service"]);
+
 const LOG_FILES = [
   "/var/log/football/gateway.log",
   "/var/log/football/worker.log",
@@ -57,6 +59,11 @@ const LOG_FILES = [
 ];
 
 const ERROR_EVENT_RE = /(error|fail|timeout|exception|conflict|unavailable|alert|fatal|crash|panic|denied|exhausted|mismatch|stale)/i;
+const NON_ERROR_EVENTS = new Set([
+  "stale_scheduled_swept",
+  "log_suppressed",
+  "provider_comparison_skipped",
+]);
 const ERROR_TEXT_RE = /(error|exception|traceback|unhandled|econn|etimedout|econnrefused|57p01|failed|timeout|fatal|panic)/i;
 const REQUIRED_PUBLIC_FIELDS = [
   "match_status",
@@ -215,14 +222,15 @@ export function classifyLogLine(line) {
     const errorCategories = doc.error_categories && typeof doc.error_categories === "object"
       ? Object.keys(doc.error_categories)
       : [];
-    const errorish =
-      ERROR_EVENT_RE.test(event) ||
+    const hardError =
       level === "error" || level === "alert" || level === "fatal" ||
       (typeof doc.status === "number" && doc.status >= 500) ||
       (typeof doc.outcome === "string" && ["failed", "partial"].includes(doc.outcome)) ||
       errorCategories.length > 0 ||
       (Array.isArray(doc.failed) && doc.failed.length > 0) ||
       doc.stack_trace !== undefined;
+    const eventError = !NON_ERROR_EVENTS.has(event) && ERROR_EVENT_RE.test(event);
+    const errorish = hardError || eventError;
     return { kind: "json", event, level, errorish, doc };
   } catch {
     return { kind: "text", event: "non_json", level: "", errorish: ERROR_TEXT_RE.test(text), doc: { line: text.slice(0, 2000) } };
@@ -339,18 +347,41 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-function runCommand(command, args) {
+export function runCommand(command, args, execFn = execFileSync) {
   try {
-    return execFileSync(command, args, { encoding: "utf8", timeout: 10_000 }).trim();
-  } catch {
-    return "";
+    const stdout = execFn(command, args, { encoding: "utf8", timeout: 10_000 }).trim();
+    return { ok: true, stdout };
+  } catch (error) {
+    return {
+      ok: false,
+      stdout: "",
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-function readService(unit) {
-  const output = runCommand("systemctl", ["show", unit, "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "NRestarts", "--no-pager"]);
+export function readService(unit, execFn = execFileSync) {
+  const result = runCommand(
+    "systemctl",
+    ["show", unit, "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "NRestarts", "--no-pager"],
+    execFn,
+  );
+  if (!result.ok) {
+    return {
+      unit,
+      sample_error: true,
+      error: result.error ?? "systemctl_failed",
+      active_state: null,
+      sub_state: null,
+      main_pid: null,
+      restarts: null,
+      rss_kb: null,
+      memory_current: null,
+      cpu_usage_usec: null,
+    };
+  }
   const fields = {};
-  for (const line of output.split("\n")) {
+  for (const line of result.stdout.split("\n")) {
     const index = line.indexOf("=");
     if (index > 0) fields[line.slice(0, index)] = line.slice(index + 1);
   }
@@ -371,6 +402,7 @@ function readService(unit) {
   } catch { /* optional */ }
   return {
     unit,
+    sample_error: false,
     active_state: fields.ActiveState ?? "unknown",
     sub_state: fields.SubState ?? "unknown",
     main_pid: mainPid,
@@ -381,8 +413,50 @@ function readService(unit) {
   };
 }
 
+export function createServiceTracker() {
+  return {
+    lastValid: new Map(),
+    inactiveCounts: new Map(),
+  };
+}
+
+export function evaluateServiceSample(tracker, unit, current, { log, pushAlert }) {
+  if (current.sample_error) {
+    log?.({ event: "monitor_sample_error", unit, error: current.error ?? "systemctl_failed" });
+    return;
+  }
+  const prevValid = tracker.lastValid.get(unit) ?? null;
+  const isOneshot = ONESHOT_SERVICES.has(unit);
+  const failed = isOneshot ? current.active_state === "failed" : current.active_state !== "active";
+
+  if (failed) {
+    const count = (tracker.inactiveCounts.get(unit) ?? 0) + 1;
+    tracker.inactiveCounts.set(unit, count);
+    if (isOneshot || count >= 2) {
+      pushAlert("service_inactive", "critical", `${unit} 状态为 ${current.active_state}/${current.sub_state}`, { unit });
+    }
+  } else {
+    tracker.inactiveCounts.set(unit, 0);
+  }
+
+  if (
+    !isOneshot &&
+    prevValid &&
+    !prevValid.sample_error &&
+    typeof prevValid.main_pid === "number" &&
+    prevValid.main_pid > 0 &&
+    typeof current.main_pid === "number" &&
+    current.main_pid > 0 &&
+    prevValid.main_pid !== current.main_pid
+  ) {
+    pushAlert("service_pid_change", "warning", `${unit} 主 PID 变化 ${prevValid.main_pid} -> ${current.main_pid}`, { unit });
+  }
+
+  tracker.lastValid.set(unit, current);
+}
+
 function computeCpuPercent(previous, current, elapsedMs) {
-  if (!previous || !current || previous.cpu_usage_usec == null || current.cpu_usage_usec == null || elapsedMs <= 0) return null;
+  if (!previous || !current || previous.sample_error || current.sample_error || previous.cpu_usage_usec == null || current.cpu_usage_usec == null || elapsedMs <= 0) return null;
   return ((current.cpu_usage_usec - previous.cpu_usage_usec) / 1000) / elapsedMs * 100;
 }
 
@@ -438,14 +512,57 @@ async function discoverMatches(pool, { schema, namespace, now, hours, limit }) {
   return result.rows;
 }
 
-async function loadInternalDocuments(pool, { schema, namespace, matchIds }) {
-  if (matchIds.length === 0) return new Map();
+async function loadInternalDocument(pool, { schema, namespace, matchId }) {
   const table = `"${schema}"."${namespace}_matches"`;
   const result = await pool.query(
-    `SELECT document FROM ${table} WHERE document->>'match_id' = ANY($1::text[])`,
-    [matchIds],
+    `SELECT document FROM ${table} WHERE document->>'match_id' = $1 LIMIT 1`,
+    [matchId],
   );
-  return new Map(result.rows.map((row) => [row.document.match_id, row.document]));
+  return result.rows[0]?.document ?? null;
+}
+
+function parseTimestampMs(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function isSnapshotSkewNewerPublic(internal, data) {
+  const internalTs = parseTimestampMs(internal?.live_score_updated_at);
+  const publicTs = parseTimestampMs(data?.live_score_updated_at);
+  if (internalTs === publicTs) return false;
+  if (publicTs !== null && internalTs !== null) {
+    return publicTs > internalTs;
+  }
+  if (internalTs === null && publicTs !== null) {
+    return !FINAL_STATUSES.has(internal?.match_status);
+  }
+  if (internalTs !== null && publicTs === null) {
+    return internal?.match_status === "live" && FINAL_STATUSES.has(data?.match_status);
+  }
+  return false;
+}
+
+export function comparePublicAndInternal(internal, data) {
+  if (!internal || !data) {
+    return { snapshotSkew: false, mismatches: [], displayMinuteRegression: false };
+  }
+  if (isSnapshotSkewNewerPublic(internal, data)) {
+    return { snapshotSkew: true, mismatches: [], displayMinuteRegression: false };
+  }
+  const pairs = [
+    ["match_status", internal.match_status, data.match_status],
+    ["regular_home_score", internal.regular_home_score, data.regular_home_score],
+    ["regular_away_score", internal.regular_away_score, data.regular_away_score],
+    ["live_home_score", internal.live_home_score ?? null, data.live_home_score ?? null],
+    ["live_away_score", internal.live_away_score ?? null, data.live_away_score ?? null],
+  ];
+  const mismatches = pairs.filter(([, left, right]) => left !== right);
+  const displayMinuteRegression =
+    typeof internal.display_minute === "number" &&
+    typeof data.display_minute === "number" &&
+    data.display_minute < internal.display_minute;
+  return { snapshotSkew: false, mismatches, displayMinuteRegression };
 }
 
 async function readPgStats(pool) {
@@ -521,6 +638,17 @@ export function buildCsvRows(states) {
   }));
 }
 
+function formatServiceActiveState(service) {
+  if (!service) return "unknown";
+  if (service.sample_error) return "sample_error";
+  if (ONESHOT_SERVICES.has(service.unit)) {
+    return service.active_state === "inactive"
+      ? "oneshot (inactive 正常)"
+      : `oneshot (${service.active_state ?? "unknown"})`;
+  }
+  return service.active_state ?? "unknown";
+}
+
 export function renderReport(input) {
   const { start, now, deadline, states, alerts, logErrorCounts, samples, pgStats, services, logGrowth } = input;
   const rows = buildCsvRows(states);
@@ -528,8 +656,8 @@ export function renderReport(input) {
   const topLogErrors = Object.entries(logErrorCounts).sort((a, b) => b[1] - a[1]).slice(0, 30);
   const serviceRows = Object.values(services).map((service) => [
     service.unit,
-    service.active_state,
-    service.sub_state,
+    formatServiceActiveState(service),
+    service.sample_error ? "—" : (service.sub_state ?? "unknown"),
     service.main_pid || "—",
     service.rss_kb == null ? "—" : `${(service.rss_kb / 1024).toFixed(1)}MB`,
     computeCpuPercent(samples.at(-2)?.services?.[service.unit], service, 30_000)?.toFixed(1) ?? "—",
@@ -585,7 +713,14 @@ function buildHints(input) {
   const hints = [];
   const { alerts, logErrorCounts, pgStats, states } = input;
   const rules = new Set(alerts.map((alert) => alert.rule));
-  if (rules.has("service_inactive")) hints.push("有服务不处于 active，先看 systemctl status 与最近日志。");
+  const hasResidentInactiveAlert = alerts.some(
+    (alert) => alert.rule === "service_inactive" && !ONESHOT_SERVICES.has(alert.evidence?.unit),
+  );
+  const hasOneshotFailedAlert = alerts.some(
+    (alert) => alert.rule === "service_inactive" && ONESHOT_SERVICES.has(alert.evidence?.unit),
+  );
+  if (hasResidentInactiveAlert) hints.push("有服务不处于 active，先看 systemctl status 与最近日志。");
+  if (hasOneshotFailedAlert) hints.push("oneshot 定时任务执行失败，先看 periodic 日志。");
   if (rules.has("health_not_200")) hints.push("gateway /health 非 200，优先检查 PG 连接与 worker tick。");
   if (logErrorCounts.jobs_worker_tick_timeout) hints.push("出现 worker tick 超时，检查慢上游与 tick 预算。");
   if (logErrorCounts.provider_fixture_failure) hints.push("provider_fixture_failure 较多，检查 BSD/5d 配额与映射缺失。");
@@ -754,8 +889,8 @@ function renderPassiveReport(input) {
 
   const serviceRows = Object.values(services ?? {}).map((service) => [
     service.unit,
-    service.active_state,
-    service.sub_state,
+    formatServiceActiveState(service),
+    service.sample_error ? "—" : (service.sub_state ?? "unknown"),
     service.main_pid || "—",
     service.rss_kb == null ? "—" : `${(service.rss_kb / 1024).toFixed(1)}MB`,
   ]);
@@ -998,19 +1133,15 @@ async function runPassiveMonitor(input) {
     }
   };
 
+  const serviceTracker = createServiceTracker();
+
   const sampleServices = async () => {
     const previous = samples.at(-1);
     for (const unit of Object.keys(SERVICES)) {
       const current = readService(unit);
       current.cpu_percent = computeCpuPercent(previous?.services?.[unit], current, previous ? Date.now() - previous.at : 0);
       services[unit] = current;
-      const periodicOneshot = unit === "football-periodic.service";
-      if ((!periodicOneshot && current.active_state !== "active") || (periodicOneshot && current.active_state === "failed")) {
-        pushAlert("service_inactive", "critical", `${unit} 状态为 ${current.active_state}/${current.sub_state}`, { unit });
-      }
-      if (unit !== "football-periodic.service" && previous?.services?.[unit]?.main_pid && previous.services[unit].main_pid !== current.main_pid) {
-        pushAlert("service_pid_change", "warning", `${unit} 主 PID 变化 ${previous.services[unit].main_pid} -> ${current.main_pid}`, { unit });
-      }
+      evaluateServiceSample(serviceTracker, unit, current, { log, pushAlert });
     }
     try {
       health = await fetchJson(`${publicBase}/health`, { timeoutMs: 5_000 });
@@ -1583,6 +1714,8 @@ export async function main(args = process.argv.slice(2), env = process.env) {
     log({ event: "matches_discovered", total: states.size, new: added, known: known.size });
   };
 
+  const serviceTracker = createServiceTracker();
+
   const sampleServices = async () => {
     const previous = samples.at(-1);
     for (const unit of Object.keys(SERVICES)) {
@@ -1590,13 +1723,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       const cpuPercent = computeCpuPercent(previous?.services?.[unit], current, previous ? Date.now() - previous.at : 0);
       current.cpu_percent = cpuPercent;
       services[unit] = current;
-      const periodicOneshot = unit === "football-periodic.service";
-      if ((!periodicOneshot && current.active_state !== "active") || (periodicOneshot && current.active_state === "failed")) {
-        pushAlert("service_inactive", "critical", `${unit} 状态为 ${current.active_state}/${current.sub_state}`, { unit });
-      }
-      if (unit !== "football-periodic.service" && previous?.services?.[unit]?.main_pid && previous.services[unit].main_pid !== current.main_pid) {
-        pushAlert("service_pid_change", "warning", `${unit} 主 PID 变化 ${previous.services[unit].main_pid} -> ${current.main_pid}`, { unit });
-      }
+      evaluateServiceSample(serviceTracker, unit, current, { log, pushAlert });
     }
     let health = null;
     try {
@@ -1663,13 +1790,6 @@ export async function main(args = process.argv.slice(2), env = process.env) {
     const now = new Date();
     const due = [...states.values()].filter((state) => state.active && state.nextAt <= now);
     if (due.length === 0) return;
-    const internalIds = due.map((state) => state.matchId);
-    let internalMap = new Map();
-    try {
-      internalMap = await loadInternalDocuments(pool, { schema, namespace, matchIds: internalIds });
-    } catch (error) {
-      pushAlert("internal_query_failed", "critical", `读取内部比赛失败: ${error instanceof Error ? error.message : String(error)}`);
-    }
 
     for (const state of due) {
       state.polls += 1;
@@ -1720,7 +1840,12 @@ export async function main(args = process.argv.slice(2), env = process.env) {
         }
       }
 
-      const internal = internalMap.get(state.matchId) ?? null;
+      let internal = null;
+      try {
+        internal = await loadInternalDocument(pool, { schema, namespace, matchId: state.matchId });
+      } catch (error) {
+        pushAlert("internal_query_failed", "critical", `读取内部比赛失败: ${error instanceof Error ? error.message : String(error)}`, { match_id: state.matchId });
+      }
       state.lastInternal = internal;
       if (internal) {
         appendJsonl(join(outDir, "internal-matches.jsonl"), { observed_at: now.toISOString(), match_id: state.matchId, document: internal });
@@ -1753,19 +1878,12 @@ export async function main(args = process.argv.slice(2), env = process.env) {
           pushAlert("api_contract_missing_field", "warning", `公开 API 缺少字段: ${missing.join(", ")}`, { match_id: state.matchId, fields: missing });
         }
         if (internal) {
-          const pairs = [
-            ["match_status", internal.match_status, data.match_status],
-            ["regular_home_score", internal.regular_home_score, data.regular_home_score],
-            ["regular_away_score", internal.regular_away_score, data.regular_away_score],
-            ["live_home_score", internal.live_home_score ?? null, data.live_home_score ?? null],
-            ["live_away_score", internal.live_away_score ?? null, data.live_away_score ?? null],
-          ];
-          const mismatches = pairs.filter(([, left, right]) => left !== right);
-          if (mismatches.length > 0) {
-            state.lastError = `internal/public mismatch: ${mismatches.map(([field]) => field).join(",")}`;
-            pushAlert("public_internal_mismatch", "warning", `内部/公开不一致: ${mismatches.map(([field, left, right]) => `${field}=${left}->${right}`).join(", ")}`, { match_id: state.matchId });
+          const comparison = comparePublicAndInternal(internal, data);
+          if (comparison.mismatches.length > 0) {
+            state.lastError = `internal/public mismatch: ${comparison.mismatches.map(([field]) => field).join(",")}`;
+            pushAlert("public_internal_mismatch", "warning", `内部/公开不一致: ${comparison.mismatches.map(([field, left, right]) => `${field}=${left}->${right}`).join(", ")}`, { match_id: state.matchId });
           }
-          if (typeof internal.display_minute === "number" && typeof data.display_minute === "number" && data.display_minute < internal.display_minute) {
+          if (comparison.displayMinuteRegression) {
             pushAlert("display_minute_regression", "warning", `公开分钟 ${data.display_minute} < 内部 ${internal.display_minute}`, { match_id: state.matchId });
           }
         }

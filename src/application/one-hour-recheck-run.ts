@@ -263,7 +263,9 @@ function loadLeagueDayFixtures(
   leagueId: string,
   sourceId: ProviderSourceId,
 ): Promise<readonly ApiFootballFixture[]> {
-  const cacheKey = `${sourceId}|${match.league_id}|${formatUtcDate(match.kickoff_at)}`;
+  // 跨 UTC 零点场次按需扩窗，避免 5d 等按天请求的源把复核配额翻 3 倍。
+  const range = recheckDateRange(match.kickoff_at);
+  const cacheKey = `${sourceId}|${match.league_id}|${range.from}|${range.to}`;
   const cached = fixturesByLeagueDay.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -273,8 +275,6 @@ function loadLeagueDayFixtures(
     return Promise.resolve(empty);
   }
 
-  // 跨 UTC 零点场次按需扩窗，避免 5d 等按天请求的源把复核配额翻 3 倍。
-  const range = recheckDateRange(match.kickoff_at);
   const [season = match.season_id] = match.season_id.split("_");
   const pending = deps.client.getFixturesFromSource(sourceId, {
     leagueId,
