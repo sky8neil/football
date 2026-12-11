@@ -26,6 +26,8 @@
     "providers:suggest-team-mappings": "node scripts/providers-suggest-team-mappings.mjs",
     "teams:dedup-audit": "npm run build && node scripts/team-dedup-audit.mjs",
     "recheck:backlog": "node scripts/recheck-backlog-cutoff.mjs",
+    "remediate:historical-anomalies": "node scripts/remediate-historical-anomalies-20261211.mjs",
+    "remediate:demo-accounts": "node scripts/remediate-demo-account-consistency-20261211.mjs",
     "test": "vitest run",
     "monitor:live": "node scripts/football-live-monitor.mjs",
     "test:watch": "vitest",

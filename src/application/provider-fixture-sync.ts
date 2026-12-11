@@ -14,7 +14,7 @@ import { validateMatchTransition } from "../domain/match-state-machine.js";
 import type { ProviderSnapshot } from "../domain/types.js";
 import { SUPPORTED_LEAGUES, activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import type { ApiFootballFixture } from "../provider/types.js";
-import { normalizeFixture, type MapperAnomaly, type NormalizedFixture } from "../provider/fixture-mapper.js";
+import { normalizeFixture, type MapperAnomaly, type NormalizedFixture, type NormalizeFixtureResult } from "../provider/fixture-mapper.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import {
   ProviderResultSyncService,
@@ -38,6 +38,14 @@ import {
   recordProviderLastObserved,
 } from "./manual-match-control.js";
 import { mapperFailureSnapshotThrottle } from "./snapshot-throttle.js";
+import {
+  isKickoffBeforeFreezeLine,
+  isSettledTerminalMatch,
+  isTerminalMatch,
+  isTerminalMatchFrozen,
+  resolveHistoricalFreezePolicy,
+  type HistoricalFreezePolicy,
+} from "../domain/historical-match-freeze.js";
 
 const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
   Provider.ApiFootball,
@@ -71,8 +79,19 @@ export interface ProviderFixtureSkipped {
     | "team_mapping_missing"
     | "inactive_team_mapped"
     | "stale_non_terminal_fixture"
-    | "cup_team_tier_excluded";
+    | "cup_team_tier_excluded"
+    | "historical_match_frozen";
   provider_match_id: string;
+}
+
+/** applyFixture 的显式放行/重核选项。 */
+export interface ApplyFixtureOptions {
+  jobType?: SyncJobType;
+  enforce_kickoff_gate?: boolean;
+  /** 显式特殊说明：允许对早于冻结线的历史比赛执行重新核对（默认 false）。 */
+  allowHistoricalReverify?: boolean;
+  /** 可选：仅放行指定的 match_id 集合（与 allowHistoricalReverify 独立）。 */
+  reverifyMatchIds?: ReadonlySet<string>;
 }
 
 export type ProviderFixtureSyncOutcome =
@@ -135,6 +154,20 @@ function isRegularScore(value: number | null): value is number {
   return value !== null && Number.isInteger(value) && value >= 0 && value <= 99;
 }
 
+function isIgnoredOutcome(
+  outcome: ProviderFixtureSyncOutcome,
+): outcome is Extract<ProviderFixtureSyncOutcome, { kind: "unchanged"; ignored: true }> {
+  return outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true;
+}
+
+/** 该比赛是否存在用户预测；仓储缺失时保守返回 true（宁可放行也不静默冻结）。 */
+async function hasMatchPredictions(repo: AppRepository, matchId: string): Promise<boolean> {
+  const predictions = repo.predictions;
+  if (predictions === undefined) return true;
+  const rows = await predictions.findByMatch(matchId);
+  return rows.length > 0;
+}
+
 /** 将 mapper 的 fail-closed 结果写入快照与既有 match anomaly。 */
 async function persistMapperFailure(
   repo: AppRepository,
@@ -145,7 +178,8 @@ async function persistMapperFailure(
   serverNow: Date,
   provider: NormalizedFixture["provider"] = Provider.ApiFootball,
   isScheduleAuthority = true,
-): Promise<ProviderFixtureFailure> {
+  allowHistoricalReverify = false,
+): Promise<ProviderFixtureFailure | ProviderFixtureIgnored> {
   return repo.withTransaction(async (tx) => {
     requireMapperFailurePorts(tx);
     const mapping = await tx.matchProviderMappings.findByProviderAndExternalId(
@@ -175,6 +209,19 @@ async function persistMapperFailure(
     };
     if (mapperFailureSnapshotThrottle.shouldWrite(throttleKey, serverNow)) {
       await tx.providerSnapshots.insert(snapshot);
+    }
+
+    // S2 终态保护（双保险）：即使仍在 48h 缓冲窗口内，已完赛且已结算/作废的比赛
+    // 只因 BSD AET/PEN 缺 extra_time_score 被判 INVALID_FINAL_SCORE 时，禁止新开/更新阻塞异常。
+    const onlyInvalidFinalScore = uniqueAnomalies.length > 0 &&
+      uniqueAnomalies.every((anomaly) => anomaly.type === AnomalyType.InvalidFinalScore);
+    if (match !== null && onlyInvalidFinalScore && isSettledTerminalMatch(match) && !allowHistoricalReverify) {
+      return {
+        kind: "unchanged",
+        match_id: match.match_id,
+        match_status: match.match_status,
+        ignored: true,
+      };
     }
 
     // 手动控制隔离：仅保留 snapshot 诊断留档，禁止打开阻塞异常或推进 finished/waiting。
@@ -274,6 +321,7 @@ export class ProviderFixtureSyncService {
     private readonly repo: AppRepository,
     anomalyEvaluation?: AnomalyEvaluationService,
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
+    private readonly freezePolicy: HistoricalFreezePolicy = resolveHistoricalFreezePolicy(),
   ) {
     this.statusSync = new ProviderStatusSyncService(repo);
     this.resultSync = new ProviderResultSyncService(repo);
@@ -406,7 +454,7 @@ export class ProviderFixtureSyncService {
     payload: Record<string, unknown>,
     serverNow: Date,
     seasonId?: string,
-    options?: { jobType?: SyncJobType; enforce_kickoff_gate?: boolean },
+    options?: ApplyFixtureOptions,
   ): Promise<ProviderFixtureSyncOutcome> {
     assertValidServerNow(serverNow);
     const league = findSupportedLeagueByProviderId(String(rawFixture?.league?.id ?? ""), rawFixture?.provider ?? Provider.ApiFootball, this.providerLeagueRefs);
@@ -414,7 +462,18 @@ export class ProviderFixtureSyncService {
     const normalized = normalizeFixture(rawFixture, this.providerLeagueRefs, serverNow, targetSeasonId);
     const provider = normalized.fixture.provider ?? Provider.ApiFootball;
     const isScheduleAuthority = SCHEDULE_AUTHORITY_PROVIDERS.has(provider);
+
+    const freezeOutcome = await this.resolveHistoricalFreezeOutcome(normalized, serverNow, options);
+    if (freezeOutcome !== null) {
+      return freezeOutcome;
+    }
+
     if (normalized.entityFailed) {
+      const allowHistoricalReverify = await this.isHistoricalReverifyAllowed(
+        normalized.fixture.provider ?? Provider.ApiFootball,
+        normalized.fixture.providerMatchId,
+        options,
+      );
       const outcome = await persistMapperFailure(
         this.repo,
         normalized.fixture.providerMatchId,
@@ -424,8 +483,9 @@ export class ProviderFixtureSyncService {
         serverNow,
         normalized.fixture.provider,
         isScheduleAuthority,
+        allowHistoricalReverify,
       );
-      if (isScheduleAuthority) {
+      if (isScheduleAuthority && !isIgnoredOutcome(outcome)) {
         await this.evaluateAfterFixture(
           outcome,
           normalized.fixture.providerMatchId,
@@ -650,6 +710,96 @@ export class ProviderFixtureSyncService {
       );
     }
     return outcome;
+  }
+
+  /**
+   * 历史比赛冻结守卫。
+   *
+   * 仅在 `entityFailed` 或开球时间早于冻结线时才查库，避免对正常实时比赛增加额外读操作。
+   * 命中返回 ignored/skipped，否则返回 null 继续原链路。
+   */
+  private async resolveHistoricalFreezeOutcome(
+    normalized: NormalizeFixtureResult,
+    serverNow: Date,
+    options?: ApplyFixtureOptions,
+  ): Promise<ProviderFixtureIgnored | ProviderFixtureSkipped | null> {
+    if (options?.allowHistoricalReverify === true) return null;
+
+    const kickoffBeforeFreeze = isKickoffBeforeFreezeLine(
+      normalized.fixture.kickoffAt,
+      serverNow,
+      this.freezePolicy,
+    );
+    if (!normalized.entityFailed && !kickoffBeforeFreeze) return null;
+
+    const provider = normalized.fixture.provider ?? Provider.ApiFootball;
+    const mapping = await this.repo.matchProviderMappings?.findByProviderAndExternalId(
+      provider,
+      normalized.fixture.providerMatchId,
+    ) ?? null;
+    if (mapping !== null && options?.reverifyMatchIds?.has(mapping.match_id) === true) {
+      return null;
+    }
+
+    const existingMatch = mapping === null
+      ? null
+      : await resolveEffectiveMatch(this.repo, mapping.match_id);
+
+    // S5：未建档的历史赛程，源头跳过，不新建比赛、不污染失败数。
+    if (existingMatch === null) {
+      if (!kickoffBeforeFreeze) return null;
+      return {
+        kind: "skipped",
+        match_id: null,
+        reason: "historical_match_frozen",
+        provider_match_id: normalized.fixture.providerMatchId,
+      };
+    }
+
+    // S1：已终结终态且早于冻结线的比赛永久封存。
+    if (isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)) {
+      return {
+        kind: "unchanged",
+        match_id: existingMatch.match_id,
+        match_status: existingMatch.match_status,
+        ignored: true,
+      };
+    }
+
+    // S3：历史滞留未结算且 0 预测的比赛，仅在批量核对任务中按已归档忽略。
+    const isBatchVerify =
+      options?.jobType === SyncJobType.FullScheduleVerify ||
+      options?.jobType === SyncJobType.FutureSchedule;
+    if (
+      isBatchVerify &&
+      kickoffBeforeFreeze &&
+      !isTerminalMatch(existingMatch) &&
+      !(await hasMatchPredictions(this.repo, existingMatch.match_id))
+    ) {
+      return {
+        kind: "unchanged",
+        match_id: existingMatch.match_id,
+        match_status: existingMatch.match_status,
+        ignored: true,
+      };
+    }
+
+    return null;
+  }
+
+  /** 显式特殊说明放行判定（全局开关或指定 match_id 集合）。 */
+  private async isHistoricalReverifyAllowed(
+    provider: Provider,
+    providerMatchId: string,
+    options?: ApplyFixtureOptions,
+  ): Promise<boolean> {
+    if (options?.allowHistoricalReverify === true) return true;
+    if (options?.reverifyMatchIds === undefined) return false;
+    const mapping = await this.repo.matchProviderMappings?.findByProviderAndExternalId(
+      provider,
+      providerMatchId,
+    ) ?? null;
+    return mapping !== null && options.reverifyMatchIds.has(mapping.match_id);
   }
 
   private async resolveMappedMatch(

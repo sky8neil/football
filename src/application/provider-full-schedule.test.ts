@@ -214,8 +214,8 @@ describe("ProviderFullScheduleVerifyService", () => {
       fixtureId: 1200201,
       leagueId: 39,
       season: "2025",
-      date: "2026-07-10T15:00:00.000Z",
-      timestamp: Date.parse("2026-07-10T15:00:00.000Z") / 1000,
+      date: "2026-07-14T15:00:00.000Z",
+      timestamp: Date.parse("2026-07-14T15:00:00.000Z") / 1000,
     });
     const seasonCalls: Array<{ leagueId: string; seasonId?: string }> = [];
     await new ProviderFullScheduleVerifyService(repo, {

@@ -169,6 +169,34 @@ const PERIODIC_PROVIDER_TASKS = new Set<string>([
   SyncJobType.StaleRecovery,
 ]);
 
+export const DEFAULT_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = 3;
+export const MIN_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = 1;
+export const MAX_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = 12;
+
+/** 解析 full_schedule_verify 单 tick 联赛上限（非法值回退默认 3 并打告警）。 */
+export function resolveFullScheduleVerifyMaxLeaguesPerTick(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
+  }
+  const parsed = Number(raw);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < MIN_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK ||
+    parsed > MAX_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK
+  ) {
+    console.warn(JSON.stringify({
+      event: "full_schedule_verify_league_cap_invalid",
+      value: raw,
+      fallback: DEFAULT_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK,
+    }));
+    return DEFAULT_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
+  }
+  return parsed;
+}
+
 function providerSyncJobsForScope(scope: ProviderJobScope): readonly ProviderSyncJobType[] {
   if (scope === "realtime") return REALTIME_PROVIDER_SYNC_JOBS;
   if (scope === "periodic") return PERIODIC_PROVIDER_SYNC_JOBS;
@@ -254,6 +282,22 @@ export async function planDueProviderJobs(input: {
       );
       if (dueLeagues.length === 0) {
         decisions.push({ task: jobType, action: "skip", reason: "no_due_league" });
+        continue;
+      }
+      if (jobType === SyncJobType.FullScheduleVerify) {
+        // 错峰节流：单 tick 最多下发 N 个联赛，其余顺延到下一个 periodic tick，
+        // 避免多个联赛同时到期时在单分钟内打穿 BSD minute_limit。
+        const maxLeagues = resolveFullScheduleVerifyMaxLeaguesPerTick();
+        for (const leagueId of dueLeagues.slice(0, maxLeagues)) {
+          decisions.push({ task: jobType, action: "run", reason: "due", league_id: leagueId });
+        }
+        for (const _leagueId of dueLeagues.slice(maxLeagues)) {
+          decisions.push({
+            task: jobType,
+            action: "skip",
+            reason: "tick_league_cap_deferred",
+          });
+        }
         continue;
       }
       for (const leagueId of dueLeagues) {

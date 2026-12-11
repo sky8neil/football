@@ -75,7 +75,12 @@ describe("Provider schedule discovery", () => {
   it("显式目标季与来源赛季不符时记录 league.season 诊断", async () => {
     const repo = new InMemoryRepository();
     await seedTeams(repo);
-    const raw = makeApiFixture({ fixtureId: 1190002, statusShort: "NS" });
+    const raw = makeApiFixture({
+      fixtureId: 1190002,
+      statusShort: "NS",
+      date: "2027-01-10T12:00:00.000Z",
+      timestamp: Date.parse("2027-01-10T12:00:00.000Z") / 1000,
+    });
     const result = await new ProviderFixtureSyncService(repo).applyFixture(raw, {}, new Date("2027-01-02T00:00:00Z"), "2025_2026");
     expect(result.kind).toBe("failed");
     expect(await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1190002")).toBeNull();
@@ -676,76 +681,73 @@ describe("Provider schedule stale non-terminal fixture guard", () => {
   }
 
   it.each([
-    ["恰好 7 天", STALE_NON_TERMINAL_FIXTURE_GRACE_MS, false],
-    ["超过 7 天 1 毫秒", STALE_NON_TERMINAL_FIXTURE_GRACE_MS + 1, true],
-  ])("%s 的 scheduled fixture 判定", async (_label, ageMs, blocked) => {
+    ["恰好 7 天", STALE_NON_TERMINAL_FIXTURE_GRACE_MS],
+    ["超过 7 天 1 毫秒", STALE_NON_TERMINAL_FIXTURE_GRACE_MS + 1],
+  ])("%s 的 scheduled fixture 被历史冻结拦截", async (_label, ageMs) => {
     const repo = new InMemoryRepository();
     await seedTeams(repo);
     const raw = staleFixture(1200001, ageMs);
     const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
-    if (blocked) {
-      expect(outcome).toMatchObject({
-        kind: "skipped",
-        match_id: null,
-        reason: "stale_non_terminal_fixture",
-        provider_match_id: "1200001",
-      });
-      expect(await repo.matches.findBySeason(MVP_SEASON.season_id)).toEqual([]);
-      expect(
-        await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1200001"),
-      ).toBeNull();
-    } else {
-      expect(outcome).toMatchObject({ kind: "applied" });
-    }
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "historical_match_frozen",
+      provider_match_id: "1200001",
+    });
+    expect(await repo.matches.findBySeason(MVP_SEASON.season_id)).toEqual([]);
+    expect(
+      await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1200001"),
+    ).toBeNull();
   });
 
-  it("8 天前的非终态 fixture 入库时写确定性非阻塞异常", async () => {
+  it("48h 内的 scheduled fixture 正常入库", async () => {
+    const repo = new InMemoryRepository();
+    await seedTeams(repo);
+    const raw = staleFixture(1200010, 2 * 3600 * 1000);
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    expect(outcome).toMatchObject({ kind: "applied" });
+  });
+
+  it("8 天前的非终态 fixture 冻结且不写异常", async () => {
     const repo = new InMemoryRepository();
     await seedTeams(repo);
     const raw = staleFixture(1200002, 8 * 24 * 3600 * 1000);
     const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
     expect(outcome).toMatchObject({
       kind: "skipped",
-      reason: "stale_non_terminal_fixture",
+      match_id: null,
+      reason: "historical_match_frozen",
+      provider_match_id: "1200002",
     });
     const syntheticMatchId = deterministicUuid(
       `stale_non_terminal_fixture:${Provider.ApiFootball}:1200002`,
     );
-    const anomaly = await repo.anomalies.findByKey(
-      `${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`,
-    );
-    expect(anomaly).toMatchObject({
-      blocking: false,
-      status: "open",
-      details: expect.objectContaining({
-        reason: "stale_non_terminal_fixture",
-        provider: Provider.ApiFootball,
-        provider_match_id: "1200002",
-        kickoff_at: new Date(NOW.getTime() - 8 * 24 * 3600 * 1000),
-        league_id: MVP_SEASON.league_id,
-        season_id: MVP_SEASON.season_id,
-        status_kind: "scheduled",
-      }),
-    });
+    expect(
+      await repo.anomalies.findByKey(`${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`),
+    ).toBeNull();
 
-    // 同一 fixture 重复 sync 只维护同一条异常。
-    const before = anomaly!.occurrence_count;
-    await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
-    const after = await repo.anomalies.findByKey(
-      `${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`,
-    );
-    expect(after!.occurrence_count).toBe(before + 1);
+    // 重复 sync 同样静默冻结，不新增异常。
+    const repeated = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
+    expect(repeated).toMatchObject({ kind: "skipped", reason: "historical_match_frozen" });
+    expect(
+      await repo.anomalies.findByKey(`${syntheticMatchId}:${AnomalyType.ProviderDataInvalid}`),
+    ).toBeNull();
   });
 
-  it("8 天前的 finished 历史场不被拦截", async () => {
+  it("8 天前的 finished 历史场冻结且不建档", async () => {
     const repo = new InMemoryRepository();
     await seedTeams(repo);
     const raw = staleFixture(1200003, 8 * 24 * 3600 * 1000, "FT");
     const outcome = await new ProviderFixtureSyncService(repo).applyFixture(raw, { fixture: raw }, NOW);
-    expect(outcome.kind).not.toBe("skipped");
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "historical_match_frozen",
+      provider_match_id: "1200003",
+    });
     expect(
       await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "1200003"),
-    ).not.toBeNull();
+    ).toBeNull();
   });
 
   it("kickoff 为 null 时守卫不拦截", () => {

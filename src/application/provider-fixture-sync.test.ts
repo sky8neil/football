@@ -9,7 +9,7 @@ import {
   SyncJobType,
 } from "../domain/enums.js";
 import { newUuid } from "../domain/ids.js";
-import type { Match, ProviderSnapshot, Team, TeamProviderMapping } from "../domain/types.js";
+import type { Match, Prediction, ProviderSnapshot, Team, TeamProviderMapping } from "../domain/types.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { InMemoryRepository, type AppRepository, type UnitOfWork } from "../infrastructure/repositories.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
@@ -1917,6 +1917,209 @@ describe("ProviderFixtureSyncService", () => {
     await expect(repo.anomalies.findByKey(anomalyKey)).resolves.toMatchObject({
       status: AnomalyStatus.Open,
       resolution: null,
+    });
+  });
+});
+
+describe("历史比赛冻结守卫", () => {
+  const HISTORICAL_NOW = new Date("2026-08-12T00:00:00.000Z");
+  const OLD_KICKOFF = new Date("2026-08-06T12:00:00.000Z");
+
+  function makeFixtureAt(
+    providerMatchId: string,
+    status: string,
+    kickoffAt: Date,
+    score?: { home: number | null; away: number | null },
+    provider: Provider = Provider.ApiFootball,
+  ): ApiFootballFixture {
+    const fixture = makeFixture(providerMatchId, status, score, provider);
+    fixture.fixture.date = kickoffAt.toISOString();
+    fixture.fixture.timestamp = Math.floor(kickoffAt.getTime() / 1000);
+    return fixture;
+  }
+
+  function makePrediction(match: Match): Prediction {
+    return {
+      schema_version: 1,
+      prediction_id: newUuid(),
+      user_id: newUuid(),
+      match_id: match.match_id,
+      canonical_match_id: match.canonical_match_id,
+      idempotency_key: newUuid(),
+      pred_home_score: 1,
+      pred_away_score: 0,
+      derived_result: "HOME",
+      submitted_at: new Date(OLD_KICKOFF.getTime() - 60_000),
+      scoring_rule_version: "scoring_v1",
+      match_score: null,
+      wdl_hit: null,
+      exact_hit: null,
+      applied_result_version: 0,
+      created_at: NOW,
+      updated_at: NOW,
+    };
+  }
+
+  it("S1：48h 前已结算 AET 缺终场比分 → unchanged ignored，不开阻塞异常", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+      finish_detected_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    });
+    await seedMatch(repo, match, "1200001");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1200001", "AET", OLD_KICKOFF),
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`),
+    ).resolves.toBeNull();
+  });
+
+  it("S2：48h 内已结算比赛 INVALID_FINAL_SCORE → 终态保护不报阻塞异常", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: new Date(NOW.getTime() - 60 * 60_000),
+      settled_at: NOW,
+    });
+    await seedMatch(repo, match, "1200002");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixture("1200002", "AET"),
+      {},
+      NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`),
+    ).resolves.toBeNull();
+  });
+
+  it("S3：历史未结算 + 0 预测，在 full_schedule_verify 中静默跳过且不推进 finished/waiting", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Scheduled,
+      settlement_status: SettlementStatus.Pending,
+      kickoff_at: OLD_KICKOFF,
+    });
+    await seedMatch(repo, match, "1200003");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixtureForJob(
+      makeFixtureAt("1200003", "AET", OLD_KICKOFF),
+      {},
+      HISTORICAL_NOW,
+      undefined,
+      SyncJobType.FullScheduleVerify,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+    const stored = await repo.matches.findById(match.match_id);
+    expect(stored?.match_status).toBe(MatchStatus.Scheduled);
+    expect(stored?.settlement_status).toBe(SettlementStatus.Pending);
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`),
+    ).resolves.toBeNull();
+  });
+
+  it("S4：历史未结算但有真实预测 → 不冻结，继续暴露异常", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Scheduled,
+      settlement_status: SettlementStatus.Pending,
+      kickoff_at: OLD_KICKOFF,
+    });
+    await seedMatch(repo, match, "1200004");
+    await repo.predictions.insert(makePrediction(match));
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixtureForJob(
+      makeFixtureAt("1200004", "AET", OLD_KICKOFF),
+      {},
+      HISTORICAL_NOW,
+      undefined,
+      SyncJobType.FullScheduleVerify,
+    );
+
+    expect(outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true).toBe(false);
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`),
+    ).resolves.toMatchObject({ status: AnomalyStatus.Open, blocking: true });
+  });
+
+  it("S5：未建档历史赛程 → skipped historical_match_frozen，不建新比赛", async () => {
+    const repo = new InMemoryRepository();
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1200005", "NS", OLD_KICKOFF),
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "skipped",
+      match_id: null,
+      reason: "historical_match_frozen",
+      provider_match_id: "1200005",
+    });
+    const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
+      Provider.ApiFootball,
+      "1200005",
+    );
+    expect(mapping).toBeNull();
+  });
+
+  it("显式 allowHistoricalReverify 时正常执行重核", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    });
+    await seedMatch(repo, match, "1200006");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1200006", "AET", OLD_KICKOFF),
+      {},
+      HISTORICAL_NOW,
+      undefined,
+      { allowHistoricalReverify: true },
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      match_id: match.match_id,
+      anomaly_types: [AnomalyType.InvalidFinalScore],
     });
   });
 });

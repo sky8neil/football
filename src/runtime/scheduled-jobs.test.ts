@@ -3666,3 +3666,67 @@ describe("runScheduledJobs 跨源回退匹配 + 5分钟确认 + 当轮立即结�
     })).toBe(true);
   });
 });
+
+describe("full_schedule_verify 错峰节流", () => {
+  const sevenLeagues = [
+    "premier_league",
+    "la_liga",
+    "serie_a",
+    "bundesliga",
+    "ligue_1",
+    "chinese_super_league",
+    "champions_league",
+  ];
+
+  function makeInput(due: readonly string[]) {
+    return {
+      cloudDb: { query: vi.fn(async () => []) } as unknown as Parameters<typeof planDueProviderJobs>[0]["cloudDb"],
+      namespace: "test",
+      providerRegistry: {
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: string) =>
+          jobType === SyncJobType.FullScheduleVerify ? [...due] : []),
+      } as unknown as Parameters<typeof planDueProviderJobs>[0]["providerRegistry"],
+      syncLeagueIds: sevenLeagues,
+      sourceIds: ["fd"] as const,
+      profile: "test" as const,
+      serverNow: NOW,
+      scope: "periodic" as const,
+    };
+  }
+
+  it("7 个联赛同时到期时单 tick 只下发默认 3 个 run", async () => {
+    const decisions = await planDueProviderJobs(makeInput(sevenLeagues));
+    const verify = decisions.filter((row) => row.task === SyncJobType.FullScheduleVerify);
+    expect(verify.filter((row) => row.action === "run")).toHaveLength(3);
+    expect(verify.filter((row) => row.action === "skip" && row.reason === "tick_league_cap_deferred"))
+      .toHaveLength(4);
+    expect(verify.filter((row) => row.action === "run").map((row) => (row as { league_id?: string }).league_id))
+      .toEqual(sevenLeagues.slice(0, 3));
+  });
+
+  it("环境变量可覆盖单 tick 上限", async () => {
+    const previous = process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
+    process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = "2";
+    try {
+      const decisions = await planDueProviderJobs(makeInput(sevenLeagues));
+      const verify = decisions.filter((row) => row.task === SyncJobType.FullScheduleVerify);
+      expect(verify.filter((row) => row.action === "run")).toHaveLength(2);
+      expect(verify.filter((row) => row.action === "skip" && row.reason === "tick_league_cap_deferred"))
+        .toHaveLength(5);
+    } finally {
+      if (previous === undefined) delete process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
+      else process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = previous;
+    }
+  });
+
+  it("future_schedule 不受单 tick 上限影响", async () => {
+    const input = makeInput([]);
+    input.providerRegistry = {
+      dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: string) =>
+        jobType === SyncJobType.FutureSchedule ? [...sevenLeagues] : []),
+    } as unknown as typeof input.providerRegistry;
+    const decisions = await planDueProviderJobs(input);
+    const future = decisions.filter((row) => row.task === SyncJobType.FutureSchedule);
+    expect(future.filter((row) => row.action === "run")).toHaveLength(sevenLeagues.length);
+  });
+});

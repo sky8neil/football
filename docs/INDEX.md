@@ -31,6 +31,7 @@
 - `MATCH_LIVE_STATE_LATENCY_OPTIMIZATION_PLAN__v1.0.md`：基于国王杯两场真实监控数据的比赛状态链路时延治理方案（开球/完赛识别、直播比分、8m41s 中断），含前端影响声明与验收标准。
 - `CUP_TEAM_TIER_FILTER_DEV_PLAN__v1.0.md`：国内杯赛球队级别过滤开发方案（配置开关可控 + 源头拦截 + 管理台只读状态，小程序前端零改动）。
 - `SERVER_OPTIMIZATION_FROM_DELAY_MONITOR__2026-12-06.md`：由延期监控数据推导的服务端优化实现规范（provider/application/domain/runtime 分层改动与验收口径）。
+- `HISTORICAL_MATCH_FREEZE_AND_SYNC_REMEDIATION_DEV_PLAN__v1.0.md`：历史比赛冻结兜底（默认 48h 封存 + 显式重核开关）、已结算 AET/PEN 误报修复、国王杯卡死脏数据清理与 `full_schedule_verify` 错峰限流开发方案。
 
 ## Review、迁移与复核
 
