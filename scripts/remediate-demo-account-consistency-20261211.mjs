@@ -65,18 +65,62 @@ function isProductionDbTarget(environment, schema, namespace) {
   return `${schema}\n${namespace}`.toLowerCase().includes("prod");
 }
 
+const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+function assertSqlIdentifier(value, key) {
+  if (!SQL_IDENTIFIER.test(value)) throw new Error(`${key} must be a valid SQL identifier`);
+}
+
+function qualified(schema, table) {
+  return `"${schema}"."${table}"`;
+}
+
+async function assertNoInFlightSettlement(pool, schema, namespace) {
+  const matchesTable = qualified(schema, `${namespace}_matches`);
+  const result = await pool.query(
+    `SELECT COUNT(*)::int AS count
+       FROM ${matchesTable}
+      WHERE document->>'settlement_status' IN ('settling', 'correcting')`,
+  );
+  const count = result.rows[0]?.count ?? 0;
+  if (count > 0) {
+    throw new Error(`refusing to rebuild while ${count} match(es) are settling/correcting`);
+  }
+  return count;
+}
+
 async function loadRuntimeModules() {
   if (!existsSync(join(ROOT, "dist", "application", "stats-rebuild-service.js"))) {
     throw new Error("dist/ 尚未构建，请先运行 npm run build");
   }
-  const [{ RebuildUserStatsService }, { RebuildPeriodRankingsService }, { PeriodType, AnomalyType, AnomalyStatus }, { createPostgresAppRepository }] =
-    await Promise.all([
-      import(pathToFileURL(join(ROOT, "dist", "application", "stats-rebuild-service.js")).href),
-      import(pathToFileURL(join(ROOT, "dist", "application", "ranking-rebuild-service.js")).href),
-      import(pathToFileURL(join(ROOT, "dist", "domain", "enums.js")).href),
-      import(pathToFileURL(join(ROOT, "dist", "gateway", "repository-factory.js")).href),
-    ]);
-  return { RebuildUserStatsService, RebuildPeriodRankingsService, PeriodType, AnomalyType, AnomalyStatus, createPostgresAppRepository };
+  const [
+    { RebuildUserStatsService },
+    { RebuildPeriodRankingsService },
+    { RepositoryDailyConsistencySnapshotSource },
+    { checkDailyConsistency },
+    { parseLevelFirstEvalAsOf },
+    { PeriodType, AnomalyType, AnomalyStatus },
+    { createPostgresAppRepository },
+  ] = await Promise.all([
+    import(pathToFileURL(join(ROOT, "dist", "application", "stats-rebuild-service.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "application", "ranking-rebuild-service.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "application", "daily-consistency-snapshot.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "application", "daily-consistency.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "gateway", "config.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "domain", "enums.js")).href),
+    import(pathToFileURL(join(ROOT, "dist", "gateway", "repository-factory.js")).href),
+  ]);
+  return {
+    RebuildUserStatsService,
+    RebuildPeriodRankingsService,
+    RepositoryDailyConsistencySnapshotSource,
+    checkDailyConsistency,
+    parseLevelFirstEvalAsOf,
+    PeriodType,
+    AnomalyType,
+    AnomalyStatus,
+    createPostgresAppRepository,
+  };
 }
 
 async function resolveOpenConsistencyAnomalies(repo, AnomalyType, AnomalyStatus, now) {
@@ -123,6 +167,8 @@ export async function main(args = process.argv.slice(2), env = process.env, deps
     argValue(args, "--schema") ?? env.FOOTBALL_DATABASE_SCHEMA,
     "Provide --schema or FOOTBALL_DATABASE_SCHEMA",
   );
+  assertSqlIdentifier(schema, "FOOTBALL_DATABASE_SCHEMA");
+  assertSqlIdentifier(namespace, "FOOTBALL_RESOURCE_NAMESPACE");
   if (apply && isProductionDbTarget(env.FOOTBALL_ENVIRONMENT, schema, namespace) && !allowProd) {
     throw new Error("Refusing to --apply a production database target without --allow-prod");
   }
@@ -173,6 +219,8 @@ export async function main(args = process.argv.slice(2), env = process.env, deps
       throw new Error(`demo users not found: ${missing.join(",")}`);
     }
 
+    await assertNoInFlightSettlement(pool, schema, namespace);
+
     const statsService = new modules.RebuildUserStatsService(repo);
     const rebuiltUsers = [];
     for (const userId of DEMO_USER_IDS) {
@@ -193,12 +241,19 @@ export async function main(args = process.argv.slice(2), env = process.env, deps
       now,
     );
 
-    const resolvedAnomalies = await resolveOpenConsistencyAnomalies(
-      repo,
-      modules.AnomalyType,
-      modules.AnomalyStatus,
-      now,
-    );
+    const firstEvalAsOf = modules.parseLevelFirstEvalAsOf(env, env.FOOTBALL_ENVIRONMENT);
+    const source = new modules.RepositoryDailyConsistencySnapshotSource(repo, firstEvalAsOf);
+    const snapshot = await source.load(now, firstEvalAsOf);
+    const consistency = modules.checkDailyConsistency(snapshot);
+    const differenceCount = consistency.differences.length;
+    const resolvedAnomalies = differenceCount === 0
+      ? await resolveOpenConsistencyAnomalies(
+        repo,
+        modules.AnomalyType,
+        modules.AnomalyStatus,
+        now,
+      )
+      : 0;
 
     const result = {
       ...summary,
@@ -206,6 +261,8 @@ export async function main(args = process.argv.slice(2), env = process.env, deps
         users: rebuiltUsers,
         ranking_created_count: rankingOutcome.created_count,
         ranking_updated_count: rankingOutcome.updated_count,
+        consistency_difference_count: differenceCount,
+        consistency_differences: consistency.differences.slice(0, 50),
         resolved_consistency_anomalies: resolvedAnomalies,
       },
     };

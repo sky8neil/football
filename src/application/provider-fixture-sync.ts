@@ -168,6 +168,19 @@ async function hasMatchPredictions(repo: AppRepository, matchId: string): Promis
   return rows.length > 0;
 }
 
+/** 显式放行原因；同时识别映射 id 与合并后的生效 match_id。 */
+function historicalReverifyReason(
+  options: ApplyFixtureOptions | undefined,
+  mapping: { match_id: string } | null,
+  existingMatch: { match_id: string } | null,
+): "allow_historical_reverify" | "reverify_match_ids" | null {
+  if (options?.allowHistoricalReverify === true) return "allow_historical_reverify";
+  if (options?.reverifyMatchIds === undefined) return null;
+  if (mapping !== null && options.reverifyMatchIds.has(mapping.match_id)) return "reverify_match_ids";
+  if (existingMatch !== null && options.reverifyMatchIds.has(existingMatch.match_id)) return "reverify_match_ids";
+  return null;
+}
+
 /** 将 mapper 的 fail-closed 结果写入快照与既有 match anomaly。 */
 async function persistMapperFailure(
   repo: AppRepository,
@@ -192,6 +205,21 @@ async function persistMapperFailure(
     }
 
     const uniqueAnomalies = groupedAnomalies(anomalies);
+
+    // S2 终态保护（双保险）：即使仍在 48h 缓冲窗口内，已完赛且已结算/作废的比赛
+    // 只因 BSD AET/PEN 缺 extra_time_score 被判 INVALID_FINAL_SCORE 时，禁止新开/更新阻塞异常，
+    // 同时不写 provider_error 快照。
+    const onlyInvalidFinalScore = uniqueAnomalies.length > 0 &&
+      uniqueAnomalies.every((anomaly) => anomaly.type === AnomalyType.InvalidFinalScore);
+    if (match !== null && onlyInvalidFinalScore && isSettledTerminalMatch(match) && !allowHistoricalReverify) {
+      return {
+        kind: "unchanged",
+        match_id: match.match_id,
+        match_status: match.match_status,
+        ignored: true,
+      };
+    }
+
     const throttleKey = `${provider}:${providerMatchId}:${rawStatus ?? ""}:${uniqueAnomalies
       .map((anomaly) => anomaly.type)
       .sort()
@@ -209,19 +237,6 @@ async function persistMapperFailure(
     };
     if (mapperFailureSnapshotThrottle.shouldWrite(throttleKey, serverNow)) {
       await tx.providerSnapshots.insert(snapshot);
-    }
-
-    // S2 终态保护（双保险）：即使仍在 48h 缓冲窗口内，已完赛且已结算/作废的比赛
-    // 只因 BSD AET/PEN 缺 extra_time_score 被判 INVALID_FINAL_SCORE 时，禁止新开/更新阻塞异常。
-    const onlyInvalidFinalScore = uniqueAnomalies.length > 0 &&
-      uniqueAnomalies.every((anomaly) => anomaly.type === AnomalyType.InvalidFinalScore);
-    if (match !== null && onlyInvalidFinalScore && isSettledTerminalMatch(match) && !allowHistoricalReverify) {
-      return {
-        kind: "unchanged",
-        match_id: match.match_id,
-        match_status: match.match_status,
-        ignored: true,
-      };
     }
 
     // 手动控制隔离：仅保留 snapshot 诊断留档，禁止打开阻塞异常或推进 finished/waiting。
@@ -463,7 +478,12 @@ export class ProviderFixtureSyncService {
     const provider = normalized.fixture.provider ?? Provider.ApiFootball;
     const isScheduleAuthority = SCHEDULE_AUTHORITY_PROVIDERS.has(provider);
 
-    const freezeOutcome = await this.resolveHistoricalFreezeOutcome(normalized, serverNow, options);
+    const freezeOutcome = await this.resolveHistoricalFreezeOutcome(
+      normalized,
+      serverNow,
+      options,
+      isScheduleAuthority,
+    );
     if (freezeOutcome !== null) {
       return freezeOutcome;
     }
@@ -716,15 +736,14 @@ export class ProviderFixtureSyncService {
    * 历史比赛冻结守卫。
    *
    * 仅在 `entityFailed` 或开球时间早于冻结线时才查库，避免对正常实时比赛增加额外读操作。
-   * 命中返回 ignored/skipped，否则返回 null 继续原链路。
+   * 命中返回 ignored/skipped；显式放行时输出审计日志并返回 null 继续原链路。
    */
   private async resolveHistoricalFreezeOutcome(
     normalized: NormalizeFixtureResult,
     serverNow: Date,
-    options?: ApplyFixtureOptions,
+    options: ApplyFixtureOptions | undefined,
+    isScheduleAuthority: boolean,
   ): Promise<ProviderFixtureIgnored | ProviderFixtureSkipped | null> {
-    if (options?.allowHistoricalReverify === true) return null;
-
     const kickoffBeforeFreeze = isKickoffBeforeFreezeLine(
       normalized.fixture.kickoffAt,
       serverNow,
@@ -737,57 +756,68 @@ export class ProviderFixtureSyncService {
       provider,
       normalized.fixture.providerMatchId,
     ) ?? null;
-    if (mapping !== null && options?.reverifyMatchIds?.has(mapping.match_id) === true) {
-      return null;
-    }
-
     const existingMatch = mapping === null
       ? null
       : await resolveEffectiveMatch(this.repo, mapping.match_id);
+    const reverifyReason = historicalReverifyReason(options, mapping, existingMatch);
+    const override = (outcome: ProviderFixtureIgnored | ProviderFixtureSkipped, matchId: string | null) => {
+      if (reverifyReason === null) return outcome;
+      console.warn(JSON.stringify({
+        event: "historical_reverify_override",
+        provider,
+        provider_match_id: normalized.fixture.providerMatchId,
+        match_id: matchId,
+        reason: reverifyReason,
+      }));
+      return null;
+    };
 
-    // S5：未建档的历史赛程，源头跳过，不新建比赛、不污染失败数。
+    // S5：未建档的历史赛程，仅对赛程权威源在源头跳过；次级源继续走映射/采纳链路。
     if (existingMatch === null) {
-      if (!kickoffBeforeFreeze) return null;
-      return {
+      if (!isScheduleAuthority || !kickoffBeforeFreeze) return null;
+      return override({
         kind: "skipped",
         match_id: null,
         reason: "historical_match_frozen",
         provider_match_id: normalized.fixture.providerMatchId,
-      };
+      }, mapping?.match_id ?? null);
     }
 
     // S1：已终结终态且早于冻结线的比赛永久封存。
     if (isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)) {
-      return {
+      return override({
         kind: "unchanged",
         match_id: existingMatch.match_id,
         match_status: existingMatch.match_status,
         ignored: true,
-      };
+      }, existingMatch.match_id);
     }
 
     // S3：历史滞留未结算且 0 预测的比赛，仅在批量核对任务中按已归档忽略。
+    // 上游 kickoff 缺失（损坏数据）时，以库内 kickoff_at 作为兜底判定。
     const isBatchVerify =
       options?.jobType === SyncJobType.FullScheduleVerify ||
       options?.jobType === SyncJobType.FutureSchedule;
+    const fixtureKickoffAllowsHistory = normalized.fixture.kickoffAt === null || kickoffBeforeFreeze;
     if (
       isBatchVerify &&
-      kickoffBeforeFreeze &&
+      fixtureKickoffAllowsHistory &&
+      isKickoffBeforeFreezeLine(existingMatch.kickoff_at, serverNow, this.freezePolicy) &&
       !isTerminalMatch(existingMatch) &&
       !(await hasMatchPredictions(this.repo, existingMatch.match_id))
     ) {
-      return {
+      return override({
         kind: "unchanged",
         match_id: existingMatch.match_id,
         match_status: existingMatch.match_status,
         ignored: true,
-      };
+      }, existingMatch.match_id);
     }
 
     return null;
   }
 
-  /** 显式特殊说明放行判定（全局开关或指定 match_id 集合）。 */
+  /** 显式特殊说明放行判定（全局开关或指定 match_id 集合，含合并后的生效 id）。 */
   private async isHistoricalReverifyAllowed(
     provider: Provider,
     providerMatchId: string,
@@ -799,7 +829,10 @@ export class ProviderFixtureSyncService {
       provider,
       providerMatchId,
     ) ?? null;
-    return mapping !== null && options.reverifyMatchIds.has(mapping.match_id);
+    if (mapping === null) return false;
+    if (options.reverifyMatchIds.has(mapping.match_id)) return true;
+    const existingMatch = await resolveEffectiveMatch(this.repo, mapping.match_id);
+    return existingMatch !== null && options.reverifyMatchIds.has(existingMatch.match_id);
   }
 
   private async resolveMappedMatch(

@@ -3678,7 +3678,7 @@ describe("full_schedule_verify 错峰节流", () => {
     "champions_league",
   ];
 
-  function makeInput(due: readonly string[]) {
+  function makePlanningInput(due: readonly string[]) {
     return {
       cloudDb: { query: vi.fn(async () => []) } as unknown as Parameters<typeof planDueProviderJobs>[0]["cloudDb"],
       namespace: "test",
@@ -3694,25 +3694,95 @@ describe("full_schedule_verify 错峰节流", () => {
     };
   }
 
-  it("7 个联赛同时到期时单 tick 只下发默认 3 个 run", async () => {
-    const decisions = await planDueProviderJobs(makeInput(sevenLeagues));
+  function makeExecutionInput(
+    dispatcherRun: (jobType: string, now: Date, leagueId?: string) => Promise<unknown>,
+    due: readonly string[],
+  ) {
+    return {
+      cloudDb: { query: vi.fn(async () => []) } as unknown as Parameters<typeof runDueProviderJobs>[0]["cloudDb"],
+      namespace: "test",
+      dispatcher: { run: vi.fn(dispatcherRun) } as unknown as Parameters<typeof runDueProviderJobs>[0]["dispatcher"],
+      providerRegistry: {
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: string) =>
+          jobType === SyncJobType.FullScheduleVerify ? [...due] : []),
+        commitPendingLeagueSuccess: vi.fn(),
+        discardPendingLeagueSuccess: vi.fn(),
+      } as unknown as Parameters<typeof runDueProviderJobs>[0]["providerRegistry"],
+      syncLeagueIds: sevenLeagues,
+      sourceIds: ["fd"] as const,
+      profile: "test" as const,
+      reconcile: { run: vi.fn(async () => ({ kind: "completed" })) } as unknown as Parameters<typeof runDueProviderJobs>[0]["reconcile"],
+      staleRecovery: { run: vi.fn(async () => ({ kind: "completed", items_failed: 0 })) } as unknown as Parameters<typeof runDueProviderJobs>[0]["staleRecovery"],
+      serverNow: NOW,
+      log: vi.fn(),
+      scope: "periodic" as const,
+    };
+  }
+
+  function notDueAfterLock() {
+    return {
+      kind: "skipped",
+      fixtures: {
+        kind: "skipped",
+        job_type: SyncJobType.FullScheduleVerify,
+        reason: "not_due_after_lock",
+      },
+    };
+  }
+
+  function completed() {
+    return { kind: "completed" };
+  }
+
+  it("规划层仍列出全部到期联赛，节流下沉到执行层", async () => {
+    const decisions = await planDueProviderJobs(makePlanningInput(sevenLeagues));
     const verify = decisions.filter((row) => row.task === SyncJobType.FullScheduleVerify);
-    expect(verify.filter((row) => row.action === "run")).toHaveLength(3);
-    expect(verify.filter((row) => row.action === "skip" && row.reason === "tick_league_cap_deferred"))
-      .toHaveLength(4);
-    expect(verify.filter((row) => row.action === "run").map((row) => (row as { league_id?: string }).league_id))
-      .toEqual(sevenLeagues.slice(0, 3));
+    expect(verify.filter((row) => row.action === "run")).toHaveLength(sevenLeagues.length);
+  });
+
+  it("前 3 个联赛被锁跳过时不会饿死后续联赛，第 7 个顺延", async () => {
+    const calls: Array<string | undefined> = [];
+    const input = makeExecutionInput(async (_jobType, _now, leagueId) => {
+      calls.push(leagueId);
+      return calls.length <= 3 ? notDueAfterLock() : completed();
+    }, sevenLeagues);
+
+    const result = await runDueProviderJobs(input);
+
+    expect(calls).toEqual(sevenLeagues.slice(0, 6));
+    expect(result.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        task: "full_schedule_verify:champions_league",
+        reason: "tick_league_cap_deferred",
+      }),
+    ]));
+    expect(result.jobs_run).toEqual(expect.arrayContaining([
+      "full_schedule_verify:bundesliga",
+      "full_schedule_verify:ligue_1",
+      "full_schedule_verify:chinese_super_league",
+    ]));
   });
 
   it("环境变量可覆盖单 tick 上限", async () => {
     const previous = process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
     process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = "2";
     try {
-      const decisions = await planDueProviderJobs(makeInput(sevenLeagues));
-      const verify = decisions.filter((row) => row.task === SyncJobType.FullScheduleVerify);
-      expect(verify.filter((row) => row.action === "run")).toHaveLength(2);
-      expect(verify.filter((row) => row.action === "skip" && row.reason === "tick_league_cap_deferred"))
-        .toHaveLength(5);
+      const calls: Array<string | undefined> = [];
+      const input = makeExecutionInput(async (_jobType, _now, leagueId) => {
+        calls.push(leagueId);
+        return calls.length <= 3 ? notDueAfterLock() : completed();
+      }, sevenLeagues);
+
+      const result = await runDueProviderJobs(input);
+
+      // 前 3 个锁跳过不占名额，第 4、5 个真正执行后达到上限，第 6、7 个顺延。
+      expect(calls).toEqual(sevenLeagues.slice(0, 5));
+      const deferred = result.skipped as Array<{ task: string; reason: string }>;
+      expect(deferred.filter((row) => row.reason === "tick_league_cap_deferred").map((row) => row.task))
+        .toEqual([
+          "full_schedule_verify:chinese_super_league",
+          "full_schedule_verify:champions_league",
+        ]);
     } finally {
       if (previous === undefined) delete process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK;
       else process.env.FOOTBALL_FULL_SCHEDULE_VERIFY_MAX_LEAGUES_PER_TICK = previous;
@@ -3720,7 +3790,7 @@ describe("full_schedule_verify 错峰节流", () => {
   });
 
   it("future_schedule 不受单 tick 上限影响", async () => {
-    const input = makeInput([]);
+    const input = makePlanningInput([]);
     input.providerRegistry = {
       dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: string) =>
         jobType === SyncJobType.FutureSchedule ? [...sevenLeagues] : []),

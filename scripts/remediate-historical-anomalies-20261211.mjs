@@ -163,7 +163,7 @@ async function backupAffectedRows(client, tables, plan, stamp) {
     );
     created.push(name);
   }
-  if (plan.stuck_match !== null) {
+  if (plan.stuck_match !== null && plan.stuck_match.settlement_status !== "voided") {
     const name = backupTableName(tables.namespace, "matches", stamp);
     await client.query(
       `CREATE TABLE ${qualified(tables.schema, name)} AS
@@ -222,10 +222,20 @@ async function applyPlan(client, tables, plan, now, stamp) {
     let mappingDeleted = 0;
 
     if (plan.stuck_match !== null) {
-      if (plan.stuck_prediction_count !== 0) {
-        throw new Error(
-          `refusing to void ${STUCK_MATCH_ID}: predictions=${plan.stuck_prediction_count} (expected 0)`,
+      if (plan.stuck_match.settlement_status !== "voided") {
+        // 事务内复查预测数，避免 dry-run 与 apply 之间新增预测。
+        const predictionCheck = await client.query(
+          `SELECT COUNT(*)::int AS count
+             FROM ${tables.predictions}
+            WHERE document->>'match_id' = $1`,
+          [STUCK_MATCH_ID],
         );
+        const liveCount = predictionCheck.rows[0]?.count ?? 0;
+        if (liveCount !== 0) {
+          throw new Error(
+            `refusing to void ${STUCK_MATCH_ID}: predictions=${liveCount} (expected 0)`,
+          );
+        }
       }
       const matchResult = await client.query(
         `UPDATE ${tables.matches}

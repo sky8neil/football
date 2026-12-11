@@ -2095,7 +2095,7 @@ describe("历史比赛冻结守卫", () => {
     expect(mapping).toBeNull();
   });
 
-  it("显式 allowHistoricalReverify 时正常执行重核", async () => {
+  it("显式 allowHistoricalReverify 时正常执行重核并输出审计日志", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch({
       match_status: MatchStatus.Finished,
@@ -2107,19 +2107,120 @@ describe("历史比赛冻结守卫", () => {
       settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
     });
     await seedMatch(repo, match, "1200006");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+        makeFixtureAt("1200006", "AET", OLD_KICKOFF),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        { allowHistoricalReverify: true },
+      );
+
+      expect(outcome).toMatchObject({
+        kind: "failed",
+        match_id: match.match_id,
+        anomaly_types: [AnomalyType.InvalidFinalScore],
+      });
+      expect(warn.mock.calls.some(([line]) => String(line).includes("historical_reverify_override")))
+        .toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("reverifyMatchIds 命中合并后的生效 match_id 时同样放行", async () => {
+    const repo = new InMemoryRepository();
+    const supersededId = newUuid();
+    const effectiveId = newUuid();
+    const superseded = makeMatch({
+      match_id: supersededId,
+      canonical_match_id: supersededId,
+      superseded_by: null,
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    });
+    await repo.matches.insert(superseded);
+    await repo.matches.insert(makeMatch({
+      match_id: effectiveId,
+      canonical_match_id: supersededId,
+      superseded_by: null,
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    }));
+    await repo.matches.update({ ...superseded, superseded_by: effectiveId });
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: supersededId,
+      provider: Provider.ApiFootball,
+      provider_match_id: "1200007",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+        makeFixtureAt("1200007", "AET", OLD_KICKOFF),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        { reverifyMatchIds: new Set([effectiveId]) },
+      );
+
+      expect(outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true).toBe(false);
+      expect(warn.mock.calls.some(([line]) => String(line).includes("historical_reverify_override")))
+        .toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("次级源未建档的历史赛果不会被 S5 误冻结", async () => {
+    const repo = new InMemoryRepository();
 
     const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
-      makeFixtureAt("1200006", "AET", OLD_KICKOFF),
+      makeFixtureAt("1200008", "FT", OLD_KICKOFF, { home: 1, away: 0 }, Provider.FiveDollar),
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome.kind === "skipped" && outcome.reason === "historical_match_frozen").toBe(false);
+  });
+
+  it("S3 在上游 kickoff 缺失时用库内 kickoff_at 兜底冻结", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Scheduled,
+      settlement_status: SettlementStatus.Pending,
+      kickoff_at: OLD_KICKOFF,
+    });
+    await seedMatch(repo, match, "1200009");
+    const broken = makeFixture("1200009", "NS");
+    delete (broken.fixture as { date?: string }).date;
+    delete (broken.fixture as { timestamp?: number }).timestamp;
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixtureForJob(
+      broken,
       {},
       HISTORICAL_NOW,
       undefined,
-      { allowHistoricalReverify: true },
+      SyncJobType.FullScheduleVerify,
     );
 
     expect(outcome).toMatchObject({
-      kind: "failed",
+      kind: "unchanged",
       match_id: match.match_id,
-      anomaly_types: [AnomalyType.InvalidFinalScore],
+      ignored: true,
     });
   });
 });

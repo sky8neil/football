@@ -284,22 +284,6 @@ export async function planDueProviderJobs(input: {
         decisions.push({ task: jobType, action: "skip", reason: "no_due_league" });
         continue;
       }
-      if (jobType === SyncJobType.FullScheduleVerify) {
-        // 错峰节流：单 tick 最多下发 N 个联赛，其余顺延到下一个 periodic tick，
-        // 避免多个联赛同时到期时在单分钟内打穿 BSD minute_limit。
-        const maxLeagues = resolveFullScheduleVerifyMaxLeaguesPerTick();
-        for (const leagueId of dueLeagues.slice(0, maxLeagues)) {
-          decisions.push({ task: jobType, action: "run", reason: "due", league_id: leagueId });
-        }
-        for (const _leagueId of dueLeagues.slice(maxLeagues)) {
-          decisions.push({
-            task: jobType,
-            action: "skip",
-            reason: "tick_league_cap_deferred",
-          });
-        }
-        continue;
-      }
       for (const leagueId of dueLeagues) {
         decisions.push({ task: jobType, action: "run", reason: "due", league_id: leagueId });
       }
@@ -715,6 +699,8 @@ async function executeDueProviderJobDecisions(
   const deferred: ProviderJobDeferred[] = [];
   const failed: ProviderJobFailed[] = [];
   const errors: unknown[] = [];
+  const fullScheduleCap = resolveFullScheduleVerifyMaxLeaguesPerTick();
+  let fullScheduleExecuted = 0;
   if (input.sourceIds.length === 0) {
     for (const decision of decisions) {
       if (decision.action === "skip") skipped.push({ task: decision.task, reason: decision.reason });
@@ -772,6 +758,13 @@ async function executeDueProviderJobDecisions(
     }
     if (!isProviderSyncJobType(decision.task)) continue;
     const label = decision.league_id === undefined ? decision.task : `${decision.task}:${decision.league_id}`;
+    // 错峰节流下沉到执行层：仅统计真正触发执行（ran/failed/deferred）的联赛，
+    // 因锁/冷却被跳过的联赛不占用名额，避免前几个联赛持续失败时饿死后续联赛。
+    const cappedFullSchedule = decision.task === SyncJobType.FullScheduleVerify;
+    if (cappedFullSchedule && fullScheduleExecuted >= fullScheduleCap) {
+      skipped.push({ task: label, reason: "tick_league_cap_deferred" });
+      continue;
+    }
     try {
       const outcome = decision.league_id === undefined
         ? await input.dispatcher.run(decision.task, input.serverNow)
@@ -784,6 +777,9 @@ async function executeDueProviderJobDecisions(
         outcome: outcome.kind,
       });
       const classified = classifyProviderSyncOutcome(outcome);
+      if (cappedFullSchedule && classified.bucket !== "skipped") {
+        fullScheduleExecuted += 1;
+      }
       if (classified.bucket === "ran") {
         await input.providerRegistry.commitPendingLeagueSuccess?.(decision.task, input.serverNow);
         ran.push(label);
@@ -804,6 +800,7 @@ async function executeDueProviderJobDecisions(
       input.providerRegistry.discardPendingLeagueSuccess?.(decision.task);
       errors.push(error);
       failed.push({ task: label, reason: "exception" });
+      if (cappedFullSchedule) fullScheduleExecuted += 1;
       input.log({
         event: "provider_schedule",
         job_type: decision.task,
