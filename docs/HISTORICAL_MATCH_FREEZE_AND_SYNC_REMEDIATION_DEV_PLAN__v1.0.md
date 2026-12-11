@@ -197,3 +197,62 @@
 
 - **代码回滚**：`git revert` 对应提交 → `npm run build` → `systemctl restart football-gateway.service football-worker.service`。
 - **数据回滚**：本次清理仅涉及 42 条已结算历史比赛的告警状态与 1 场 0 预测历史延期脏记录，无任何用户账目/积分/预测变更；如需恢复可通过上线前表备份一键回退。
+
+---
+
+## 五、Code Review 记录（Commit `fae430f`）
+
+- **审查对象**：worktree `/root/.local/share/opencode/worktree/0dd671/historical-freeze-sync-remediation`，提交 `fae430f`（基于 `c7ad805`）
+- **总体评价**：核心思路与开发方案对齐，纯函数冻结策略（`historical-match-freeze.ts`）结构清晰、单测覆盖完整，存量清理脚本具备 `--dry-run` / `--allow-prod` / 事务保护。但审查发现 **2 项 P1 逻辑缺陷** 与 **3 项 P2 改进点**，建议修复后再合并上线。
+
+### R1（P1 — 严重）：`full_schedule_verify` 错峰硬切片存在“前 3 失败导致其余联赛饥饿”风险
+
+- **位置**：`src/runtime/scheduled-jobs.ts:284-301`（`planDueProviderJobs`）
+- **问题**：
+  1. `providerRegistry.dueLeagues()` 仅按 `last_success_at` 判断联赛是否到期，**不会过滤 `sync_logs` 中正处于 `failed_cooldown`（60 分钟）或 `deferred` 退避中的联赛**。
+  2. 当前实现直接在 `planDueProviderJobs` 中做 `dueLeagues.slice(0, maxLeagues)`。一旦排在最前的 3 个联赛同步失败（其 `last_success_at` 不会更新），接下来的每个 15 分钟 tick 都会固定选中这 3 个联赛并因 `not_due_after_lock` 立刻跳过，**排在第 4~N 位的正常联赛会被持续甚至永久饥饿**。
+  3. 顺延分支 `for (const _leagueId of dueLeagues.slice(maxLeagues))` 未携带 `league_id`，`timer_summary.skipped` 会输出多条相同的 `{ task: "full_schedule_verify", reason: "tick_league_cap_deferred" }`，难以排查具体被顺延的联赛。
+- **解决方案**：
+  1. 将单 tick 上限控制下沉至 `executeDueProviderJobDecisions`：对 `SyncJobType.FullScheduleVerify` 维护 `executedCount`，**仅在联赛实际触发执行（`ran / failed / deferred`，排除 `not_due_after_lock` 跳过）时递增计数**；当 `executedCount >= maxLeagues` 时，对剩余到期联赛直接记为 `{ task: "${jobType}:${leagueId}", reason: "tick_league_cap_deferred" }` 并跳过执行。
+  2. 若需在 `planDueProviderJobs` 预览层保留上限展示，应先过滤掉处于 `failed_cooldown / deferred` 的联赛再切片，并在 `DueJobDecision` 的 `skip` 分支补齐可选 `league_id?: string`。
+  3. 补充单测：构造前 3 个联赛处于 `not_due_after_lock`（跳过）+ 后 4 个联赛可执行的场景，断言第 4~6 个联赛正常执行、第 7 个被顺延且日志带明确 `league_id`。
+
+### R2（P1 — 高危）：`resolveHistoricalFreezeOutcome` 存在 3 处边界漏判（合并场次特批失效 / 次级源误拦 / 损坏 `kickoffAt` 漏拦）
+
+- **位置**：`src/application/provider-fixture-sync.ts:712-800`（`resolveHistoricalFreezeOutcome` & `isHistoricalReverifyAllowed`）
+- **问题**：
+  1. **`reverifyMatchIds` 未匹配合并后的生效 `match_id`**：L740 与 L799 仅判断了 `options.reverifyMatchIds.has(mapping.match_id)`，未判断 `resolveEffectiveMatch` 返回的 `existingMatch.match_id`。当运维按主展示/合并后的 `match_id` 指定重核时，被 `superseded_by` 指向它的上游映射会被误冻结。
+  2. **S5 误拦非主源（secondary provider）未建映射的历史待结算比赛**：L748-757 在 `ensureCrossSourceMatchMapping` 之前执行，且未限定 `isScheduleAuthority`。若某场超过 48h 的比赛在库内已有主源记录且**存在真实用户预测待结算**，但尚未建立次级源（`5dollar` / `openfoot` / `sportapi`）的 `match_src_map`，次级源返回赛果时会被 S5 当作“未建档历史赛程”直接 `skipped`，导致无法参与交叉确认。
+  3. **S3 仅用上游 `normalized.fixture.kickoffAt` 判定冻结线**：L772-776 中若上游发来损坏的 `kickoffAt = null`，即使库内 `existingMatch.kickoff_at` 早已早于冻结线，S3 也不会触发拦截。
+- **解决方案**：
+  1. 在 `resolveEffectiveMatch` 之后同时检查 `reverifyMatchIds.has(mapping.match_id) || reverifyMatchIds.has(existingMatch.match_id)`（`isHistoricalReverifyAllowed` 同步修正）。
+  2. S5（`existingMatch === null` 时返回 `historical_match_frozen`）仅对 **`isScheduleAuthority === true`** 生效；次级源放行到 `ensureCrossSourceMatchMapping`，匹配到既有比赛后再按 S1/S3/S4 规则处理。
+  3. S3 改为：当上游未将比赛改期至未来（`normalized.fixture.kickoffAt === null || kickoffBeforeFreeze`）**且** `isKickoffBeforeFreezeLine(existingMatch.kickoff_at, serverNow, this.freezePolicy)` 时生效。
+  4. 补充对应 3 组单测覆盖上述场景。
+
+### R3（P2 — 中等）：`persistMapperFailure` 的 S2 保护晚于 `provider_error` 快照写入
+
+- **位置**：`src/application/provider-fixture-sync.ts:201-225`
+- **问题**：S2（48h 内已结算比赛仅因 `INVALID_FINAL_SCORE` 失败时忽略）的判断写在 `tx.providerSnapshots.insert(snapshot)` 之后，导致已结算 AET/PEN 比赛仍会在节流窗口外写入 `event_type: "provider_error"` 快照，污染快照表并产生无用写入。
+- **解决方案**：将 S2 判断提前到 `tx.providerSnapshots.insert(snapshot)` 之前，命中 S2 时直接返回 `ProviderFixtureIgnored`，不写错误快照。
+
+### R4（P2 — 中等）：演示账号一致性脚本缺少并发结算检查与重建后对账复核
+
+- **位置**：`scripts/remediate-demo-account-consistency-20261211.mjs:174-205`
+- **问题**：
+  1. 执行 `rebuildUserStats` / `rebuildPeriodRankings` 前，未校验库内是否存在 `settlement_status IN ('settling', 'correcting')` 的在途结算比赛（违反 12-09 报告 P0-3 §4 边界要求）。
+  2. 重建后直接调用 `resolveOpenConsistencyAnomalies` 关闭**所有** `open` 的 `DailyConsistencyMismatch` 异常，未先运行 `DailyConsistencyService` 验证 `difference_count === 0`。若线上恰好混入其他真实用户的差异，会被一并掩盖。
+- **解决方案**：
+  1. `--apply` 前先查 `matches` 表，若存在 `settling` / `correcting` 场次则中止报错。
+  2. 重建完成后调用 `DailyConsistencyService` 跑一次只读复核，仅当 `difference_count === 0` 时才关闭 `DailyConsistencyMismatch` 异常；若仍有剩余差异，打印差异清单并保留异常。
+
+### R5（P2 — 低）：清理脚本幂等备份冗余与显式重核审计日志缺失
+
+- **位置**：`scripts/remediate-historical-anomalies-20261211.mjs:165-173, 233-241`、`src/application/provider-fixture-sync.ts:726-743`
+- **问题**：
+  1. `remediate-historical-anomalies-20261211.mjs` 在 `15740181` 已被置为 `voided` 后二次 `--apply` 时，`plan.stuck_match !== null` 仍成立，会创建无意义的 `*_matches_freeze_bk_*` 空操作备份表；且 `predictions === 0` 断言仅在事务外查询，事务内未复查。
+  2. 开发方案 §2.4 约定显式放行（`allowHistoricalReverify` / `reverifyMatchIds`）需输出 `historical_reverify_override` 审计日志，当前实现遗漏。
+- **解决方案**：
+  1. 仅当 `plan.stuck_match !== null && plan.stuck_match.settlement_status !== "voided"` 时才备份并更新 `matches`，并在事务 `BEGIN` 后复查 `predictions` 计数为 `0`。
+  2. 在 `resolveHistoricalFreezeOutcome` 命中显式放行且原本会被冻结时，输出单行 JSON 审计日志 `{ event: "historical_reverify_override", provider, provider_match_id, match_id, reason }`。
+
