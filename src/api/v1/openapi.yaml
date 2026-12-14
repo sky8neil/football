@@ -670,8 +670,9 @@ paths:
           required: true
           schema:
             type: string
-            pattern: '^[0-9]{2}$'
-          description: 须属于所选赛季实际存在的轮次（两位数字串）；不属于该赛季时返回 404
+            pattern: '^(?:[0-9]{1,4}|[A-Za-z][A-Za-z0-9_-]{0,63}|[0-9]+[A-Za-z_-][A-Za-z0-9_-]*)$'
+            maxLength: 64
+          description: 须属于所选赛季实际存在的轮次（纯数字 1-4 位，或最长 64 字符的杯赛/欧冠混合编号，如 1st-round）；不属于该赛季时返回 404
       responses:
         '200':
           description: 分享卡数据
@@ -719,8 +720,9 @@ paths:
           required: true
           schema:
             type: string
-            pattern: '^[0-9]{2}$'
-          description: 须属于所选赛季实际存在的轮次（两位数字串）；不属于该赛季时返回 404
+            pattern: '^(?:[0-9]{1,4}|[A-Za-z][A-Za-z0-9_-]{0,63}|[0-9]+[A-Za-z_-][A-Za-z0-9_-]*)$'
+            maxLength: 64
+          description: 须属于所选赛季实际存在的轮次（纯数字 1-4 位，或最长 64 字符的杯赛/欧冠混合编号，如 1st-round）；不属于该赛季时返回 404
         - name: share_token
           in: query
           required: false
@@ -2430,7 +2432,9 @@ components:
           description: 比赛赛季的展示文案，如 2026/2027
         round_id:
           type: string
-          pattern: '^[0-9]{2}$'
+          pattern: '^(?:[0-9]{1,4}|[A-Za-z][A-Za-z0-9_-]{0,63}|[0-9]+[A-Za-z_-][A-Za-z0-9_-]*)$'
+          maxLength: 64
+          description: 赛季目录中的原始轮次编号（纯数字 1-4 位，或杯赛/欧冠混合编号如 1st-round），不做展示改写
         round_predictions:
           type: integer
           minimum: 0

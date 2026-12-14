@@ -7,6 +7,12 @@ const { findTeam } = require("../../utils/team-registry.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
 const { groupPredictionsByWeek } = require("../../utils/prediction-history.js");
 const { formatRound, formatKickoff, formatLeagueName } = require("../../utils/match-presentation.js");
+const { readAuthUserId } = require("../../utils/auth-storage.js");
+const {
+  readPredictionsDirty,
+  isPredictionsDirtyUnchanged,
+  clearPredictionsDirty,
+} = require("../../utils/predictions-dirty.js");
 
 const MAX_EMPTY_SCAN_PAGES = 5;
 const MATCH_STATUS = {
@@ -39,7 +45,6 @@ function resolveHistoryTeam(teamObj, teamId) {
   return teamObj && teamObj.team_id ? teamObj : historyTeam(teamId);
 }
 
-const MY_PREDICTIONS_DIRTY_KEY = "my_predictions_dirty";
 const SHARE_LEAGUE_PLACEHOLDER = "选择联赛";
 const SHARE_SEASON_PLACEHOLDER = "选择赛季";
 const SHARE_ROUND_PLACEHOLDER = "选择轮次";
@@ -97,25 +102,6 @@ function buildShareRoundChoices(items, seasonsByLeague) {
     });
   }
   return choices;
-}
-
-function hasPredictionsDirty() {
-  try {
-    if (typeof wx === "undefined" || typeof wx.getStorageSync !== "function") return false;
-    return Boolean(wx.getStorageSync(MY_PREDICTIONS_DIRTY_KEY));
-  } catch (_error) {
-    return false;
-  }
-}
-
-function clearPredictionsDirty() {
-  try {
-    if (typeof wx !== "undefined" && typeof wx.removeStorageSync === "function") {
-      wx.removeStorageSync(MY_PREDICTIONS_DIRTY_KEY);
-    }
-  } catch (_error) {
-    /* ignore storage cleanup failure */
-  }
 }
 
 function presentItem(item) {
@@ -200,67 +186,56 @@ Page({
 
   requestSerial: 0,
   filterRequestSerial: 0,
+  listVersion: 0,
+  replaceInFlight: false,
+  visible: false,
+  retryBudget: 0,
+  pendingAccountReload: false,
   loginGeneration: 0,
   hasShown: false,
 
   onLoad() {
     this.loginGeneration = currentLoginGeneration();
     this.hasShown = false;
-    clearPredictionsDirty();
+    this.visible = true;
+    this.retryBudget = 1;
     this.loadFilters();
-    this.loadFirstPage();
+    return this.loadFirstPage();
   },
 
   onShow() {
+    this.visible = true;
+    this.retryBudget = 1;
+    if (this.pendingAccountReload) {
+      this.pendingAccountReload = false;
+      return this.loadFirstPage();
+    }
     const generation = currentLoginGeneration();
     if (generation !== this.loginGeneration || this.data.state === "unauthorized") {
       this.loginGeneration = generation;
       this.hasShown = true;
-      clearPredictionsDirty();
       this.resetFilters();
       this.loadFirstPage();
       return;
     }
-    const dirty = hasPredictionsDirty();
-    if (this.hasShown && dirty) {
-      clearPredictionsDirty();
-      this.hasShown = true;
-      return this.silentRefreshFirstPage();
-    }
-    if (dirty) {
-      clearPredictionsDirty();
-    }
+    const wasShown = this.hasShown;
     this.hasShown = true;
+    // 首次 onShow 紧随 onLoad，第一页请求已经覆盖刷新需求，不再重复触发。
+    if (!wasShown) return;
+    const dirty = readPredictionsDirty(readAuthUserId());
+    if (dirty.pending) {
+      return this.silentRefreshFirstPage(dirty);
+    }
+    return undefined;
   },
 
-  silentRefreshFirstPage() {
+  onHide() {
+    this.visible = false;
+  },
+
+  silentRefreshFirstPage(dirty) {
     const serial = ++this.requestSerial;
-    return listMyPredictions({
-      leagueId: this.data.selectedLeagueId || undefined,
-      seasonId: this.data.selectedSeasonId || undefined,
-      limit: 20,
-    })
-      .then((result) => {
-        if (serial !== this.requestSerial) return;
-        if (
-          result &&
-          (result.statusCode === 200
-            || (result.statusCode === 401 && result.code === "UNAUTHORIZED")
-            || (result.statusCode === 409 && result.code === "USER_DELETED")
-            || (result.statusCode === 404 && result.code === "USER_NOT_FOUND"))
-        ) {
-          return this.applyListResult(result, true, serial);
-        }
-        if (this.data.state !== "list" && this.data.state !== "empty") {
-          return this.applyListResult(result || { statusCode: 0, code: "NETWORK_ERROR" }, true, serial);
-        }
-      })
-      .catch(() => {
-        if (serial !== this.requestSerial) return;
-        if (this.data.state !== "list" && this.data.state !== "empty") {
-          return this.applyListResult({ statusCode: 0, code: "NETWORK_ERROR" }, true, serial);
-        }
-      });
+    return this.refreshListPages({ serial, dirty, silent: true });
   },
 
   resetFilters() {
@@ -384,13 +359,133 @@ Page({
       nextCursor: null,
       loadingMore: false,
     });
-    return listMyPredictions({
-      leagueId: this.data.selectedLeagueId || undefined,
-      seasonId: this.data.selectedSeasonId || undefined,
-      limit: 20,
-    })
-      .then((result) => this.applyListResult(result, true, serial))
-      .catch(() => this.applyListResult({ statusCode: 0, code: "NETWORK_ERROR" }, true, serial));
+    return this.refreshListPages({
+      serial,
+      dirty: readPredictionsDirty(readAuthUserId()),
+      silent: false,
+    });
+  },
+
+  /**
+   * 整次首屏刷新：内存中连续拉完空页自动翻页（最多 MAX_EMPTY_SCAN_PAGES 页），
+   * 全部成功且界面已应用、会话/请求/筛选/标记版本仍一致时，才一次性 setData 并清除标记。
+   */
+  async refreshListPages({ serial, dirty, silent }) {
+    const generation = currentLoginGeneration();
+    const loginGenerationAtStart = this.loginGeneration;
+    const accountAtStart = readAuthUserId();
+    const leagueId = this.data.selectedLeagueId || undefined;
+    const seasonId = this.data.selectedSeasonId || undefined;
+    const listVersion = ++this.listVersion;
+    this.replaceInFlight = true;
+    const isStillCurrent = () => serial === this.requestSerial
+      && listVersion === this.listVersion
+      && currentLoginGeneration() === generation
+      && this.loginGeneration === loginGenerationAtStart
+      && (this.data.selectedLeagueId || undefined) === leagueId
+      && (this.data.selectedSeasonId || undefined) === seasonId;
+
+    let items = [];
+    let cursor = null;
+    let page = null;
+    let fetchedPages = 0;
+    try {
+      for (;;) {
+        const result = await listMyPredictions({
+          leagueId,
+          seasonId,
+          ...(cursor === null ? { limit: 20 } : { cursor }),
+        });
+        if (!isStillCurrent()) return false;
+        if (!result || result.statusCode !== 200) {
+          this.handleRefreshFailure(result, serial, silent);
+          return false;
+        }
+        const payload = result.data || {};
+        const rawItems = Array.isArray(payload.items) ? payload.items : [];
+        items = items.concat(rawItems.map((item) => presentItem(item)));
+        page = payload.page || {};
+        const nextCursor = page.next_cursor === undefined ? null : page.next_cursor;
+        const continueEmptyScan = items.length === 0
+          && page.has_more === true
+          && nextCursor !== null
+          && fetchedPages + 1 < MAX_EMPTY_SCAN_PAGES;
+        if (!continueEmptyScan) break;
+        fetchedPages += 1;
+        cursor = nextCursor;
+      }
+    } catch (_error) {
+      if (!isStillCurrent()) return false;
+      this.handleRefreshFailure({ statusCode: 0, code: "NETWORK_ERROR" }, serial, silent);
+      return false;
+    } finally {
+      if (serial === this.requestSerial && listVersion === this.listVersion) {
+        this.replaceInFlight = false;
+      }
+    }
+    if (!isStillCurrent()) return false;
+
+    const accountNow = readAuthUserId();
+    // 请求期间真实换号（A → B）：旧响应不得落到新账号，直接为新账号重载一次。
+    if (accountAtStart && accountNow && accountNow !== accountAtStart) {
+      this.loadFirstPage();
+      return false;
+    }
+    // 请求期间出现新提交（标记版本变化，含从无标记到有标记）：丢弃旧结果并保留原列表。
+    const markerNow = readPredictionsDirty(readAuthUserId());
+    const markerChanged = dirty && dirty.pending
+      ? !isPredictionsDirtyUnchanged(dirty)
+      : markerNow.pending;
+    if (markerChanged) {
+      if (this.visible && this.retryBudget > 0) {
+        this.retryBudget -= 1;
+        return silent
+          ? this.silentRefreshFirstPage(readPredictionsDirty(readAuthUserId()))
+          : this.loadFirstPage();
+      }
+      if (this.data.state !== "list" && this.data.state !== "empty") {
+        this.setData({ state: "error", errorMessage: "有新的预测记录，请重试", loadingMore: false });
+      } else {
+        this.setData({ loadingMore: false });
+      }
+      return false;
+    }
+
+    const hasMore = page !== null && page.has_more === true;
+    const nextCursor = page === null || page.next_cursor === undefined ? null : page.next_cursor;
+    this.setData({
+      state: items.length === 0 && !hasMore ? "empty" : "list",
+      items,
+      weeks: groupPredictionsByWeek(items),
+      hasMore,
+      nextCursor,
+      errorMessage: "",
+      loadingMore: false,
+      emptyText: items.length === 0 && (leagueId || seasonId)
+        ? "你在这个赛季还没有预测记录"
+        : COPY.predictionsEmpty,
+    });
+    if (dirty && dirty.pending && isPredictionsDirtyUnchanged(dirty)) {
+      // 账号归属无法确认时（续登录清空了缓存账号）先不清，等下一次成功刷新。
+      const accountConfirmed = dirty.scope !== "owned"
+        || (Boolean(accountNow) && dirty.userId === accountNow);
+      if (accountConfirmed) clearPredictionsDirty(dirty);
+    }
+    return true;
+  },
+
+  handleRefreshFailure(result, serial, silent) {
+    if (serial !== this.requestSerial) return;
+    const mapped = result || { statusCode: 0, code: "NETWORK_ERROR" };
+    const terminalAuth = mapped.statusCode === 401
+      || (mapped.statusCode === 409 && mapped.code === "USER_DELETED")
+      || (mapped.statusCode === 404 && mapped.code === "USER_NOT_FOUND");
+    if (!silent || terminalAuth || (this.data.state !== "list" && this.data.state !== "empty")) {
+      this.applyListResult(mapped, true, serial);
+      return;
+    }
+    // 静默刷新失败：保留原列表与待刷新标记，结束本次加载状态。
+    this.setData({ loadingMore: false });
   },
 
   applyListResult(result, replace, serial = this.requestSerial, emptyPages = 1) {
@@ -571,7 +666,7 @@ Page({
       shareSeasonId: season ? season.id : null,
       shareRoundIndex: 0,
       shareRoundId: null,
-      shareRoundOptions: [SHARE_ROUND_PLACEHOLDER, ...rounds.map((round) => formatRound(round))],
+      shareRoundOptions: [SHARE_ROUND_PLACEHOLDER, ...rounds.map((round) => formatRound(round, this.data.shareLeagueId))],
     });
   },
 
@@ -622,20 +717,57 @@ Page({
   },
 
   loadNextPage(serial = this.requestSerial) {
+    // 替换列表期间禁用并拦截手动翻页，避免旧游标结果混入新列表。
+    if (this.replaceInFlight) return;
     if (this.data.loadingMore || !this.data.hasMore || this.data.nextCursor === null) return;
     return this.fetchNextPage(serial, 1);
   },
 
   fetchNextPage(serial, emptyPages) {
     const cursor = this.data.nextCursor;
+    const listVersion = this.listVersion;
+    const generation = currentLoginGeneration();
+    const loginGenerationAtStart = this.loginGeneration;
+    const accountAtStart = readAuthUserId();
+    const leagueId = this.data.selectedLeagueId || undefined;
+    const seasonId = this.data.selectedSeasonId || undefined;
+    const isStillCurrent = () => serial === this.requestSerial
+      && listVersion === this.listVersion
+      && currentLoginGeneration() === generation
+      && this.loginGeneration === loginGenerationAtStart
+      && (this.data.selectedLeagueId || undefined) === leagueId
+      && (this.data.selectedSeasonId || undefined) === seasonId
+      && this.data.nextCursor === cursor;
+    // 分页结果写界面前统一校验：换号丢弃并按当前账号重载，续登录暂缺账号沿用 WT-01 处理。
+    const acceptPageResult = () => {
+      if (!isStillCurrent()) return false;
+      const accountNow = readAuthUserId();
+      if (accountAtStart && accountNow && accountNow !== accountAtStart) {
+        if (this.visible) {
+          this.setData({ loadingMore: false });
+          this.loadFirstPage();
+        } else {
+          this.pendingAccountReload = true;
+          this.setData({ loadingMore: false });
+        }
+        return false;
+      }
+      return true;
+    };
     this.setData({ loadingMore: true, errorMessage: "" });
     return listMyPredictions({
       leagueId: this.data.selectedLeagueId || undefined,
       seasonId: this.data.selectedSeasonId || undefined,
       cursor,
     })
-      .then((result) => this.applyListResult(result, false, serial, emptyPages))
-      .catch(() => this.applyListResult({ statusCode: 0, code: "NETWORK_ERROR" }, false, serial, emptyPages));
+      .then((result) => {
+        if (!acceptPageResult()) return undefined;
+        return this.applyListResult(result, false, serial, emptyPages);
+      })
+      .catch(() => {
+        if (!acceptPageResult()) return undefined;
+        return this.applyListResult({ statusCode: 0, code: "NETWORK_ERROR" }, false, serial, emptyPages);
+      });
   },
 
   onSessionTap() {

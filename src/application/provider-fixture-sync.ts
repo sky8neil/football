@@ -11,7 +11,7 @@ import {
 import { internalError } from "../domain/errors.js";
 import { newUuid } from "../domain/ids.js";
 import { validateMatchTransition } from "../domain/match-state-machine.js";
-import type { ProviderSnapshot } from "../domain/types.js";
+import type { Match, MatchProviderMapping, ProviderSnapshot } from "../domain/types.js";
 import { SUPPORTED_LEAGUES, activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { normalizeFixture, type MapperAnomaly, type NormalizedFixture, type NormalizeFixtureResult } from "../provider/fixture-mapper.js";
@@ -180,6 +180,50 @@ function historicalReverifyReason(
   if (existingMatch !== null && options.reverifyMatchIds.has(existingMatch.match_id)) return "reverify_match_ids";
   return null;
 }
+
+interface HistoricalFreezeGuardContext {
+  provider: Provider;
+  providerMatchId: string;
+  mapping: MatchProviderMapping | null;
+  existingMatch: Match | null;
+  options: ApplyFixtureOptions | undefined;
+}
+
+/** 单次 applyFixture 内冻结判断复用的映射与生效比赛，避免后续流程重复查库。 */
+interface HistoricalFreezeGuard extends HistoricalFreezeGuardContext {
+  outcome: ProviderFixtureIgnored | ProviderFixtureSkipped | null;
+}
+
+/**
+ * 命中冻结时的显式放行判定：支持全局 allowHistoricalReverify 与指定 match_id，
+ * 放行时输出 historical_reverify_override 审计日志并返回 null 继续原链路。
+ */
+function historicalFreezeBlocked(
+  context: HistoricalFreezeGuardContext,
+  outcome: ProviderFixtureIgnored | ProviderFixtureSkipped,
+): ProviderFixtureIgnored | ProviderFixtureSkipped | null {
+  const reason = historicalReverifyReason(context.options, context.mapping, context.existingMatch);
+  if (reason === null) return outcome;
+  console.warn(JSON.stringify({
+    event: "historical_reverify_override",
+    provider: context.provider,
+    provider_match_id: context.providerMatchId,
+    match_id: outcome.match_id ?? context.mapping?.match_id ?? null,
+    reason,
+  }));
+  return null;
+}
+
+/** 已映射比赛命中 S1 冻结线时的统一封存结果（不改球队、状态、赛果，也不写同步记录/异常/警告）。 */
+function frozenMatchOutcome(match: Match): ProviderFixtureIgnored {
+  return {
+    kind: "unchanged",
+    match_id: match.match_id,
+    match_status: match.match_status,
+    ignored: true,
+  };
+}
+
 
 /** 将 mapper 的 fail-closed 结果写入快照与既有 match anomaly。 */
 async function persistMapperFailure(
@@ -478,22 +522,24 @@ export class ProviderFixtureSyncService {
     const provider = normalized.fixture.provider ?? Provider.ApiFootball;
     const isScheduleAuthority = SCHEDULE_AUTHORITY_PROVIDERS.has(provider);
 
-    const freezeOutcome = await this.resolveHistoricalFreezeOutcome(
+    const freeze = await this.resolveHistoricalFreezeOutcome(
       normalized,
       serverNow,
       options,
       isScheduleAuthority,
     );
-    if (freezeOutcome !== null) {
-      return freezeOutcome;
+    if (freeze.outcome !== null) {
+      return freeze.outcome;
     }
+    const mapping = freeze.mapping;
+    const existingMatch = freeze.existingMatch;
+    const prefetchedMatch = mapping !== null && existingMatch !== null
+      ? { mapping, match: existingMatch }
+      : undefined;
 
     if (normalized.entityFailed) {
-      const allowHistoricalReverify = await this.isHistoricalReverifyAllowed(
-        normalized.fixture.provider ?? Provider.ApiFootball,
-        normalized.fixture.providerMatchId,
-        options,
-      );
+      const allowHistoricalReverify =
+        historicalReverifyReason(options, mapping, existingMatch) !== null;
       const outcome = await persistMapperFailure(
         this.repo,
         normalized.fixture.providerMatchId,
@@ -528,7 +574,7 @@ export class ProviderFixtureSyncService {
 
     let mappedMatchId: string | null = null;
     if (!isScheduleAuthority && ["5dollar", "openfoot", "sportapi"].includes(provider)) {
-      const mapping = await ensureCrossSourceMatchMapping(
+      const crossSourceMapping = await ensureCrossSourceMatchMapping(
         this.repo,
         normalized.fixture,
         serverNow,
@@ -536,23 +582,38 @@ export class ProviderFixtureSyncService {
         this.providerLeagueRefs,
         targetSeasonId,
       );
-      if (mapping.match_id === null) {
+      if (crossSourceMapping.match_id === null) {
         if (normalized.anomalies.length > 0) {
           await this.persistMapperWarnings(normalized.fixture, normalized.anomalies, payload, serverNow, null);
         }
         return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
       }
-      mappedMatchId = mapping.match_id;
+      mappedMatchId = crossSourceMapping.match_id;
+      // 副源首次关联到已封存比赛时（此前无映射，S1 无法在入口判断），关联成功后立即补做同一判断：
+      // 除本次新建映射外不更新比赛、不写成功同步记录、不评估异常、不写警告快照。
+      if (mapping === null && existingMatch === null) {
+        const linkedMatch = await resolveEffectiveMatch(this.repo, crossSourceMapping.match_id);
+        if (linkedMatch !== null && isTerminalMatchFrozen(linkedMatch, serverNow, this.freezePolicy)) {
+          const blocked = historicalFreezeBlocked(
+            {
+              provider,
+              providerMatchId: normalized.fixture.providerMatchId,
+              mapping: null,
+              existingMatch: linkedMatch,
+              options,
+            },
+            frozenMatchOutcome(linkedMatch),
+          );
+          if (blocked !== null) {
+            return blocked;
+          }
+        }
+      }
     }
 
     if (isScheduleAuthority) {
-      const mappings = this.repo.matchProviderMappings;
-      if (mappings !== undefined) {
-        const existing = await mappings.findByProviderAndExternalId(
-          provider,
-          normalized.fixture.providerMatchId,
-        );
-        if (existing === null) {
+      if (this.repo.matchProviderMappings !== undefined) {
+        if (mapping === null) {
           const outcome = await this.scheduleSync.discover(
             normalized.fixture,
             payload,
@@ -603,9 +664,11 @@ export class ProviderFixtureSyncService {
     let ignoredSecondaryObservation = false;
     const outcome = await (async (): Promise<ProviderFixtureSyncOutcome> => {
       if (!isScheduleAuthority) {
-        const effective = await this.resolveMappedMatch(provider, normalized.fixture.providerMatchId, mappedMatchId);
+        const effective = mappedMatchId === null && existingMatch !== null
+          ? existingMatch
+          : await this.resolveMappedMatch(provider, normalized.fixture.providerMatchId, mappedMatchId);
         if (normalized.fixture.status.kind === MatchStatus.Finished) {
-          return this.applyAdoptableResult(normalized.fixture, payload, serverNow);
+          return this.applyAdoptableResult(normalized.fixture, payload, serverNow, prefetchedMatch);
         }
         const canApplyFiveDollarLive =
           provider === Provider.FiveDollar &&
@@ -631,11 +694,13 @@ export class ProviderFixtureSyncService {
       }
       switch (normalized.fixture.status.kind) {
       case MatchStatus.Scheduled: {
-        const effective = await this.resolveMappedMatch(
-          provider,
-          normalized.fixture.providerMatchId,
-          mappedMatchId,
-        );
+        const effective = mappedMatchId === null && existingMatch !== null
+          ? existingMatch
+          : await this.resolveMappedMatch(
+            provider,
+            normalized.fixture.providerMatchId,
+            mappedMatchId,
+          );
         const isLaggingScheduledOnFinished =
           effective !== null && effective.match_status === MatchStatus.Finished;
         const isLaggingScheduledInBatchVerify =
@@ -707,7 +772,7 @@ export class ProviderFixtureSyncService {
           serverNow,
         );
       case MatchStatus.Finished:
-        return this.applyAdoptableResult(normalized.fixture, payload, serverNow);
+        return this.applyAdoptableResult(normalized.fixture, payload, serverNow, prefetchedMatch);
       default:
         throw internalError("Provider fixture 状态未通过 mapper 校验");
       }
@@ -735,62 +800,59 @@ export class ProviderFixtureSyncService {
   /**
    * 历史比赛冻结守卫。
    *
-   * 仅在 `entityFailed` 或开球时间早于冻结线时才查库，避免对正常实时比赛增加额外读操作。
-   * 命中返回 ignored/skipped；显式放行时输出审计日志并返回 null 继续原链路。
+   * 有外部编号时先查映射并解析合并后的生效比赛，供后续流程复用；同时用库内状态、
+   * 开球时间和结算时间做 S1 终态封存判断（不再只依赖上游开球时间，避免上游改期绕过）。
+   * 缺少外部编号或未建档时沿用原有 S5/S3 处理。
    */
   private async resolveHistoricalFreezeOutcome(
     normalized: NormalizeFixtureResult,
     serverNow: Date,
     options: ApplyFixtureOptions | undefined,
     isScheduleAuthority: boolean,
-  ): Promise<ProviderFixtureIgnored | ProviderFixtureSkipped | null> {
+  ): Promise<HistoricalFreezeGuard> {
+    const provider = normalized.fixture.provider ?? Provider.ApiFootball;
+    const providerMatchId = normalized.fixture.providerMatchId.trim();
+    const mapping = providerMatchId === "" || this.repo.matchProviderMappings === undefined
+      ? null
+      : await this.repo.matchProviderMappings.findByProviderAndExternalId(provider, providerMatchId);
+    const existingMatch = mapping === null
+      ? null
+      : await resolveEffectiveMatch(this.repo, mapping.match_id);
+    const context: HistoricalFreezeGuardContext = {
+      provider,
+      providerMatchId,
+      mapping,
+      existingMatch,
+      options,
+    };
+    const guard = (
+      outcome: ProviderFixtureIgnored | ProviderFixtureSkipped | null,
+    ): HistoricalFreezeGuard => ({ ...context, outcome });
+
     const kickoffBeforeFreeze = isKickoffBeforeFreezeLine(
       normalized.fixture.kickoffAt,
       serverNow,
       this.freezePolicy,
     );
-    if (!normalized.entityFailed && !kickoffBeforeFreeze) return null;
 
-    const provider = normalized.fixture.provider ?? Provider.ApiFootball;
-    const mapping = await this.repo.matchProviderMappings?.findByProviderAndExternalId(
-      provider,
-      normalized.fixture.providerMatchId,
-    ) ?? null;
-    const existingMatch = mapping === null
-      ? null
-      : await resolveEffectiveMatch(this.repo, mapping.match_id);
-    const reverifyReason = historicalReverifyReason(options, mapping, existingMatch);
-    const override = (outcome: ProviderFixtureIgnored | ProviderFixtureSkipped, matchId: string | null) => {
-      if (reverifyReason === null) return outcome;
-      console.warn(JSON.stringify({
-        event: "historical_reverify_override",
-        provider,
-        provider_match_id: normalized.fixture.providerMatchId,
-        match_id: matchId,
-        reason: reverifyReason,
-      }));
-      return null;
-    };
+    // S1：已终结终态且早于冻结线的比赛永久封存。除开球时间线外，已结算超过 24 小时
+    // 同样封存（settled_at 兜底），上游把开球时间改到近期也不能绕过。
+    if (
+      existingMatch !== null &&
+      isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)
+    ) {
+      return guard(historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch)));
+    }
 
     // S5：未建档的历史赛程，仅对赛程权威源在源头跳过；次级源继续走映射/采纳链路。
     if (existingMatch === null) {
-      if (!isScheduleAuthority || !kickoffBeforeFreeze) return null;
-      return override({
+      if (!isScheduleAuthority || !kickoffBeforeFreeze) return guard(null);
+      return guard(historicalFreezeBlocked(context, {
         kind: "skipped",
         match_id: null,
         reason: "historical_match_frozen",
         provider_match_id: normalized.fixture.providerMatchId,
-      }, mapping?.match_id ?? null);
-    }
-
-    // S1：已终结终态且早于冻结线的比赛永久封存。
-    if (isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)) {
-      return override({
-        kind: "unchanged",
-        match_id: existingMatch.match_id,
-        match_status: existingMatch.match_status,
-        ignored: true,
-      }, existingMatch.match_id);
+      }));
     }
 
     // S3：历史滞留未结算且 0 预测的比赛，仅在批量核对任务中按已归档忽略。
@@ -806,33 +868,10 @@ export class ProviderFixtureSyncService {
       !isTerminalMatch(existingMatch) &&
       !(await hasMatchPredictions(this.repo, existingMatch.match_id))
     ) {
-      return override({
-        kind: "unchanged",
-        match_id: existingMatch.match_id,
-        match_status: existingMatch.match_status,
-        ignored: true,
-      }, existingMatch.match_id);
+      return guard(historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch)));
     }
 
-    return null;
-  }
-
-  /** 显式特殊说明放行判定（全局开关或指定 match_id 集合，含合并后的生效 id）。 */
-  private async isHistoricalReverifyAllowed(
-    provider: Provider,
-    providerMatchId: string,
-    options?: ApplyFixtureOptions,
-  ): Promise<boolean> {
-    if (options?.allowHistoricalReverify === true) return true;
-    if (options?.reverifyMatchIds === undefined) return false;
-    const mapping = await this.repo.matchProviderMappings?.findByProviderAndExternalId(
-      provider,
-      providerMatchId,
-    ) ?? null;
-    if (mapping === null) return false;
-    if (options.reverifyMatchIds.has(mapping.match_id)) return true;
-    const existingMatch = await resolveEffectiveMatch(this.repo, mapping.match_id);
-    return existingMatch !== null && options.reverifyMatchIds.has(existingMatch.match_id);
+    return guard(null);
   }
 
   private async resolveMappedMatch(
@@ -894,11 +933,19 @@ export class ProviderFixtureSyncService {
     fixture: NormalizedFixture,
     payload: Record<string, unknown>,
     serverNow: Date,
+    prefetchedMatch?: { mapping: MatchProviderMapping; match: Match },
   ): Promise<ProviderResultSyncOutcome | ProviderFixtureFailure | ProviderFixturePending> {
     const provider = (fixture.provider ?? Provider.ApiFootball) as Provider;
-    const matchMapping = await this.repo.matchProviderMappings?.findByProviderAndExternalId(provider, fixture.providerMatchId);
+    const prefetched = prefetchedMatch !== undefined &&
+      prefetchedMatch.mapping.provider === provider &&
+      prefetchedMatch.mapping.provider_match_id === fixture.providerMatchId
+      ? prefetchedMatch
+      : undefined;
+    const matchMapping = prefetched?.mapping ??
+      await this.repo.matchProviderMappings?.findByProviderAndExternalId(provider, fixture.providerMatchId) ??
+      null;
     if (!matchMapping) return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
-    const match = await resolveEffectiveMatch(this.repo, matchMapping.match_id);
+    const match = prefetched?.match ?? await resolveEffectiveMatch(this.repo, matchMapping.match_id);
     if (!match) return { kind: "failed", match_id: matchMapping.match_id, anomaly_types: [AnomalyType.ProviderDataInvalid] };
     if (isManualControlActive(match)) {
       // 手动模式：只记录赛果只读观测，不冻结、不打开 PROVIDER_RESULT_* 异常。

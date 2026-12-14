@@ -2,10 +2,15 @@ const config = require("../config.js");
 const { request, setAccessTokenProvider, setAuthPreparer } = require("./api.js");
 const {
   readAuthSession,
+  readAuthUserId,
   writeAuthSession,
   clearAuthSession,
   isAuthSessionActive,
 } = require("../utils/auth-storage.js");
+const {
+  clearPredictionsDirtyForUser,
+  resetSessionPredictionsDirty,
+} = require("../utils/predictions-dirty.js");
 
 const AUTH_LOGIN_PATH = "/v1/auth/wechat";
 
@@ -60,6 +65,9 @@ function clearAuth() {
   accessToken = undefined;
   inflight = undefined;
   loginGeneration += 1;
+  // 账号信息即将丢失：先按归属清理“我的预测”待刷新标记，并清掉本会话内存标记。
+  clearPredictionsDirtyForUser(readAuthUserId());
+  resetSessionPredictionsDirty();
   clearAuthSession();
 }
 

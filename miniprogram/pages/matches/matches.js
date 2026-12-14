@@ -12,6 +12,8 @@ const { buildCardState } = require("../../utils/match-card-state.js");
 const { currentSeasonId } = require("../../utils/rankings-view-model.js");
 const { formatLevelSeasonLabel } = require("../../utils/level-season.js");
 const { getLoginGeneration, onAuthRestored } = require("../../services/auth.js");
+const { readAuthUserId } = require("../../utils/auth-storage.js");
+const { markPredictionsDirty } = require("../../utils/predictions-dirty.js");
 
 const LEAGUES = [
   { id: "premier_league", name: "英超" },
@@ -80,13 +82,7 @@ function todayKeyFromDates(dates, fallbackAnchor) {
 }
 
 function markMyPredictionsDirty() {
-  try {
-    if (typeof wx !== "undefined" && typeof wx.setStorageSync === "function") {
-      wx.setStorageSync("my_predictions_dirty", true);
-    }
-  } catch (_error) {
-    /* 存储不可用时不阻断主流程 */
-  }
+  markPredictionsDirty({ userId: readAuthUserId() });
 }
 
 function dayBounds(key) {

@@ -2223,4 +2223,229 @@ describe("历史比赛冻结守卫", () => {
       ignored: true,
     });
   });
+
+  it("S1：开球 36h、结算 34h 的已结算比赛即使解析成功也封存，不改球队/赛果/异常", async () => {
+    const repo = new InMemoryRepository();
+    const teams = await seedTeams(repo);
+    const kickoff = new Date(HISTORICAL_NOW.getTime() - 36 * 60 * 60_000);
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: kickoff,
+      settled_at: new Date(HISTORICAL_NOW.getTime() - 34 * 60 * 60_000),
+      // 与上游 1001/1002 归属颠倒，若进入球队核对会打开阻塞冲突
+      home_team_id: teams.away_team_id,
+      away_team_id: teams.home_team_id,
+    });
+    await seedMatch(repo, match, "1210001");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1210001", "FT", kickoff, { home: 2, away: 0 }),
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      home_team_id: teams.away_team_id,
+      away_team_id: teams.home_team_id,
+      regular_home_score: null,
+      regular_away_score: null,
+    });
+    await expect(
+      repo.anomalies.findByKey(`${match.match_id}:${AnomalyType.TeamChangeAfterPrediction}`),
+    ).resolves.toBeNull();
+    await expect(
+      repo.providerSnapshots.findLatestSuccessByEntity("match", match.match_id),
+    ).resolves.toBeNull();
+  });
+
+  it("S1：库内已封存但上游把开球时间改到明天，仍按库内终态封存", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    });
+    await seedMatch(repo, match, "1210002");
+    const tomorrow = new Date(HISTORICAL_NOW.getTime() + 24 * 60 * 60_000);
+
+    const blocked = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1210002", "AET", tomorrow),
+      {},
+      HISTORICAL_NOW,
+    );
+    expect(blocked).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const allowed = await new ProviderFixtureSyncService(repo).applyFixture(
+        makeFixtureAt("1210002", "AET", tomorrow),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        { reverifyMatchIds: new Set([match.match_id]) },
+      );
+      expect(allowed.kind === "unchanged" && (allowed as { ignored?: boolean }).ignored === true).toBe(false);
+      expect(warn.mock.calls.some(([line]) => String(line).includes("historical_reverify_override")))
+        .toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("副源首次关联已封存比赛：只建映射，不更新比赛/不写成功同步/不评估异常", async () => {
+    const repo = new InMemoryRepository();
+    const teams = await seedTeams(repo, Provider.FiveDollar);
+    const match = makeMatch({
+      home_team_id: teams.home_team_id,
+      away_team_id: teams.away_team_id,
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: OLD_KICKOFF,
+      settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+    });
+    await repo.matches.insert(match);
+    const fixture = makeFixtureAt("1210003", "FT", OLD_KICKOFF, { home: 3, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      fixture,
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome).toMatchObject({
+      kind: "unchanged",
+      match_id: match.match_id,
+      ignored: true,
+    });
+    await expect(
+      repo.matchProviderMappings.findByProviderAndExternalId(Provider.FiveDollar, "1210003"),
+    ).resolves.toMatchObject({ match_id: match.match_id });
+    await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 1,
+    });
+    await expect(
+      repo.providerSnapshots.findLatestSuccessByEntity("match", match.match_id),
+    ).resolves.toBeNull();
+    await expect(
+      repo.anomalies.findOpenBlockingByMatch(match.match_id),
+    ).resolves.toEqual([]);
+    const openAnomalies = repo.anomalies.findOpenByMatch === undefined
+      ? []
+      : await repo.anomalies.findOpenByMatch(match.match_id);
+    expect(openAnomalies).toEqual([]);
+  });
+
+  it("副源首次关联已封存比赛且带非致命解析警告：不写警告快照、不评估异常", async () => {
+    const repo = new InMemoryRepository();
+    const teams = await seedTeams(repo, Provider.FiveDollar);
+    const oldKickoff = new Date("2025-12-01T12:00:00.000Z");
+    const match = makeMatch({
+      home_team_id: teams.home_team_id,
+      away_team_id: teams.away_team_id,
+      season_id: "2026_2027",
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: oldKickoff,
+      settled_at: new Date(oldKickoff.getTime() + 2 * 60 * 60_000),
+    });
+    await repo.matches.insert(match);
+    const fixture = makeFixtureAt("1210006", "FT", oldKickoff, { home: 4, away: 1 }, Provider.FiveDollar);
+    fixture.league.id = "4160026622";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+        fixture,
+        {},
+        HISTORICAL_NOW,
+      );
+
+      expect(outcome).toMatchObject({ kind: "unchanged", match_id: match.match_id, ignored: true });
+      await expect(
+        repo.matchProviderMappings.findByProviderAndExternalId(Provider.FiveDollar, "1210006"),
+      ).resolves.toMatchObject({ match_id: match.match_id });
+      await expect(repo.providerSnapshots.findByEntity("match", match.match_id)).resolves.toEqual([]);
+      await expect(repo.anomalies.findOpenBlockingByMatch(match.match_id)).resolves.toEqual([]);
+      await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+        regular_home_score: null,
+        regular_away_score: null,
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("S1：开球 36h、恰好结算 24h 的已结算比赛不触发严格超过 24h 的封存", async () => {
+    const repo = new InMemoryRepository();
+    const kickoff = new Date(HISTORICAL_NOW.getTime() - 36 * 60 * 60_000);
+    const match = makeMatch({
+      match_status: MatchStatus.Finished,
+      settlement_status: SettlementStatus.Settled,
+      result_version: 1,
+      settled_result_version: 1,
+      result_source: ResultSource.Provider,
+      kickoff_at: kickoff,
+      settled_at: new Date(HISTORICAL_NOW.getTime() - 24 * 60 * 60_000),
+    });
+    await seedMatch(repo, match, "1210004");
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+      makeFixtureAt("1210004", "FT", kickoff, { home: 1, away: 1 }),
+      {},
+      HISTORICAL_NOW,
+    );
+
+    expect(outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true).toBe(false);
+  });
+
+  it("未终结的老比赛确实改期至未来时仍能更新赛程", async () => {
+    const repo = new InMemoryRepository();
+    const teams = await seedTeams(repo);
+    const match = makeMatch({
+      home_team_id: teams.home_team_id,
+      away_team_id: teams.away_team_id,
+      match_status: MatchStatus.Scheduled,
+      settlement_status: SettlementStatus.Pending,
+      kickoff_at: OLD_KICKOFF,
+    });
+    await seedMatch(repo, match, "1210005");
+    const tomorrow = new Date(HISTORICAL_NOW.getTime() + 24 * 60 * 60_000);
+
+    const outcome = await new ProviderFixtureSyncService(repo).applyFixtureForJob(
+      makeFixtureAt("1210005", "NS", tomorrow),
+      {},
+      HISTORICAL_NOW,
+      undefined,
+      SyncJobType.FullScheduleVerify,
+    );
+
+    expect(outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true).toBe(false);
+    const stored = await repo.matches.findById(match.match_id);
+    expect(stored?.kickoff_at.getTime()).toBe(tomorrow.getTime());
+  });
 });

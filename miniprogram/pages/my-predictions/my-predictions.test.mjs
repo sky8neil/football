@@ -158,6 +158,13 @@ function loadPage({ listMyPredictions, listMatches, listLeagueSeasons, getLoginG
   const matchPresentation = loadUtil("match-presentation.js", () => {
     throw new Error("match-presentation has no dependencies");
   });
+  const authStorage = loadUtil("auth-storage.js", () => {
+    throw new Error("auth-storage has no dependencies");
+  });
+  const predictionsDirty = loadUtil("predictions-dirty.js", (id) => {
+    if (id === "./auth-storage.js") return authStorage;
+    throw new Error(`Unexpected predictions-dirty require: ${id}`);
+  });
   const config = capturePageConfig((id) => {
     if (id === "../../services/predictions.js") return { listMyPredictions: listMyPredictionsFn };
     if (id === "../../services/league-seasons.js") return { listLeagueSeasons: listLeagueSeasonsFn };
@@ -169,6 +176,8 @@ function loadPage({ listMyPredictions, listMatches, listLeagueSeasons, getLoginG
     if (id === "../../utils/team-presentation.js") return presentation;
     if (id === "../../utils/prediction-history.js") return history;
     if (id === "../../utils/match-presentation.js") return matchPresentation;
+    if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../utils/predictions-dirty.js") return predictionsDirty;
     throw new Error(`Unexpected require: ${id}`);
   });
   return {
@@ -178,6 +187,7 @@ function loadPage({ listMyPredictions, listMatches, listLeagueSeasons, getLoginG
     listLeagueSeasons: listLeagueSeasonsFn,
     presentTeamCalls,
     logos,
+    predictionsDirty,
     ...wxStub,
   };
 }
@@ -687,6 +697,35 @@ describe("my-predictions league/season filters", () => {
     ]);
   });
 
+  it("[03] shows Champions League matchday rounds as knockout labels after switching share season", async () => {
+    const listMyPredictions = vi.fn(async () => ({
+      statusCode: 200,
+      data: { items: [prediction()], page: { has_more: false, next_cursor: null } },
+    }));
+    const listLeagueSeasons = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [
+          { league_id: "champions_league", season_id: "2026_2027", season_label: "2026/27", round_ids: ["09", "11", "15", "17"] },
+        ],
+      },
+    }));
+    const { page } = loadPage({ listMyPredictions, listLeagueSeasons });
+    await page.onLoad();
+    page.onShareCardTap();
+    page.onShareLeagueChange({ detail: { value: "1" } });
+    page.onShareSeasonChange({ detail: { value: "1" } });
+
+    expect(page.data.shareLeagueId).toBe("champions_league");
+    expect(page.data.shareRoundOptions).toEqual([
+      "选择轮次",
+      "附加赛 首回合",
+      "1/8 决赛 首回合",
+      "半决赛 首回合",
+      "决赛",
+    ]);
+  });
+
   it("[CR50-01] allows explicitly picking a round from loaded predictions to jump to share-card", async () => {
     const listMyPredictions = vi.fn(async () => ({
       statusCode: 200,
@@ -953,7 +992,7 @@ describe("my-predictions league/season filters", () => {
     expect(page.data.items[1].resultText).toBe("比赛腰斩");
   });
 
-  it("[A-S2-06] silently refreshes on subsequent onShow when my_predictions_dirty is set, preserving list on transient error", async () => {
+  it("[A-S2-06] keeps the dirty marker when silent refresh fails and clears it only after a successful refresh", async () => {
     const listMyPredictions = vi.fn()
       .mockResolvedValueOnce({
         statusCode: 200,
@@ -970,21 +1009,411 @@ describe("my-predictions league/season filters", () => {
     const { page, storage } = loadPage({ listMyPredictions });
     await page.onLoad();
     storage.set("my_predictions_dirty", true);
+    // 首次 onShow 紧随 onLoad，第一页请求已覆盖刷新需求，不重复请求。
     await page.onShow();
     expect(listMyPredictions).toHaveBeenCalledTimes(1);
-    expect(storage.has("my_predictions_dirty")).toBe(false);
+    expect(storage.has("my_predictions_dirty")).toBe(true);
 
-    storage.set("my_predictions_dirty", true);
     await page.onShow();
     expect(listMyPredictions).toHaveBeenCalledTimes(2);
+    // 刷新失败：保留旧列表和待刷新标记，恢复网络后还能自动重试。
+    expect(storage.has("my_predictions_dirty")).toBe(true);
     expect(page.data.state).toBe("list");
     expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p1"]);
 
-    storage.set("my_predictions_dirty", true);
     await page.onShow();
     expect(listMyPredictions).toHaveBeenCalledTimes(3);
     expect(page.data.state).toBe("list");
     expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p2", "p1"]);
+    expect(storage.has("my_predictions_dirty")).toBe(false);
+  });
+
+  it("[05] keeps the list and marker when auto-scanning empty pages fails midway, then retries from page one", async () => {
+    const okPage = (items, page) => ({ statusCode: 200, data: { items, page } });
+    const emptyMore = okPage([], { has_more: true, next_cursor: "c1" });
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce(okPage([prediction({ prediction_id: "p0" })], { has_more: false, next_cursor: null }))
+      .mockResolvedValueOnce(emptyMore)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(emptyMore)
+      .mockResolvedValueOnce(okPage(
+        [prediction({ prediction_id: "p2" }), prediction({ prediction_id: "p0" })],
+        { has_more: false, next_cursor: null },
+      ));
+    const { page, storage } = loadPage({ listMyPredictions });
+    await page.onLoad();
+    storage.set("my_predictions_dirty", true);
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(1);
+
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(3);
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p0"]);
+    expect(page.data.loadingMore).toBe(false);
+    expect(storage.has("my_predictions_dirty")).toBe(true);
+
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(5);
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p2", "p0"]);
+    expect(storage.has("my_predictions_dirty")).toBe(false);
+  });
+
+  it("[05] discards a response when a newer marker appears in flight, then refreshes again", async () => {
+    let resolveRefresh;
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "p0" })], page: { has_more: false, next_cursor: null } },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveRefresh = () => resolve({
+          statusCode: 200,
+          data: {
+            items: [prediction({ prediction_id: "p1" }), prediction({ prediction_id: "p0" })],
+            page: { has_more: false, next_cursor: null },
+          },
+        });
+      }))
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: {
+          items: [prediction({ prediction_id: "p2" }), prediction({ prediction_id: "p0" })],
+          page: { has_more: false, next_cursor: null },
+        },
+      });
+    const { page, storage } = loadPage({ listMyPredictions });
+    await page.onLoad();
+    storage.set("my_predictions_dirty", true);
+    await page.onShow();
+
+    const refresh = page.onShow();
+    storage.set("my_predictions_dirty", { userId: "user-a", version: 42 });
+    resolveRefresh();
+    await refresh;
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(3));
+
+    // 旧响应不会替换列表；新标记对应的账号在当前页面无法确认，因此保留标记等待该账号刷新。
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p2", "p0"]);
+    expect(storage.get("my_predictions_dirty")).toMatchObject({ userId: "user-a", version: 42 });
+  });
+
+  it("[WT-01] finishes loading when a session renewal clears the cached account id mid-request", async () => {
+    let resolveList;
+    const listMyPredictions = vi.fn(() => new Promise((resolve) => {
+      resolveList = resolve;
+    }));
+    const { page, storage } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    const loading = page.loadFirstPage();
+    // 续登录：缓存账号 ID 被清除，但登录代次不变。
+    storage.delete("auth_user_id");
+    resolveList({
+      statusCode: 200,
+      data: { items: [prediction({ prediction_id: "p1" })], page: { has_more: false, next_cursor: null } },
+    });
+    await loading;
+
+    expect(page.data.state).toBe("list");
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p1"]);
+  });
+
+  it("[WT-01] reloads for the new account instead of applying the old account's response", async () => {
+    let resolveFirst;
+    const listMyPredictions = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }))
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+      });
+    const { page, storage } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    const loading = page.loadFirstPage();
+    storage.set("auth_user_id", "user-b");
+    resolveFirst({
+      statusCode: 200,
+      data: { items: [prediction({ prediction_id: "from-a" })], page: { has_more: false, next_cursor: null } },
+    });
+    await loading;
+
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(2));
+    expect(page.data.state).toBe("list");
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["from-b"]);
+  });
+
+  it("[WT-02] drops an old-cursor page that returns after the list was replaced", async () => {
+    let resolvePage;
+    let resolveRefresh;
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "p0" })], page: { has_more: true, next_cursor: "c1" } },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePage = () => resolve({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "old-page" })], page: { has_more: false, next_cursor: null } },
+        });
+      }))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveRefresh = () => resolve({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "new-first" })], page: { has_more: true, next_cursor: "c2" } },
+        });
+      }));
+    const { page, storage } = loadPage({ listMyPredictions });
+    await page.onLoad();
+    storage.set("my_predictions_dirty", true);
+
+    const paging = page.fetchNextPage(page.requestSerial, 1);
+    page.onShow();
+    const refresh = page.onShow();
+    resolveRefresh();
+    await refresh;
+    resolvePage();
+    await paging;
+
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["new-first"]);
+    expect(page.data.hasMore).toBe(true);
+    expect(page.data.nextCursor).toBe("c2");
+    expect(page.data.loadingMore).toBe(false);
+  });
+
+  it("[WT-03] retries instead of blanking the list when a submit lands mid-load from a clean start", async () => {
+    let resolveFirst;
+    const listMyPredictions = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }))
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: {
+          items: [prediction({ prediction_id: "p-new" }), prediction({ prediction_id: "p0" })],
+          page: { has_more: false, next_cursor: null },
+        },
+      });
+    const { page, storage } = loadPage({ listMyPredictions });
+    const loading = page.onLoad();
+    // 首屏请求期间提交成功：从无标记变为有标记。
+    storage.set("my_predictions_dirty", true);
+    resolveFirst({
+      statusCode: 200,
+      data: { items: [], page: { has_more: false, next_cursor: null } },
+    });
+    await loading;
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(2));
+
+    expect(page.data.state).toBe("list");
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p-new", "p0"]);
+    expect(storage.has("my_predictions_dirty")).toBe(false);
+  });
+
+  it("[WT-07] reads the in-session version during relogin and merges it back for the account", async () => {
+    let resolveRefresh;
+    const pageOne = (items) => ({
+      statusCode: 200,
+      data: { items, page: { has_more: false, next_cursor: null } },
+    });
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce(pageOne([prediction({ prediction_id: "p0" })]))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveRefresh = () => resolve(pageOne([]));
+      }))
+      .mockResolvedValueOnce(pageOne([prediction({ prediction_id: "p-new" }), prediction({ prediction_id: "p0" })]))
+      .mockResolvedValueOnce(pageOne([prediction({ prediction_id: "p-new" }), prediction({ prediction_id: "p0" })]));
+    const { page, storage, predictionsDirty } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    await page.onLoad();
+    // A 上次刷新失败，本地留下 V1。
+    storage.set("my_predictions_dirty", { entries: { "user-a": 5 } });
+
+    page.onShow();
+    const refresh = page.onShow();
+    // 续登录暂时清空账号，同会话又提交成功（内存 V2）。
+    storage.delete("auth_user_id");
+    const v2 = predictionsDirty.markPredictionsDirty({});
+    expect(predictionsDirty.readPredictionsDirty("")).toMatchObject({ pending: true, scope: "session", version: v2.version });
+
+    // V1 的迟到空响应不能清空列表；自动补刷后显示最新记录。
+    resolveRefresh();
+    await refresh;
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(3));
+    expect(page.data.state).toBe("list");
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p-new", "p0"]);
+
+    // A 恢复后合并到 V2，刷新一次后不再重复。
+    storage.set("auth_user_id", "user-a");
+    expect(predictionsDirty.readPredictionsDirty("user-a")).toMatchObject({
+      pending: true,
+      scope: "owned",
+      version: v2.version,
+    });
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(4);
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(4);
+  });
+
+  it("[WT-08] drops a stale-account page result and reloads for the new account", async () => {
+    let resolvePage;
+    let resolveReload;
+    const pageOf = (items, page) => ({ statusCode: 200, data: { items, page } });
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce(pageOf([prediction({ prediction_id: "p0" })], { has_more: true, next_cursor: "c1" }))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePage = () => resolve(pageOf([prediction({ prediction_id: "a-page2" })], { has_more: false, next_cursor: null }));
+      }))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveReload = () => resolve(pageOf([prediction({ prediction_id: "from-b" })], { has_more: true, next_cursor: "c-b" }));
+      }))
+      .mockResolvedValueOnce(pageOf([prediction({ prediction_id: "b-page2" })], { has_more: false, next_cursor: null }));
+    const { page, storage } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    await page.onLoad();
+
+    const paging = page.loadNextPage(page.requestSerial);
+    storage.set("auth_user_id", "user-b");
+    resolvePage();
+    await paging;
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(3));
+    expect(page.data.items.some((i) => i.prediction_id === "a-page2")).toBe(false);
+
+    resolveReload();
+    await vi.waitFor(() => expect(page.data.items.map((i) => i.prediction_id)).toEqual(["from-b"]));
+    expect(page.data.loadingMore).toBe(false);
+
+    // B 可以继续翻页。
+    await page.loadNextPage(page.requestSerial);
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["from-b", "b-page2"]);
+  });
+
+  it("[WT-08] ignores a failed old-account page without showing an error to the new account", async () => {
+    let rejectPage;
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "p0" })], page: { has_more: true, next_cursor: "c1" } },
+      })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectPage = () => reject(new Error("old account network error"));
+      }))
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+      });
+    const { page, storage } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    await page.onLoad();
+
+    const paging = page.loadNextPage(page.requestSerial);
+    storage.set("auth_user_id", "user-b");
+    rejectPage();
+    await paging;
+    await vi.waitFor(() => expect(page.data.items.map((i) => i.prediction_id)).toEqual(["from-b"]));
+    expect(page.data.errorMessage).toBe("");
+    expect(page.data.loadingMore).toBe(false);
+  });
+
+  it("[WT-08] ignores an empty old-account page and keeps the new account's paging state", async () => {
+    let resolvePage;
+    let resolveReload;
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "p0" })], page: { has_more: true, next_cursor: "c1" } },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePage = () => resolve({
+          statusCode: 200,
+          data: { items: [], page: { has_more: true, next_cursor: "a-c2" } },
+        });
+      }))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveReload = () => resolve({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: true, next_cursor: "b-c2" } },
+        });
+      }));
+    const { page, storage } = loadPage({ listMyPredictions });
+    storage.set("auth_user_id", "user-a");
+    await page.onLoad();
+
+    const paging = page.loadNextPage(page.requestSerial);
+    storage.set("auth_user_id", "user-b");
+    resolvePage();
+    await paging;
+    resolveReload();
+    await vi.waitFor(() => expect(page.data.items.map((i) => i.prediction_id)).toEqual(["from-b"]));
+    expect(page.data.nextCursor).toBe("b-c2");
+    expect(page.data.hasMore).toBe(true);
+    expect(page.data.loadingMore).toBe(false);
+  });
+
+  it("[WT-08] ignores a page that returns after switching filters", async () => {
+    let resolvePage;
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "p0" })], page: { has_more: true, next_cursor: "c1" } },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePage = () => resolve({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "old-filter-page" })], page: { has_more: false, next_cursor: null } },
+        });
+      }))
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "filtered" })], page: { has_more: false, next_cursor: null } },
+      });
+    const listLeagueSeasons = vi.fn(async () => ({ statusCode: 200, data: { items: catalogItems() } }));
+    const { page } = loadPage({ listMyPredictions, listLeagueSeasons });
+    await page.onLoad();
+
+    const paging = page.loadNextPage(page.requestSerial);
+    const reload = page.onLeagueChange({ detail: { value: "1" } });
+    resolvePage();
+    await Promise.all([paging, reload]);
+
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["filtered"]);
+    expect(page.data.loadingMore).toBe(false);
+  });
+
+  it("[WT-09] keeps the list when a legacy snapshot is overtaken by an in-session submit", async () => {
+    let resolveRefresh;
+    const pageOf = (items) => ({
+      statusCode: 200,
+      data: { items, page: { has_more: false, next_cursor: null } },
+    });
+    const listMyPredictions = vi.fn()
+      .mockResolvedValueOnce(pageOf([prediction({ prediction_id: "p0" })]))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveRefresh = () => resolve(pageOf([]));
+      }))
+      .mockResolvedValueOnce(pageOf([prediction({ prediction_id: "p-new" }), prediction({ prediction_id: "p0" })]));
+    const { page, storage, predictionsDirty } = loadPage({ listMyPredictions });
+    await page.onLoad();
+    // 升级用户本地残留旧布尔标记。
+    storage.set("my_predictions_dirty", true);
+    page.onShow();
+    const refresh = page.onShow();
+
+    // 续登录期间账号 ID 为空，又提交成功产生内存新版本。
+    storage.delete("auth_user_id");
+    predictionsDirty.markPredictionsDirty({});
+    resolveRefresh();
+    await refresh;
+    await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(3));
+
+    expect(page.data.state).toBe("list");
+    expect(page.data.items.map((i) => i.prediction_id)).toEqual(["p-new", "p0"]);
+    expect(storage.has("my_predictions_dirty")).toBe(false);
+    expect(predictionsDirty.readSessionPredictionsDirty()).toBeNull();
+
+    // 补刷成功后不再重复刷新。
+    await page.onShow();
+    expect(listMyPredictions).toHaveBeenCalledTimes(3);
   });
 
   it("displays Chinese short names and Chinese round labels for domestic cups", async () => {

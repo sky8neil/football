@@ -388,7 +388,8 @@ describe("personal profile settings", () => {
     expect(wx.removeStorageSync).toHaveBeenCalledWith("pending_ranking_group_id");
     expect(wx.removeStorageSync).toHaveBeenCalledWith("pending_ranking_target");
     expect(wx.removeStorageSync).toHaveBeenCalledWith("pending_group_invite_code");
-    expect(wx.removeStorageSync).toHaveBeenCalledWith("my_predictions_dirty");
+    // “我的预测”待刷新标记改由公共工具按归属清理，设置页不再无条件删除。
+    expect(wx.removeStorageSync).not.toHaveBeenCalledWith("my_predictions_dirty");
 
     await page.loadProfile();
     wx.navigateBack.mockImplementationOnce((opts) => opts?.fail?.());

@@ -69,6 +69,21 @@ describe("formatRound", () => {
     expect(formatRound("07", "fa_cup", "final", "07")).toBe("决赛");
   });
 
+  it("maps matchday-style Champions League rounds to knockout labels", () => {
+    expect(formatRound("matchday-17", "champions_league")).toBe("决赛");
+    expect(formatRound("Matchday 17", "champions_league")).toBe("决赛");
+    expect(formatRound(17, "champions_league")).toBe("决赛");
+    expect(formatRound("17", "champions_league")).toBe("决赛");
+    expect(formatRound("matchday_01", "champions_league")).toBe("第 1 轮");
+    expect(formatRound("matchday-1", "champions_league")).toBe("第 1 轮");
+    expect(formatRound("09", "champions_league")).toBe("附加赛 首回合");
+    expect(formatRound("11", "champions_league")).toBe("1/8 决赛 首回合");
+    expect(formatRound("15", "champions_league")).toBe("半决赛 首回合");
+    expect(formatRound("17", "premier_league")).toBe("第 17 轮");
+    expect(formatRound("matchday-17", "premier_league")).toBe("第 17 轮");
+    expect(formatRound("01", "champions_league", undefined, "Matchday 17")).toBe("决赛");
+  });
+
   it("maps common English knockout rounds when stage is absent and keeps 2-arg compatibility", () => {
     expect(formatRound("semi-finals", "fa_cup")).toBe("半决赛");
     expect(formatRound("quarter-finals", "fa_cup")).toBe("1/4 决赛");

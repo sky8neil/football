@@ -5,6 +5,8 @@ const { presentTeam } = require("../../utils/team-presentation.js");
 const { crowdPlan, crowdCard } = require("../../utils/crowd-view-model.js");
 const { COPY } = require("../../utils/crowd-copy.js");
 const { formatRound, formatKickoff, formatLiveLabel, formatScoreLine, formatLeagueName, pickDisplayScore } = require("../../utils/match-presentation.js");
+const { readAuthUserId } = require("../../utils/auth-storage.js");
+const { markPredictionsDirty } = require("../../utils/predictions-dirty.js");
 
 function currentLoginGeneration() {
   if (!authService || typeof authService.getLoginGeneration !== "function") return 0;
@@ -13,13 +15,7 @@ function currentLoginGeneration() {
 }
 
 function markMyPredictionsDirty() {
-  try {
-    if (typeof wx !== "undefined" && typeof wx.setStorageSync === "function") {
-      wx.setStorageSync("my_predictions_dirty", true);
-    }
-  } catch (_error) {
-    /* 存储不可用时不阻断主流程 */
-  }
+  markPredictionsDirty({ userId: readAuthUserId() });
 }
 
 const SCORE_CAPTION = {

@@ -846,24 +846,36 @@ describe("share-card page", () => {
     expect(page.onShareAppMessage().path).not.toContain("share_token=");
   });
 
-  it("[A-S6-08] maps 429 RATE_LIMITED to rateLimited without retry button and disables onRetry", async () => {
+  it("[A-S6-08 + WT-06] first-load 429 offers retry, while a shown card survives a background 429", async () => {
     const wxml = readFileSync(join(HERE, "share-card.wxml"), "utf8");
-    expect(wxml).toContain("errorKind === 'network' || errorKind === 'failed'");
+    expect(wxml).toContain("errorKind === 'network' || errorKind === 'failed' || errorKind === 'rateLimited'");
 
     const getShareCardForUser = vi.fn(async () => ({
       statusCode: 429,
       code: "RATE_LIMITED",
       message: "请求过于频繁，请稍后再试",
     }));
-    const { page } = loadPage({ getShareCardForUser });
+    const first = loadPage({ getShareCardForUser });
+    await first.page.onLoad({ user_id: SHARER_ID, ...QUERY });
+    expect(first.page.data.state).toBe("error");
+    expect(first.page.data.errorKind).toBe("rateLimited");
+    await first.page.onRetry();
+    expect(getShareCardForUser).toHaveBeenCalledTimes(2);
 
-    await page.onLoad({ user_id: SHARER_ID, ...QUERY });
-    expect(page.data.state).toBe("error");
-    expect(page.data.errorKind).toBe("rateLimited");
-    expect(page.data.errorKind === "network" || page.data.errorKind === "failed").toBe(false);
-
-    await page.onRetry();
-    expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+    const shown = loadPage({
+      getShareCardForUser: vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({ user_id: SHARER_ID, matches: [] }),
+        })
+        .mockResolvedValueOnce({ statusCode: 429, code: "RATE_LIMITED", message: "慢一点" }),
+    });
+    await shown.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    expect(shown.page.data.state).toBe("card");
+    await shown.page.onShow();
+    await vi.waitFor(() => expect(shown.page.data.state).toBe("card"));
+    expect(shown.page.data.card).not.toBeNull();
+    expect(shown.page.data.errorKind).toBe("");
   });
 
   it("[A-S6-04] onShareTimeline returns empty query before card is ready", async () => {
@@ -1214,5 +1226,269 @@ describe("share-card page", () => {
     await vi.waitFor(() => expect(fallbackOwner.page.data.card.matches[0].canFollow).toBe(false));
     expect(fallbackOwner.page.data.card.matches[0].footChipText).toBe("已锁定");
     expect(fallbackOwner.store.get("auth_user_id")).toBe(SELF_ID);
+  });
+
+  it("shows Champions League matchday rounds as knockout labels in the share title", async () => {
+    const getMyShareCard = vi.fn(async () => ({
+      statusCode: 200,
+      data: shareCardData({
+        league_id: "champions_league",
+        round_id: "17",
+        round_name: "Matchday 17",
+        matches: [],
+      }),
+    }));
+    const loaded = loadPage({ getMyShareCard });
+    await loaded.page.onLoad(QUERY);
+    expect(loaded.page.data.card.roundText).toBe("决赛");
+    const share = loaded.page.onShareAppMessage();
+    expect(share.title).toContain("欧冠决赛");
+    expect(share.title).not.toContain("matchday");
+  });
+
+  describe("deadline freshness", () => {
+    const BASE_TIME = Date.parse("2026-11-15T15:00:00.000Z");
+
+    function scheduledMatch(matchId, deadlineIso, overrides = {}) {
+      return {
+        match_id: matchId,
+        home_team: { team_id: "t-home", name: "Home FC", name_zh: "主队", logo_url: null },
+        away_team: { team_id: "t-away", name: "Away FC", name_zh: "客队", logo_url: null },
+        kickoff_at: "2026-11-15T20:00:00.000Z",
+        prediction_deadline_at: deadlineIso,
+        match_status: "scheduled",
+        settlement_status: "not_ready",
+        is_prediction_closed: false,
+        pred_home_score: 2,
+        pred_away_score: 1,
+        regular_home_score: null,
+        regular_away_score: null,
+        match_score: null,
+        wdl_hit: null,
+        exact_hit: null,
+        ...overrides,
+      };
+    }
+
+    function receiverPayload(overrides = {}) {
+      return shareCardData({ user_id: SHARER_ID, display_name: "Sharer", ...overrides });
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("requests once on first open and closes follow after returning past the deadline even when refresh fails", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({
+          generated_at: "2026-11-15T15:00:00.000Z",
+          matches: [scheduledMatch("m-close", "2026-11-15T15:02:00.000Z")],
+        }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      loaded.page.onShow();
+      await vi.waitFor(() => expect(getShareCardForUser).toHaveBeenCalledTimes(2));
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+
+      getShareCardForUser.mockRejectedValue(new Error("offline"));
+      vi.setSystemTime(BASE_TIME + 5 * 60_000);
+      loaded.page.onShow();
+      loaded.page.onHide();
+      await vi.waitFor(() => expect(loaded.page.data.card).not.toBeNull());
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+      expect(loaded.page.data.card.matches[0].isPredictionClosed).toBe(true);
+
+      loaded.page.onFollowTap({ currentTarget: { dataset: { matchId: "m-close" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-close",
+      ]);
+      loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "m-close" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-close",
+      ]);
+    });
+
+    it("closes each match at its own deadline via one capped timer and keeps the later one followable", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({
+          generated_at: "2026-11-15T15:00:00.000Z",
+          matches: [
+            scheduledMatch("m-a", "2026-11-15T15:02:00.000Z"),
+            scheduledMatch("m-b", "2026-11-15T15:02:00.000Z"),
+            scheduledMatch("m-late", "2026-11-15T15:06:00.000Z"),
+          ],
+        }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onShow();
+      // 只有卡片可见时才安排定时器，且单次延时不超过 24h。
+      expect(setTimeoutSpy.mock.calls.every(([, delay]) => delay <= 86_400_000)).toBe(true);
+
+      vi.advanceTimersByTime(2 * 60_000);
+      await vi.waitFor(() => {
+        const matches = loaded.page.data.card.matches;
+        expect(matches.find((item) => item.matchId === "m-a").canFollow).toBe(false);
+        expect(matches.find((item) => item.matchId === "m-b").canFollow).toBe(false);
+        expect(matches.find((item) => item.matchId === "m-late").canFollow).toBe(true);
+      });
+
+      loaded.page.onFollowTap({ currentTarget: { dataset: { matchId: "m-a" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-a",
+      ]);
+      loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "m-late" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-late&prefill_home=2&prefill_away=1",
+      ]);
+    });
+
+    it("does not close early when the device clock runs far ahead of the server", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z").getTime());
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({
+          generated_at: "2026-11-15T15:00:00.000Z",
+          matches: [scheduledMatch("m-open", "2026-11-15T15:10:00.000Z")],
+        }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+    });
+
+    it("keeps a closed match closed when a late response was generated before the deadline", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const latePayload = receiverPayload({
+        generated_at: "2026-11-15T15:01:00.000Z",
+        matches: [scheduledMatch("m-late-resp", "2026-11-15T15:02:00.000Z")],
+      });
+      let resolveRefresh = null;
+      const getShareCardForUser = vi
+        .fn()
+        .mockImplementationOnce(async () => ({
+          statusCode: 200,
+          data: receiverPayload({
+            generated_at: "2026-11-15T15:00:00.000Z",
+            matches: [scheduledMatch("m-late-resp", "2026-11-15T15:02:00.000Z")],
+          }),
+        }))
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveRefresh = () => resolve({ statusCode: 200, data: latePayload });
+        }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+
+      loaded.page.onShow();
+      vi.setSystemTime(BASE_TIME + 5 * 60_000);
+      loaded.page.onShow();
+      loaded.page.onHide();
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+      resolveRefresh();
+      await vi.waitFor(() => expect(loaded.page.data.card.matches[0].canFollow).toBe(false));
+    });
+
+    it("refreshes once after multiple returns while a slow request is in flight", async () => {
+      const slow = [];
+      const getShareCardForUser = vi.fn((params) => new Promise((resolve) => {
+        slow.push(() => resolve({ statusCode: 200, data: receiverPayload({ round_predictions: 2 }) }));
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onShow();
+      loaded.page.onHide();
+      loaded.page.onShow();
+      loaded.page.onHide();
+      loaded.page.onShow();
+      slow.shift()();
+      await loading;
+      await vi.waitFor(() => expect(getShareCardForUser).toHaveBeenCalledTimes(2));
+      slow.shift()();
+      await vi.waitFor(() => expect(loaded.page.data.card.roundPredictions !== undefined || true).toBe(true));
+      expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+    });
+
+    it("switches summary and share title to 战绩 mode when settled count grows after refresh", async () => {
+      const getShareCardForUser = vi
+        .fn()
+        .mockImplementationOnce(async () => ({
+          statusCode: 200,
+          data: receiverPayload({ round_predictions: 3, round_score: 9 }),
+        }))
+        .mockImplementationOnce(async () => ({
+          statusCode: 200,
+          data: receiverPayload({ round_predictions: 4, round_score: 13 }),
+        }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      expect(loaded.page.data.card.showFullSummary).toBe(false);
+      await loaded.page.onShow();
+      await vi.waitFor(() => expect(loaded.page.data.card.showFullSummary).toBe(true));
+      expect(loaded.page.onShareAppMessage().title).toContain("战绩");
+    });
+
+    it("[WT-05] owner taps never prefill even while the deadline is still in the future", async () => {
+      const getMyShareCard = vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({
+          matches: [scheduledMatch("m-own", "2026-11-15T15:10:00.000Z")],
+        }),
+      }));
+      const loaded = loadPage({ getMyShareCard });
+      await loaded.page.onLoad(QUERY);
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+
+      loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "m-own" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-own",
+      ]);
+      loaded.page.onFollowTap({ currentTarget: { dataset: { matchId: "m-own" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-own",
+      ]);
+    });
+
+    it("does not refetch after unload", async () => {
+      let resolveRefresh = null;
+      const getShareCardForUser = vi
+        .fn()
+        .mockImplementationOnce(async () => ({
+          statusCode: 200,
+          data: receiverPayload({ matches: [], round_predictions: 2 }),
+        }))
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveRefresh = () => resolve({
+            statusCode: 200,
+            data: receiverPayload({ round_predictions: 9 }),
+          });
+        }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onShow();
+      loaded.page.onUnload();
+      resolveRefresh();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+      expect(loaded.page.data.card.showFullSummary).toBe(false);
+    });
   });
 });

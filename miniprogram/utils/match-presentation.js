@@ -124,6 +124,15 @@ function mapEnglishRoundLabel(raw) {
   return "";
 }
 
+/** 识别规范化后的 "matchday 17" / "matchday-17" / "matchday_01" 等写法。 */
+function parseMatchdayNumber(raw) {
+  if (typeof raw !== "string") return null;
+  const match = /^matchday[\s_-]*(\d+)$/i.exec(raw.trim());
+  if (match === null) return null;
+  const num = Number(match[1]);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
 function formatRound(value, leagueId, stage, roundName) {
   const stageKey = typeof stage === "string" ? stage.trim() : "";
   if (stageKey && STAGE_LABELS[stageKey]) {
@@ -134,10 +143,14 @@ function formatRound(value, leagueId, stage, roundName) {
     return formatNumericRound(value, leagueId);
   }
   const text = value === null || value === undefined ? "" : String(value).trim();
+  const roundNameText = typeof roundName === "string" ? roundName.trim() : "";
+  const matchday = parseMatchdayNumber(roundNameText) ?? parseMatchdayNumber(text);
+  if (matchday !== null) {
+    return formatNumericRound(matchday, leagueId);
+  }
   if (/^\d+$/.test(text)) {
     return formatNumericRound(Number(text), leagueId);
   }
-  const roundNameText = typeof roundName === "string" ? roundName.trim() : "";
   return mapEnglishRoundLabel(roundNameText) || mapEnglishRoundLabel(text) || roundNameText || text;
 }
 

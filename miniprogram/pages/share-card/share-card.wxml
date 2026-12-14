@@ -19,7 +19,7 @@
       <block wx:else>
         <view class="state-desc">{{errorMessage}}</view>
       </block>
-      <button wx:if="{{errorKind === 'network' || errorKind === 'failed'}}" class="btn btn-ghost state-btn" bindtap="onRetry">重试</button>
+      <button wx:if="{{errorKind === 'network' || errorKind === 'failed' || errorKind === 'rateLimited'}}" class="btn btn-ghost state-btn" bindtap="onRetry">重试</button>
       <button wx:if="{{errorKind === 'unauthorized'}}" class="btn btn-primary state-btn" bindtap="onLoginTap">去登录</button>
       <button wx:if="{{errorKind === 'userUnavailable' || errorKind === 'roundNotFound' || errorKind === 'badParams'}}" class="btn btn-ghost state-btn" bindtap="onBackToPredictions">返回我的预测</button>
     </view>

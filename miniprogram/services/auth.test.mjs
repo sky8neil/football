@@ -62,6 +62,10 @@ function loadStack({
   const authStorage = loadCommonJs(join(ROOT, "utils", "auth-storage.js"), () => {
     throw new Error("auth-storage.js 不应 require 其它模块");
   });
+  const predictionsDirty = loadCommonJs(join(ROOT, "utils", "predictions-dirty.js"), (id) => {
+    if (id === "./auth-storage.js") return authStorage;
+    throw new Error(`Unexpected require: ${id}`);
+  });
   const authRef = { current: null };
   const api = loadCommonJs(join(HERE, "api.js"), (id) => {
     if (id === "../config.js") return config;
@@ -77,6 +81,7 @@ function loadStack({
     if (id === "../config.js") return config;
     if (id === "./api.js") return api;
     if (id === "../utils/auth-storage.js") return authStorage;
+    if (id === "../utils/predictions-dirty.js") return predictionsDirty;
     throw new Error(`Unexpected require: ${id}`);
   });
   authRef.current = auth;

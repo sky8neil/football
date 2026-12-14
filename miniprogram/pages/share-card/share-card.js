@@ -53,9 +53,17 @@ function formatGeneratedAt(iso) {
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
 }
 
+const MAX_DEADLINE_TIMER_MS = 86_400_000;
+
+function readDeadlineMs(value) {
+  const time = Date.parse(value || "");
+  return Number.isFinite(time) ? time : null;
+}
+
 function presentMatchItem(item, leagueId, options = {}) {
   const row = item || {};
   const isOwner = Boolean(options && options.isOwner);
+  const nowMs = Number.isFinite(options && options.nowMs) ? options.nowMs : Date.now();
   const homePresented = presentTeam(row.home_team, leagueId);
   const awayPresented = presentTeam(row.away_team, leagueId);
   const matchId = readQueryValue(row.match_id) || "";
@@ -68,11 +76,16 @@ function presentMatchItem(item, leagueId, options = {}) {
     Number.isInteger(predAway) &&
     predAway >= 0 &&
     predAway <= 20;
+  const deadlineAtMs = readDeadlineMs(row.prediction_deadline_at);
+  // 服务端已关闭的场次保持关闭；本地按估算的服务端时间再核对一次截止时间。
+  const isPredictionClosed =
+    row.is_prediction_closed === true ||
+    (deadlineAtMs !== null && deadlineAtMs <= nowMs);
   const isOpenScheduled = Boolean(
     matchId &&
     validPred &&
     row.match_status === "scheduled" &&
-    row.is_prediction_closed !== true,
+    !isPredictionClosed,
   );
   const canFollow = !isOwner && isOpenScheduled;
   const cancelled = row.match_status === "cancelled" || row.settlement_status === "voided";
@@ -209,6 +222,9 @@ function presentMatchItem(item, leagueId, options = {}) {
     rowClass,
     pointsText,
     canFollow,
+    matchStatus: row.match_status,
+    isPredictionClosed,
+    deadlineAtMs,
     followText: "跟",
     detailText: "查看详情",
   };
@@ -217,6 +233,7 @@ function presentMatchItem(item, leagueId, options = {}) {
 function presentCard(data, options = {}) {
   const payload = data || {};
   const isOwner = Boolean(options && options.isOwner);
+  const nowMs = Number.isFinite(options && options.nowMs) ? options.nowMs : Date.now();
   const settledCount = Number(payload.round_predictions) || 0;
   const showFullSummary = settledCount > FULL_SUMMARY_SETTLED_THRESHOLD;
   const rawDisplayName = payload.display_name || "预言家";
@@ -255,12 +272,12 @@ function presentCard(data, options = {}) {
     generatedAtText: formatGeneratedAt(payload.generated_at),
     userId: payload.user_id,
     shareToken: readQueryValue(payload.share_token),
-    matches: rawMatches.map((item) => presentMatchItem(item, payload.league_id, { isOwner })),
+    matches: rawMatches.map((item) => presentMatchItem(item, payload.league_id, { isOwner, nowMs })),
   };
 }
 
-function compactRoundLabel(roundText, roundId) {
-  const text = roundText || formatRound(roundId) || "";
+function compactRoundLabel(roundText, roundId, leagueId) {
+  const text = roundText || formatRound(roundId, leagueId) || "";
   return String(text).replace(/\s/g, "");
 }
 
@@ -291,7 +308,7 @@ function buildShareQuery(card) {
 function buildShareTitle(card) {
   const displayName = card.displayName || "预测分享卡";
   const leagueName = formatLeagueName(card.leagueId, card.leagueName, "");
-  const roundLabel = compactRoundLabel(card.roundText, card.roundId) || "第?轮";
+  const roundLabel = compactRoundLabel(card.roundText, card.roundId, card.leagueId) || "第?轮";
   if (card.showFullSummary) {
     const hasScore =
       card.roundScore !== null &&
@@ -324,6 +341,16 @@ Page({
 
   requestSerial: 0,
   unloaded: false,
+  visible: false,
+  cardInFlight: false,
+  refreshPending: false,
+  leftWhileLoading: false,
+  rawPayload: null,
+  ownerView: false,
+  generatedAtMs: null,
+  receivedAtMs: null,
+  clockFloorMs: null,
+  deadlineTimer: null,
   pendingLoginRetry: false,
   loginReturnContext: null,
 
@@ -355,20 +382,43 @@ Page({
   },
 
   onShow() {
-    if (!this.pendingLoginRetry || !this.loginReturnContext) return;
-    this.pendingLoginRetry = false;
-    const isHttpTransport = (config.transport || "http") === "http";
-    if (isHttpTransport && !isAuthSessionActive(readAuthSession(), new Date())) return;
-    const context = this.loginReturnContext;
-    this.setData({
-      mode: context.mode,
-      sharerId: context.sharerId,
-      shareToken: context.shareToken || null,
-      selectedLeagueId: context.leagueId,
-      selectedSeasonId: context.seasonId,
-      selectedRoundId: context.roundId,
-    });
-    return this.loadCard();
+    this.visible = true;
+    if (this.pendingLoginRetry && this.loginReturnContext) {
+      this.pendingLoginRetry = false;
+      const isHttpTransport = (config.transport || "http") === "http";
+      if (isHttpTransport && !isAuthSessionActive(readAuthSession(), new Date())) return;
+      const context = this.loginReturnContext;
+      this.setData({
+        mode: context.mode,
+        sharerId: context.sharerId,
+        shareToken: context.shareToken || null,
+        selectedLeagueId: context.leagueId,
+        selectedSeasonId: context.seasonId,
+        selectedRoundId: context.roundId,
+      });
+      return this.loadCard();
+    }
+    if (this.data.state === "card") {
+      // 先用估算的服务端时间重算截止状态，再静默刷新保持数据新鲜。
+      this.rerenderCard();
+      return this.silentRefreshCard();
+    }
+    if (this.data.state === "loading") {
+      // 首次加载尚未完成就离开又返回：记录一次补刷需求，加载完成后合并成一次刷新。
+      if (this.leftWhileLoading) {
+        this.refreshPending = true;
+        this.leftWhileLoading = false;
+      }
+    }
+    return Promise.resolve();
+  },
+
+  onHide() {
+    this.visible = false;
+    if (this.data.state === "loading") {
+      this.leftWhileLoading = true;
+    }
+    this.clearDeadlineTimer();
   },
 
   requestCard() {
@@ -388,11 +438,136 @@ Page({
 
   onUnload() {
     this.unloaded = true;
+    this.visible = false;
+    this.refreshPending = false;
     this.requestSerial += 1;
+    this.clearDeadlineTimer();
+  },
+
+  /** 估算的服务端当前时间：generated_at + 本地接收后经过的时间，时钟跳变时回退且不倒退。 */
+  effectiveNow() {
+    let now;
+    if (Number.isFinite(this.generatedAtMs) && this.receivedAtMs !== null) {
+      now = this.generatedAtMs + (Date.now() - this.receivedAtMs);
+    } else {
+      now = Date.now();
+    }
+    if (this.clockFloorMs !== null && now < this.clockFloorMs) {
+      now = this.clockFloorMs;
+    }
+    this.clockFloorMs = now;
+    return now;
+  },
+
+  resolveOwnerView(payload) {
+    const payloadUserId = payload.user_id ? String(payload.user_id) : "";
+    const session = readAuthSession();
+    const sessionUserId = session && session.user_id ? String(session.user_id) : "";
+    const storedUserId = typeof readAuthUserId === "function" ? readAuthUserId() : "";
+    const currentUserId = sessionUserId || storedUserId;
+    const isOwner =
+      this.data.mode === "preview" ||
+      Boolean(currentUserId && payloadUserId === currentUserId);
+    return { isOwner, payloadUserId, currentUserId, session };
+  },
+
+  /** 用完整原始响应重建展示层，保留已补齐的喜爱球队资料。 */
+  applyPayload(payload, isOwner, receivedAtMs) {
+    const previousCard = this.data.card;
+    const hadPreviousPayload = this.rawPayload !== null && this.receivedAtMs !== null;
+    // 先按旧响应记下已推进到的时间，避免迟到的旧响应把截止状态改回“未关闭”。
+    const previousNow = hadPreviousPayload ? this.effectiveNow() : null;
+    this.rawPayload = payload;
+    this.ownerView = isOwner;
+    const generatedAtMs = Date.parse((payload && payload.generated_at) || "");
+    this.generatedAtMs = Number.isFinite(generatedAtMs) ? generatedAtMs : null;
+    this.receivedAtMs = receivedAtMs === undefined ? Date.now() : receivedAtMs;
+    if (previousNow !== null && (this.clockFloorMs === null || previousNow > this.clockFloorMs)) {
+      this.clockFloorMs = previousNow;
+    }
+    const card = presentCard(payload, { isOwner, nowMs: this.effectiveNow() });
+    if (
+      previousCard &&
+      previousCard.favoriteTeamId &&
+      previousCard.favoriteTeamId === card.favoriteTeamId
+    ) {
+      card.favoriteTeamText = previousCard.favoriteTeamText || card.favoriteTeamText;
+      card.favoriteTeamLogo = previousCard.favoriteTeamLogo || card.favoriteTeamLogo;
+      card.favoriteTeamIsPlaceholder = previousCard.favoriteTeamIsPlaceholder;
+    }
+    this.setData({
+      state: "card",
+      card,
+      errorKind: "",
+      errorMessage: "",
+    });
+    this.syncShareMenu();
+    this.scheduleDeadlineCheck();
+  },
+
+  /** 同一份原始响应重新渲染：只更新截止状态/按钮/标题，不发起请求。 */
+  rerenderCard() {
+    if (this.unloaded || this.data.state !== "card" || !this.rawPayload) return;
+    const card = presentCard(this.rawPayload, {
+      isOwner: Boolean(this.ownerView),
+      nowMs: this.effectiveNow(),
+    });
+    const previousCard = this.data.card;
+    if (
+      previousCard &&
+      previousCard.favoriteTeamId &&
+      previousCard.favoriteTeamId === card.favoriteTeamId
+    ) {
+      card.favoriteTeamText = previousCard.favoriteTeamText || card.favoriteTeamText;
+      card.favoriteTeamLogo = previousCard.favoriteTeamLogo || card.favoriteTeamLogo;
+      card.favoriteTeamIsPlaceholder = previousCard.favoriteTeamIsPlaceholder;
+    }
+    this.setData({ card });
+    this.syncShareMenu();
+    this.scheduleDeadlineCheck();
+  },
+
+  clearDeadlineTimer() {
+    if (this.deadlineTimer !== null && this.deadlineTimer !== undefined) {
+      clearTimeout(this.deadlineTimer);
+      this.deadlineTimer = null;
+    }
+  },
+
+  /**
+   * 为最近一个未关闭场次的截止时间安排单个定时器；单次延时封顶 24h，
+   * 避免超过 32 位 setTimeout 上限（约 24.8 天）后立即触发死循环。
+   */
+  scheduleDeadlineCheck() {
+    this.clearDeadlineTimer();
+    if (this.unloaded || !this.visible || this.data.state !== "card") return;
+    const payload = this.rawPayload;
+    if (!payload || !Array.isArray(payload.matches)) return;
+    const now = this.effectiveNow();
+    let next = null;
+    for (const item of payload.matches) {
+      if (!item || item.match_status !== "scheduled") continue;
+      if (item.is_prediction_closed === true) continue;
+      const deadline = readDeadlineMs(item.prediction_deadline_at);
+      if (deadline === null || deadline <= now) continue;
+      if (next === null || deadline < next) next = deadline;
+    }
+    if (next === null) return;
+    const delay = Math.min(Math.max(0, next - now), MAX_DEADLINE_TIMER_MS);
+    const timer = setTimeout(() => {
+      this.deadlineTimer = null;
+      this.rerenderCard();
+    }, delay);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    this.deadlineTimer = timer;
   },
 
   loadCard() {
+    this.clearDeadlineTimer();
+    this.refreshPending = false;
+    this.rawPayload = null;
     const serial = ++this.requestSerial;
+    this.cardInFlight = true;
     this.setData({
       state: "loading",
       card: null,
@@ -400,7 +575,11 @@ Page({
       errorMessage: "",
     });
     this.syncShareMenu();
-    return this.requestCard().then((result) => this.applyCardResult(result, serial)).catch(() => {
+    return this.requestCard().then((result) => {
+      this.cardInFlight = false;
+      return this.applyCardResult(result, serial);
+    }).catch(() => {
+      this.cardInFlight = false;
       if (this.unloaded || serial !== this.requestSerial) return;
       this.setData({
         state: "error",
@@ -415,24 +594,12 @@ Page({
   applyCardResult(result, serial) {
     if (result && result.statusCode === 200) {
       const payload = result.data || {};
-      const payloadUserId = payload.user_id ? String(payload.user_id) : "";
+      const { isOwner, payloadUserId, currentUserId, session } = this.resolveOwnerView(payload);
       if (this.data.mode === "preview" && payloadUserId && typeof writeAuthUserId === "function") {
         writeAuthUserId(payloadUserId);
       }
-      const session = readAuthSession();
-      const sessionUserId = session && session.user_id ? String(session.user_id) : "";
-      const storedUserId = typeof readAuthUserId === "function" ? readAuthUserId() : "";
-      const currentUserId = sessionUserId || storedUserId;
-      const isOwner = this.data.mode === "preview" || Boolean(currentUserId && payloadUserId === currentUserId);
-      const card = presentCard(payload, { isOwner });
       if (this.unloaded || serial !== this.requestSerial) return;
-      this.setData({
-        state: "card",
-        card,
-        errorKind: "",
-        errorMessage: "",
-      });
-      this.syncShareMenu();
+      this.applyPayload(payload, isOwner);
       const isHttpTransport = (config.transport || "http") === "http";
       if (
         this.data.mode === "receiver" &&
@@ -443,10 +610,105 @@ Page({
       ) {
         this.resolveOwnerIdentityFallback(payload, serial);
       }
-      return this.hydrateFavoriteTeam(card, serial);
+      const card = this.data.card;
+      const hydration = this.hydrateFavoriteTeam(card, serial);
+      this.runPendingRefresh();
+      return hydration;
     }
     if (this.unloaded || serial !== this.requestSerial) return;
     const mapped = this.mapCardError(result);
+    this.clearDeadlineTimer();
+    this.rawPayload = null;
+    this.refreshPending = false;
+    this.setData({
+      state: "error",
+      card: null,
+      errorKind: mapped.errorKind,
+      errorMessage: mapped.errorMessage,
+    });
+    this.syncShareMenu();
+  },
+
+  /** 同一张卡同时只发一个请求；多次返回合并为一次补刷。 */
+  silentRefreshCard() {
+    if (this.unloaded || this.data.state !== "card") return Promise.resolve();
+    if (this.cardInFlight || !this.visible) {
+      this.refreshPending = true;
+      return Promise.resolve();
+    }
+    this.refreshPending = false;
+    const serial = ++this.requestSerial;
+    this.cardInFlight = true;
+    return this.requestCard()
+      .then((result) => this.applyRefreshResult(result, serial))
+      .catch(() => {
+        /* 网络失败保留原卡及本地截止判断 */
+      })
+      .then(() => {
+        if (this.unloaded || serial !== this.requestSerial) return;
+        this.cardInFlight = false;
+        if (!this.visible) {
+          // 页面隐藏时保留刷新需求，下次显示与正常刷新合并。
+          this.refreshPending = true;
+          return;
+        }
+        if (this.refreshPending) {
+          this.refreshPending = false;
+          if (this.data.state === "card") return this.silentRefreshCard();
+        }
+        this.scheduleDeadlineCheck();
+      });
+  },
+
+  /** 首次加载完成时消费“加载期间离开又返回”留下的补刷需求。 */
+  runPendingRefresh() {
+    if (!this.visible || this.data.state !== "card") return;
+    const pending = this.refreshPending;
+    this.refreshPending = false;
+    if (pending && !this.cardInFlight) {
+      this.silentRefreshCard();
+    }
+  },
+
+  applyRefreshResult(result, serial) {
+    if (this.unloaded || serial !== this.requestSerial) return;
+    const statusCode = result && result.statusCode;
+    if (statusCode === 200) {
+      const payload = result.data || {};
+      const { isOwner, payloadUserId, currentUserId, session } = this.resolveOwnerView(payload);
+      this.applyPayload(payload, isOwner);
+      const isHttpTransport = (config.transport || "http") === "http";
+      if (
+        this.data.mode === "receiver" &&
+        !isOwner &&
+        !currentUserId &&
+        payloadUserId &&
+        (!isHttpTransport || isAuthSessionActive(session, new Date()))
+      ) {
+        this.resolveOwnerIdentityFallback(payload, serial);
+      }
+      this.hydrateFavoriteTeam(this.data.card, serial);
+      return;
+    }
+    // 网络错误、5xx、限流：保留原卡与本地截止判断，等待下次显示或用户手动刷新。
+    if (
+      statusCode === undefined ||
+      statusCode === null ||
+      statusCode === "" ||
+      statusCode === 0 ||
+      Number(statusCode) >= 500
+    ) {
+      return;
+    }
+    if (Number(statusCode) === 429 || (result && result.code === "RATE_LIMITED")) {
+      // 已展示的卡片不因限流清空；取消当前排队的立即补刷，避免连续重发。
+      this.refreshPending = false;
+      return;
+    }
+    const mapped = this.mapCardError(result);
+    this.clearDeadlineTimer();
+    this.rawPayload = null;
+    this.refreshPending = false;
     this.setData({
       state: "error",
       card: null,
@@ -469,13 +731,13 @@ Page({
       }
       const payloadUserId = payload && payload.user_id ? String(payload.user_id) : "";
       if (myUserId !== payloadUserId || this.data.state !== "card") return;
-      const currentCard = this.data.card;
-      const nextCard = presentCard(payload, { isOwner: true });
-      if (currentCard && currentCard.favoriteTeamId === nextCard.favoriteTeamId) {
-        nextCard.favoriteTeamText = currentCard.favoriteTeamText;
-        nextCard.favoriteTeamLogo = currentCard.favoriteTeamLogo;
-      }
-      this.setData({ card: nextCard });
+      const currentRawUserId = this.rawPayload && this.rawPayload.user_id
+        ? String(this.rawPayload.user_id)
+        : "";
+      if (currentRawUserId && currentRawUserId !== payloadUserId) return;
+      // 身份只改变视角：始终用最新原始响应重算，保留已补齐的喜爱球队资料。
+      this.ownerView = true;
+      this.rerenderCard();
     } catch (_error) {
       /* 身份补充失败时保持好友视角，不影响卡片展示 */
     }
@@ -614,16 +876,39 @@ Page({
     wx.navigateTo({ url });
   },
 
+  findCardMatch(matchId) {
+    const card = this.data.card;
+    if (!card || !Array.isArray(card.matches) || !matchId) return null;
+    return card.matches.find((item) => item && item.matchId === matchId) || null;
+  },
+
+  /** 点击时按当前页面最新状态实时核对截止时间，已截止只允许查看详情。 */
+  isFollowOpenNow(item) {
+    if (!item || !item.matchId) return false;
+    // 按钮显隐与整卡点击共用同一判定：本人视角 canFollow 恒为 false，不得带预填比分。
+    if (item.canFollow !== true) return false;
+    if (item.matchStatus !== "scheduled" || item.isPredictionClosed) return false;
+    if (Number.isFinite(item.deadlineAtMs)) {
+      return this.effectiveNow() < item.deadlineAtMs;
+    }
+    return true;
+  },
+
   onFollowTap(event) {
     const dataset = (event && event.currentTarget && event.currentTarget.dataset) || {};
-    this.navigateToMatch(dataset.matchId, dataset.prefillHome, dataset.prefillAway);
+    const item = this.findCardMatch(dataset.matchId);
+    if (!this.isFollowOpenNow(item)) {
+      this.navigateToMatch(dataset.matchId);
+      return;
+    }
+    this.navigateToMatch(dataset.matchId, item.predHomeScore, item.predAwayScore);
   },
 
   onMatchTap(event) {
     const dataset = (event && event.currentTarget && event.currentTarget.dataset) || {};
-    const canFollow = dataset.canFollow === true || dataset.canFollow === "true";
-    if (canFollow) {
-      this.navigateToMatch(dataset.matchId, dataset.prefillHome, dataset.prefillAway);
+    const item = this.findCardMatch(dataset.matchId);
+    if (this.isFollowOpenNow(item)) {
+      this.navigateToMatch(dataset.matchId, item.predHomeScore, item.predAwayScore);
       return;
     }
     this.navigateToMatch(dataset.matchId);
@@ -658,7 +943,6 @@ Page({
   },
 
   onRetry() {
-    if (this.data.errorKind === "rateLimited") return;
     return this.loadCard();
   },
 });

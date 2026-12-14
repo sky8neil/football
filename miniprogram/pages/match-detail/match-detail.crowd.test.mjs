@@ -13,6 +13,31 @@ function loadCommonJs(file, requires) {
   const factory = runInThisContext(`(function(module, exports, require) {\n${readFileSync(file, "utf8")}\n})`, { filename: file });
   factory(module, module.exports, (id) => {
     if (Object.hasOwn(requires, id)) return requires[id];
+    if (id === "../../utils/auth-storage.js") {
+      return {
+        readAuthUserId: () => {
+          try {
+            const value = wx.getStorageSync("auth_user_id");
+            return typeof value === "string" ? value.trim() : "";
+          } catch (_error) {
+            return "";
+          }
+        },
+      };
+    }
+    if (id === "../../utils/predictions-dirty.js") {
+      return {
+        markPredictionsDirty: ({ userId } = {}) => {
+          const marker = { userId: userId || null, version: Date.now() };
+          try {
+            wx.setStorageSync("my_predictions_dirty", marker);
+          } catch (_error) {
+            /* 测试环境未安装 wx 时忽略 */
+          }
+          return marker;
+        },
+      };
+    }
     throw new Error(`Unexpected require: ${id}`);
   });
   return module.exports;
@@ -295,7 +320,7 @@ describe("match detail crowd card", () => {
     expect(page.lastPayload).toBeNull();
 
     await page.onSubmit();
-    expect(storage.get("my_predictions_dirty")).toBe(true);
+    expect(storage.get("my_predictions_dirty")).toBeTruthy();
 
     page.applyMatch({ match_id: "match-1", match_status: "scheduled", can_predict: true, can_predict_reason: null, home_team: {}, away_team: {} });
     page.setData({ homeScore: 3, awayScore: 0 });

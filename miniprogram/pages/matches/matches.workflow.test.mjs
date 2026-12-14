@@ -117,6 +117,31 @@ function loadPage({
         throw new Error("level-season has no dependencies");
       });
     }
+    if (id === "../../utils/auth-storage.js") {
+      return {
+        readAuthUserId: () => {
+          try {
+            const value = wx.getStorageSync("auth_user_id");
+            return typeof value === "string" ? value.trim() : "";
+          } catch (_error) {
+            return "";
+          }
+        },
+      };
+    }
+    if (id === "../../utils/predictions-dirty.js") {
+      return {
+        markPredictionsDirty: ({ userId } = {}) => {
+          const marker = { userId: userId || null, version: Date.now() };
+          try {
+            wx.setStorageSync("my_predictions_dirty", marker);
+          } catch (_error) {
+            /* 测试环境未安装 wx 时忽略 */
+          }
+          return marker;
+        },
+      };
+    }
     throw new Error(`Unexpected require: ${id}`);
   });
   const page = Object.assign({}, pageConfig, {
@@ -897,7 +922,32 @@ describe("matches page gateway workflows", () => {
         if (id === "../../utils/match-card-state.js") return loadCommonJs(join(HERE, "..", "..", "utils", "match-card-state.js"), () => { throw new Error("unexpected"); });
         if (id === "../../utils/rankings-view-model.js") return { currentSeasonId };
         if (id === "../../utils/level-season.js") return loadCommonJs(join(HERE, "..", "..", "utils", "level-season.js"), () => { throw new Error("unexpected"); });
-        throw new Error(`Unexpected require: ${id}`);
+            if (id === "../../utils/auth-storage.js") {
+      return {
+        readAuthUserId: () => {
+          try {
+            const value = wx.getStorageSync("auth_user_id");
+            return typeof value === "string" ? value.trim() : "";
+          } catch (_error) {
+            return "";
+          }
+        },
+      };
+    }
+    if (id === "../../utils/predictions-dirty.js") {
+      return {
+        markPredictionsDirty: ({ userId } = {}) => {
+          const marker = { userId: userId || null, version: Date.now() };
+          try {
+            wx.setStorageSync("my_predictions_dirty", marker);
+          } catch (_error) {
+            /* 测试环境未安装 wx 时忽略 */
+          }
+          return marker;
+        },
+      };
+    }
+    throw new Error(`Unexpected require: ${id}`);
       });
       const page = Object.assign({}, pageConfig, {
         data: JSON.parse(JSON.stringify(pageConfig.data)),
@@ -1100,7 +1150,32 @@ describe("matches page gateway workflows", () => {
       if (id === "../../utils/match-card-state.js") return loadCommonJs(join(HERE, "..", "..", "utils", "match-card-state.js"), () => { throw new Error("unexpected"); });
       if (id === "../../utils/rankings-view-model.js") return { currentSeasonId: () => "2026_2027" };
       if (id === "../../utils/level-season.js") return loadCommonJs(join(HERE, "..", "..", "utils", "level-season.js"), () => { throw new Error("unexpected"); });
-      throw new Error(`Unexpected require: ${id}`);
+          if (id === "../../utils/auth-storage.js") {
+      return {
+        readAuthUserId: () => {
+          try {
+            const value = wx.getStorageSync("auth_user_id");
+            return typeof value === "string" ? value.trim() : "";
+          } catch (_error) {
+            return "";
+          }
+        },
+      };
+    }
+    if (id === "../../utils/predictions-dirty.js") {
+      return {
+        markPredictionsDirty: ({ userId } = {}) => {
+          const marker = { userId: userId || null, version: Date.now() };
+          try {
+            wx.setStorageSync("my_predictions_dirty", marker);
+          } catch (_error) {
+            /* 测试环境未安装 wx 时忽略 */
+          }
+          return marker;
+        },
+      };
+    }
+    throw new Error(`Unexpected require: ${id}`);
     });
     const page = Object.assign({}, pageConfig, {
       data: JSON.parse(JSON.stringify(pageConfig.data)),
@@ -1130,7 +1205,7 @@ describe("matches page gateway workflows", () => {
     await page.onSubmitTap({ currentTarget: { dataset: { matchId: "match-1" } } });
     expect(keys).toEqual(["uuid-1", "uuid-1", "uuid-2"]);
     expect(page.uiStates[key]).toBe("submitted_locked");
-    expect(storage.get("my_predictions_dirty")).toBe(true);
+    expect(storage.get("my_predictions_dirty")).toBeTruthy();
   });
 
   it("[A-S2-01 + A-S2-06] keeps list visible and ✓ submitted card during silent refresh, tolerating refresh errors", async () => {
@@ -1154,7 +1229,7 @@ describe("matches page gateway workflows", () => {
     expect(page.data.items).toHaveLength(2);
     expect(page.data.items[0].uiState).toBe("submitted_locked");
     expect(page.data.items[0].editorVisible).toBe(true);
-    expect(storage.get("my_predictions_dirty")).toBe(true);
+    expect(storage.get("my_predictions_dirty")).toBeTruthy();
 
     page.uiStates[key] = "editing";
     page.drafts[key] = { home: 2, away: 1 };
@@ -1317,6 +1392,9 @@ describe("matches page gateway workflows", () => {
     const authStorage = loadCommonJs(join(UTILS_DIR, "auth-storage.js"), () => {
       throw new Error("auth-storage has no deps");
     });
+    const predictionsDirty = loadCommonJs(join(UTILS_DIR, "predictions-dirty.js"), () => {
+      throw new Error("predictions-dirty has no deps");
+    });
     const cloudDiagnostics = await import("../../services/cloud-diagnostics.js");
     const authRef = { current: null };
     const api = loadCommonJs(join(SERVICES_DIR, "api.js"), (id) => {
@@ -1330,6 +1408,7 @@ describe("matches page gateway workflows", () => {
       if (id === "../config.js") return config;
       if (id === "./api.js") return api;
       if (id === "../utils/auth-storage.js") return authStorage;
+      if (id === "../utils/predictions-dirty.js") return predictionsDirty;
       throw new Error(`Unexpected auth require: ${id}`);
     });
     authRef.current = auth;
@@ -1362,6 +1441,8 @@ describe("matches page gateway workflows", () => {
       if (id === "../../utils/match-card-state.js") return loadCommonJs(join(UTILS_DIR, "match-card-state.js"), () => { throw new Error("unexpected"); });
       if (id === "../../utils/rankings-view-model.js") return { currentSeasonId: () => "2026_2027" };
       if (id === "../../utils/level-season.js") return loadCommonJs(join(UTILS_DIR, "level-season.js"), () => { throw new Error("unexpected"); });
+      if (id === "../../utils/auth-storage.js") return authStorage;
+      if (id === "../../utils/predictions-dirty.js") return predictionsDirty;
       throw new Error(`Unexpected page require: ${id}`);
     });
     const page = Object.assign({}, pageConfig, {
@@ -1411,7 +1492,7 @@ describe("matches page gateway workflows", () => {
 
     await page.onSubmitTap({ currentTarget: { dataset: { matchId: "match-1" } } });
 
-    expect(storage.get("my_predictions_dirty")).toBe(true);
+    expect(storage.get("my_predictions_dirty")).toBeTruthy();
     expect(page.drafts[key]).toBeUndefined();
     expect(page.submittedMap[key]).toEqual({ pendingSync: true, loginGeneration: 0 });
     expect(page.data.items[0].showPredict).toBe(false);

@@ -48,7 +48,6 @@ function clearLocalSessionAndCache() {
       "pending_ranking_group_id",
       "pending_ranking_target",
       "pending_group_invite_code",
-      "my_predictions_dirty",
     ]) {
       try {
         wx.removeStorageSync(key);

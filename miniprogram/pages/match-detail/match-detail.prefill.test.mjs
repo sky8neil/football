@@ -16,6 +16,31 @@ function loadCommonJs(file, requires) {
   );
   factory(module, module.exports, (id) => {
     if (Object.hasOwn(requires, id)) return requires[id];
+    if (id === "../../utils/auth-storage.js") {
+      return {
+        readAuthUserId: () => {
+          try {
+            const value = wx.getStorageSync("auth_user_id");
+            return typeof value === "string" ? value.trim() : "";
+          } catch (_error) {
+            return "";
+          }
+        },
+      };
+    }
+    if (id === "../../utils/predictions-dirty.js") {
+      return {
+        markPredictionsDirty: ({ userId } = {}) => {
+          const marker = { userId: userId || null, version: Date.now() };
+          try {
+            wx.setStorageSync("my_predictions_dirty", marker);
+          } catch (_error) {
+            /* 测试环境未安装 wx 时忽略 */
+          }
+          return marker;
+        },
+      };
+    }
     throw new Error(`Unexpected require: ${id}`);
   });
   return module.exports;

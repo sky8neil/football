@@ -7,6 +7,7 @@ import { newUuid } from "../domain/ids.js";
 import type { Match, Prediction, User } from "../domain/types.js";
 import { formatSeasonLabel } from "../domain/season-label.js";
 import { ShareCardQueryService } from "./share-card.js";
+import { resolveProviderRoundId } from "../provider/fixture-mapper.js";
 import { defaultLevelState } from "../domain/types.js";
 
 const NOW = new Date("2026-08-09T00:00:00.000Z");
@@ -399,6 +400,84 @@ describe("ShareCardQueryService", () => {
       code: "VALIDATION_ERROR",
       details: { field: "round_id" },
     });
+  });
+
+  it("supports digit-leading cup round ids and enforces the 64-char cap", async () => {
+    const repo = new InMemoryRepository();
+    const user = makeUser();
+    await repo.users.insert(user);
+    const sixtyFour = `1${"a".repeat(63)}`;
+    const rounds = ["1st-round", "3rd-round", "1-8-finals", "matchday-17", "semi-final", sixtyFour];
+    for (const roundId of rounds) {
+      await repo.matches.insert(makeMatch({
+        league_id: "champions_league",
+        season_id: "2026_2027",
+        round_id: roundId,
+      }));
+    }
+
+    for (const roundId of rounds) {
+      const result = await new ShareCardQueryService(repo, TEST_SHARE_SECRET).getShareCard(user.user_id, {
+        league_id: "champions_league",
+        season_id: "2026_2027",
+        round_id: roundId,
+      }, NOW);
+      expect(result.round_id).toBe(roundId);
+    }
+
+    const sixtyFive = `1${"a".repeat(64)}`;
+    for (const invalid of [sixtyFive, "12345"]) {
+      await expect(
+        new ShareCardQueryService(repo, TEST_SHARE_SECRET).getShareCard(user.user_id, {
+          league_id: "champions_league",
+          season_id: "2026_2027",
+          round_id: invalid,
+        }, NOW),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        details: { field: "round_id" },
+      });
+    }
+    // 纯数字 1–4 位仍通过格式校验（目录不存在时按业务规则 404）。
+    await expect(
+      new ShareCardQueryService(repo, TEST_SHARE_SECRET).getShareCard(user.user_id, {
+        league_id: "champions_league",
+        season_id: "2026_2027",
+        round_id: "1234",
+      }, NOW),
+    ).rejects.toMatchObject({ code: "ROUND_NOT_FOUND" });
+  });
+
+  it("accepts sync-generated cup round ids on both preview and public share paths", async () => {
+    const rounds: Array<[string, string]> = [
+      ["1st Round", "1st-round"],
+      ["3rd Round", "3rd-round"],
+      ["1-8 Finals", "1-8-finals"],
+      ["Matchday 17", "matchday-17"],
+      ["Semi-final", "semi-final"],
+    ];
+    const repo = new InMemoryRepository();
+    const user = makeUser();
+    await repo.users.insert(user);
+    for (const [roundText, roundId] of rounds) {
+      expect(resolveProviderRoundId({ is_cup: true, league_id: "fa_cup", round_max: 0 }, roundText)).toBe(roundId);
+      await repo.matches.insert(makeMatch({
+        league_id: "champions_league",
+        season_id: "2026_2027",
+        round_id: roundId,
+      }));
+    }
+
+    for (const [, roundId] of rounds) {
+      const query = { league_id: "champions_league" as const, season_id: "2026_2027", round_id: roundId };
+      const preview = await new ShareCardQueryService(repo, TEST_SHARE_SECRET)
+        .getShareCard(user.user_id, query, NOW);
+      expect(preview.round_id).toBe(roundId);
+
+      const publicView = await new ShareCardQueryService(repo, TEST_SHARE_SECRET)
+        .getPublicShareCard(user.user_id, query, { viewerUserId: user.user_id, serverNow: NOW });
+      expect(publicView.round_id).toBe(roundId);
+    }
   });
 
   it("未接入赛季拒绝为 NOT_ATTACHED", async () => {
