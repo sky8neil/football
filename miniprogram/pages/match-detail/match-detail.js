@@ -14,8 +14,8 @@ function currentLoginGeneration() {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function markMyPredictionsDirty() {
-  markPredictionsDirty({ userId: readAuthUserId() });
+function markMyPredictionsDirty(userId) {
+  markPredictionsDirty({ userId });
 }
 
 const SCORE_CAPTION = {
@@ -686,6 +686,7 @@ Page({
     this.ensureIntentKey();
     this.lastPayload = { homeScore, awayScore };
     const matchId = this.data.matchId;
+    const submitAccount = readAuthUserId();
     this.setData({ submitting: true, formError: "" });
     let pending;
     try {
@@ -699,6 +700,9 @@ Page({
       pending = Promise.reject(error);
     }
     return pending.then((result) => {
+      // 成功提交的待刷新标记必须先于页面存活/切场判断写入：
+      // 从预测页进入详情提交后立即返回，下一次显示仍要能刷新出新记录。
+      this.recordSubmittedPrediction(result, loginGeneration, submitAccount);
       if (this.unloaded) return;
       if (matchId !== this.data.matchId) return;
       const stale = this.handleStaleLoginGeneration(loginGeneration);
@@ -716,6 +720,22 @@ Page({
     });
   },
 
+  /**
+   * 提交成功（或服务端确认已提交）时写一次待刷新标记。
+   * 只在登录代次未变、两端非空账号不冲突时写入；归属依次取发起账号、当前账号、无账号时 session。
+   * 卸载后仍允许执行这唯一的存储操作，但不触发详情重载或 setData。
+   */
+  recordSubmittedPrediction(result, loginGeneration, submitAccount) {
+    if (!result || typeof result !== "object") return;
+    const status = result.statusCode;
+    const alreadySubmitted = status === 409 && result.code === "PREDICTION_ALREADY_SUBMITTED";
+    if (status !== 200 && status !== 201 && !alreadySubmitted) return;
+    if (currentLoginGeneration() !== loginGeneration) return;
+    const accountNow = readAuthUserId();
+    if (submitAccount && accountNow && submitAccount !== accountNow) return;
+    markMyPredictionsDirty(submitAccount || accountNow || "");
+  },
+
   applySubmitResult(result) {
     if (!result || typeof result !== "object") {
       this.setData({
@@ -728,7 +748,6 @@ Page({
     if (ok) {
       this.idempotencyKey = null;
       this.lastPayload = null;
-      markMyPredictionsDirty();
       this.setData({ submitting: false, canSubmit: false, prefillBannerText: "", formError: "" });
       this.loadDetail();
       return;
@@ -768,7 +787,6 @@ Page({
     if (result.statusCode === 409 && result.code === "PREDICTION_ALREADY_SUBMITTED") {
       this.idempotencyKey = null;
       this.lastPayload = null;
-      markMyPredictionsDirty();
       this.setData({ submitting: false, canSubmit: false, formError: "" });
       this.loadDetail();
       return;

@@ -46,6 +46,7 @@ function loadCommonJs(file, requires) {
 function loadPage({ detail, crowd, submit, getLoginGeneration } = {}) {
   const pageConfig = {};
   let loginGeneration = 0;
+  const dirtyMarks = [];
   const authRestoredListeners = new Set();
   Object.defineProperty(globalThis, "Page", { value: (config) => Object.assign(pageConfig, config), configurable: true });
   const getMatchCrowd = vi.fn(crowd || (async () => ({ statusCode: 200, data: { status: "available", distribution: { home: 50, draw: 25, away: 25 }, granularity: 5, min_predictions: 20 } })));
@@ -81,6 +82,13 @@ function loadPage({ detail, crowd, submit, getLoginGeneration } = {}) {
     "../../utils/crowd-view-model.js": vm,
     "../../utils/crowd-copy.js": copy,
     "../../utils/match-presentation.js": presentation,
+    "../../utils/predictions-dirty.js": {
+      markPredictionsDirty: (options = {}) => {
+        const mark = { userId: options.userId || null, version: dirtyMarks.length + 1 };
+        dirtyMarks.push(mark);
+        return mark;
+      },
+    },
   });
   const page = Object.assign({}, pageConfig, {
     data: JSON.parse(JSON.stringify(pageConfig.data)),
@@ -91,6 +99,7 @@ function loadPage({ detail, crowd, submit, getLoginGeneration } = {}) {
     getMatchCrowd,
     getMatchDetail,
     submitPrediction,
+    dirtyMarks,
     authRestoredListeners,
     triggerAuthRestored() {
       for (const listener of [...authRestoredListeners]) listener({ statusCode: 200 });
@@ -271,7 +280,7 @@ describe("match detail crowd card", () => {
       configurable: true,
     });
 
-    const { page, bumpLoginGeneration } = loadPage({ detail: getMatchDetail, crowd: getMatchCrowd, submit: submitPrediction });
+    const { page, bumpLoginGeneration, dirtyMarks } = loadPage({ detail: getMatchDetail, crowd: getMatchCrowd, submit: submitPrediction });
     expect(page.refreshAfterSession).toBeUndefined();
     page.onSessionTap();
     expect(page.refreshAfterSession).toBeUndefined();
@@ -320,7 +329,7 @@ describe("match detail crowd card", () => {
     expect(page.lastPayload).toBeNull();
 
     await page.onSubmit();
-    expect(storage.get("my_predictions_dirty")).toBeTruthy();
+    expect(dirtyMarks).toHaveLength(1);
 
     page.applyMatch({ match_id: "match-1", match_status: "scheduled", can_predict: true, can_predict_reason: null, home_team: {}, away_team: {} });
     page.setData({ homeScore: 3, awayScore: 0 });
@@ -518,8 +527,102 @@ describe("match detail crowd card", () => {
     expect(submitSetDataSpy).not.toHaveBeenCalled();
   });
 
-  it("[CR50-18] enters ready instead of sticking in loading when loginGeneration changes mid-request before next onShow", async () => {
-    let resolveOld;
+  it("[F09] records exactly one refresh marker for valid submits even after unload, match switch or account changes", async () => {
+    const storage = new Map([["auth_user_id", "user-a"]]);
+    Object.defineProperty(globalThis, "wx", {
+      value: {
+        setStorageSync: (key, value) => storage.set(key, value),
+        getStorageSync: (key) => storage.get(key),
+        removeStorageSync: (key) => storage.delete(key),
+        navigateTo: vi.fn(),
+      },
+      configurable: true,
+    });
+    const scheduledDetail = async () => ({
+      statusCode: 200,
+      data: {
+        match_id: "match-1",
+        match_status: "scheduled",
+        can_predict: true,
+        can_predict_reason: null,
+        my_prediction: null,
+        home_team: {},
+        away_team: {},
+      },
+    });
+    const ready = async (options) => {
+      const loaded = loadPage({ detail: scheduledDetail, ...options });
+      loaded.page.onLoad({ id: "match-1" });
+      await vi.waitFor(() => expect(loaded.page.data.canSubmit).toBe(true));
+      return loaded;
+    };
+
+    // 1) 卸载后 201：仍写一次标记，但不 setData。
+    let resolveSubmit;
+    const unloadedCase = await ready({
+      submit: vi.fn(() => new Promise((resolve) => { resolveSubmit = resolve; })),
+    });
+    const pending = unloadedCase.page.onSubmit();
+    const setDataSpy = vi.spyOn(unloadedCase.page, "setData");
+    unloadedCase.page.onUnload();
+    resolveSubmit({ statusCode: 201 });
+    await pending;
+    expect(unloadedCase.dirtyMarks).toEqual([{ userId: "user-a", version: 1 }]);
+    expect(setDataSpy).not.toHaveBeenCalled();
+
+    // 2) 切场后 200：仍写一次标记，不触发详情重载/setData。
+    let resolveSwitch;
+    const switchCase = await ready({
+      submit: vi.fn(() => new Promise((resolve) => { resolveSwitch = resolve; })),
+    });
+    const switchPending = switchCase.page.onSubmit();
+    switchCase.page.setData({ matchId: "match-2" });
+    const switchSetData = vi.spyOn(switchCase.page, "setData");
+    resolveSwitch({ statusCode: 200 });
+    await switchPending;
+    expect(switchCase.dirtyMarks).toHaveLength(1);
+    expect(switchSetData).not.toHaveBeenCalled();
+
+    // 3) 正常提交 409 PREDICTION_ALREADY_SUBMITTED：写一次标记并沿用原 UI。
+    const alreadyCase = await ready({
+      submit: async () => ({ statusCode: 409, code: "PREDICTION_ALREADY_SUBMITTED" }),
+    });
+    await alreadyCase.page.onSubmit();
+    expect(alreadyCase.dirtyMarks).toHaveLength(1);
+
+    // 4) 失败、换代次、明确换号：零标记。
+    const failedCase = await ready({ submit: async () => ({ statusCode: 500 }) });
+    await failedCase.page.onSubmit();
+    expect(failedCase.dirtyMarks).toEqual([]);
+
+    let resolveStale;
+    const staleCase = await ready({
+      submit: vi.fn(() => new Promise((resolve) => { resolveStale = resolve; })),
+    });
+    const stalePending = staleCase.page.onSubmit();
+    staleCase.bumpLoginGeneration();
+    resolveStale({ statusCode: 201 });
+    await stalePending;
+    expect(staleCase.dirtyMarks).toEqual([]);
+
+    let resolveSwitchedAccount;
+    const accountCase = await ready({
+      submit: vi.fn(() => new Promise((resolve) => { resolveSwitchedAccount = resolve; })),
+    });
+    const accountPending = accountCase.page.onSubmit();
+    storage.set("auth_user_id", "user-b");
+    resolveSwitchedAccount({ statusCode: 201 });
+    await accountPending;
+    expect(accountCase.dirtyMarks).toEqual([]);
+
+    // 5) 标记可被真实工具消费：下一次预测页显示会走 dirty 刷新。
+    storage.set("auth_user_id", "user-a");
+    const dirtyUtil = loadCommonJs(join(HERE, "..", "..", "utils", "predictions-dirty.js"), {});
+    dirtyUtil.markPredictionsDirty({ userId: "user-a" });
+    expect(dirtyUtil.readPredictionsDirty("user-a")).toMatchObject({ pending: true, scope: "owned" });
+  });
+
+  it("[CR50-18] enters ready instead of sticking in loading when loginGeneration changes mid-request before next onShow", async () => {    let resolveOld;
     let resolveNew;
     const getMatchDetail = vi.fn()
       .mockImplementationOnce(() => new Promise((r) => { resolveOld = r; }))
