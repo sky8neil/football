@@ -393,10 +393,10 @@ function request({ method, path, data, query, auth, recordSelfIdentity }) {
   // or missing sessions go out with no Authorization.
   if (authMode === "optional") return dispatch(false).then(finish);
   return Promise.resolve(authPreparer()).then((authResult) => {
-    // 准备鉴权失败且未发业务请求：不记录身份。
+    // 准备鉴权失败且未发业务请求：直接短路，不进入任何身份记录。
     if (authResult && authResult.statusCode !== 200) return authResult;
-    return dispatch(false);
-  }).then(finish);
+    return dispatch(false).then(finish);
+  });
 }
 
 module.exports = { request, setAccessTokenProvider, setAuthPreparer };

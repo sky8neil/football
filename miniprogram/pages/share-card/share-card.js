@@ -425,7 +425,13 @@ Page({
         this.ownerView = false;
         this.generatedAtMs = null;
         this.receivedAtMs = null;
+        this.clockFloorMs = null;
+        this.loginReturnContext = null;
+        this.refreshPending = false;
+        this.leftWhileLoading = false;
         this.clearDeadlineTimer();
+        if (this.data.card !== null) this.setData({ card: null });
+        this.syncShareMenu();
         return Promise.resolve();
       }
       const context = this.loginReturnContext;
@@ -980,13 +986,16 @@ Page({
         return this.applyRefreshResult(result, context);
       })
       .catch(() => {
-        /* 网络失败保留原卡及本地截止判断 */
+        // 真实 reject 也必须先判身份：换号/换代次时作废旧卡并按可见性决定重载。
+        if (!this.guardContext(context)) return undefined;
+        /* 同账号网络失败保留原卡及本地截止判断 */
         return undefined;
       })
       .then(() => {
-        // 只读归属：过期回调不得释放新请求的锁，也不得安排新定时器。
-        if (!this.ownsRequest(context)) return;
+        // 先只读判归属，再判身份；过期回调零副作用，当前回调身份失效立即清理。
+        if (!this.guardContext(context)) return;
         this.cardInFlight = false;
+        if (this.data.state !== "card") return undefined;
         if (!this.visible) {
           // 页面隐藏时保留刷新需求，下次显示与正常刷新合并。
           this.refreshPending = true;
@@ -1094,7 +1103,7 @@ Page({
       }
       // 资料确认的本人身份与实时账号冲突：说明本机账号已切换，走 4.1 换号流程。
       if (storedUserId && storedUserId !== myUserId) {
-        this.syncAuthContext();
+        if (!this.syncAuthContext()) this.syncOwnerView();
         return;
       }
       // 资料与已确认账号冲突：丢弃这份资料，按已确认 ID 重算当前卡，不循环重载。

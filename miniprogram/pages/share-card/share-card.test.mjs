@@ -2315,3 +2315,166 @@ describe("share-card integrated identity guards (R01/R03/R04/R05/R08/T01)", () =
     expect(loaded.page.data.state).toBe("card");
   });
 });
+
+describe("share-card silent reject and follow-up review fixes (R09/R11/R12)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  const cardA = () => ({ statusCode: 200, data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+  const cardB = () => ({ statusCode: 200, data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+
+  const switches = [
+    { label: "same-generation A to B", mode: "account" },
+    { label: "generation change", mode: "generation" },
+  ];
+
+  it.each(switches)("$label real reject clears the old card and reloads once when visible", async (switchCase) => {
+    const deferred = [];
+    let generation = 0;
+    const getMyShareCard = vi.fn(() => new Promise((resolve, reject) => {
+      deferred.push({ resolve, reject });
+    }));
+    const loaded = loadPage({
+      getMyShareCard,
+      stored: { auth_user_id: USER_A },
+      authService: { getLoginGeneration: () => generation },
+    });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    deferred[0].resolve(cardA());
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(getMyShareCard).toHaveBeenCalledTimes(2);
+
+    if (switchCase.mode === "account") loaded.store.set("auth_user_id", USER_B);
+    else generation += 1;
+    deferred[1].reject(new Error("network"));
+    await show;
+    await vi.waitFor(() => expect(getMyShareCard).toHaveBeenCalledTimes(3));
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.data.state).toBe("loading");
+    expect(loaded.page.cardInFlight).toBe(true);
+    expect(loaded.page.pendingContextReload).toBe(false);
+
+    const expectedName = switchCase.mode === "account" ? "B" : "A";
+    deferred[2].resolve(switchCase.mode === "account" ? cardB() : cardA());
+    await vi.waitFor(() => expect(loaded.page.data.card?.displayName).toBe(expectedName));
+    expect(loaded.page.cardInFlight).toBe(false);
+  });
+
+  it.each(switches)("$label real reject while hidden clears the card and only reloads on return", async (switchCase) => {
+    const deferred = [];
+    let generation = 0;
+    const getMyShareCard = vi.fn(() => new Promise((resolve, reject) => {
+      deferred.push({ resolve, reject });
+    }));
+    const loaded = loadPage({
+      getMyShareCard,
+      stored: { auth_user_id: USER_A },
+      authService: { getLoginGeneration: () => generation },
+    });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    deferred[0].resolve(cardA());
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    loaded.page.onHide();
+
+    if (switchCase.mode === "account") loaded.store.set("auth_user_id", USER_B);
+    else generation += 1;
+    deferred[1].reject(new Error("network"));
+    await show;
+    expect(getMyShareCard).toHaveBeenCalledTimes(2);
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.pendingContextReload).toBe(true);
+    expect(loaded.page.cardInFlight).toBe(false);
+
+    const showAgain = loaded.page.onShow();
+    expect(getMyShareCard).toHaveBeenCalledTimes(3);
+    deferred[2].resolve(switchCase.mode === "account" ? cardB() : cardA());
+    await showAgain;
+    expect(loaded.page.data.card.displayName).toBe(switchCase.mode === "account" ? "B" : "A");
+  });
+
+  const errorOutcomes = [
+    { label: "401", result: { statusCode: 401, code: "UNAUTHORIZED", message: "需要重新登录" }, kind: "unauthorized" },
+    {
+      label: "preview identity conflict",
+      result: { statusCode: 200, data: shareCardData({ user_id: USER_B, display_name: "B" }) },
+      kind: "failed",
+    },
+  ];
+
+  it.each(errorOutcomes)("$label while hidden leaves an error state without pending refresh", async ({ result, kind }) => {
+    let resolveRefresh = null;
+    const getMyShareCard = vi.fn()
+      .mockImplementationOnce(async () => cardA())
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }));
+    const loaded = loadPage({ getMyShareCard, stored: { auth_user_id: USER_A } });
+    await loaded.page.onLoad({ ...QUERY });
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    loaded.page.onHide();
+    resolveRefresh(result);
+    await show;
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe(kind);
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.cardInFlight).toBe(false);
+    expect(loaded.page.refreshPending).toBe(false);
+    expect(loaded.page.deadlineTimer).toBeNull();
+  });
+
+  it("R11 a late profile conflict binds the cached account and recomputes owner view without a new card request", async () => {
+    const loaded = integratedPage({ stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 1, { data: { user_id: USER_A } });
+    await flushMicrotasks();
+
+    expect(loaded.store.get("auth_user_id")).toBe(SHARER_ID);
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(loaded.requests).toHaveLength(2);
+
+    loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(loaded.navs.at(-1)).toEqual([
+      "navigateTo",
+      "/pages/match-detail/match-detail?match_id=match-open",
+    ]);
+  });
+
+  it("R12 a cancelled HTTP login clears clocks, pending flags and a residual card", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { status: 401, code: "UNAUTHORIZED", message: "需要重新登录" });
+    await loading;
+
+    loaded.page.data.card = { displayName: "stale" };
+    loaded.page.clockFloorMs = 123456;
+    loaded.page.refreshPending = true;
+    loaded.page.leftWhileLoading = true;
+    loaded.page.onLoginTap();
+    await loaded.page.onShow();
+
+    expect(loaded.page.clockFloorMs).toBeNull();
+    expect(loaded.page.loginReturnContext).toBeNull();
+    expect(loaded.page.refreshPending).toBe(false);
+    expect(loaded.page.leftWhileLoading).toBe(false);
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.shareMenus.at(-1)[0]).toBe("hideShareMenu");
+    expect(loaded.requests).toHaveLength(1);
+  });
+});

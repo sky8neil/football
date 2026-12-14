@@ -1246,3 +1246,25 @@ describe("self identity recording (R01/T01)", () => {
     expect(identityWrites(loaded.writes)).toHaveLength(0);
   });
 });
+
+describe("auth preparation short circuit (R13)", () => {
+  it("does not record identity when authPreparer returns a non-200 envelope with user_id", async () => {
+    const loaded = loadApi({
+      stored: { auth_user_id: "u-existing" },
+      auth: {
+        getLoginGeneration: () => 0,
+        clearAuth: vi.fn(),
+        ensureAuth: vi.fn(() => Promise.resolve({ statusCode: 200 })),
+      },
+    });
+    loaded.api.setAuthPreparer(() => Promise.resolve({
+      statusCode: 201,
+      data: { user_id: "u-prep" },
+    }));
+    const result = await loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+    expect(result).toMatchObject({ statusCode: 201, data: { user_id: "u-prep" } });
+    expect(loaded.wxRequest).not.toHaveBeenCalled();
+    expect(loaded.store.get("auth_user_id")).toBe("u-existing");
+    expect(loaded.writes.filter(([key]) => key === "auth_user_id")).toHaveLength(0);
+  });
+});

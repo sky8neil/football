@@ -121,19 +121,41 @@ describe("getMyShareCard", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it("returns 422 and does not call request when roundId is not a two-digit string", async () => {
+  const VALID_ROUND_IDS = [
+    "01",
+    "1234",
+    "636",
+    "semi-final",
+    "1st-round",
+    "3rd-round",
+    "1-8-finals",
+    "matchday-17",
+    "a".repeat(64),
+  ];
+
+  it.each(VALID_ROUND_IDS)("accepts and forwards cup/league round id %s", (roundId) => {
     const request = vi.fn();
-    const service = loadService("share-card.js", request);
-    const results = await Promise.all([
-      service.getMyShareCard({ ...VALID, roundId: "1" }),
-      service.getMyShareCard({ ...VALID, roundId: "123" }),
-      service.getMyShareCard({ ...VALID, roundId: "ab" }),
-      service.getMyShareCard({ ...VALID, roundId: "" }),
-    ]);
-    for (const result of results) {
-      expect(result).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
-      expect(result.message).toMatch(/roundId/);
-    }
+    loadService("share-card.js", request).getMyShareCard({ ...VALID, roundId });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0].query.round_id).toBe(roundId);
+  });
+
+  const INVALID_ROUND_IDS = [
+    "",
+    null,
+    undefined,
+    12345,
+    "a".repeat(65),
+    "semi final",
+    "a/b",
+  ];
+
+  it.each(INVALID_ROUND_IDS)("returns 422 for invalid round id %s", async (roundId) => {
+    const request = vi.fn();
+    const result = await loadService("share-card.js", request)
+      .getMyShareCard({ ...VALID, roundId });
+    expect(result).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
+    expect(result.message).toBe("roundId 格式非法");
     expect(request).not.toHaveBeenCalled();
   });
 
@@ -192,14 +214,48 @@ describe("getShareCardForUser", () => {
     const results = await Promise.all([
       service.getShareCardForUser(USER_ID, { seasonId: VALID.seasonId, roundId: VALID.roundId }),
       service.getShareCardForUser(USER_ID, { leagueId: VALID.leagueId, roundId: VALID.roundId }),
-      service.getShareCardForUser(USER_ID, { ...VALID, roundId: "1" }),
+      service.getShareCardForUser(USER_ID, { ...VALID, roundId: "semi/final" }),
     ]);
     expect(results[0]).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
     expect(results[0].message).toMatch(/leagueId/);
     expect(results[1]).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
     expect(results[1].message).toMatch(/seasonId/);
     expect(results[2]).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
-    expect(results[2].message).toMatch(/roundId/);
+    expect(results[2].message).toBe("roundId 格式非法");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "01",
+    "1234",
+    "636",
+    "semi-final",
+    "1st-round",
+    "3rd-round",
+    "1-8-finals",
+    "matchday-17",
+    "a".repeat(64),
+  ])("accepts and forwards cup/league round id %s for public cards", (roundId) => {
+    const request = vi.fn();
+    loadService("share-card.js", request).getShareCardForUser(USER_ID, { ...VALID, roundId });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0].query.round_id).toBe(roundId);
+  });
+
+  it.each([
+    "",
+    null,
+    undefined,
+    12345,
+    "a".repeat(65),
+    "semi final",
+    "a/b",
+  ])("returns 422 for invalid public round id %s", async (roundId) => {
+    const request = vi.fn();
+    const result = await loadService("share-card.js", request)
+      .getShareCardForUser(USER_ID, { ...VALID, roundId });
+    expect(result).toMatchObject({ statusCode: 422, code: "VALIDATION_ERROR" });
+    expect(result.message).toBe("roundId 格式非法");
     expect(request).not.toHaveBeenCalled();
   });
 
