@@ -139,8 +139,10 @@ function loadPage({
   stored,
   pages,
   transport = "http",
+  authService,
 } = {}) {
   const wxStub = installWxStub({ stored, pages });
+  const authStub = authService || { getLoginGeneration: () => 0 };
   const getMyShareCardFn = getMyShareCard || vi.fn(async () => ({
     statusCode: 200,
     data: shareCardData(),
@@ -193,6 +195,7 @@ function loadPage({
     if (id === "../../utils/team-registry.js") return teamRegistry;
     if (id === "../../utils/logo-registry.js") return logoRegistry;
     if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../services/auth.js") return authStub;
     throw new Error(`Unexpected require: ${id}`);
   });
   return {
@@ -1292,6 +1295,8 @@ describe("share-card page", () => {
       await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
       expect(getShareCardForUser).toHaveBeenCalledTimes(1);
       loaded.page.onShow();
+      loaded.page.onHide();
+      loaded.page.onShow();
       await vi.waitFor(() => expect(getShareCardForUser).toHaveBeenCalledTimes(2));
       expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
 
@@ -1438,6 +1443,8 @@ describe("share-card page", () => {
       const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
       await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
       expect(loaded.page.data.card.showFullSummary).toBe(false);
+      loaded.page.onShow();
+      loaded.page.onHide();
       await loaded.page.onShow();
       await vi.waitFor(() => expect(loaded.page.data.card.showFullSummary).toBe(true));
       expect(loaded.page.onShareAppMessage().title).toContain("战绩");
@@ -1483,12 +1490,334 @@ describe("share-card page", () => {
       const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
       await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
       loaded.page.onShow();
+      loaded.page.onHide();
+      loaded.page.onShow();
       loaded.page.onUnload();
       resolveRefresh();
       await Promise.resolve();
       await Promise.resolve();
       expect(getShareCardForUser).toHaveBeenCalledTimes(2);
       expect(loaded.page.data.card.showFullSummary).toBe(false);
+    });
+  });
+
+  describe("[F01/F05/F06] first-show dedupe, context isolation and clock continuity", () => {
+    const BASE_TIME = Date.parse("2026-11-15T15:00:00.000Z");
+    const OTHER_ID = "99999999-8888-7777-6666-555555555555";
+    const B_ID = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+
+    function scheduledMatch(matchId, deadlineIso, overrides = {}) {
+      return {
+        match_id: matchId,
+        home_team: { team_id: "t-home", name: "Home FC", name_zh: "主队", logo_url: null },
+        away_team: { team_id: "t-away", name: "Away FC", name_zh: "客队", logo_url: null },
+        kickoff_at: "2026-11-15T20:00:00.000Z",
+        prediction_deadline_at: deadlineIso,
+        match_status: "scheduled",
+        settlement_status: "not_ready",
+        is_prediction_closed: false,
+        pred_home_score: 2,
+        pred_away_score: 1,
+        regular_home_score: null,
+        regular_away_score: null,
+        match_score: null,
+        wdl_hit: null,
+        exact_hit: null,
+        ...overrides,
+      };
+    }
+
+    function receiverPayload(overrides = {}) {
+      return shareCardData({ user_id: SHARER_ID, display_name: "Sharer", ...overrides });
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("[F01] onLoad response completing before first onShow keeps total requests at one and arms the deadline timer", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({
+          generated_at: "2026-11-15T15:00:00.000Z",
+          matches: [scheduledMatch("m-close", "2026-11-15T15:02:00.000Z")],
+        }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      expect(loaded.page.data.state).toBe("card");
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      await loaded.page.onShow();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      expect(loaded.page.deadlineTimer).not.toBeNull();
+    });
+
+    it("[F01] onLoad response completing after first onShow still sends only one request", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      let resolveLoad = null;
+      const getShareCardForUser = vi.fn(() => new Promise((resolve) => {
+        resolveLoad = resolve;
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      await loaded.page.onShow();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      resolveLoad({
+        statusCode: 200,
+        data: receiverPayload({
+          generated_at: "2026-11-15T15:00:00.000Z",
+          matches: [scheduledMatch("m-close", "2026-11-15T15:02:00.000Z")],
+        }),
+      });
+      await loading;
+      expect(loaded.page.data.state).toBe("card");
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      expect(loaded.page.deadlineTimer).not.toBeNull();
+    });
+
+    it("[F01] the second onShow after leaving triggers exactly one silent refresh", async () => {
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({ matches: [] }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      await loaded.page.onShow();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+      loaded.page.onHide();
+      await loaded.page.onShow();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+    });
+
+    it("[F01] loadCard rebuilds the clock baseline from the new response", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const getMyShareCard = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({ generated_at: "2026-11-15T15:00:00.000Z" }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({ generated_at: "2026-11-15T16:00:00.000Z" }),
+        });
+      const loaded = loadPage({ getMyShareCard });
+      await loaded.page.onLoad({ ...QUERY });
+      loaded.page.clockFloorMs = Date.parse("2026-11-15T18:00:00.000Z");
+      await loaded.page.onRetry();
+      expect(loaded.page.generatedAtMs).toBe(Date.parse("2026-11-15T16:00:00.000Z"));
+      expect(loaded.page.clockFloorMs).toBe(Date.parse("2026-11-15T16:00:00.000Z"));
+    });
+
+    it("[F05] out-of-order full loads never let the stale response win or release the new lock", async () => {
+      let resolveFirst = null;
+      let resolveSecond = null;
+      const getMyShareCard = vi.fn()
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveFirst = resolve;
+        }))
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveSecond = resolve;
+        }));
+      const loaded = loadPage({ getMyShareCard, stored: { auth_user_id: SELF_ID } });
+      const first = loaded.page.onLoad({ ...QUERY });
+      const second = loaded.page.onRetry();
+      resolveSecond({ statusCode: 200, data: shareCardData({ display_name: "Second" }) });
+      await second;
+      expect(loaded.page.data.card.displayName).toBe("Second");
+      resolveFirst({
+        statusCode: 200,
+        data: shareCardData({ user_id: OTHER_ID, display_name: "First" }),
+      });
+      await first;
+      expect(loaded.page.data.card.displayName).toBe("Second");
+      expect(loaded.store.get("auth_user_id")).toBe(SELF_ID);
+      expect(loaded.page.cardInFlight).toBe(false);
+    });
+
+    it("[F05] a stale rejection cannot release the lock held by the newer request", async () => {
+      let rejectFirst = null;
+      let resolveSecond = null;
+      const getMyShareCard = vi.fn()
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        }))
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveSecond = resolve;
+        }));
+      const loaded = loadPage({ getMyShareCard, stored: { auth_user_id: SELF_ID } });
+      const first = loaded.page.onLoad({ ...QUERY });
+      const second = loaded.page.onRetry();
+      rejectFirst(new Error("late offline"));
+      await first;
+      expect(loaded.page.cardInFlight).toBe(true);
+      expect(loaded.page.data.state).toBe("loading");
+      resolveSecond({ statusCode: 200, data: shareCardData({ display_name: "Second" }) });
+      await second;
+      expect(loaded.page.data.card.displayName).toBe("Second");
+    });
+
+    it("[F05] unloaded preview never writes the account cache or the page", async () => {
+      let resolveLoad = null;
+      const getMyShareCard = vi.fn(() => new Promise((resolve) => {
+        resolveLoad = resolve;
+      }));
+      const loaded = loadPage({ getMyShareCard, stored: {} });
+      const loading = loaded.page.onLoad({ ...QUERY });
+      loaded.page.onUnload();
+      resolveLoad({ statusCode: 200, data: shareCardData({ user_id: OTHER_ID }) });
+      await loading;
+      expect(loaded.page.data.card).toBeNull();
+      expect(loaded.store.get("auth_user_id")).toBeUndefined();
+    });
+
+    it("[F05] late identity fallback after unload writes nothing", async () => {
+      let resolveProfile = null;
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: receiverPayload({ matches: [] }),
+      }));
+      const getMyProfile = vi.fn(() => new Promise((resolve) => {
+        resolveProfile = resolve;
+      }));
+      const loaded = loadPage({ getShareCardForUser, getMyProfile, stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onUnload();
+      resolveProfile({ statusCode: 200, data: { user_id: SELF_ID } });
+      await vi.waitFor(() => expect(getMyProfile).toHaveBeenCalledTimes(1));
+      expect(loaded.store.get("auth_user_id")).toBeUndefined();
+      expect(loaded.page.data.card.displayName).toBe("Sharer");
+    });
+
+    it("[F05] switching A to B while hidden never shows A's card and blocks forwarding on failure", async () => {
+      const getMyShareCard = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({ display_name: "UserA", matches: [] }),
+        })
+        .mockRejectedValueOnce(new Error("offline"));
+      const loaded = loadPage({ getMyShareCard, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ ...QUERY });
+      expect(loaded.page.data.card.displayName).toBe("UserA");
+      loaded.page.onHide();
+      loaded.store.set("auth_user_id", B_ID);
+      await loaded.page.onShow();
+      await vi.waitFor(() => expect(loaded.page.data.state).toBe("error"));
+      expect(getMyShareCard).toHaveBeenCalledTimes(2);
+      expect(loaded.page.data.card).toBeNull();
+      const shared = loaded.page.onShareAppMessage();
+      expect(shared.path).toBe("/pages/matches/matches");
+      expect(shared.path).not.toContain("user_id");
+    });
+
+    it("[F05] receiver card whose payload user is the current account never pre-fills", async () => {
+      const getShareCardForUser = vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({
+          user_id: SELF_ID,
+          display_name: "Me",
+          matches: [scheduledMatch("m-self", "2026-11-15T15:10:00.000Z")],
+        }),
+      }));
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SELF_ID, ...QUERY, share_token: "tok" });
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+      loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "m-self" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-self",
+      ]);
+    });
+
+    it("[F06] a late generated_at never freezes the countdown", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const match = () => scheduledMatch("m-close", "2026-11-15T15:00:15.000Z");
+      const getShareCardForUser = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: receiverPayload({ generated_at: "2026-11-15T15:00:10.000Z", matches: [match()] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: receiverPayload({ generated_at: "2026-11-15T15:00:00.000Z", matches: [match()] }),
+        });
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onShow();
+      loaded.page.onHide();
+      await loaded.page.onShow();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+      expect(loaded.page.deadlineTimer).not.toBeNull();
+
+      vi.setSystemTime(BASE_TIME + 4999);
+      loaded.page.rerenderCard();
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+
+      vi.setSystemTime(BASE_TIME + 5000);
+      loaded.page.rerenderCard();
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+      expect(loaded.page.data.card.matches[0].isPredictionClosed).toBe(true);
+      expect(loaded.page.deadlineTimer).toBeNull();
+      loaded.page.onFollowTap({ currentTarget: { dataset: { matchId: "m-close" } } });
+      expect(loaded.navs.at(-1)).toEqual([
+        "navigateTo",
+        "/pages/match-detail/match-detail?match_id=m-close",
+      ]);
+    });
+
+    it("[F06] an invalid generated_at refresh falls back to receive time without moving the clock backwards", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const match = () => scheduledMatch("m-close", "2026-11-15T15:00:15.000Z");
+      const getShareCardForUser = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: receiverPayload({ generated_at: "2026-11-15T15:00:10.000Z", matches: [match()] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: receiverPayload({ generated_at: "not-a-date", matches: [match()] }),
+        });
+      const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
+      await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+      loaded.page.onShow();
+      loaded.page.onHide();
+      await loaded.page.onShow();
+      vi.setSystemTime(BASE_TIME + 5000);
+      loaded.page.rerenderCard();
+      expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    });
+
+    it("[F06] a full reload re-establishes the clock from the fresh response only", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_TIME);
+      const getMyShareCard = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({
+            generated_at: "2026-11-15T15:00:10.000Z",
+            matches: [scheduledMatch("m-close", "2026-11-15T15:00:15.000Z")],
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: shareCardData({
+            generated_at: "2026-11-15T15:00:00.000Z",
+            matches: [scheduledMatch("m-close", "2026-11-15T15:00:20.000Z")],
+          }),
+        });
+      const loaded = loadPage({ getMyShareCard });
+      await loaded.page.onLoad({ ...QUERY });
+      expect(loaded.page.clockFloorMs).toBe(Date.parse("2026-11-15T15:00:10.000Z"));
+      await loaded.page.onRetry();
+      expect(loaded.page.generatedAtMs).toBe(Date.parse("2026-11-15T15:00:00.000Z"));
+      expect(loaded.page.clockFloorMs).toBe(Date.parse("2026-11-15T15:00:00.000Z"));
+      expect(loaded.page.data.card.matches[0].isPredictionClosed).toBe(false);
     });
   });
 });
