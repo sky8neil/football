@@ -1129,6 +1129,7 @@ describe("my-predictions league/season filters", () => {
       });
     const { page, storage } = loadPage({ listMyPredictions });
     storage.set("auth_user_id", "user-a");
+    page.visible = true;
     const loading = page.loadFirstPage();
     storage.set("auth_user_id", "user-b");
     resolveFirst({
@@ -1477,5 +1478,308 @@ describe("my-predictions league/season filters", () => {
     expect(page.data.items[0].resultClass).toBe("miss");
     expect(page.data.items[1].pointsText).toBe("待结算");
     expect(page.data.items[1].resultClass).toBe("pending");
+  });
+
+  describe("[F03/F07/F08] terminal cleanup, account ownership and ownerless snapshots", () => {
+    it("[F03] a first-page 401 without a code shows unauthorized and discards the owned marker", async () => {
+      const listMyPredictions = vi.fn(async () => ({ statusCode: 401 }));
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+      storage.set("my_predictions_dirty", { entries: { "user-a": 5 } });
+
+      await page.onLoad();
+
+      expect(page.data.state).toBe("unauthorized");
+      expect(page.data.items).toEqual([]);
+      expect(storage.has("my_predictions_dirty")).toBe(false);
+    });
+
+    it("[F03] a silent 409 USER_DELETED shows the terminal state, clears the list and consumes the marker", async () => {
+      const listMyPredictions = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "p1" })], page: { has_more: false, next_cursor: null } },
+        })
+        .mockResolvedValueOnce({ statusCode: 409, code: "USER_DELETED" });
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+
+      await page.onLoad();
+      expect(page.data.state).toBe("list");
+      storage.set("my_predictions_dirty", { entries: { "user-a": 5 } });
+      page.setData({ showShareSheet: true, shareRoundChoices: [{ key: "k" }] });
+      page.onShow();
+      page.onHide();
+      await page.onShow();
+
+      await vi.waitFor(() => expect(page.data.state).toBe("userDeleted"));
+      expect(page.data.items).toEqual([]);
+      expect(page.data.weeks).toEqual([]);
+      expect(page.data.nextCursor).toBeNull();
+      expect(page.data.showShareSheet).toBe(false);
+      expect(page.data.shareRoundChoices).toEqual([]);
+      expect(storage.has("my_predictions_dirty")).toBe(false);
+    });
+
+    it("[F03] a terminal result on the automatic empty-page scan stops scanning and shows the state", async () => {
+      const listMyPredictions = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [], page: { has_more: true, next_cursor: "c1" } },
+        })
+        .mockResolvedValueOnce({ statusCode: 404, code: "USER_NOT_FOUND" })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction()], page: { has_more: false, next_cursor: null } },
+        });
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+
+      await page.onLoad();
+
+      expect(page.data.state).toBe("userNotFound");
+      expect(listMyPredictions).toHaveBeenCalledTimes(2);
+    });
+
+    it("[F03] a terminal result keeps a newer marker created while the request was in flight", async () => {
+      let resolveFirst;
+      const listMyPredictions = vi.fn(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }));
+      const { page, storage, predictionsDirty } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+      storage.set("my_predictions_dirty", { entries: { "user-a": 5 } });
+
+      const loading = page.onLoad();
+      const newer = predictionsDirty.markPredictionsDirty({ userId: "user-a" }).version;
+      resolveFirst({ statusCode: 401 });
+      await loading;
+
+      expect(page.data.state).toBe("unauthorized");
+      expect(storage.get("my_predictions_dirty").entries["user-a"]).toBe(newer);
+    });
+
+    it("[F03] recoverable failures and unknown-account markers keep their versions", async () => {
+      const rateLimited = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "p1" })], page: { has_more: false, next_cursor: null } },
+        })
+        .mockResolvedValueOnce({ statusCode: 429, code: "RATE_LIMITED" });
+      const first = loadPage({ listMyPredictions: rateLimited });
+      first.storage.set("auth_user_id", "user-a");
+      await first.page.onLoad();
+      first.storage.set("my_predictions_dirty", { entries: { "user-a": 7 } });
+      first.page.onShow();
+      first.page.onHide();
+      await first.page.onShow();
+      await vi.waitFor(() => expect(rateLimited).toHaveBeenCalledTimes(2));
+      expect(first.page.data.items.map((item) => item.prediction_id)).toEqual(["p1"]);
+      expect(first.storage.get("my_predictions_dirty").entries["user-a"]).toBe(7);
+
+      // 账号暂缺：ownerless/entries 不能被当成当前账号的标记消费。
+      const missingId = vi.fn(async () => ({ statusCode: 401 }));
+      const second = loadPage({ listMyPredictions: missingId });
+      second.storage.set("my_predictions_dirty", { entries: { "user-a": 7 } });
+      await second.page.onLoad();
+      expect(second.page.data.state).toBe("unauthorized");
+      expect(second.storage.get("my_predictions_dirty").entries["user-a"]).toBe(7);
+    });
+
+    it("[F03] a session marker is dropped without deleting other accounts' entries", async () => {
+      const listMyPredictions = vi.fn(async () => ({ statusCode: 401 }));
+      const { page, storage, predictionsDirty } = loadPage({ listMyPredictions });
+      const aVersion = predictionsDirty.markPredictionsDirty({ userId: "user-a" }).version;
+      predictionsDirty.markPredictionsDirty({});
+
+      await page.onLoad();
+
+      expect(page.data.state).toBe("unauthorized");
+      expect(storage.get("my_predictions_dirty").entries).toEqual({ "user-a": aVersion });
+      expect(predictionsDirty.readSessionPredictionsDirty()).toBeNull();
+    });
+
+    it("[F07] a switched account never continues with the old cursor and reloads exactly once", async () => {
+      let resolveFirst;
+      const listMyPredictions = vi.fn()
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveFirst = resolve;
+        }))
+        .mockResolvedValue({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+        });
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+
+      const loading = page.onLoad();
+      storage.set("auth_user_id", "user-b");
+      resolveFirst({
+        statusCode: 200,
+        data: { items: [], page: { has_more: true, next_cursor: "a-cursor" } },
+      });
+      await loading;
+      await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(2));
+
+      expect(listMyPredictions).toHaveBeenLastCalledWith({
+        leagueId: undefined,
+        seasonId: undefined,
+        limit: 20,
+      });
+      expect(page.data.items.map((item) => item.prediction_id)).toEqual(["from-b"]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(listMyPredictions).toHaveBeenCalledTimes(2);
+    });
+
+    it("[F07] a stale 401/reject is neither displayed nor allowed to clear markers before B succeeds", async () => {
+      for (const stale of [
+        { statusCode: 401 },
+        new Error("old account offline"),
+      ]) {
+        let settleFirst;
+        const listMyPredictions = vi.fn()
+          .mockImplementationOnce(() => new Promise((resolve, reject) => {
+            settleFirst = () => {
+              if (stale instanceof Error) reject(stale);
+              else resolve(stale);
+            };
+          }))
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+          });
+        const { page, storage } = loadPage({ listMyPredictions });
+        storage.set("auth_user_id", "user-a");
+        storage.set("my_predictions_dirty", { entries: { "user-a": 5, "user-b": 6 } });
+
+        const loading = page.onLoad();
+        storage.set("auth_user_id", "user-b");
+        settleFirst();
+        await loading;
+
+        expect(page.data.state).toBe("list");
+        expect(page.data.errorMessage).toBe("");
+        expect(page.data.items.map((item) => item.prediction_id)).toEqual(["from-b"]);
+        expect(storage.get("my_predictions_dirty").entries).toEqual({ "user-a": 5 });
+      }
+    });
+
+    it("[F07] switching while hidden only marks the reload and starts it on the next show", async () => {
+      const listMyPredictions = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-a" })], page: { has_more: true, next_cursor: "a-cursor" } },
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+        });
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+      await page.onLoad();
+      expect(page.data.items.map((item) => item.prediction_id)).toEqual(["from-a"]);
+
+      page.onHide();
+      storage.set("auth_user_id", "user-b");
+      await page.onMore();
+      expect(page.pendingAccountReload).toBe(true);
+      expect(listMyPredictions).toHaveBeenCalledTimes(1);
+
+      await page.onShow();
+      await vi.waitFor(() => expect(page.data.items.map((item) => item.prediction_id)).toEqual(["from-b"]));
+      expect(listMyPredictions).toHaveBeenCalledTimes(2);
+    });
+
+    it("[F07] a page request whose account changed before it started never appends to the old list", async () => {
+      const listMyPredictions = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-a" })], page: { has_more: true, next_cursor: "a-cursor" } },
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "from-b" })], page: { has_more: false, next_cursor: null } },
+        });
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+      await page.onLoad();
+
+      storage.set("auth_user_id", "user-b");
+      page.loadNextPage(page.requestSerial);
+      await vi.waitFor(() => expect(page.data.items.map((item) => item.prediction_id)).toEqual(["from-b"]));
+      // 旧游标请求 + 一次 B 首屏，B 的旧游标结果从不追加到 A 的列表。
+      expect(listMyPredictions).toHaveBeenCalledTimes(3);
+      expect(listMyPredictions).toHaveBeenLastCalledWith({
+        leagueId: undefined,
+        seasonId: undefined,
+        limit: 20,
+      });
+    });
+
+    it("[F07] unload makes in-flight first, silent and paging results write nothing", async () => {
+      let resolveFirst;
+      const listMyPredictions = vi.fn(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }));
+      const { page, storage } = loadPage({ listMyPredictions });
+      storage.set("auth_user_id", "user-a");
+      storage.set("my_predictions_dirty", { entries: { "user-a": 5 } });
+
+      const loading = page.onLoad();
+      const setData = vi.spyOn(page, "setData");
+      page.onUnload();
+      resolveFirst({
+        statusCode: 200,
+        data: { items: [prediction({ prediction_id: "late" })], page: { has_more: false, next_cursor: null } },
+      });
+      await loading;
+
+      expect(setData).not.toHaveBeenCalled();
+      expect(storage.get("my_predictions_dirty").entries["user-a"]).toBe(5);
+      expect(page.loadNextPage(page.requestSerial)).toBeUndefined();
+      expect(listMyPredictions).toHaveBeenCalledTimes(1);
+    });
+
+    it("[F08] an ownerless snapshot plus a new session submit keeps the old list until the refetch succeeds", async () => {
+      let resolveRefresh;
+      let resolveRetry;
+      const listMyPredictions = vi.fn()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          data: { items: [prediction({ prediction_id: "p-keep" })], page: { has_more: false, next_cursor: null } },
+        })
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveRefresh = () => resolve({
+            statusCode: 200,
+            data: { items: [], page: { has_more: false, next_cursor: null } },
+          });
+        }))
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveRetry = () => resolve({
+            statusCode: 200,
+            data: { items: [prediction({ prediction_id: "p-fresh" })], page: { has_more: false, next_cursor: null } },
+          });
+        }));
+      const { page, storage, predictionsDirty } = loadPage({ listMyPredictions });
+      await page.onLoad();
+      storage.set("my_predictions_dirty", { userId: null, version: 1 });
+
+      page.onShow();
+      page.onHide();
+      const silent = page.onShow();
+      predictionsDirty.markPredictionsDirty({});
+      resolveRefresh();
+      await vi.waitFor(() => expect(listMyPredictions).toHaveBeenCalledTimes(3));
+      expect(page.data.items.map((item) => item.prediction_id)).toEqual(["p-keep"]);
+
+      resolveRetry();
+      await silent;
+      expect(page.data.items.map((item) => item.prediction_id)).toEqual(["p-fresh"]);
+      expect(storage.has("my_predictions_dirty")).toBe(false);
+    });
   });
 });

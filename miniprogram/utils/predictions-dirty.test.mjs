@@ -264,4 +264,81 @@ describe("predictions-dirty", () => {
     expect(entriesOf(store)).toMatchObject({ "user-b": expect.any(Number) });
     expect(util.readPredictionsDirty("user-b").pending).toBe(true);
   });
+
+  it("[F04] keeps no unreachable owner branch and no session-owned scope", () => {
+    const source = readFileSync(UTIL_JS, "utf8");
+    expect(source).not.toContain("session-owned");
+    // readState 只产出 none/legacy/entries/ownerless，读取函数不得再落到兜底 entries 分支。
+    expect(source).not.toContain("持久标记属于其他账号");
+  });
+
+  it("[F08] ownerless snapshots notice an in-memory submit made after the read", () => {
+    for (const persisted of [{ userId: null, version: 1 }, { userId: null }]) {
+      const store = installStorage({ my_predictions_dirty: persisted });
+      const util = loadUtil();
+      const snapshot = util.readPredictionsDirty("");
+      expect(snapshot).toMatchObject({ pending: true, scope: "ownerless", sessionVersion: null });
+
+      util.markPredictionsDirty({});
+      expect(util.isPredictionsDirtyUnchanged(snapshot)).toBe(false);
+      expect(util.clearPredictionsDirty(snapshot)).toBe(false);
+      expect(util.discardPredictionsDirty(snapshot, "")).toBe(false);
+      expect(util.readPredictionsDirty("").pending).toBe(true);
+    }
+  });
+
+  it("[F08] ownerless snapshots still consume normally when no new submit appears", () => {
+    const store = installStorage({ my_predictions_dirty: { userId: null, version: 9 } });
+    const util = loadUtil();
+    const snapshot = util.readPredictionsDirty("");
+    expect(util.isPredictionsDirtyUnchanged(snapshot)).toBe(true);
+    expect(util.discardPredictionsDirty(snapshot, "")).toBe(true);
+    expect(store.has("my_predictions_dirty")).toBe(false);
+  });
+
+  it("[F03] discard clears legacy, ownerless and session markers but never siblings", () => {
+    const legacyStore = installStorage({ my_predictions_dirty: true });
+    const legacyUtil = loadUtil();
+    const legacySnapshot = legacyUtil.readPredictionsDirty("user-a");
+    expect(legacyUtil.discardPredictionsDirty(legacySnapshot, "user-a")).toBe(true);
+    expect(legacyStore.has("my_predictions_dirty")).toBe(false);
+
+    const numericStore = installStorage({ my_predictions_dirty: 42 });
+    const numericUtil = loadUtil();
+    const numericSnapshot = numericUtil.readPredictionsDirty("user-a");
+    expect(numericUtil.discardPredictionsDirty(numericSnapshot, "user-a")).toBe(true);
+    expect(numericStore.has("my_predictions_dirty")).toBe(false);
+
+    const sessionStore = installStorage();
+    const sessionUtil = loadUtil();
+    const aVersion = sessionUtil.markPredictionsDirty({ userId: "user-a" }).version;
+    sessionUtil.markPredictionsDirty({});
+    const sessionSnapshot = sessionUtil.readPredictionsDirty("");
+    expect(sessionSnapshot.scope).toBe("session");
+    expect(sessionUtil.discardPredictionsDirty(sessionSnapshot, "user-b")).toBe(true);
+    expect(entriesOf(sessionStore)).toEqual({ "user-a": aVersion });
+    expect(sessionUtil.readSessionPredictionsDirty()).toBeNull();
+    expect(sessionUtil.readPredictionsDirty("user-b").pending).toBe(false);
+  });
+
+  it("[F03] discard keeps owned markers whose account is unknown, changed or missing", () => {
+    const store = installStorage();
+    const util = loadUtil();
+    const aVersion = util.markPredictionsDirty({ userId: "user-a" }).version;
+    const bVersion = util.markPredictionsDirty({ userId: "user-b" }).version;
+    const snapshot = util.readPredictionsDirty("user-a");
+
+    expect(util.discardPredictionsDirty(snapshot, "")).toBe(false);
+    expect(util.discardPredictionsDirty(snapshot, "user-b")).toBe(false);
+    expect(entriesOf(store)).toEqual({ "user-a": aVersion, "user-b": bVersion });
+
+    // 版本已变化（在途新提交）时也不得清理。
+    util.markPredictionsDirty({ userId: "user-a" });
+    expect(util.discardPredictionsDirty(snapshot, "user-a")).toBe(false);
+    expect(entriesOf(store)["user-a"]).toBeGreaterThan(aVersion);
+
+    const ownerlessSnapshot = util.readPredictionsDirty("");
+    expect(ownerlessSnapshot.pending).toBe(false);
+    expect(util.discardPredictionsDirty(ownerlessSnapshot, "")).toBe(false);
+  });
 });

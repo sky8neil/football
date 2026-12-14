@@ -158,22 +158,14 @@ function readPredictionsDirty(userId) {
       return { pending: true, scope: "legacy", userId: null, version: state.legacyVersion, sessionVersion: null };
     }
     if (state.kind === "ownerless") {
-      return { pending: true, scope: "ownerless", userId: null, version: state.legacyVersion };
-    }
-    return { pending: false, scope: "none", userId: null, version: null };
-  }
-
-  if (state.kind === "entries" || state.kind === "none" || state.kind === "ownerless") {
-    if (state.kind === "ownerless") safeRemove(DIRTY_KEY);
-    let version = state.kind === "entries" ? state.entries[ownerId] ?? null : null;
-    const sessionVersion = takeSessionVersionFor(ownerId);
-    if (sessionVersion !== null) {
-      version = persistOwnedVersion(ownerId, Math.max(sessionVersion, version ?? 0));
-    }
-    if (version !== null) return { pending: true, scope: "owned", userId: ownerId, version };
-    if (state.kind === "entries") {
-      const anyOwner = Object.keys(state.entries)[0];
-      return { pending: false, scope: "unconfirmed", userId: anyOwner, version: state.entries[anyOwner] };
+      const sessionVersion = sessionPending && !sessionPending.consumed ? sessionPending.version : null;
+      return {
+        pending: true,
+        scope: "ownerless",
+        userId: null,
+        version: state.legacyVersion,
+        sessionVersion,
+      };
     }
     return { pending: false, scope: "none", userId: null, version: null };
   }
@@ -190,19 +182,24 @@ function readPredictionsDirty(userId) {
     };
   }
 
-  // 持久标记属于其他账号：当前账号的版本独立落盘，不覆盖对方记录。
+  // entries / none / ownerless 三种状态：已知账号只取自己的条目，丢弃无归属的旧对象。
+  if (state.kind === "ownerless") safeRemove(DIRTY_KEY);
+  let version = state.kind === "entries" ? state.entries[ownerId] ?? null : null;
   const sessionVersion = takeSessionVersionFor(ownerId);
-  const version = sessionVersion === null
-    ? null
-    : persistOwnedVersion(ownerId, sessionVersion);
+  if (sessionVersion !== null) {
+    version = persistOwnedVersion(ownerId, Math.max(sessionVersion, version ?? 0));
+  }
   if (version !== null) return { pending: true, scope: "owned", userId: ownerId, version };
-  const anyOwner = Object.keys(state.entries)[0];
-  return { pending: false, scope: "unconfirmed", userId: anyOwner, version: state.entries[anyOwner] };
+  if (state.kind === "entries") {
+    const anyOwner = Object.keys(state.entries)[0];
+    return { pending: false, scope: "unconfirmed", userId: anyOwner, version: state.entries[anyOwner] };
+  }
+  return { pending: false, scope: "none", userId: null, version: null };
 }
 
 function isPredictionsDirtyUnchanged(snapshot) {
   if (!snapshot || !snapshot.pending) return false;
-  if (snapshot.scope === "session" || snapshot.scope === "session-owned") {
+  if (snapshot.scope === "session") {
     return sessionPending !== null
       && !sessionPending.consumed
       && sessionPending.version === snapshot.version;
@@ -221,7 +218,11 @@ function isPredictionsDirtyUnchanged(snapshot) {
     return true;
   }
   if (snapshot.scope === "ownerless") {
-    return state.kind === "ownerless" && state.legacyVersion === snapshot.version;
+    if (state.kind !== "ownerless" || state.legacyVersion !== snapshot.version) return false;
+    const currentSessionVersion = sessionPending && !sessionPending.consumed
+      ? sessionPending.version
+      : null;
+    return currentSessionVersion === (snapshot.sessionVersion ?? null);
   }
   return false;
 }
@@ -229,7 +230,7 @@ function isPredictionsDirtyUnchanged(snapshot) {
 /** 仅当标记仍是读取时那一版才清除；保留 last_version 计数。 */
 function clearPredictionsDirty(snapshot) {
   if (!isPredictionsDirtyUnchanged(snapshot)) return false;
-  if (snapshot.scope === "session" || snapshot.scope === "session-owned") {
+  if (snapshot.scope === "session") {
     const state = readState();
     if (state.kind === "legacy" || state.kind === "ownerless") {
       // 本次刷新已覆盖账号无关的旧提示：连内存版本一起消费，不再分配给某个账号。
@@ -258,6 +259,32 @@ function clearPredictionsDirty(snapshot) {
   }
   if (snapshot.scope === "ownerless") {
     safeRemove(DIRTY_KEY);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 请求明确命中鉴权终态（401 / USER_DELETED / USER_NOT_FOUND）时丢弃待刷新标记。
+ * 只有标记仍是读取时那一版才生效：无 pending 或版本已变化直接返回 false，
+ * 禁止用回调时新读的快照代替。owned 仅当前非空 ID 与快照相同才按原清理；
+ * session 沿用原清理对旧格式的处理，再同步置空会话标记，绝不删除 entries。
+ */
+function discardPredictionsDirty(snapshot, currentUserId) {
+  if (!snapshot || !snapshot.pending) return false;
+  if (!isPredictionsDirtyUnchanged(snapshot)) return false;
+  const ownerId = typeof currentUserId === "string" ? currentUserId.trim() : "";
+  if (snapshot.scope === "owned") {
+    if (!ownerId || ownerId !== snapshot.userId) return false;
+    return clearPredictionsDirty(snapshot);
+  }
+  if (snapshot.scope === "legacy" || snapshot.scope === "ownerless") {
+    return clearPredictionsDirty(snapshot);
+  }
+  if (snapshot.scope === "session") {
+    const state = readState();
+    if (state.kind === "legacy" || state.kind === "ownerless") safeRemove(DIRTY_KEY);
+    sessionPending = null;
     return true;
   }
   return false;
@@ -299,6 +326,7 @@ module.exports = {
   readPredictionsDirty,
   isPredictionsDirtyUnchanged,
   clearPredictionsDirty,
+  discardPredictionsDirty,
   clearPredictionsDirtyForUser,
   resetSessionPredictionsDirty,
   readSessionPredictionsDirty,

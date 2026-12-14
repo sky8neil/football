@@ -12,6 +12,7 @@ const {
   readPredictionsDirty,
   isPredictionsDirtyUnchanged,
   clearPredictionsDirty,
+  discardPredictionsDirty,
 } = require("../../utils/predictions-dirty.js");
 
 const MAX_EMPTY_SCAN_PAGES = 5;
@@ -23,6 +24,25 @@ const MATCH_STATUS = {
   cancelled: "取消",
   abandoned: "腰斩",
 };
+
+/** 鉴权终态：身份缺失、账号已删除、用户不存在。其他 404/409 不算终态。 */
+function isTerminalAuthResult(result) {
+  const status = result && result.statusCode;
+  const code = result && result.code;
+  return status === 401
+    || (status === 409 && code === "USER_DELETED")
+    || (status === 404 && code === "USER_NOT_FOUND");
+}
+
+function terminalStateFor(result) {
+  const status = result && result.statusCode;
+  const code = result && result.code;
+  if (status === 401) return { state: "unauthorized", message: "身份缺失" };
+  if (status === 409 && code === "USER_DELETED") {
+    return { state: "userDeleted", message: (result && result.message) || "当前账号不可用" };
+  }
+  return { state: "userNotFound", message: (result && result.message) || "用户不存在" };
+}
 
 function currentLoginGeneration() {
   if (!authService || typeof authService.getLoginGeneration !== "function") return 0;
@@ -189,39 +209,50 @@ Page({
   listVersion: 0,
   replaceInFlight: false,
   visible: false,
+  unloaded: false,
   retryBudget: 0,
   pendingAccountReload: false,
   loginGeneration: 0,
   hasShown: false,
+  listOwnerId: null,
 
   onLoad() {
+    this.unloaded = false;
     this.loginGeneration = currentLoginGeneration();
     this.hasShown = false;
     this.visible = true;
     this.retryBudget = 1;
+    this.listOwnerId = readAuthUserId() || null;
+    this.pendingAccountReload = false;
     this.loadFilters();
     return this.loadFirstPage();
   },
 
   onShow() {
+    if (this.unloaded) return undefined;
     this.visible = true;
     this.retryBudget = 1;
-    if (this.pendingAccountReload) {
-      this.pendingAccountReload = false;
-      return this.loadFirstPage();
-    }
     const generation = currentLoginGeneration();
-    if (generation !== this.loginGeneration || this.data.state === "unauthorized") {
+    const accountNow = readAuthUserId();
+    // 先处理身份，再读 dirty：不得用新身份静默保留旧账号的列表。
+    const accountChanged = Boolean(accountNow && this.listOwnerId && accountNow !== this.listOwnerId);
+    if (generation !== this.loginGeneration || accountChanged || this.data.state === "unauthorized") {
       this.loginGeneration = generation;
       this.hasShown = true;
+      this.listOwnerId = accountNow || this.listOwnerId;
       this.resetFilters();
-      this.loadFirstPage();
-      return;
+      return this.loadFirstPage();
+    }
+    if (this.pendingAccountReload) {
+      this.pendingAccountReload = false;
+      this.hasShown = true;
+      this.listOwnerId = accountNow || this.listOwnerId;
+      return this.loadFirstPage();
     }
     const wasShown = this.hasShown;
     this.hasShown = true;
     // 首次 onShow 紧随 onLoad，第一页请求已经覆盖刷新需求，不再重复触发。
-    if (!wasShown) return;
+    if (!wasShown) return undefined;
     const dirty = readPredictionsDirty(readAuthUserId());
     if (dirty.pending) {
       return this.silentRefreshFirstPage(dirty);
@@ -233,7 +264,18 @@ Page({
     this.visible = false;
   },
 
+  onUnload() {
+    this.unloaded = true;
+    this.visible = false;
+    this.requestSerial += 1;
+    this.listVersion += 1;
+    this.filterRequestSerial += 1;
+    this.replaceInFlight = false;
+    this.pendingAccountReload = false;
+  },
+
   silentRefreshFirstPage(dirty) {
+    if (this.unloaded) return Promise.resolve();
     const serial = ++this.requestSerial;
     return this.refreshListPages({ serial, dirty, silent: true });
   },
@@ -257,10 +299,11 @@ Page({
   },
 
   loadFilters() {
+    if (this.unloaded) return Promise.resolve();
     const serial = (this.filterRequestSerial || 0) + 1;
     this.filterRequestSerial = serial;
     return listLeagueSeasons().then((result) => {
-      if (serial !== this.filterRequestSerial) return;
+      if (this.unloaded || serial !== this.filterRequestSerial) return;
       if (result.statusCode !== 200) {
         this.setData({ filterError: "筛选选项加载失败" });
         return;
@@ -305,7 +348,7 @@ Page({
         ...shareState,
       });
     }).catch(() => {
-      if (serial !== this.filterRequestSerial) return;
+      if (this.unloaded || serial !== this.filterRequestSerial) return;
       this.setData({ filterError: "筛选选项加载失败" });
     });
   },
@@ -349,7 +392,11 @@ Page({
   },
 
   loadFirstPage() {
+    if (this.unloaded) return Promise.resolve();
     const serial = ++this.requestSerial;
+    const account = readAuthUserId();
+    // 首屏发起时绑定列表归属：账号非空才更新，续登录暂缺时保留原归属。
+    if (account) this.listOwnerId = account;
     this.setData({
       state: "loading",
       items: [],
@@ -361,9 +408,53 @@ Page({
     });
     return this.refreshListPages({
       serial,
-      dirty: readPredictionsDirty(readAuthUserId()),
+      dirty: readPredictionsDirty(account),
       silent: false,
     });
+  },
+
+  /** 登录代次、列表归属或请求起始账号变化：当前请求作废，按新账号重载一次。 */
+  isAccountSwitched(accountAtStart) {
+    if (this.unloaded) return false;
+    if (currentLoginGeneration() !== this.loginGeneration) return true;
+    const accountNow = readAuthUserId();
+    if (accountNow && this.listOwnerId && accountNow !== this.listOwnerId) return true;
+    return Boolean(
+      accountAtStart
+      && accountNow
+      && accountNow !== accountAtStart
+      && this.listOwnerId !== accountNow,
+    );
+  },
+
+  /**
+   * 换号：立即作废旧请求和旧游标，清列表与分享候选，更新代次与归属。
+   * 可见时只为新账号发一次首屏；隐藏时只记待重载，返回时再合并处理。
+   */
+  switchListAccount() {
+    if (this.unloaded) return Promise.resolve();
+    const accountNow = readAuthUserId();
+    this.loginGeneration = currentLoginGeneration();
+    this.listOwnerId = accountNow || null;
+    this.requestSerial += 1;
+    this.listVersion += 1;
+    this.replaceInFlight = false;
+    this.pendingAccountReload = false;
+    this.setData({
+      state: "loading",
+      items: [],
+      weeks: [],
+      errorMessage: "",
+      hasMore: false,
+      nextCursor: null,
+      loadingMore: false,
+    });
+    this.resetFilters();
+    if (!this.visible) {
+      this.pendingAccountReload = true;
+      return Promise.resolve();
+    }
+    return this.loadFirstPage();
   },
 
   /**
@@ -371,6 +462,7 @@ Page({
    * 全部成功且界面已应用、会话/请求/筛选/标记版本仍一致时，才一次性 setData 并清除标记。
    */
   async refreshListPages({ serial, dirty, silent }) {
+    if (this.unloaded) return false;
     const generation = currentLoginGeneration();
     const loginGenerationAtStart = this.loginGeneration;
     const accountAtStart = readAuthUserId();
@@ -378,12 +470,22 @@ Page({
     const seasonId = this.data.selectedSeasonId || undefined;
     const listVersion = ++this.listVersion;
     this.replaceInFlight = true;
-    const isStillCurrent = () => serial === this.requestSerial
+    const isStillCurrent = () => !this.unloaded
+      && serial === this.requestSerial
       && listVersion === this.listVersion
       && currentLoginGeneration() === generation
       && this.loginGeneration === loginGenerationAtStart
       && (this.data.selectedLeagueId || undefined) === leagueId
       && (this.data.selectedSeasonId || undefined) === seasonId;
+    // 每次 await 后先判存活与所有权，再判换号，最后才处理状态码/版本/清理。
+    const acceptResponse = () => {
+      if (this.unloaded) return false;
+      if (this.isAccountSwitched(accountAtStart)) {
+        this.switchListAccount();
+        return false;
+      }
+      return isStillCurrent();
+    };
 
     let items = [];
     let cursor = null;
@@ -396,9 +498,9 @@ Page({
           seasonId,
           ...(cursor === null ? { limit: 20 } : { cursor }),
         });
-        if (!isStillCurrent()) return false;
+        if (!acceptResponse()) return false;
         if (!result || result.statusCode !== 200) {
-          this.handleRefreshFailure(result, serial, silent);
+          this.handleRefreshFailure(result, serial, silent, dirty);
           return false;
         }
         const payload = result.data || {};
@@ -415,22 +517,19 @@ Page({
         cursor = nextCursor;
       }
     } catch (_error) {
-      if (!isStillCurrent()) return false;
-      this.handleRefreshFailure({ statusCode: 0, code: "NETWORK_ERROR" }, serial, silent);
+      if (!acceptResponse()) return false;
+      this.handleRefreshFailure({ statusCode: 0, code: "NETWORK_ERROR" }, serial, silent, dirty);
       return false;
     } finally {
-      if (serial === this.requestSerial && listVersion === this.listVersion) {
+      if (!this.unloaded && serial === this.requestSerial && listVersion === this.listVersion) {
         this.replaceInFlight = false;
       }
     }
-    if (!isStillCurrent()) return false;
+    if (!acceptResponse()) return false;
 
     const accountNow = readAuthUserId();
-    // 请求期间真实换号（A → B）：旧响应不得落到新账号，直接为新账号重载一次。
-    if (accountAtStart && accountNow && accountNow !== accountAtStart) {
-      this.loadFirstPage();
-      return false;
-    }
+    // 成功时补齐列表归属：首次确认非空账号后绑定。
+    if (accountNow && accountNow !== this.listOwnerId) this.listOwnerId = accountNow;
     // 请求期间出现新提交（标记版本变化，含从无标记到有标记）：丢弃旧结果并保留原列表。
     const markerNow = readPredictionsDirty(readAuthUserId());
     const markerChanged = dirty && dirty.pending
@@ -474,13 +573,16 @@ Page({
     return true;
   },
 
-  handleRefreshFailure(result, serial, silent) {
-    if (serial !== this.requestSerial) return;
+  handleRefreshFailure(result, serial, silent, dirty) {
+    if (this.unloaded || serial !== this.requestSerial) return;
     const mapped = result || { statusCode: 0, code: "NETWORK_ERROR" };
-    const terminalAuth = mapped.statusCode === 401
-      || (mapped.statusCode === 409 && mapped.code === "USER_DELETED")
-      || (mapped.statusCode === 404 && mapped.code === "USER_NOT_FOUND");
-    if (!silent || terminalAuth || (this.data.state !== "list" && this.data.state !== "empty")) {
+    if (isTerminalAuthResult(mapped)) {
+      // 请求明确命中鉴权终态：展示终态并按请求开始时的标记丢弃，禁止拿回调时新快照代替。
+      discardPredictionsDirty(dirty, readAuthUserId());
+      this.applyListResult(mapped, true, serial);
+      return;
+    }
+    if (!silent || (this.data.state !== "list" && this.data.state !== "empty")) {
       this.applyListResult(mapped, true, serial);
       return;
     }
@@ -488,19 +590,28 @@ Page({
     this.setData({ loadingMore: false });
   },
 
+  /** 鉴权终态：清空列表、分组、游标与分享候选，并关闭分享面板。 */
+  applyTerminalState(result, serial) {
+    if (this.unloaded || serial !== this.requestSerial) return Promise.resolve();
+    const terminal = terminalStateFor(result);
+    this.setData({
+      state: terminal.state,
+      errorMessage: terminal.message,
+      items: [],
+      weeks: [],
+      hasMore: false,
+      nextCursor: null,
+      loadingMore: false,
+      showShareSheet: false,
+      shareRoundChoices: [],
+    });
+    return Promise.resolve();
+  },
+
   applyListResult(result, replace, serial = this.requestSerial, emptyPages = 1) {
-    if (serial !== this.requestSerial) return Promise.resolve();
-    if (result.statusCode === 401 && result.code === "UNAUTHORIZED") {
-      this.setData({ state: "unauthorized", errorMessage: "身份缺失", loadingMore: false });
-      return Promise.resolve();
-    }
-    if (result.statusCode === 409 && result.code === "USER_DELETED") {
-      this.setData({ state: "userDeleted", errorMessage: result.message || "当前账号不可用", loadingMore: false });
-      return Promise.resolve();
-    }
-    if (result.statusCode === 404 && result.code === "USER_NOT_FOUND") {
-      this.setData({ state: "userNotFound", errorMessage: result.message || "用户不存在", loadingMore: false });
-      return Promise.resolve();
+    if (this.unloaded || serial !== this.requestSerial) return Promise.resolve();
+    if (isTerminalAuthResult(result)) {
+      return this.applyTerminalState(result, serial);
     }
     const isPagination = replace === false && this.data.items.length > 0;
     if (result.statusCode === 0 || result.code === "NETWORK_ERROR") {
@@ -713,17 +824,24 @@ Page({
   },
 
   onMore() {
+    if (this.unloaded) return undefined;
+    if (this.isAccountSwitched(this.listOwnerId)) {
+      return this.switchListAccount();
+    }
     this.loadNextPage(this.requestSerial);
+    return undefined;
   },
 
   loadNextPage(serial = this.requestSerial) {
+    if (this.unloaded) return undefined;
     // 替换列表期间禁用并拦截手动翻页，避免旧游标结果混入新列表。
-    if (this.replaceInFlight) return;
-    if (this.data.loadingMore || !this.data.hasMore || this.data.nextCursor === null) return;
+    if (this.replaceInFlight) return undefined;
+    if (this.data.loadingMore || !this.data.hasMore || this.data.nextCursor === null) return undefined;
     return this.fetchNextPage(serial, 1);
   },
 
   fetchNextPage(serial, emptyPages) {
+    if (this.unloaded) return Promise.resolve();
     const cursor = this.data.nextCursor;
     const listVersion = this.listVersion;
     const generation = currentLoginGeneration();
@@ -731,28 +849,22 @@ Page({
     const accountAtStart = readAuthUserId();
     const leagueId = this.data.selectedLeagueId || undefined;
     const seasonId = this.data.selectedSeasonId || undefined;
-    const isStillCurrent = () => serial === this.requestSerial
+    const isStillCurrent = () => !this.unloaded
+      && serial === this.requestSerial
       && listVersion === this.listVersion
       && currentLoginGeneration() === generation
       && this.loginGeneration === loginGenerationAtStart
       && (this.data.selectedLeagueId || undefined) === leagueId
       && (this.data.selectedSeasonId || undefined) === seasonId
       && this.data.nextCursor === cursor;
-    // 分页结果写界面前统一校验：换号丢弃并按当前账号重载，续登录暂缺账号沿用 WT-01 处理。
+    // 分页结果写界面前统一校验：存活 → 所有权 → 换号 → 状态码。
     const acceptPageResult = () => {
-      if (!isStillCurrent()) return false;
-      const accountNow = readAuthUserId();
-      if (accountAtStart && accountNow && accountNow !== accountAtStart) {
-        if (this.visible) {
-          this.setData({ loadingMore: false });
-          this.loadFirstPage();
-        } else {
-          this.pendingAccountReload = true;
-          this.setData({ loadingMore: false });
-        }
+      if (this.unloaded) return false;
+      if (this.isAccountSwitched(accountAtStart)) {
+        this.switchListAccount();
         return false;
       }
-      return true;
+      return isStillCurrent();
     };
     this.setData({ loadingMore: true, errorMessage: "" });
     return listMyPredictions({
