@@ -134,7 +134,12 @@ export async function ensureCrossSourceMatchMapping(
   candidateMatchIds?: ReadonlySet<string>,
   providerLeagueRefs?: ProviderLeagueRefs,
   seasonId?: string,
-): Promise<{ match_id: string | null; reason: "mapped" | "unlinked" | "ambiguous" | "not_secondary" }> {
+): Promise<{
+  match_id: string | null;
+  reason: "mapped" | "unlinked" | "ambiguous" | "not_secondary";
+  /** 数据库映射里记录的原 match_id（合并前编号），供重核授权按原编号判定。 */
+  originalMatchId?: string;
+}> {
   const provider = fixture.provider as Provider | undefined;
   if (!provider || !CROSS_SOURCE_PROVIDERS.has(provider)) return { match_id: null, reason: "not_secondary" };
   const mappings = repo.matchProviderMappings;
@@ -144,9 +149,11 @@ export async function ensureCrossSourceMatchMapping(
   if (external) {
     if (typeof repo.matches?.findById === "function") {
       const effective = await resolveEffectiveMatch(repo, external.match_id);
-      return effective ? { match_id: effective.match_id, reason: "mapped" } : { match_id: null, reason: "unlinked" };
+      return effective
+        ? { match_id: effective.match_id, reason: "mapped", originalMatchId: external.match_id }
+        : { match_id: null, reason: "unlinked" };
     }
-    return { match_id: external.match_id, reason: "mapped" };
+    return { match_id: external.match_id, reason: "mapped", originalMatchId: external.match_id };
   }
   const supportedLeague = findSupportedLeagueByProviderId(fixture.leagueProviderId, provider, providerLeagueRefs);
   if (!supportedLeague) return { match_id: null, reason: "unlinked" };
@@ -190,7 +197,7 @@ export async function ensureCrossSourceMatchMapping(
     updated_at: now,
   };
   await mappings.insert(mapping);
-  return { match_id: match.match_id, reason: "mapped" };
+  return { match_id: match.match_id, reason: "mapped", originalMatchId: match.match_id };
 }
 
 function warnMissingTeamMapping(provider: Provider, fixture: NormalizedFixture, side: "home" | "away"): void {

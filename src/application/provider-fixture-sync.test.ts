@@ -12,7 +12,7 @@ import { newUuid } from "../domain/ids.js";
 import type { Match, Prediction, ProviderSnapshot, Team, TeamProviderMapping } from "../domain/types.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { InMemoryRepository, type AppRepository, type UnitOfWork } from "../infrastructure/repositories.js";
-import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderFixtureSyncService, type ApplyFixtureOptions } from "./provider-fixture-sync.js";
 import { ProviderResultSyncService } from "./provider-result-sync.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { resetSnapshotThrottles } from "./snapshot-throttle.js";
@@ -2447,5 +2447,411 @@ describe("历史比赛冻结守卫", () => {
     expect(outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true).toBe(false);
     const stored = await repo.matches.findById(match.match_id);
     expect(stored?.kickoff_at.getTime()).toBe(tomorrow.getTime());
+  });
+
+  describe("[F02/F10] 首次关联的 S3 归档与原编号重核授权", () => {
+    const JUST_BEFORE_FREEZE = new Date("2026-08-09T23:00:00.000Z");
+    const FIVE_DOLLAR_LEAGUE_ID = "4160026622";
+    const isIgnored = (outcome: { kind: string; ignored?: boolean }) =>
+      outcome.kind === "unchanged" && outcome.ignored === true;
+
+    async function seedSecondaryCandidate(
+      repo: InMemoryRepository,
+      kickoffAt: Date,
+      overrides: Partial<Match> = {},
+    ): Promise<Match> {
+      const teams = await seedTeams(repo, Provider.FiveDollar);
+      const match = makeMatch({
+        home_team_id: teams.home_team_id,
+        away_team_id: teams.away_team_id,
+        match_status: MatchStatus.Scheduled,
+        settlement_status: SettlementStatus.Pending,
+        kickoff_at: kickoffAt,
+        ...overrides,
+      });
+      await repo.matches.insert(match);
+      return match;
+    }
+
+    async function seedFrozenMatch(repo: InMemoryRepository, matchId?: string): Promise<Match> {
+      const frozen = makeMatch({
+        ...(matchId === undefined ? {} : { match_id: matchId }),
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Settled,
+        result_version: 1,
+        settled_result_version: 1,
+        result_source: ResultSource.Provider,
+        kickoff_at: OLD_KICKOFF,
+        settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+      });
+      await repo.matches.insert(frozen);
+      return frozen;
+    }
+
+    function secondaryFixture(providerMatchId: string, kickoffAt: Date): ApiFootballFixture {
+      const fixture = makeFixtureAt(providerMatchId, "NS", kickoffAt, undefined, Provider.FiveDollar);
+      fixture.league.id = FIVE_DOLLAR_LEAGUE_ID;
+      return fixture;
+    }
+
+    function overrideLogs(warn: { mock: { calls: unknown[][] } }): Array<Record<string, unknown>> {
+      return warn.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("historical_reverify_override"))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    }
+
+    it("[F10] 两种批量任务下首次关联与再次同步都只建映射并忽略历史滞留比赛", async () => {
+      for (const jobType of [SyncJobType.FullScheduleVerify, SyncJobType.FutureSchedule]) {
+        const repo = new InMemoryRepository();
+        const match = await seedSecondaryCandidate(repo, JUST_BEFORE_FREEZE);
+        const fixture = secondaryFixture("1300001", JUST_BEFORE_FREEZE);
+        const service = new ProviderFixtureSyncService(repo);
+
+        const first = await service.applyFixtureForJob(fixture, {}, HISTORICAL_NOW, undefined, jobType);
+        expect(first).toMatchObject({ kind: "unchanged", match_id: match.match_id, ignored: true });
+        const second = await service.applyFixtureForJob(fixture, {}, HISTORICAL_NOW, undefined, jobType);
+        expect(second).toMatchObject({ kind: "unchanged", match_id: match.match_id, ignored: true });
+
+        const mappings = await repo.matchProviderMappings.findByMatchId(match.match_id);
+        expect(mappings.filter((item) => item.provider === Provider.FiveDollar)).toHaveLength(1);
+        await expect(repo.matches.findById(match.match_id)).resolves.toMatchObject({
+          match_status: MatchStatus.Scheduled,
+          settlement_status: SettlementStatus.Pending,
+          kickoff_at: JUST_BEFORE_FREEZE,
+        });
+        await expect(repo.providerSnapshots.findByEntity("match", match.match_id)).resolves.toEqual([]);
+        await expect(repo.anomalies.findOpenBlockingByMatch(match.match_id)).resolves.toEqual([]);
+      }
+    });
+
+    it("[F10] 有预测、非批量、恰在冻结线、真实改期与显式授权都不被 S3 拦截", async () => {
+      // 有预测：批量任务也照常核对。
+      const withPrediction = new InMemoryRepository();
+      const predMatch = makeMatch({
+        match_status: MatchStatus.Scheduled,
+        settlement_status: SettlementStatus.Pending,
+        kickoff_at: JUST_BEFORE_FREEZE,
+      });
+      await seedMatch(withPrediction, predMatch, "1300002");
+      await withPrediction.predictions.insert(makePrediction(predMatch));
+      const predOutcome = await new ProviderFixtureSyncService(withPrediction).applyFixtureForJob(
+        makeFixtureAt("1300002", "NS", JUST_BEFORE_FREEZE),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        SyncJobType.FullScheduleVerify,
+      );
+      expect(isIgnored(predOutcome as { kind: string; ignored?: boolean })).toBe(false);
+
+      // 非批量任务不触发 S3。
+      const single = new InMemoryRepository();
+      const singleMatch = makeMatch({
+        match_status: MatchStatus.Scheduled,
+        settlement_status: SettlementStatus.Pending,
+        kickoff_at: JUST_BEFORE_FREEZE,
+      });
+      await seedMatch(single, singleMatch, "1300003");
+      const singleOutcome = await new ProviderFixtureSyncService(single).applyFixture(
+        makeFixtureAt("1300003", "NS", JUST_BEFORE_FREEZE),
+        {},
+        HISTORICAL_NOW,
+      );
+      expect(isIgnored(singleOutcome as { kind: string; ignored?: boolean })).toBe(false);
+
+      // 恰在冻结线：严格早于才冻结。
+      const boundary = new InMemoryRepository();
+      const boundaryKickoff = new Date(HISTORICAL_NOW.getTime() - 48 * 60 * 60_000);
+      const boundaryMatch = makeMatch({
+        match_status: MatchStatus.Scheduled,
+        settlement_status: SettlementStatus.Pending,
+        kickoff_at: boundaryKickoff,
+      });
+      await seedMatch(boundary, boundaryMatch, "1300004");
+      const boundaryOutcome = await new ProviderFixtureSyncService(boundary).applyFixtureForJob(
+        makeFixtureAt("1300004", "NS", boundaryKickoff),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        SyncJobType.FullScheduleVerify,
+      );
+      expect(isIgnored(boundaryOutcome as { kind: string; ignored?: boolean })).toBe(false);
+      expect(boundaryOutcome.match_id).toBe(boundaryMatch.match_id);
+
+      // 真实改期：上游新开球时间不允许按历史冻结。
+      const rescheduled = new InMemoryRepository();
+      const rescheduleMatch = makeMatch({
+        match_status: MatchStatus.Scheduled,
+        settlement_status: SettlementStatus.Pending,
+        kickoff_at: JUST_BEFORE_FREEZE,
+      });
+      await seedMatch(rescheduled, rescheduleMatch, "1300005");
+      const tomorrow = new Date(HISTORICAL_NOW.getTime() + 24 * 60 * 60_000);
+      await new ProviderFixtureSyncService(rescheduled).applyFixtureForJob(
+        makeFixtureAt("1300005", "NS", tomorrow),
+        {},
+        HISTORICAL_NOW,
+        undefined,
+        SyncJobType.FullScheduleVerify,
+      );
+      const storedReschedule = await rescheduled.matches.findById(rescheduleMatch.match_id);
+      expect(storedReschedule?.kickoff_at.getTime()).toBe(tomorrow.getTime());
+
+      // 显式授权：S3 命中后只记一次放行日志并继续核对。
+      const authorized = new InMemoryRepository();
+      await seedSecondaryCandidate(authorized, JUST_BEFORE_FREEZE);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        await new ProviderFixtureSyncService(authorized).applyFixture(
+          secondaryFixture("1300006", JUST_BEFORE_FREEZE),
+          {},
+          HISTORICAL_NOW,
+          undefined,
+          { jobType: SyncJobType.FullScheduleVerify, allowHistoricalReverify: true },
+        );
+        const logs = overrideLogs(warn);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toMatchObject({ reason: "allow_historical_reverify" });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("[F02] S1 封存不查询预测，S3 命中且授权只记一次日志", async () => {
+      const repo = new InMemoryRepository();
+      const match = makeMatch({
+        match_status: MatchStatus.Finished,
+        settlement_status: SettlementStatus.Settled,
+        result_version: 1,
+        settled_result_version: 1,
+        result_source: ResultSource.Provider,
+        kickoff_at: OLD_KICKOFF,
+        settled_at: new Date(OLD_KICKOFF.getTime() + 2 * 60 * 60_000),
+      });
+      await seedMatch(repo, match, "1300010");
+      const predictionsPort = repo.predictions;
+      const predictionsSpy = vi.fn(predictionsPort.findByMatch.bind(predictionsPort));
+      Object.defineProperty(repo, "predictions", {
+        value: { ...predictionsPort, findByMatch: predictionsSpy },
+        configurable: true,
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+          makeFixtureAt("1300010", "NS", OLD_KICKOFF),
+          {},
+          HISTORICAL_NOW,
+          undefined,
+          { jobType: SyncJobType.FullScheduleVerify, allowHistoricalReverify: true },
+        );
+        expect(predictionsSpy).not.toHaveBeenCalled();
+        expect(overrideLogs(warn)).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+        predictionsSpy.mockRestore();
+      }
+    });
+
+    it("[F02] insert 后 A 并入已冻结 B：C 不放行，A/B/全局都放行且日志指向 B", async () => {
+      const scenarios: Array<{
+        label: string;
+        options: ApplyFixtureOptions;
+        blocked: boolean;
+        reason?: string;
+      }> = [
+        { label: "无授权", options: {}, blocked: true },
+        { label: "仅指定 C", options: { reverifyMatchIds: new Set([newUuid()]) }, blocked: true },
+        { label: "指定 A", options: { reverifyMatchIds: new Set<string>() }, blocked: false, reason: "reverify_match_ids" },
+        { label: "指定 B", options: { reverifyMatchIds: new Set<string>() }, blocked: false, reason: "reverify_match_ids" },
+        { label: "全局", options: { allowHistoricalReverify: true }, blocked: false, reason: "allow_historical_reverify" },
+      ];
+
+      for (const scenario of scenarios) {
+        const repo = new InMemoryRepository();
+        const b = await seedFrozenMatch(repo);
+        const a = await seedSecondaryCandidate(repo, OLD_KICKOFF, {
+          canonical_match_id: b.canonical_match_id,
+        });
+        const mappingsPort = repo.matchProviderMappings;
+        const realInsert = mappingsPort.insert.bind(mappingsPort);
+        Object.defineProperty(repo, "matchProviderMappings", {
+          value: {
+            ...mappingsPort,
+            insert: async (mapping: Parameters<typeof realInsert>[0]) => {
+              await realInsert(mapping);
+              await repo.matches.update({ ...a, superseded_by: b.match_id });
+            },
+          },
+          configurable: true,
+        });
+        if (scenario.label === "指定 A" && scenario.options.reverifyMatchIds instanceof Set) {
+          scenario.options.reverifyMatchIds.add(a.match_id);
+        }
+        if (scenario.label === "指定 B" && scenario.options.reverifyMatchIds instanceof Set) {
+          scenario.options.reverifyMatchIds.add(b.match_id);
+        }
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+            secondaryFixture("1300011", OLD_KICKOFF),
+            {},
+            HISTORICAL_NOW,
+            undefined,
+            scenario.options,
+          );
+          const logs = overrideLogs(warn);
+          if (scenario.blocked) {
+            expect(outcome, scenario.label).toMatchObject({ kind: "unchanged", match_id: b.match_id, ignored: true });
+            expect(logs, scenario.label).toHaveLength(0);
+          } else {
+            expect(logs, scenario.label).toHaveLength(1);
+            expect(logs[0], scenario.label).toMatchObject({
+              match_id: b.match_id,
+              reason: scenario.reason,
+            });
+          }
+          const mapping = await repo.matchProviderMappings.findByProviderAndExternalId(
+            Provider.FiveDollar,
+            "1300011",
+          );
+          expect(mapping?.match_id, scenario.label).toBe(a.match_id);
+          await expect(repo.matches.findById(b.match_id)).resolves.toMatchObject({
+            match_status: MatchStatus.Finished,
+            result_version: 1,
+          });
+        } finally {
+          warn.mockRestore();
+        }
+      }
+    });
+
+    it("[F02] 入口查空、二次查到 A 的映射且 A 已并入 B：原编号授权同样生效", async () => {
+      for (const authorized of [false, true]) {
+        const repo = new InMemoryRepository();
+        const b = await seedFrozenMatch(repo);
+        const a = makeMatch({
+          match_id: newUuid(),
+          kickoff_at: OLD_KICKOFF,
+          canonical_match_id: b.canonical_match_id,
+        });
+        await repo.matches.insert(a);
+        await repo.matches.update({ ...a, superseded_by: b.match_id });
+        const mapping = {
+          schema_version: 1,
+          match_id: a.match_id,
+          provider: Provider.FiveDollar,
+          provider_match_id: "1300012",
+          created_at: NOW,
+          updated_at: NOW,
+        };
+        await repo.matchProviderMappings.insert(mapping);
+        const mappingsPort = repo.matchProviderMappings;
+        const realFind = mappingsPort.findByProviderAndExternalId.bind(mappingsPort);
+        let calls = 0;
+        Object.defineProperty(repo, "matchProviderMappings", {
+          value: {
+            ...mappingsPort,
+            findByProviderAndExternalId: async (provider: Provider, id: string) => {
+              calls += 1;
+              if (calls === 1) return null;
+              return realFind(provider, id);
+            },
+          },
+          configurable: true,
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+            secondaryFixture("1300012", OLD_KICKOFF),
+            {},
+            HISTORICAL_NOW,
+            undefined,
+            authorized ? { reverifyMatchIds: new Set([a.match_id]) } : {},
+          );
+          const logs = overrideLogs(warn);
+          if (authorized) {
+            expect(logs).toHaveLength(1);
+            expect(logs[0]).toMatchObject({ match_id: b.match_id, reason: "reverify_match_ids" });
+          } else {
+            expect(outcome).toMatchObject({ kind: "unchanged", match_id: b.match_id, ignored: true });
+            expect(logs).toHaveLength(0);
+          }
+        } finally {
+          warn.mockRestore();
+        }
+      }
+    });
+
+    it("[F02] 稳定库首次直接选 B 时仅指定 A 不放行，指定 B 才放行", async () => {
+      for (const target of ["A", "B"] as const) {
+        const repo = new InMemoryRepository();
+        const teams = await seedTeams(repo, Provider.FiveDollar);
+        const b = await seedFrozenMatch(repo);
+        await repo.matches.update({
+          ...b,
+          home_team_id: teams.home_team_id,
+          away_team_id: teams.away_team_id,
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          const outcome = await new ProviderFixtureSyncService(repo).applyFixture(
+            secondaryFixture("1300013", OLD_KICKOFF),
+            {},
+            HISTORICAL_NOW,
+            undefined,
+            {
+              reverifyMatchIds: new Set([
+                target === "A" ? newUuid() : b.match_id,
+              ]),
+            },
+          );
+          const logs = overrideLogs(warn);
+          if (target === "A") {
+            expect(outcome).toMatchObject({ kind: "unchanged", match_id: b.match_id, ignored: true });
+            expect(logs).toHaveLength(0);
+          } else {
+            expect(logs).toHaveLength(1);
+            expect(logs[0]).toMatchObject({ match_id: b.match_id, reason: "reverify_match_ids" });
+          }
+        } finally {
+          warn.mockRestore();
+        }
+      }
+    });
+
+    it("[F02] 已有映射路径仍可用原编号 A 授权重核", async () => {
+      const repo = new InMemoryRepository();
+      const b = await seedFrozenMatch(repo);
+      const a = makeMatch({
+        match_id: newUuid(),
+        kickoff_at: OLD_KICKOFF,
+        canonical_match_id: b.canonical_match_id,
+      });
+      await repo.matches.insert(a);
+      await repo.matches.update({ ...a, superseded_by: b.match_id });
+      await repo.matchProviderMappings.insert({
+        schema_version: 1,
+        match_id: a.match_id,
+        provider: Provider.FiveDollar,
+        provider_match_id: "1300014",
+        created_at: NOW,
+        updated_at: NOW,
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        await new ProviderFixtureSyncService(repo).applyFixture(
+          secondaryFixture("1300014", OLD_KICKOFF),
+          {},
+          HISTORICAL_NOW,
+          undefined,
+          { reverifyMatchIds: new Set([a.match_id]) },
+        );
+        const logs = overrideLogs(warn);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toMatchObject({ match_id: b.match_id, reason: "reverify_match_ids" });
+      } finally {
+        warn.mockRestore();
+      }
+    });
   });
 });

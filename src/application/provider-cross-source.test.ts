@@ -120,13 +120,13 @@ describe("ensureCrossSourceMatchMapping", () => {
   });
   it("returns an existing match mapping without looking up teams", async () => {
     const { repo, teamMappings } = makeRepo({ existingMapping: { match_id: "known-match" } });
-    await expect(ensureCrossSourceMatchMapping(repo, fixture(), NOW)).resolves.toEqual({ match_id: "known-match", reason: "mapped" });
+    await expect(ensureCrossSourceMatchMapping(repo, fixture(), NOW)).resolves.toEqual({ match_id: "known-match", reason: "mapped", originalMatchId: "known-match" });
     expect(teamMappings.findByProviderAndExternalId).not.toHaveBeenCalled();
   });
 
   it("inserts the unique local match mapping after team and kickoff matching", async () => {
     const { repo, matchMappings } = makeRepo();
-    await expect(ensureCrossSourceMatchMapping(repo, fixture(), NOW)).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped" });
+    await expect(ensureCrossSourceMatchMapping(repo, fixture(), NOW)).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped", originalMatchId: MATCH_ID });
     expect(matchMappings.insert).toHaveBeenCalledWith(expect.objectContaining({
       match_id: MATCH_ID, provider: "5dollar", provider_match_id: "provider-match-1", created_at: NOW,
     }));
@@ -279,6 +279,7 @@ describe("ensureCrossSourceMatchMapping", () => {
     await expect(ensureCrossSourceMatchMapping(repo, input, NOW)).resolves.toEqual({
       match_id: MATCH_ID,
       reason: "mapped",
+      originalMatchId: MATCH_ID,
     });
     expect(matchMappings.insert).toHaveBeenCalledWith(expect.objectContaining({
       match_id: MATCH_ID,
@@ -295,7 +296,7 @@ describe("ensureCrossSourceMatchMapping", () => {
     });
     const { repo, matchMappings } = makeRepo();
     const input = fixture({ leagueProviderId: "999" });
-    await expect(ensureCrossSourceMatchMapping(repo, input, NOW, undefined, config.league_refs)).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped" });
+    await expect(ensureCrossSourceMatchMapping(repo, input, NOW, undefined, config.league_refs)).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped", originalMatchId: MATCH_ID });
     expect(matchMappings.insert).toHaveBeenCalledWith(expect.objectContaining({
       match_id: MATCH_ID,
       provider: "5dollar",
@@ -323,13 +324,13 @@ describe("ensureCrossSourceMatchMapping", () => {
       NOW,
       undefined,
       first.league_refs,
-    )).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped" });
+    )).resolves.toEqual({ match_id: MATCH_ID, reason: "mapped", originalMatchId: MATCH_ID });
   });
 
   it("links secondary observation to the primary match_id and applies result adoption and conflict rules", async () => {
     const { repo } = makeRepo();
     const linked = await ensureCrossSourceMatchMapping(repo, fixture(), NOW);
-    expect(linked).toEqual({ match_id: MATCH_ID, reason: "mapped" });
+    expect(linked).toEqual({ match_id: MATCH_ID, reason: "mapped", originalMatchId: MATCH_ID });
 
     const agreed = decideProviderResultAdoption("premier_league", [
       { provider: "football_data", status: "finished", score: { home: 2, away: 1 }, raw_status: "FT", observed_at: NOW },
@@ -356,6 +357,7 @@ describe("ensureCrossSourceMatchMapping", () => {
     await expect(ensureCrossSourceMatchMapping(repo, fixture(), NOW)).resolves.toEqual({
       match_id: "match-new",
       reason: "mapped",
+      originalMatchId: MATCH_ID,
     });
   });
 

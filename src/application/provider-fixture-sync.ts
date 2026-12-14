@@ -189,6 +189,14 @@ interface HistoricalFreezeGuardContext {
   options: ApplyFixtureOptions | undefined;
 }
 
+/**
+ * 冻结判断只需 mapping 的原/生效 match_id，不依赖完整映射行。
+ * 首次副源关联时用它传原编号，同时保留完整 guard 给 prefetchedMatch 复用。
+ */
+type HistoricalFreezeNarrowContext = Omit<HistoricalFreezeGuardContext, "mapping"> & {
+  mapping: Pick<MatchProviderMapping, "match_id"> | null;
+};
+
 /** 单次 applyFixture 内冻结判断复用的映射与生效比赛，避免后续流程重复查库。 */
 interface HistoricalFreezeGuard extends HistoricalFreezeGuardContext {
   outcome: ProviderFixtureIgnored | ProviderFixtureSkipped | null;
@@ -199,7 +207,7 @@ interface HistoricalFreezeGuard extends HistoricalFreezeGuardContext {
  * 放行时输出 historical_reverify_override 审计日志并返回 null 继续原链路。
  */
 function historicalFreezeBlocked(
-  context: HistoricalFreezeGuardContext,
+  context: HistoricalFreezeNarrowContext,
   outcome: ProviderFixtureIgnored | ProviderFixtureSkipped,
 ): ProviderFixtureIgnored | ProviderFixtureSkipped | null {
   const reason = historicalReverifyReason(context.options, context.mapping, context.existingMatch);
@@ -589,20 +597,22 @@ export class ProviderFixtureSyncService {
         return { kind: "failed", match_id: null, anomaly_types: [AnomalyType.ProviderDataInvalid] };
       }
       mappedMatchId = crossSourceMapping.match_id;
-      // 副源首次关联到已封存比赛时（此前无映射，S1 无法在入口判断），关联成功后立即补做同一判断：
+      // 副源首次关联到已封存/历史滞留比赛时（此前无映射，入口 S1/S3 无法判断），
+      // 关联成功后按返回的 match_id 解析生效比赛并补做同一 S1/S3 判断：
       // 除本次新建映射外不更新比赛、不写成功同步记录、不评估异常、不写警告快照。
       if (mapping === null && existingMatch === null) {
         const linkedMatch = await resolveEffectiveMatch(this.repo, crossSourceMapping.match_id);
-        if (linkedMatch !== null && isTerminalMatchFrozen(linkedMatch, serverNow, this.freezePolicy)) {
-          const blocked = historicalFreezeBlocked(
+        if (linkedMatch !== null) {
+          const blocked = await this.evaluateFrozenMatchFreeze(
             {
               provider,
               providerMatchId: normalized.fixture.providerMatchId,
-              mapping: null,
+              mapping: { match_id: crossSourceMapping.originalMatchId ?? crossSourceMapping.match_id },
               existingMatch: linkedMatch,
               options,
             },
-            frozenMatchOutcome(linkedMatch),
+            normalized.fixture.kickoffAt,
+            serverNow,
           );
           if (blocked !== null) {
             return blocked;
@@ -802,8 +812,42 @@ export class ProviderFixtureSyncService {
    *
    * 有外部编号时先查映射并解析合并后的生效比赛，供后续流程复用；同时用库内状态、
    * 开球时间和结算时间做 S1 终态封存判断（不再只依赖上游开球时间，避免上游改期绕过）。
-   * 缺少外部编号或未建档时沿用原有 S5/S3 处理。
+   * 缺映射或未建档的首次关联路径复用同一 S1/S3 判定。
    */
+  private async evaluateFrozenMatchFreeze(
+    context: HistoricalFreezeNarrowContext,
+    upstreamKickoffAt: Date | null,
+    serverNow: Date,
+  ): Promise<ProviderFixtureIgnored | ProviderFixtureSkipped | null> {
+    const existingMatch = context.existingMatch;
+    if (existingMatch === null) return null;
+
+    // S1：已终结终态且早于冻结线的比赛永久封存。除开球时间线外，已结算超过 24 小时
+    // 同样封存（settled_at 兜底），上游把开球时间改到近期也不能绕过。
+    if (isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)) {
+      return historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch));
+    }
+
+    // S3：历史滞留未结算且 0 预测的比赛，仅在批量核对任务中按已归档忽略。
+    // 上游 kickoff 缺失（损坏数据）时，以库内 kickoff_at 作为兜底判定。
+    const isBatchVerify =
+      context.options?.jobType === SyncJobType.FullScheduleVerify ||
+      context.options?.jobType === SyncJobType.FutureSchedule;
+    const fixtureKickoffAllowsHistory = upstreamKickoffAt === null
+      || isKickoffBeforeFreezeLine(upstreamKickoffAt, serverNow, this.freezePolicy);
+    if (
+      isBatchVerify &&
+      fixtureKickoffAllowsHistory &&
+      isKickoffBeforeFreezeLine(existingMatch.kickoff_at, serverNow, this.freezePolicy) &&
+      !isTerminalMatch(existingMatch) &&
+      !(await hasMatchPredictions(this.repo, existingMatch.match_id))
+    ) {
+      return historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch));
+    }
+
+    return null;
+  }
+
   private async resolveHistoricalFreezeOutcome(
     normalized: NormalizeFixtureResult,
     serverNow: Date,
@@ -835,43 +879,20 @@ export class ProviderFixtureSyncService {
       this.freezePolicy,
     );
 
-    // S1：已终结终态且早于冻结线的比赛永久封存。除开球时间线外，已结算超过 24 小时
-    // 同样封存（settled_at 兜底），上游把开球时间改到近期也不能绕过。
-    if (
-      existingMatch !== null &&
-      isTerminalMatchFrozen(existingMatch, serverNow, this.freezePolicy)
-    ) {
-      return guard(historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch)));
+    if (existingMatch !== null) {
+      return guard(
+        await this.evaluateFrozenMatchFreeze(context, normalized.fixture.kickoffAt, serverNow),
+      );
     }
 
     // S5：未建档的历史赛程，仅对赛程权威源在源头跳过；次级源继续走映射/采纳链路。
-    if (existingMatch === null) {
-      if (!isScheduleAuthority || !kickoffBeforeFreeze) return guard(null);
-      return guard(historicalFreezeBlocked(context, {
-        kind: "skipped",
-        match_id: null,
-        reason: "historical_match_frozen",
-        provider_match_id: normalized.fixture.providerMatchId,
-      }));
-    }
-
-    // S3：历史滞留未结算且 0 预测的比赛，仅在批量核对任务中按已归档忽略。
-    // 上游 kickoff 缺失（损坏数据）时，以库内 kickoff_at 作为兜底判定。
-    const isBatchVerify =
-      options?.jobType === SyncJobType.FullScheduleVerify ||
-      options?.jobType === SyncJobType.FutureSchedule;
-    const fixtureKickoffAllowsHistory = normalized.fixture.kickoffAt === null || kickoffBeforeFreeze;
-    if (
-      isBatchVerify &&
-      fixtureKickoffAllowsHistory &&
-      isKickoffBeforeFreezeLine(existingMatch.kickoff_at, serverNow, this.freezePolicy) &&
-      !isTerminalMatch(existingMatch) &&
-      !(await hasMatchPredictions(this.repo, existingMatch.match_id))
-    ) {
-      return guard(historicalFreezeBlocked(context, frozenMatchOutcome(existingMatch)));
-    }
-
-    return guard(null);
+    if (!isScheduleAuthority || !kickoffBeforeFreeze) return guard(null);
+    return guard(historicalFreezeBlocked(context, {
+      kind: "skipped",
+      match_id: null,
+      reason: "historical_match_frozen",
+      provider_match_id: normalized.fixture.providerMatchId,
+    }));
   }
 
   private async resolveMappedMatch(
