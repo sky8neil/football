@@ -1783,3 +1783,588 @@ describe("my-predictions league/season filters", () => {
     });
   });
 });
+
+const USER_A = "aaaaaaaa-1111-4111-8111-111111111111";
+const USER_B = "bbbbbbbb-2222-4222-8222-222222222222";
+
+function deferredList() {
+  const calls = [];
+  const fn = vi.fn(() => new Promise((resolve, reject) => {
+    calls.push({ resolve, reject });
+  }));
+  return { fn, calls };
+}
+
+function pageWithItems(overrides = {}) {
+  return {
+    statusCode: 200,
+    data: {
+      items: [prediction({ prediction_id: "pred-a" })],
+      page: { has_more: false, next_cursor: null },
+      ...overrides,
+    },
+  };
+}
+
+describe("my-predictions ownership reloads (R02)", () => {
+  it("onShow switch A to B reloads once without cursor and rebinds ownership", async () => {
+    const list = vi.fn(async () => pageWithItems());
+    const loaded = loadPage({ listMyPredictions: list });
+    loaded.storage.set("auth_user_id", USER_A);
+    await loaded.page.onLoad();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+
+    loaded.page.onHide();
+    loaded.storage.set("auth_user_id", USER_B);
+    await loaded.page.onShow();
+
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.calls[1][0].cursor).toBeUndefined();
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+    expect(loaded.page.data.items).toHaveLength(1);
+    expect(loaded.page.data.nextCursor).toBeNull();
+    expect(loaded.page.data.showShareSheet).toBe(false);
+  });
+
+  it("manual pagination syncs identity before checking locks and never sends the old cursor", async () => {
+    const list = vi.fn()
+      .mockResolvedValueOnce(pageWithItems({ page: { has_more: true, next_cursor: "cursor-a" } }))
+      .mockResolvedValueOnce(pageWithItems({ items: [prediction({ prediction_id: "pred-b" })] }));
+    const loaded = loadPage({ listMyPredictions: list });
+    loaded.storage.set("auth_user_id", USER_A);
+    await loaded.page.onLoad();
+    expect(loaded.page.data.nextCursor).toBe("cursor-a");
+
+    loaded.storage.set("auth_user_id", USER_B);
+    await loaded.page.onMore();
+
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.calls[1][0].cursor).toBeUndefined();
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+  });
+
+  it("first confirmation during an unknown first-page request discards the response and refetches", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    const loading = loaded.page.onLoad();
+    expect(list.calls).toHaveLength(1);
+    expect(list.calls[0].resolve).toBeTypeOf("function");
+
+    loaded.storage.set("auth_user_id", USER_A);
+    list.calls[0].resolve(pageWithItems({
+      page: { has_more: true, next_cursor: "cursor-old" },
+    }));
+    await loading;
+    await vi.waitFor(() => expect(list.calls).toHaveLength(2));
+
+    // 旧列表、旧游标和旧分享候选都不得落地。
+    expect(loaded.page.data.items).toHaveLength(0);
+    expect(loaded.page.data.nextCursor).toBeNull();
+    expect(loaded.page.data.shareRoundChoices).toEqual([]);
+    expect(list.calls[1].resolve).toBeTypeOf("function");
+
+    list.calls[1].resolve(pageWithItems({ items: [prediction({ prediction_id: "pred-a" })] }));
+    await vi.waitFor(() => expect(loaded.page.data.state).toBe("list"));
+    expect(list.fn.mock.calls[1][0].cursor).toBeUndefined();
+    expect(loaded.page.data.items[0].prediction_id).toBe("pred-a");
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+  });
+
+  it("paused A first page switched to B only fetches the B first page without cursor", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+    expect(list.calls).toHaveLength(1);
+
+    loaded.storage.set("auth_user_id", USER_B);
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+    await vi.waitFor(() => expect(list.calls).toHaveLength(2));
+    expect(list.calls[1].resolve).toBeTypeOf("function");
+
+    list.calls[1].resolve(pageWithItems({ items: [prediction({ prediction_id: "pred-b" })] }));
+    await vi.waitFor(() => expect(loaded.page.data.items[0]?.prediction_id).toBe("pred-b"));
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+    expect(list.fn.mock.calls[1][0].cursor).toBeUndefined();
+  });
+
+  it("A to empty keeps ownership A and still finishes the request", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+    loaded.storage.delete("auth_user_id");
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+    expect(loaded.page.data.items).toHaveLength(1);
+    expect(list.calls).toHaveLength(1);
+  });
+
+  it("A to empty to A does not reload", async () => {
+    const list = vi.fn(async () => pageWithItems());
+    const loaded = loadPage({ listMyPredictions: list });
+    loaded.storage.set("auth_user_id", USER_A);
+    await loaded.page.onLoad();
+    loaded.storage.delete("auth_user_id");
+    loaded.page.onHide();
+    await loaded.page.onShow();
+    loaded.page.onHide();
+    loaded.storage.set("auth_user_id", USER_A);
+    await loaded.page.onShow();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+  });
+});
+
+const STALE_OUTCOMES = [
+  {
+    label: "200 empty page with cursor",
+    result: { statusCode: 200, data: { items: [], page: { has_more: true, next_cursor: "stale-cursor" } } },
+  },
+  { label: "401", result: { statusCode: 401, code: "UNAUTHORIZED", message: "身份缺失" } },
+  { label: "404 USER_NOT_FOUND", result: { statusCode: 404, code: "USER_NOT_FOUND", message: "用户不存在" } },
+  { label: "409 USER_DELETED", result: { statusCode: 409, code: "USER_DELETED", message: "账号已注销" } },
+  { label: "500", result: { statusCode: 500, code: "SERVER_ERROR", message: "boom" } },
+  { label: "reject", result: null },
+];
+
+describe("my-predictions stale callbacks (R06)", () => {
+  const MARKERS = { entries: { [USER_A]: 111, [USER_B]: 222 } };
+
+  async function settleOld(entry, outcome) {
+    if (outcome.result === null) entry.reject(new Error("late offline"));
+    else entry.resolve(outcome.result);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  const cases = [];
+  for (const source of ["first", "silent", "pagination"]) {
+    for (const outcome of STALE_OUTCOMES) {
+      cases.push({ source, outcome });
+    }
+  }
+
+  it.each(cases)("$source: stale $outcome.label cannot trigger a third request or reload", async ({ source, outcome }) => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    loaded.storage.set("my_predictions_dirty", MARKERS);
+
+    let oldEntry;
+    let currentEntry;
+    let currentPromise;
+    if (source === "first") {
+      const loading = loaded.page.onLoad();
+      oldEntry = list.calls[0];
+      currentPromise = loaded.page.onRetry();
+      currentEntry = list.calls[1];
+      await settleOld(oldEntry, outcome);
+      await loading;
+      expect(list.calls).toHaveLength(2);
+      expect(loaded.page.data.state).toBe("loading");
+    } else if (source === "silent") {
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems());
+      await loading;
+      expect(loaded.page.data.state).toBe("list");
+      loaded.storage.set("my_predictions_dirty", MARKERS);
+      loaded.page.onShow();
+      loaded.page.onHide();
+      currentPromise = loaded.page.onShow();
+      oldEntry = list.calls[1];
+      const retry = loaded.page.onRetry();
+      currentEntry = list.calls[2];
+      await settleOld(oldEntry, outcome);
+      await currentPromise;
+      await Promise.resolve();
+      expect(list.calls).toHaveLength(3);
+      expect(loaded.page.data.state).toBe("loading");
+      currentPromise = retry;
+    } else {
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems({ page: { has_more: true, next_cursor: "cursor-a" } }));
+      await loading;
+      loaded.storage.set("my_predictions_dirty", MARKERS);
+      const more = loaded.page.onMore();
+      oldEntry = list.calls[1];
+      currentPromise = loaded.page.onRetry();
+      currentEntry = list.calls[2];
+      await settleOld(oldEntry, outcome);
+      await more;
+      expect(list.calls).toHaveLength(3);
+      expect(loaded.page.data.state).toBe("loading");
+    }
+
+    // 当前请求仍挂起：确有换号后才允许一次新的无游标首屏。
+    loaded.storage.set("auth_user_id", USER_B);
+    currentEntry.resolve(pageWithItems({ items: [prediction({ prediction_id: "pred-b" })] }));
+    await currentPromise;
+    await vi.waitFor(() => expect(list.calls).toHaveLength(source === "first" ? 3 : 4));
+    const reloadCall = list.fn.mock.calls[list.fn.mock.calls.length - 1][0];
+    expect(reloadCall.cursor).toBeUndefined();
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+    // B 首屏挂起期间两份标记版本都不变。
+    expect(loaded.storage.get("my_predictions_dirty")).toEqual(MARKERS);
+  });
+});
+
+describe("my-predictions merged hidden reloads (R07)", () => {
+  it("hidden account switch plus a later generation change reloads exactly once and consumes the marker", async () => {
+    let generation = 0;
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn, getLoginGeneration: () => generation });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+    expect(list.calls).toHaveLength(1);
+
+    // 隐藏期间换号：旧请求返回后只置待重载，零网络请求。
+    loaded.page.onHide();
+    loaded.storage.set("auth_user_id", USER_B);
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+    expect(list.calls).toHaveLength(1);
+    expect(loaded.page.pendingAccountReload).toBe(true);
+
+    // 返回前再换代次，并叠加 dirty 与 unauthorized。
+    generation += 1;
+    loaded.predictionsDirty.markPredictionsDirty({ userId: USER_B });
+    loaded.page.data.state = "unauthorized";
+    const show = loaded.page.onShow();
+    expect(list.calls).toHaveLength(2);
+    expect(list.fn.mock.calls[1][0].cursor).toBeUndefined();
+    expect(loaded.page.loginGeneration).toBe(1);
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+
+    list.calls[1].resolve(pageWithItems({ items: [prediction({ prediction_id: "pred-b" })] }));
+    await show;
+    expect(loaded.page.data.items[0].prediction_id).toBe("pred-b");
+    expect(loaded.predictionsDirty.readPredictionsDirty(USER_B)).toMatchObject({ pending: false });
+
+    // 版本已消费且身份未变化：再次显示不再发请求。
+    loaded.page.onHide();
+    await loaded.page.onShow();
+    expect(list.calls).toHaveLength(2);
+  });
+
+  it("hidden A to empty then B only loads the last identity once", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+
+    loaded.page.onHide();
+    loaded.storage.delete("auth_user_id");
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+    expect(loaded.page.pendingAccountReload).toBe(false);
+
+    loaded.storage.set("auth_user_id", USER_B);
+    const show = loaded.page.onShow();
+    expect(list.calls).toHaveLength(2);
+    expect(list.fn.mock.calls[1][0].cursor).toBeUndefined();
+    expect(loaded.page.listOwnerId).toBe(USER_B);
+    list.calls[1].resolve(pageWithItems({ items: [prediction({ prediction_id: "pred-b" })] }));
+    await show;
+  });
+
+  it("hidden A to empty then A again keeps ownership without reloading", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+
+    loaded.page.onHide();
+    loaded.storage.delete("auth_user_id");
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+
+    loaded.storage.set("auth_user_id", USER_A);
+    await loaded.page.onShow();
+    expect(list.calls).toHaveLength(1);
+    expect(loaded.page.listOwnerId).toBe(USER_A);
+  });
+});
+
+describe("my-predictions unload isolation (T02)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function flush() {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  async function buildCase(kind) {
+    const list = deferredList();
+    const filters = deferredList();
+    const loaded = loadPage({
+      listMyPredictions: list.fn,
+      listLeagueSeasons: filters.fn,
+    });
+    loaded.storage.set("auth_user_id", USER_A);
+
+    if (kind === "first") {
+      const promise = loaded.page.onLoad();
+      return { loaded, list, filters, pending: list.calls[0], promise };
+    }
+    if (kind === "silent") {
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems());
+      await loading;
+      filters.calls[0].resolve({ statusCode: 200, data: { items: [] } });
+      loaded.page.onShow();
+      loaded.page.onHide();
+      loaded.predictionsDirty.markPredictionsDirty({ userId: USER_A });
+      const promise = loaded.page.onShow();
+      return { loaded, list, filters, pending: list.calls[1], promise };
+    }
+    if (kind === "filter") {
+      const promise = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems());
+      await flush();
+      return { loaded, list, filters, pending: filters.calls[0], promise };
+    }
+    if (kind === "pagination") {
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems({ page: { has_more: true, next_cursor: "cursor-a" } }));
+      await loading;
+      filters.calls[0].resolve({ statusCode: 200, data: { items: [] } });
+      const promise = loaded.page.onMore();
+      return { loaded, list, filters, pending: list.calls[1], promise };
+    }
+    // auto empty scan
+    const promise = loaded.page.onLoad();
+    list.calls[0].resolve({
+      statusCode: 200,
+      data: { items: [], page: { has_more: true, next_cursor: "cursor-empty" } },
+    });
+    await flush();
+    return { loaded, list, filters, pending: list.calls[1], promise };
+  }
+
+  const kinds = ["first", "silent", "filter", "pagination", "auto-empty"];
+  const settlements = ["resolve", "reject"];
+  const cases = [];
+  for (const kind of kinds) for (const settlement of settlements) cases.push({ kind, settlement });
+
+  it.each(cases)("$kind request settled by $settlement after unload stays inert", async ({ kind, settlement }) => {
+    const { loaded, list, filters, pending, promise } = await buildCase(kind);
+    expect(pending).toBeTruthy();
+    const listCalls = list.fn.mock.calls.length;
+    const filterCalls = filters.fn.mock.calls.length;
+    const sessionBefore = JSON.stringify(loaded.predictionsDirty.readSessionPredictionsDirty());
+
+    const setData = vi.spyOn(loaded.page, "setData");
+    const markerOps = [];
+    const realGet = globalThis.wx.getStorageSync;
+    const realSet = globalThis.wx.setStorageSync;
+    const realRemove = globalThis.wx.removeStorageSync;
+    vi.spyOn(globalThis.wx, "getStorageSync").mockImplementation((key) => {
+      if (key === loaded.predictionsDirty.DIRTY_KEY) markerOps.push(["get", key]);
+      return realGet(key);
+    });
+    vi.spyOn(globalThis.wx, "setStorageSync").mockImplementation((key, value) => {
+      if (key === loaded.predictionsDirty.DIRTY_KEY) markerOps.push(["set", key, value]);
+      return realSet(key, value);
+    });
+    vi.spyOn(globalThis.wx, "removeStorageSync").mockImplementation((key) => {
+      if (key === loaded.predictionsDirty.DIRTY_KEY) markerOps.push(["remove", key]);
+      return realRemove(key);
+    });
+
+    loaded.page.onUnload();
+    if (settlement === "resolve") pending.resolve(pageWithItems());
+    else pending.reject(new Error("offline"));
+    await promise;
+    await flush();
+
+    expect(setData).not.toHaveBeenCalled();
+    expect(markerOps).toEqual([]);
+    expect(list.fn.mock.calls.length).toBe(listCalls);
+    expect(filters.fn.mock.calls.length).toBe(filterCalls);
+    expect(JSON.stringify(loaded.predictionsDirty.readSessionPredictionsDirty())).toBe(sessionBefore);
+  });
+
+  it("onHide still lets an in-flight first page finish and apply its result", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+    loaded.page.onHide();
+    list.calls[0].resolve(pageWithItems());
+    await loading;
+    expect(loaded.page.data.items).toHaveLength(1);
+  });
+});
+
+describe("my-predictions terminal cleanup matrix (F03)", () => {
+  const DIRTY_KEY = "my_predictions_dirty";
+  const TERMINAL_RESULTS = [
+    { label: "401", state: "unauthorized", result: { statusCode: 401, code: "UNAUTHORIZED", message: "身份缺失" } },
+    { label: "409 USER_DELETED", state: "userDeleted", result: { statusCode: 409, code: "USER_DELETED", message: "账号已注销" } },
+    { label: "404 USER_NOT_FOUND", state: "userNotFound", result: { statusCode: 404, code: "USER_NOT_FOUND", message: "用户不存在" } },
+  ];
+  const STATES = ["legacy-true", "legacy-number", "ownerless", "session", "owned-a-b", "session-b"];
+  const KINDS = ["first", "silent", "auto-empty"];
+
+  function startAccountFor(state) {
+    return state === "owned-a-b" ? USER_A : "";
+  }
+
+  function seedState(loaded, state) {
+    if (state === "legacy-true") loaded.storage.set(DIRTY_KEY, true);
+    if (state === "legacy-number") loaded.storage.set(DIRTY_KEY, 424242);
+    if (state === "ownerless") loaded.storage.set(DIRTY_KEY, { userId: null, version: 777 });
+    if (state === "session") loaded.predictionsDirty.markPredictionsDirty();
+    if (state === "owned-a-b") loaded.storage.set(DIRTY_KEY, { entries: { [USER_A]: 111, [USER_B]: 222 } });
+    if (state === "session-b") {
+      loaded.storage.set(DIRTY_KEY, { entries: { [USER_B]: 222 } });
+      loaded.predictionsDirty.markPredictionsDirty();
+    }
+  }
+
+  function expectedEntries(state) {
+    if (state === "owned-a-b" || state === "session-b") return { entries: { [USER_B]: 222 } };
+    return undefined;
+  }
+
+  async function runMatrix(kind, state, terminal) {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    const account = startAccountFor(state);
+    if (account) loaded.storage.set("auth_user_id", account);
+
+    if (kind === "silent") {
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(pageWithItems());
+      await loading;
+      seedState(loaded, state);
+      loaded.page.onShow();
+      loaded.page.onHide();
+      const show = loaded.page.onShow();
+      expect(list.calls).toHaveLength(2);
+      list.calls[1].resolve(terminal.result);
+      await show;
+    } else if (kind === "auto-empty") {
+      seedState(loaded, state);
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve({
+        statusCode: 200,
+        data: { items: [], page: { has_more: true, next_cursor: "cursor-empty" } },
+      });
+      await vi.waitFor(() => expect(list.calls).toHaveLength(2));
+      list.calls[1].resolve(terminal.result);
+      await loading;
+    } else {
+      seedState(loaded, state);
+      const loading = loaded.page.onLoad();
+      list.calls[0].resolve(terminal.result);
+      await loading;
+    }
+    return loaded;
+  }
+
+  const matrix = [];
+  for (const kind of KINDS) {
+    for (const terminal of TERMINAL_RESULTS) {
+      for (const state of STATES) matrix.push({ kind, terminal, state });
+    }
+  }
+
+  it.each(matrix)("$kind / $terminal.label / $state clears display and the matching marker", async ({ kind, state, terminal }) => {
+    const loaded = await runMatrix(kind, state, terminal);
+
+    expect(loaded.page.data.state).toBe(terminal.state);
+    expect(loaded.page.data.items).toEqual([]);
+    expect(loaded.page.data.weeks).toEqual([]);
+    expect(loaded.page.data.nextCursor).toBeNull();
+    expect(loaded.page.data.hasMore).toBe(false);
+    expect(loaded.page.data.loadingMore).toBe(false);
+    expect(loaded.page.data.showShareSheet).toBe(false);
+    expect(loaded.page.data.shareRoundChoices).toEqual([]);
+    expect(loaded.predictionsDirty.readSessionPredictionsDirty()).toBeNull();
+
+    const stored = loaded.storage.get(DIRTY_KEY);
+    const expected = expectedEntries(state);
+    if (expected === undefined) {
+      expect(stored).toBeUndefined();
+    } else {
+      expect(stored).toEqual(expected);
+    }
+    // 原有 B 版本不变；无 B 时不生成 B。
+    const entries = stored && stored.entries ? stored.entries : {};
+    if (state === "owned-a-b" || state === "session-b") expect(entries[USER_B]).toBe(222);
+    else expect(entries[USER_B]).toBeUndefined();
+  });
+
+  it("a newer submission during a terminal request keeps the new version", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    loaded.storage.set(DIRTY_KEY, { entries: { [USER_A]: 111 } });
+    const loading = loaded.page.onLoad();
+    loaded.predictionsDirty.markPredictionsDirty({ userId: USER_A });
+    list.calls[0].resolve({ statusCode: 401, code: "UNAUTHORIZED", message: "身份缺失" });
+    await loading;
+    expect(loaded.page.data.state).toBe("unauthorized");
+    const entries = loaded.storage.get(DIRTY_KEY).entries;
+    expect(entries[USER_A]).toBeGreaterThan(111);
+  });
+
+  it("owned A with the current id temporarily missing keeps the A marker", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    loaded.storage.set(DIRTY_KEY, { entries: { [USER_A]: 111 } });
+    const loading = loaded.page.onLoad();
+    loaded.storage.delete("auth_user_id");
+    list.calls[0].resolve({ statusCode: 409, code: "USER_DELETED", message: "账号已注销" });
+    await loading;
+    expect(loaded.page.data.state).toBe("userDeleted");
+    expect(loaded.storage.get(DIRTY_KEY)).toEqual({ entries: { [USER_A]: 111 } });
+  });
+
+  it("manual pagination terminal only clears the display and never consumes the first-page marker", async () => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    const loading = loaded.page.onLoad();
+    list.calls[0].resolve(pageWithItems({ page: { has_more: true, next_cursor: "cursor-a" } }));
+    await loading;
+    loaded.storage.set(DIRTY_KEY, { entries: { [USER_A]: 111 } });
+    const more = loaded.page.onMore();
+    list.calls[1].resolve({ statusCode: 404, code: "USER_NOT_FOUND", message: "用户不存在" });
+    await more;
+    expect(loaded.page.data.state).toBe("userNotFound");
+    expect(loaded.page.data.items).toEqual([]);
+    expect(loaded.storage.get(DIRTY_KEY)).toEqual({ entries: { [USER_A]: 111 } });
+  });
+
+  const PRESERVED = [
+    { label: "404 other", result: { statusCode: 404, code: "ROUND_NOT_FOUND", message: "轮次未接入" } },
+    { label: "409 other", result: { statusCode: 409, code: "CONFLICT", message: "冲突" } },
+    { label: "429", result: { statusCode: 429, code: "RATE_LIMITED", message: "太频繁" } },
+    { label: "500", result: { statusCode: 500, code: "SERVER_ERROR", message: "boom" } },
+    { label: "network", result: { statusCode: 0, code: "NETWORK_ERROR", message: "网络异常" } },
+  ];
+
+  it.each(PRESERVED)("$label keeps the first-page marker", async ({ result }) => {
+    const list = deferredList();
+    const loaded = loadPage({ listMyPredictions: list.fn });
+    loaded.storage.set("auth_user_id", USER_A);
+    loaded.storage.set(DIRTY_KEY, { entries: { [USER_A]: 111 } });
+    const loading = loaded.page.onLoad();
+    list.calls[0].resolve(result);
+    await loading;
+    expect(loaded.page.data.state).not.toBe("unauthorized");
+    expect(loaded.storage.get(DIRTY_KEY)).toEqual({ entries: { [USER_A]: 111 } });
+  });
+});

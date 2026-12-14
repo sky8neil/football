@@ -2854,4 +2854,325 @@ describe("历史比赛冻结守卫", () => {
       }
     });
   });
+
+  /**
+   * T04 · F02/F10 冻结授权矩阵。
+   *
+   * 4 条首次关联/原编号路径 × S1/S3 × 两种批量任务 × 6 种授权 = 96 个独立用例。
+   * 每例独立重建仓储、映射、比赛、时钟与日志 spy，不复用任何可变 Set。
+   */
+  describe("[T04] 冻结授权矩阵", () => {
+    const SERVER_NOW = HISTORICAL_NOW;
+    // 冻结线 = serverNow - 48h；上游与库内开球都比冻结线再早 1 小时。
+    const FREEZE_KICKOFF = new Date(SERVER_NOW.getTime() - 49 * 60 * 60_000);
+    const SEASON_ID = "2026_2027";
+    const FIVE_DOLLAR_LEAGUE_ID = "4160026622";
+    const PROVIDER_MATCH_ID = "1400001";
+
+    type PathKey =
+      | "existing-mapping"
+      | "insert-then-merge"
+      | "entry-empty-second-lookup"
+      | "stable-db-direct";
+    type ScenarioKey = "s1" | "s3";
+    type AuthKey = "none" | "only-c" | "only-a" | "only-b" | "global" | "global-plus-a";
+
+    const PATHS = [
+      "existing-mapping",
+      "insert-then-merge",
+      "entry-empty-second-lookup",
+      "stable-db-direct",
+    ] as const satisfies readonly PathKey[];
+    const SCENARIOS = ["s1", "s3"] as const satisfies readonly ScenarioKey[];
+    const JOB_TYPES = [SyncJobType.FullScheduleVerify, SyncJobType.FutureSchedule] as const;
+    const AUTHS = [
+      "none",
+      "only-c",
+      "only-a",
+      "only-b",
+      "global",
+      "global-plus-a",
+    ] as const satisfies readonly AuthKey[];
+
+    const MATRIX = PATHS.flatMap((path) =>
+      SCENARIOS.flatMap((scenario) =>
+        JOB_TYPES.flatMap((jobType) =>
+          AUTHS.map((auth) => ({
+            path,
+            scenario,
+            jobType,
+            auth,
+            title: `${path} · ${scenario} · ${jobType} · ${auth}`,
+          })),
+        ),
+      ),
+    );
+
+    const RELEASED_AUTHS: Record<PathKey, readonly AuthKey[]> = {
+      "existing-mapping": ["only-a", "only-b", "global", "global-plus-a"],
+      "insert-then-merge": ["only-a", "only-b", "global", "global-plus-a"],
+      "entry-empty-second-lookup": ["only-a", "only-b", "global", "global-plus-a"],
+      "stable-db-direct": ["only-b", "global", "global-plus-a"],
+    };
+
+    interface CapturedState {
+      matches: Match[];
+      snapshotsByMatch: Record<string, ProviderSnapshot[]>;
+      openAnomaliesByMatch: Record<string, unknown[]>;
+      latestSuccessByMatch: Record<string, ProviderSnapshot | null>;
+    }
+
+    async function captureState(repo: InMemoryRepository): Promise<CapturedState> {
+      const matches = [...await repo.matches.findBySeason(SEASON_ID)]
+        .sort((left, right) => left.match_id.localeCompare(right.match_id));
+      const snapshotsByMatch: Record<string, ProviderSnapshot[]> = {};
+      const openAnomaliesByMatch: Record<string, unknown[]> = {};
+      const latestSuccessByMatch: Record<string, ProviderSnapshot | null> = {};
+      for (const match of matches) {
+        snapshotsByMatch[match.match_id] =
+          (await repo.providerSnapshots.findByEntity("match", match.match_id)).map((row) => ({ ...row }));
+        openAnomaliesByMatch[match.match_id] = repo.anomalies.findOpenByMatch === undefined
+          ? []
+          : (await repo.anomalies.findOpenByMatch(match.match_id)).map((row) => ({ ...row }));
+        latestSuccessByMatch[match.match_id] =
+          await repo.providerSnapshots.findLatestSuccessByEntity("match", match.match_id);
+      }
+      return {
+        matches: matches.map((match) => ({ ...match })),
+        snapshotsByMatch,
+        openAnomaliesByMatch,
+        latestSuccessByMatch,
+      };
+    }
+
+    function authOptions(auth: AuthKey, ids: { a: string; b: string; c: string }): ApplyFixtureOptions {
+      switch (auth) {
+      case "none":
+        return {};
+      case "only-c":
+        return { reverifyMatchIds: new Set([ids.c]) };
+      case "only-a":
+        return { reverifyMatchIds: new Set([ids.a]) };
+      case "only-b":
+        return { reverifyMatchIds: new Set([ids.b]) };
+      case "global":
+        return { allowHistoricalReverify: true };
+      case "global-plus-a":
+        return { allowHistoricalReverify: true, reverifyMatchIds: new Set([ids.a]) };
+      }
+    }
+
+    function secondaryFixture(): ApiFootballFixture {
+      const fixture = makeFixtureAt(
+        PROVIDER_MATCH_ID,
+        "FT",
+        FREEZE_KICKOFF,
+        { home: 2, away: 0 },
+        Provider.FiveDollar,
+      );
+      fixture.league.id = FIVE_DOLLAR_LEAGUE_ID;
+      return fixture;
+    }
+
+    it.each(MATRIX)("[T04] $title", async ({ path, scenario, jobType, auth }) => {
+      const repo = new InMemoryRepository();
+      const candidateTeams = await seedTeams(repo, Provider.FiveDollar);
+      const unrelatedId = newUuid();
+
+      // B 是生效比赛。路径②需要让 A 成为候选，因此 B 使用不对应 provider 球队的另一组队。
+      const bHomeTeamId = path === "insert-then-merge" ? newUuid() : candidateTeams.home_team_id;
+      const bAwayTeamId = path === "insert-then-merge" ? newUuid() : candidateTeams.away_team_id;
+      const b = makeMatch({
+        home_team_id: bHomeTeamId,
+        away_team_id: bAwayTeamId,
+        league_id: "premier_league",
+        season_id: SEASON_ID,
+        kickoff_at: FREEZE_KICKOFF,
+        ...(scenario === "s1"
+          ? {
+            match_status: MatchStatus.Finished,
+            settlement_status: SettlementStatus.Settled,
+            result_version: 1,
+            settled_result_version: 1,
+            result_source: ResultSource.Provider,
+            settled_at: new Date(FREEZE_KICKOFF.getTime() + 2 * 60 * 60_000),
+          }
+          : {}),
+      });
+      await repo.matches.insert(b);
+
+      const aId = newUuid();
+      let a: Match | null = null;
+      if (path !== "stable-db-direct") {
+        a = makeMatch({
+          match_id: aId,
+          canonical_match_id: b.match_id,
+          home_team_id: path === "insert-then-merge" ? candidateTeams.home_team_id : newUuid(),
+          away_team_id: path === "insert-then-merge" ? candidateTeams.away_team_id : newUuid(),
+          league_id: "premier_league",
+          season_id: SEASON_ID,
+          kickoff_at: FREEZE_KICKOFF,
+        });
+        await repo.matches.insert(a);
+        if (path !== "insert-then-merge") {
+          await repo.matches.update({ ...a, superseded_by: b.match_id });
+        }
+      }
+
+      if (path === "existing-mapping" || path === "entry-empty-second-lookup") {
+        await repo.matchProviderMappings.insert({
+          schema_version: 1,
+          match_id: aId,
+          provider: Provider.FiveDollar,
+          provider_match_id: PROVIDER_MATCH_ID,
+          created_at: HISTORICAL_NOW,
+          updated_at: HISTORICAL_NOW,
+        });
+      }
+
+      const mappingsPort = repo.matchProviderMappings;
+      let entryLookupCount = 0;
+      if (path === "insert-then-merge") {
+        const realInsert = mappingsPort.insert.bind(mappingsPort);
+        Object.defineProperty(repo, "matchProviderMappings", {
+          value: {
+            ...mappingsPort,
+            insert: async (mapping: Parameters<typeof realInsert>[0]) => {
+              await realInsert(mapping);
+              // 仓储钩子：映射刚建立就把 A 并入 B。
+              if (a !== null) {
+                await repo.matches.update({ ...a, superseded_by: b.match_id });
+              }
+            },
+          },
+          configurable: true,
+        });
+      }
+      if (path === "entry-empty-second-lookup") {
+        const realFind = mappingsPort.findByProviderAndExternalId.bind(mappingsPort);
+        Object.defineProperty(repo, "matchProviderMappings", {
+          value: {
+            ...mappingsPort,
+            findByProviderAndExternalId: async (provider: Provider, providerMatchId: string) => {
+              entryLookupCount += 1;
+              // 首次入口查空，随后关联函数第二次查到已并入 B 的原编号 A。
+              if (entryLookupCount === 1) return null;
+              return realFind(provider, providerMatchId);
+            },
+          },
+          configurable: true,
+        });
+      }
+
+      const predictionsPort = repo.predictions;
+      const predictionMatchIds: string[] = [];
+      Object.defineProperty(repo, "predictions", {
+        value: {
+          ...predictionsPort,
+          findByMatch: async (matchId: string) => {
+            predictionMatchIds.push(matchId);
+            return predictionsPort.findByMatch(matchId);
+          },
+        },
+        configurable: true,
+      });
+
+      const overrideLogs: Array<Record<string, unknown>> = [];
+      const warn = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(args[0]));
+        } catch {
+          return;
+        }
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          (parsed as { event?: string }).event === "historical_reverify_override"
+        ) {
+          overrideLogs.push(parsed as Record<string, unknown>);
+        }
+      });
+
+      try {
+        const before = await captureState(repo);
+        const service = new ProviderFixtureSyncService(repo);
+        const options: ApplyFixtureOptions = { jobType, ...authOptions(auth, {
+          a: aId,
+          b: b.match_id,
+          c: unrelatedId,
+        }) };
+        const outcome = await service.applyFixture(secondaryFixture(), {}, SERVER_NOW, undefined, options);
+
+        // 冻结阶段只允许 S3 恰好查一次 B；S1 完全不查预测。
+        if (scenario === "s1") {
+          expect(predictionMatchIds).toEqual([]);
+        } else {
+          expect(predictionMatchIds).toEqual([b.match_id]);
+        }
+
+        const mappingOwnerId = path === "stable-db-direct" ? b.match_id : aId;
+        const readMappings = async () =>
+          (await repo.matchProviderMappings.findByMatchId(mappingOwnerId))
+            .filter((row) => row.provider === Provider.FiveDollar && row.provider_match_id === PROVIDER_MATCH_ID);
+
+        const released = RELEASED_AUTHS[path].includes(auth);
+        if (!released) {
+          expect(outcome).toMatchObject({
+            kind: "unchanged",
+            match_id: b.match_id,
+            ignored: true,
+          });
+          expect(overrideLogs).toHaveLength(0);
+
+          // 除路径②的仓储钩子（A 被并入 B）与首次建映射外，比赛/快照/异常/成功时间均不变。
+          const expectedState = path === "insert-then-merge"
+            ? {
+              ...before,
+              matches: before.matches.map((match) =>
+                match.match_id === aId ? { ...match, superseded_by: b.match_id } : match,
+              ),
+            }
+            : before;
+          expect(await captureState(repo)).toEqual(expectedState);
+        } else {
+          expect(overrideLogs).toHaveLength(1);
+          expect(overrideLogs[0]).toMatchObject({
+            provider: Provider.FiveDollar,
+            provider_match_id: PROVIDER_MATCH_ID,
+            match_id: b.match_id,
+            reason: auth === "global" || auth === "global-plus-a"
+              ? "allow_historical_reverify"
+              : "reverify_match_ids",
+          });
+          // 放行后进入后续核对：S1 不再返回冻结的 ignored 结果；S3 进入赛果二次确认.
+          expect(outcome.match_id).toBe(b.match_id);
+          if (scenario === "s1") {
+            expect(outcome.kind).toBe("unchanged");
+            expect((outcome as { ignored?: boolean }).ignored).not.toBe(true);
+          } else {
+            expect(outcome.kind).toBe("pending");
+          }
+          const persisted = await repo.providerSnapshots.findByEntity("match", b.match_id);
+          expect(persisted).toEqual(expect.arrayContaining([
+            expect.objectContaining({
+              event_type: "result_observed",
+              provider: Provider.FiveDollar,
+              provider_entity_id: PROVIDER_MATCH_ID,
+            }),
+          ]));
+        }
+
+        expect(await readMappings()).toHaveLength(1);
+
+        if (path === "stable-db-direct") {
+          // 稳定库首关联（建映射）后再同步，不得重复建映射。
+          await service.applyFixture(secondaryFixture(), {}, SERVER_NOW, undefined, options);
+          expect(await readMappings()).toHaveLength(1);
+        }
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
 });

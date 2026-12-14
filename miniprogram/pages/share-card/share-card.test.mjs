@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import { runInThisContext } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const PAGE_JS = join(HERE, "share-card.js");
+const cloudDiagnostics = await import("../../services/cloud-diagnostics.js");
 
 const SHARER_ID = "11111111-2222-3333-4444-555555555555";
 const SELF_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -67,11 +68,24 @@ const ACTIVE_SESSION = {
   expires_at: "2099-01-01T00:00:00.000Z",
 };
 
-function installWxStub({ stored, pages } = {}) {
+function installWxStub({ stored, pages, transport = "http" } = {}) {
   const navs = [];
   const shareMenus = [];
   const store = new Map(Object.entries(stored || {}));
+  const writes = [];
+  const requests = [];
   setGlobal("wx", {
+    request(options) {
+      requests.push({ kind: "http", options });
+    },
+    cloud: {
+      callFunction(options) {
+        requests.push({ kind: "cloud", options });
+      },
+    },
+    getAccountInfoSync() {
+      return { miniProgram: { envVersion: "develop" } };
+    },
     redirectTo(options) {
       navs.push(["redirectTo", options && options.url]);
       if (options && typeof options.success === "function") options.success();
@@ -93,6 +107,7 @@ function installWxStub({ stored, pages } = {}) {
       return store.get(key);
     },
     setStorageSync(key, value) {
+      writes.push([key, value]);
       store.set(key, value);
     },
     removeStorageSync(key) {
@@ -100,7 +115,7 @@ function installWxStub({ stored, pages } = {}) {
     },
   });
   setGlobal("getCurrentPages", () => pages || []);
-  return { navs, store, shareMenus };
+  return { navs, store, writes, requests, shareMenus, transport };
 }
 
 function loadUtil(relativePath, requireShim) {
@@ -1409,10 +1424,10 @@ describe("share-card page", () => {
       await vi.waitFor(() => expect(loaded.page.data.card.matches[0].canFollow).toBe(false));
     });
 
-    it("refreshes once after multiple returns while a slow request is in flight", async () => {
-      const slow = [];
-      const getShareCardForUser = vi.fn((params) => new Promise((resolve) => {
-        slow.push(() => resolve({ statusCode: 200, data: receiverPayload({ round_predictions: 2 }) }));
+    it("[T05] a late first response keeps its own snapshot while the merged refresh stays in flight", async () => {
+      const pending = [];
+      const getShareCardForUser = vi.fn(() => new Promise((resolve) => {
+        pending.push(resolve);
       }));
       const loaded = loadPage({ getShareCardForUser, stored: { auth_user_id: SELF_ID } });
       const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
@@ -1421,12 +1436,24 @@ describe("share-card page", () => {
       loaded.page.onShow();
       loaded.page.onHide();
       loaded.page.onShow();
-      slow.shift()();
+      expect(getShareCardForUser).toHaveBeenCalledTimes(1);
+
+      // 释放首个响应：此时合并刷新必须已经发出，且页面先展示第一份快照。
+      pending.shift()({ statusCode: 200, data: receiverPayload({ round_score: 9 }) });
       await loading;
       await vi.waitFor(() => expect(getShareCardForUser).toHaveBeenCalledTimes(2));
-      slow.shift()();
-      await vi.waitFor(() => expect(loaded.page.data.card.roundPredictions !== undefined || true).toBe(true));
+      expect(loaded.page.data.state).toBe("card");
+      expect(loaded.page.data.card.roundScore).toBe(9);
+      expect(loaded.page.cardInFlight).toBe(true);
+      expect(loaded.page.refreshPending).toBe(false);
+
+      // 释放第二个响应：展示 13，锁与队列都收尾到空闲。
+      pending.shift()({ statusCode: 200, data: receiverPayload({ round_score: 13 }) });
+      await vi.waitFor(() => expect(loaded.page.data.card.roundScore).toBe(13));
+      expect(loaded.page.cardInFlight).toBe(false);
+      expect(loaded.page.refreshPending).toBe(false);
       expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+      expect(pending).toHaveLength(0);
     });
 
     it("switches summary and share title to 战绩 mode when settled count grows after refresh", async () => {
@@ -1819,5 +1846,472 @@ describe("share-card page", () => {
       expect(loaded.page.clockFloorMs).toBe(Date.parse("2026-11-15T15:00:00.000Z"));
       expect(loaded.page.data.card.matches[0].isPredictionClosed).toBe(false);
     });
+  });
+});
+
+const USER_A = "aaaaaaaa-1111-4111-8111-111111111111";
+const USER_B = "bbbbbbbb-2222-4222-8222-222222222222";
+
+function integratedPage({ transport = "http", stored } = {}) {
+  const wxStub = installWxStub({ stored, transport });
+  const state = { generation: 0 };
+  const auth = {
+    getLoginGeneration: () => state.generation,
+    clearAuth: vi.fn(),
+    ensureAuth: vi.fn(async () => ({ statusCode: 200 })),
+  };
+  const authStorage = loadUtil("auth-storage.js", () => {
+    throw new Error("auth-storage has no dependencies");
+  });
+  const config = {
+    transport,
+    gatewayOrigin: "https://api.example.com",
+    cloudEnvId: "cloud-env",
+    cloudFunctionName: "api",
+  };
+  const api = loadCommonJs(join(ROOT, "services", "api.js"), (id) => {
+    if (id === "../config.js") return config;
+    if (id === "./cloud-diagnostics.js") return cloudDiagnostics;
+    if (id === "../utils/auth-storage.js") return authStorage;
+    if (id === "./auth.js") return auth;
+    throw new Error(`Unexpected api require: ${id}`);
+  });
+  const shareService = loadCommonJs(join(ROOT, "services", "share-card.js"), (id) => {
+    if (id === "./api.js") return api;
+    throw new Error(`Unexpected share-card require: ${id}`);
+  });
+  const profileService = loadCommonJs(join(ROOT, "services", "profile.js"), (id) => {
+    if (id === "./api.js") return api;
+    throw new Error(`Unexpected profile require: ${id}`);
+  });
+  const teamsService = loadCommonJs(join(ROOT, "services", "teams.js"), (id) => {
+    if (id === "./api.js") return api;
+    throw new Error(`Unexpected teams require: ${id}`);
+  });
+  const matchPresentation = loadUtil("match-presentation.js", () => {
+    throw new Error("match-presentation has no dependencies");
+  });
+  const teamRegistry = loadUtil("team-registry.js", () => {
+    throw new Error("team-registry has no dependencies");
+  });
+  const logoRegistry = loadUtil("logo-registry.js", (id) => {
+    if (id === "./team-registry.js") return teamRegistry;
+    throw new Error(`Unexpected logo require: ${id}`);
+  });
+  const teamPresentation = loadUtil("team-presentation.js", (id) => {
+    if (id === "./team-registry.js") return teamRegistry;
+    if (id === "./logo-registry.js") return logoRegistry;
+    throw new Error(`Unexpected team require: ${id}`);
+  });
+  const pageConfig = capturePageConfig((id) => {
+    if (id === "../../config.js") return config;
+    if (id === "../../services/share-card.js") return shareService;
+    if (id === "../../services/profile.js") return profileService;
+    if (id === "../../services/teams.js") return teamsService;
+    if (id === "../../utils/match-presentation.js") return matchPresentation;
+    if (id === "../../utils/team-presentation.js") return teamPresentation;
+    if (id === "../../utils/team-registry.js") return teamRegistry;
+    if (id === "../../utils/logo-registry.js") return logoRegistry;
+    if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../services/auth.js") return auth;
+    throw new Error(`Unexpected page require: ${id}`);
+  });
+  return {
+    page: instantiate(pageConfig),
+    api,
+    shareService,
+    profileService,
+    auth,
+    state,
+    ...wxStub,
+  };
+}
+
+function identityWriteCount(stub) {
+  return stub.writes.filter(([key]) => key === "auth_user_id").length;
+}
+
+function settleRequest(stub, index, { status = 200, data, code, message } = {}) {
+  const entry = stub.requests[index];
+  if (!entry) throw new Error(`missing request ${index}`);
+  if (entry.kind === "cloud") {
+    entry.options.success({
+      result: { status, body: { data, code, message, request_id: `cloud-${index}` } },
+    });
+    return;
+  }
+  entry.options.success({
+    statusCode: status,
+    data: { data, code, message, request_id: `http-${index}` },
+  });
+}
+
+function integratedMatch() {
+  return {
+    match_id: "match-open",
+    home_team: { team_id: "t-home", name: "Home FC", name_zh: "主队", logo_url: null },
+    away_team: { team_id: "t-away", name: "Away FC", name_zh: "客队", logo_url: null },
+    kickoff_at: "2026-11-15T15:00:00.000Z",
+    prediction_deadline_at: "2026-11-15T15:10:00.000Z",
+    is_prediction_closed: false,
+    match_status: "scheduled",
+    pred_home_score: 2,
+    pred_away_score: 1,
+    regular_home_score: null,
+    regular_away_score: null,
+    match_score: null,
+    wdl_hit: null,
+    exact_hit: null,
+  };
+}
+
+async function flushMicrotasks() {
+  for (let index = 0; index < 6; index += 1) await Promise.resolve();
+}
+
+describe("share-card integrated identity guards (R01/R03/R04/R05/R08/T01)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each(["http", "cloud"])(
+    "a stale preview response cannot overwrite a newer account and keeps the old card away (%s)",
+    async (transport) => {
+      const loaded = integratedPage({ transport, stored: { auth_user_id: USER_A } });
+      const loading = loaded.page.onLoad({ ...QUERY });
+      expect(loaded.requests).toHaveLength(1);
+      loaded.store.set("auth_user_id", USER_B);
+      settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A }) });
+      await loading;
+
+      expect(identityWriteCount(loaded)).toBe(0);
+      expect(loaded.store.get("auth_user_id")).toBe(USER_B);
+      expect(loaded.page.data.card).toBeNull();
+      expect(loaded.page.requestContext).toBeNull();
+      expect(loaded.page.pendingContextReload).toBe(true);
+      expect(loaded.page.ownerView).toBe(false);
+      expect(loaded.page.deadlineTimer).toBeNull();
+    },
+  );
+
+  it("a late profile confirmation never overwrites an account added after the request", async () => {
+    const loaded = integratedPage({
+      stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION },
+    });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [] }),
+    });
+    await loading;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+
+    loaded.store.set("auth_user_id", USER_B);
+    settleRequest(loaded, 1, { data: { user_id: USER_A } });
+    await flushMicrotasks();
+
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.store.get("auth_user_id")).toBe(USER_B);
+  });
+
+  it("an unload before a preview response writes nothing and never calls setData", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    const setData = vi.spyOn(loaded.page, "setData");
+    loaded.page.onUnload();
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_B }) });
+    await loading;
+    expect(setData).not.toHaveBeenCalled();
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.store.get("auth_user_id")).toBe(USER_A);
+  });
+
+  it("a generation change before the response invalidates the preview without writing", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    loaded.state.generation += 1;
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A }) });
+    await loading;
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.store.get("auth_user_id")).toBe(USER_A);
+    expect(loaded.page.data.card).toBeNull();
+  });
+
+  it("a receiver card response is never recorded as the reader's own identity", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_B } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [] }),
+    });
+    await loading;
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.store.get("auth_user_id")).toBe(USER_B);
+  });
+
+  it("R03 externally confirming the sharer immediately closes owner follow and strips prefill", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    expect(loaded.page.ownerView).toBe(false);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+
+    loaded.store.set("auth_user_id", SHARER_ID);
+    loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(loaded.page.data.card.matches[0].footChipText).toBe("已锁定");
+    expect(loaded.navs.at(-1)).toEqual([
+      "navigateTo",
+      "/pages/match-detail/match-detail?match_id=match-open",
+    ]);
+  });
+
+  it("R03 a 429 on the next display cannot demote a confirmed owner", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: SHARER_ID } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    settleRequest(loaded, 1, { status: 429, code: "RATE_LIMITED", message: "太频繁" });
+    await show;
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+  });
+
+  it("R03 an A to empty switch during refresh keeps the confirmed owner view", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: SHARER_ID } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    loaded.store.delete("auth_user_id");
+    settleRequest(loaded, 1, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await show;
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+  });
+
+  it("R04 a visible silent rejection keeps the card and releases only its own lock", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    loaded.requests[1].options.fail();
+    await show;
+    expect(loaded.page.data.state).toBe("card");
+    expect(loaded.page.data.card).not.toBeNull();
+    expect(loaded.page.cardInFlight).toBe(false);
+  });
+
+  it("R04 a visible same-generation A to B switch clears the old card and locks the B request", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    loaded.store.set("auth_user_id", USER_B);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await show;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(3));
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.cardInFlight).toBe(true);
+    expect(loaded.page.ownerView).toBe(false);
+  });
+
+  it("R04 a hidden A to B switch sends nothing until the next display and then only one reload", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    loaded.page.onHide();
+    loaded.store.set("auth_user_id", USER_B);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await show;
+    await flushMicrotasks();
+    expect(loaded.requests).toHaveLength(2);
+    expect(loaded.page.pendingContextReload).toBe(true);
+    const showAgain = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(3);
+    settleRequest(loaded, 2, { data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+    await showAgain;
+    expect(loaded.page.data.card.displayName).toBe("B");
+  });
+
+  it("R04 a same-account full rejection shows the network error and clears the lock", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    loaded.requests[0].options.fail();
+    await loading;
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe("network");
+    expect(loaded.page.cardInFlight).toBe(false);
+  });
+
+  it("R05 a stale request callback cannot touch the newer lock or UI", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const silent = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    const retry = loaded.page.onRetry();
+    expect(loaded.requests).toHaveLength(3);
+    expect(loaded.page.cardInFlight).toBe(true);
+
+    loaded.store.set("auth_user_id", USER_B);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_A, display_name: "Stale" }) });
+    await silent;
+    expect(loaded.requests).toHaveLength(3);
+    expect(loaded.page.cardInFlight).toBe(true);
+    expect(loaded.page.data.card).toBeNull();
+
+    settleRequest(loaded, 2, { data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+    await retry;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(4));
+    expect(loaded.page.authUserId).toBe(USER_B);
+    expect(loaded.page.cardInFlight).toBe(true);
+    settleRequest(loaded, 3, { data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+    await vi.waitFor(() => expect(loaded.page.data.card?.displayName).toBe("B"));
+  });
+
+  it("R05 a stale rejection after a newer request also stays inert", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const silent = loaded.page.onShow();
+    const retry = loaded.page.onRetry();
+    loaded.store.set("auth_user_id", USER_B);
+    loaded.requests[1].options.fail();
+    await silent;
+    expect(loaded.requests).toHaveLength(3);
+    expect(loaded.page.cardInFlight).toBe(true);
+    settleRequest(loaded, 2, { data: shareCardData({ user_id: USER_B }) });
+    await retry;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(4));
+  });
+
+  it("R08 no-parameter picker stays offline even after an account change", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    await loaded.page.onLoad({});
+    expect(loaded.page.data.state).toBe("picker");
+    expect(loaded.requests).toHaveLength(0);
+    loaded.store.set("auth_user_id", USER_B);
+    loaded.page.onShow();
+    await flushMicrotasks();
+    expect(loaded.requests).toHaveLength(0);
+    expect(loaded.page.data.state).toBe("picker");
+  });
+
+  const missingParams = ["league_id", "season_id", "round_id"];
+  it.each(missingParams)("R08 missing %s blocks reload and retry with zero service calls", async (missing) => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const query = { ...QUERY };
+    delete query[missing];
+    await loaded.page.onLoad(query);
+    expect(loaded.page.data.state).toBe("picker");
+    await loaded.page.onRetry();
+    expect(loaded.requests).toHaveLength(0);
+    expect(loaded.page.pendingContextReload).toBe(false);
+  });
+
+  it("R08 a successful login return merges into exactly one full reload", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { status: 401, code: "UNAUTHORIZED", message: "需要重新登录" });
+    await loading;
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe("unauthorized");
+
+    loaded.page.onLoginTap();
+    loaded.store.set(AUTH_SESSION_STORAGE_KEY, ACTIVE_SESSION);
+    loaded.store.set("auth_user_id", USER_A);
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_A }) });
+    await show;
+    expect(loaded.page.data.state).toBe("card");
+    expect(loaded.page.pendingContextReload).toBe(false);
+  });
+
+  it("R08 a cancelled login keeps the login prompt and never requests", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { status: 401, code: "UNAUTHORIZED", message: "需要重新登录" });
+    await loading;
+    loaded.page.onLoginTap();
+    await loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(1);
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe("unauthorized");
+  });
+
+  it("R08 pending reload and login return together still produce one full request", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await loading;
+    loaded.page.pendingLoginRetry = true;
+    loaded.page.loginReturnContext = {
+      mode: loaded.page.data.mode,
+      sharerId: loaded.page.data.sharerId,
+      shareToken: loaded.page.data.shareToken,
+      leagueId: loaded.page.data.selectedLeagueId,
+      seasonId: loaded.page.data.selectedSeasonId,
+      roundId: loaded.page.data.selectedRoundId,
+    };
+    loaded.page.pendingContextReload = true;
+    loaded.store.set("auth_user_id", USER_B);
+    loaded.store.set(AUTH_SESSION_STORAGE_KEY, ACTIVE_SESSION);
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+    await show;
+    expect(loaded.page.data.card.displayName).toBe("B");
+  });
+
+  it("a preview identity conflict allows manual retry but never auto-resends", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_B, display_name: "B" }) });
+    await loading;
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe("failed");
+    expect(loaded.requests).toHaveLength(1);
+    expect(identityWriteCount(loaded)).toBe(0);
+
+    const retry = loaded.page.onRetry();
+    expect(loaded.requests).toHaveLength(2);
+    settleRequest(loaded, 1, { data: shareCardData({ user_id: USER_A, display_name: "A" }) });
+    await retry;
+    expect(loaded.page.data.state).toBe("card");
   });
 });

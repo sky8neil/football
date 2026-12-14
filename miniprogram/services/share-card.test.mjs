@@ -95,6 +95,7 @@ describe("getMyShareCard", () => {
         season_id: "2025_2026",
         round_id: "12",
       },
+      recordSelfIdentity: false,
     });
   });
 
@@ -147,6 +148,7 @@ describe("getMyShareCard", () => {
         season_id: "2025_2026",
         round_id: "12",
       },
+      recordSelfIdentity: false,
     });
   });
 });
@@ -325,5 +327,31 @@ describe("public share-card HTTP auth", () => {
       shareCard.getShareCardForUser(USER_ID, { ...VALID, shareToken: "hmac_share_token_v1" }),
     ).resolves.toMatchObject({ statusCode: 200 });
     expect(wxRequest.mock.calls[0][0].url).toContain("share_token=hmac_share_token_v1");
+  });
+});
+
+describe("share card identity write isolation (R01)", () => {
+  it("receiver card requests stay outside the self-identity whitelist without internal switches", () => {
+    const request = vi.fn();
+    loadService("share-card.js", request).getShareCardForUser(USER_ID, { ...VALID, shareToken: "tok" });
+    expect(request).toHaveBeenCalledWith({
+      method: "GET",
+      path: `/v1/share-card/${USER_ID}`,
+      query: {
+        league_id: "premier_league",
+        season_id: "2025_2026",
+        round_id: "12",
+        share_token: "tok",
+      },
+      auth: "optional",
+    });
+  });
+
+  it("always disables automatic identity recording for the owner preview request", () => {
+    const request = vi.fn();
+    const service = loadService("share-card.js", request);
+    service.getMyShareCard(VALID);
+    expect(request.mock.calls[0][0].recordSelfIdentity).toBe(false);
+    expect(request.mock.calls[0][0].path).toBe("/v1/share-card/me");
   });
 });

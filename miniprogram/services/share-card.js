@@ -42,6 +42,8 @@ function getMyShareCard({ leagueId, seasonId, roundId } = {}) {
     method: "GET",
     path: "/v1/share-card/me",
     query: shareCardQuery({ leagueId, seasonId, roundId }),
+    // 本人卡由页面在身份守卫通过后写入身份，服务层不得自动记录。
+    recordSelfIdentity: false,
   });
 }
 

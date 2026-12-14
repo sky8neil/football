@@ -218,11 +218,12 @@ Page({
 
   onLoad() {
     this.unloaded = false;
-    this.loginGeneration = currentLoginGeneration();
+    const identity = this.readIdentitySnapshot();
+    this.loginGeneration = identity.generation;
     this.hasShown = false;
     this.visible = true;
     this.retryBudget = 1;
-    this.listOwnerId = readAuthUserId() || null;
+    this.listOwnerId = identity.account || null;
     this.pendingAccountReload = false;
     this.loadFilters();
     return this.loadFirstPage();
@@ -232,28 +233,28 @@ Page({
     if (this.unloaded) return undefined;
     this.visible = true;
     this.retryBudget = 1;
-    const generation = currentLoginGeneration();
-    const accountNow = readAuthUserId();
-    // 先处理身份，再读 dirty：不得用新身份静默保留旧账号的列表。
-    const accountChanged = Boolean(accountNow && this.listOwnerId && accountNow !== this.listOwnerId);
-    if (generation !== this.loginGeneration || accountChanged || this.data.state === "unauthorized") {
-      this.loginGeneration = generation;
-      this.hasShown = true;
-      this.listOwnerId = accountNow || this.listOwnerId;
-      this.resetFilters();
-      return this.loadFirstPage();
-    }
-    if (this.pendingAccountReload) {
+    const identity = this.readIdentitySnapshot();
+    const generationChanged = identity.generation !== this.loginGeneration;
+    const accountChanged = Boolean(
+      identity.account && this.listOwnerId && identity.account !== this.listOwnerId,
+    );
+    const unauthorized = this.data.state === "unauthorized";
+    // 归属未知但已有旧列表/空结果/游标/在途请求时，首次确认账号也要重载。
+    const firstConfirmed = Boolean(
+      identity.account && !this.listOwnerId && this.hasUnconfirmedListState(),
+    );
+    if (this.pendingAccountReload || generationChanged || accountChanged || unauthorized || firstConfirmed) {
+      // pending、换代次、换号、首次确认、unauthorized 合并为一次重载。
       this.pendingAccountReload = false;
       this.hasShown = true;
-      this.listOwnerId = accountNow || this.listOwnerId;
-      return this.loadFirstPage();
+      return this.reloadForIdentity(identity);
     }
     const wasShown = this.hasShown;
     this.hasShown = true;
+    if (!this.listOwnerId && identity.account) this.listOwnerId = identity.account;
     // 首次 onShow 紧随 onLoad，第一页请求已经覆盖刷新需求，不再重复触发。
     if (!wasShown) return undefined;
-    const dirty = readPredictionsDirty(readAuthUserId());
+    const dirty = readPredictionsDirty(identity.account);
     if (dirty.pending) {
       return this.silentRefreshFirstPage(dirty);
     }
@@ -274,10 +275,77 @@ Page({
     this.pendingAccountReload = false;
   },
 
-  silentRefreshFirstPage(dirty) {
+  readIdentitySnapshot() {
+    return {
+      generation: currentLoginGeneration(),
+      account: readAuthUserId(),
+    };
+  },
+
+  /** 当前展示/在途的列表是否仍处于归属未知状态。 */
+  hasUnconfirmedListState() {
+    return this.data.items.length > 0
+      || this.data.nextCursor !== null
+      || this.data.hasMore === true
+      || this.replaceInFlight === true
+      || this.data.state === "empty";
+  },
+
+  /**
+   * 3.1 归属状态表：代次变化优先于账号比较。
+   * 返回 true 表示已按最新身份发起重载，调用方原操作应当结束。
+   */
+  syncListIdentity() {
+    if (this.unloaded) return false;
+    const identity = this.readIdentitySnapshot();
+    const generationChanged = identity.generation !== this.loginGeneration;
+    const accountChanged = Boolean(
+      identity.account && this.listOwnerId && identity.account !== this.listOwnerId,
+    );
+    if (generationChanged || accountChanged) {
+      this.reloadForIdentity(identity);
+      return true;
+    }
+    if (!this.listOwnerId && identity.account) {
+      this.listOwnerId = identity.account;
+      // 首次确认非空账号且已有未知归属的数据或请求：作废后重取无游标首屏。
+      if (this.hasUnconfirmedListState()) {
+        this.reloadForIdentity(identity);
+        return true;
+      }
+    }
+    return false;
+  },
+
+  /**
+   * 唯一的账号重载入口：清空旧列表、游标、分享候选和锁，更新代次与归属。
+   * 隐藏时只记待重载、零网络请求；可见时只为最新身份发一次无游标首屏。
+   */
+  reloadForIdentity({ generation, account }) {
     if (this.unloaded) return Promise.resolve();
-    const serial = ++this.requestSerial;
-    return this.refreshListPages({ serial, dirty, silent: true });
+    this.loginGeneration = generation;
+    this.listOwnerId = account || null;
+    this.requestSerial += 1;
+    this.listVersion += 1;
+    this.replaceInFlight = false;
+    this.pendingAccountReload = false;
+    this.setData({
+      state: "loading",
+      items: [],
+      weeks: [],
+      errorMessage: "",
+      hasMore: false,
+      nextCursor: null,
+      loadingMore: false,
+      showShareSheet: false,
+      shareRoundChoices: [],
+    });
+    this.resetFilters();
+    if (!this.visible) {
+      this.pendingAccountReload = true;
+      return Promise.resolve();
+    }
+    return this.loadFirstPage();
   },
 
   resetFilters() {
@@ -393,10 +461,8 @@ Page({
 
   loadFirstPage() {
     if (this.unloaded) return Promise.resolve();
+    const identity = this.readIdentitySnapshot();
     const serial = ++this.requestSerial;
-    const account = readAuthUserId();
-    // 首屏发起时绑定列表归属：账号非空才更新，续登录暂缺时保留原归属。
-    if (account) this.listOwnerId = account;
     this.setData({
       state: "loading",
       items: [],
@@ -408,83 +474,90 @@ Page({
     });
     return this.refreshListPages({
       serial,
-      dirty: readPredictionsDirty(account),
+      dirty: readPredictionsDirty(identity.account),
       silent: false,
+      identityAtStart: {
+        generation: identity.generation,
+        account: identity.account,
+        owner: this.listOwnerId,
+        pageGeneration: this.loginGeneration,
+      },
     });
   },
 
-  /** 登录代次、列表归属或请求起始账号变化：当前请求作废，按新账号重载一次。 */
-  isAccountSwitched(accountAtStart) {
-    if (this.unloaded) return false;
-    if (currentLoginGeneration() !== this.loginGeneration) return true;
-    const accountNow = readAuthUserId();
-    if (accountNow && this.listOwnerId && accountNow !== this.listOwnerId) return true;
-    return Boolean(
-      accountAtStart
-      && accountNow
-      && accountNow !== accountAtStart
-      && this.listOwnerId !== accountNow,
-    );
+  silentRefreshFirstPage(dirty) {
+    if (this.unloaded) return Promise.resolve();
+    if (this.syncListIdentity()) return Promise.resolve();
+    const identity = this.readIdentitySnapshot();
+    const serial = ++this.requestSerial;
+    return this.refreshListPages({
+      serial,
+      dirty: dirty || readPredictionsDirty(identity.account),
+      silent: true,
+      identityAtStart: {
+        generation: identity.generation,
+        account: identity.account,
+        owner: this.listOwnerId,
+        pageGeneration: this.loginGeneration,
+      },
+    });
   },
 
   /**
-   * 换号：立即作废旧请求和旧游标，清列表与分享候选，更新代次与归属。
-   * 可见时只为新账号发一次首屏；隐藏时只记待重载，返回时再合并处理。
+   * 请求归属校验（3.1）：代次变化优先，其次账号冲突，最后处理首次确认未知归属。
+   * 触发重载时立即作废当前请求并返回 false；同代次 A→空保留 A，允许结果正常结束。
    */
-  switchListAccount() {
-    if (this.unloaded) return Promise.resolve();
+  acceptRequestIdentity(identityAtStart) {
+    if (this.unloaded) return false;
+    const generationNow = currentLoginGeneration();
     const accountNow = readAuthUserId();
-    this.loginGeneration = currentLoginGeneration();
-    this.listOwnerId = accountNow || null;
-    this.requestSerial += 1;
-    this.listVersion += 1;
-    this.replaceInFlight = false;
-    this.pendingAccountReload = false;
-    this.setData({
-      state: "loading",
-      items: [],
-      weeks: [],
-      errorMessage: "",
-      hasMore: false,
-      nextCursor: null,
-      loadingMore: false,
-    });
-    this.resetFilters();
-    if (!this.visible) {
-      this.pendingAccountReload = true;
-      return Promise.resolve();
+    const generationChanged = generationNow !== identityAtStart.generation
+      || generationNow !== this.loginGeneration
+      || identityAtStart.pageGeneration !== this.loginGeneration;
+    const accountConflict = Boolean(
+      accountNow
+      && ((identityAtStart.account && accountNow !== identityAtStart.account)
+        || (this.listOwnerId && accountNow !== this.listOwnerId)),
+    );
+    if (generationChanged || accountConflict) {
+      this.reloadForIdentity({ generation: generationNow, account: accountNow });
+      return false;
     }
-    return this.loadFirstPage();
+    if (!identityAtStart.owner && accountNow) {
+      // 归属未知的首屏在途时首次确认账号：即便原请求刚返回 200 也不得直接归给新账号。
+      this.listOwnerId = accountNow;
+      this.reloadForIdentity({ generation: generationNow, account: accountNow });
+      return false;
+    }
+    return true;
   },
 
   /**
    * 整次首屏刷新：内存中连续拉完空页自动翻页（最多 MAX_EMPTY_SCAN_PAGES 页），
    * 全部成功且界面已应用、会话/请求/筛选/标记版本仍一致时，才一次性 setData 并清除标记。
    */
-  async refreshListPages({ serial, dirty, silent }) {
+  async refreshListPages({ serial, dirty, silent, identityAtStart }) {
     if (this.unloaded) return false;
-    const generation = currentLoginGeneration();
-    const loginGenerationAtStart = this.loginGeneration;
-    const accountAtStart = readAuthUserId();
+    const start = identityAtStart || {
+      generation: currentLoginGeneration(),
+      account: readAuthUserId(),
+      owner: this.listOwnerId,
+      pageGeneration: this.loginGeneration,
+    };
     const leagueId = this.data.selectedLeagueId || undefined;
     const seasonId = this.data.selectedSeasonId || undefined;
     const listVersion = ++this.listVersion;
     this.replaceInFlight = true;
+    // 第一阶段只做只读归属检查：卸载、序号、列表版本、筛选。身份变化交给第二阶段。
     const isStillCurrent = () => !this.unloaded
       && serial === this.requestSerial
       && listVersion === this.listVersion
-      && currentLoginGeneration() === generation
-      && this.loginGeneration === loginGenerationAtStart
       && (this.data.selectedLeagueId || undefined) === leagueId
       && (this.data.selectedSeasonId || undefined) === seasonId;
-    // 每次 await 后先判存活与所有权，再判换号，最后才处理状态码/版本/清理。
+    // 每次 await 后先判存活，再判身份；触发重载即退出本次回调。
     const acceptResponse = () => {
-      if (this.unloaded) return false;
-      if (this.isAccountSwitched(accountAtStart)) {
-        this.switchListAccount();
-        return false;
-      }
-      return isStillCurrent();
+      if (!isStillCurrent()) return false;
+      return this.acceptRequestIdentity(start);
     };
 
     let items = [];
@@ -654,12 +727,13 @@ Page({
         : COPY.predictionsEmpty,
     });
     if (autoContinue) {
-      return this.fetchNextPage(serial, emptyPages + 1);
+      return this.fetchNextPage(serial, emptyPages + 1, { cursor: nextCursor, checkCursor: false });
     }
     return Promise.resolve();
   },
 
   onLeagueChange(event) {
+    if (this.syncListIdentity()) return undefined;
     const index = Number(event.detail.value);
     if (index === 0) {
       this.setData({
@@ -684,6 +758,7 @@ Page({
   },
 
   onSeasonChange(event) {
+    if (this.syncListIdentity()) return undefined;
     const index = Number(event.detail.value);
     if (index === 0) {
       this.setData({
@@ -825,9 +900,7 @@ Page({
 
   onMore() {
     if (this.unloaded) return undefined;
-    if (this.isAccountSwitched(this.listOwnerId)) {
-      return this.switchListAccount();
-    }
+    if (this.syncListIdentity()) return undefined;
     this.loadNextPage(this.requestSerial);
     return undefined;
   },
@@ -837,34 +910,32 @@ Page({
     // 替换列表期间禁用并拦截手动翻页，避免旧游标结果混入新列表。
     if (this.replaceInFlight) return undefined;
     if (this.data.loadingMore || !this.data.hasMore || this.data.nextCursor === null) return undefined;
-    return this.fetchNextPage(serial, 1);
+    return this.fetchNextPage(serial, 1, { checkCursor: true });
   },
 
-  fetchNextPage(serial, emptyPages) {
+  fetchNextPage(serial, emptyPages, options = {}) {
     if (this.unloaded) return Promise.resolve();
-    const cursor = this.data.nextCursor;
+    const cursor = options.cursor === undefined ? this.data.nextCursor : options.cursor;
+    const checkCursor = options.checkCursor !== false;
     const listVersion = this.listVersion;
-    const generation = currentLoginGeneration();
-    const loginGenerationAtStart = this.loginGeneration;
-    const accountAtStart = readAuthUserId();
+    const identityAtStart = {
+      generation: currentLoginGeneration(),
+      account: readAuthUserId(),
+      owner: this.listOwnerId,
+      pageGeneration: this.loginGeneration,
+    };
     const leagueId = this.data.selectedLeagueId || undefined;
     const seasonId = this.data.selectedSeasonId || undefined;
     const isStillCurrent = () => !this.unloaded
       && serial === this.requestSerial
       && listVersion === this.listVersion
-      && currentLoginGeneration() === generation
-      && this.loginGeneration === loginGenerationAtStart
       && (this.data.selectedLeagueId || undefined) === leagueId
       && (this.data.selectedSeasonId || undefined) === seasonId
-      && this.data.nextCursor === cursor;
-    // 分页结果写界面前统一校验：存活 → 所有权 → 换号 → 状态码。
+      && (!checkCursor || this.data.nextCursor === cursor);
+    // 分页结果写界面前统一校验：存活 → 身份 → 状态码。
     const acceptPageResult = () => {
-      if (this.unloaded) return false;
-      if (this.isAccountSwitched(accountAtStart)) {
-        this.switchListAccount();
-        return false;
-      }
-      return isStillCurrent();
+      if (!isStillCurrent()) return false;
+      return this.acceptRequestIdentity(identityAtStart);
     };
     this.setData({ loadingMore: true, errorMessage: "" });
     return listMyPredictions({
@@ -896,6 +967,8 @@ Page({
   },
 
   onRetry() {
+    if (this.unloaded) return Promise.resolve();
+    if (this.syncListIdentity()) return Promise.resolve();
     if (!this.data.filterReady) this.loadFilters();
     return this.loadFirstPage();
   },

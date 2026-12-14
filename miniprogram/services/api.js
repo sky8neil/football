@@ -1,6 +1,6 @@
 const config = require("../config.js");
 const { classifyCloudClientError } = require("./cloud-diagnostics.js");
-const { clearAuthSession, isAuthSessionActive, readAuthSession, writeAuthUserId } = require("../utils/auth-storage.js");
+const { clearAuthSession, isAuthSessionActive, readAuthSession, readAuthUserId, writeAuthUserId } = require("../utils/auth-storage.js");
 
 const AUTH_LOGIN_PATH = "/v1/auth/wechat";
 const SELF_IDENTITY_PATHS = new Set(["/v1/session/init", "/v1/profile/me", "/v1/share-card/me"]);
@@ -255,31 +255,70 @@ function recoverUnauthorized(result, context) {
   });
 }
 
-function recordSelfIdentityUserId(path, result, context) {
+function normalizeIdentity(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return trimmed;
+}
+
+function resolveStoredUserId() {
+  return typeof readAuthUserId === "function" ? normalizeIdentity(readAuthUserId()) : "";
+}
+
+/**
+ * 自动写本人身份只发生在最外层逻辑请求的最终响应上：
+ * 白名单、成功码、非空 user_id、开关允许、起止代次一致且可读、起始/当前/响应账号互不冲突。
+ */
+function recordSelfIdentityUserId(context, result) {
+  if (!context || context.recordSelfIdentity === false) return;
   if (!result || (result.statusCode !== 200 && result.statusCode !== 201)) return;
-  if (!SELF_IDENTITY_PATHS.has(requestPathname(path))) return;
-  const userId = result.data && typeof result.data.user_id === "string" ? result.data.user_id.trim() : "";
-  if (!userId) return;
-  if (context && context.transport === "http" && typeof context.loginGeneration === "number") {
-    const currentGeneration = resolveLoginGeneration();
-    if (typeof currentGeneration === "number" && currentGeneration !== context.loginGeneration) return;
+  if (!SELF_IDENTITY_PATHS.has(requestPathname(context.path))) return;
+  const responseUserId = normalizeIdentity(result.data && result.data.user_id);
+  if (!responseUserId) return;
+  const startGeneration = context.startGeneration;
+  const currentGeneration = resolveLoginGeneration();
+  if (typeof startGeneration !== "number" || typeof currentGeneration !== "number") return;
+  if (startGeneration !== currentGeneration) return;
+  const startUserId = normalizeIdentity(context.startUserId);
+  const currentUserId = resolveStoredUserId();
+  const accounts = [startUserId, currentUserId, responseUserId].filter(Boolean);
+  for (let index = 1; index < accounts.length; index += 1) {
+    if (accounts[index] !== accounts[0]) return;
   }
   if (typeof writeAuthUserId === "function") {
-    writeAuthUserId(userId);
+    writeAuthUserId(responseUserId);
   }
 }
 
-function send({ method, path, data, query, transport, envVersion, authMode, anonymousRetry }, retried) {
-  const sentToken = transport === "http" ? resolveRequestToken(path, authMode, { anonymousRetry }) : undefined;
-  const hadAuthorization = Boolean(sentToken);
-  const loginGeneration = transport === "http" ? resolveLoginGeneration() : undefined;
-  const context = { method, path, data, query, transport, envVersion, authMode, anonymousRetry, retried, hadAuthorization, sentToken, loginGeneration };
+/**
+ * 每次实际发送只重建传输态（令牌、恢复标记），逻辑请求快照
+ * （起始代次/账号、禁写开关）贯穿重发与匿名重试，不得回落到默认值。
+ */
+function send(context, retried) {
+  const { method, path, data, query, transport, envVersion, authMode } = context;
+  const anonymousRetry = context.anonymousRetry === true;
+  const sentToken = transport === "http"
+    ? resolveRequestToken(path, authMode, { anonymousRetry })
+    : undefined;
+  const attempt = {
+    method,
+    path,
+    data,
+    query,
+    transport,
+    envVersion,
+    authMode,
+    anonymousRetry,
+    recordSelfIdentity: context.recordSelfIdentity !== false,
+    startGeneration: context.startGeneration,
+    startUserId: context.startUserId,
+    retried,
+    hadAuthorization: Boolean(sentToken),
+    sentToken,
+    loginGeneration: context.startGeneration,
+  };
   return dispatchRequest({ method, path, data, query, transport, envVersion, authMode, anonymousRetry })
-    .then((result) => recoverUnauthorized(result, context))
-    .then((finalResult) => {
-      recordSelfIdentityUserId(path, finalResult, context);
-      return finalResult;
-    });
+    .then((result) => recoverUnauthorized(result, attempt));
 }
 
 function dispatchRequest({ method, path, data, query, transport, envVersion, authMode, anonymousRetry }) {
@@ -315,7 +354,7 @@ function dispatchRequest({ method, path, data, query, transport, envVersion, aut
   });
 }
 
-function request({ method, path, data, query, auth }) {
+function request({ method, path, data, query, auth, recordSelfIdentity }) {
   const authMode = auth === "optional" ? "optional" : "required";
   const transport = config.transport || "http";
   const envVersion = accountVersion();
@@ -326,20 +365,38 @@ function request({ method, path, data, query, auth }) {
     if (!wx.cloud || typeof wx.cloud.callFunction !== "function") throw new Error("wx.cloud.callFunction is unavailable");
   }
   assertNoClientIdentity({ data, query });
-  const dispatch = (retried) => send({ method, path, data, query, transport, envVersion, authMode }, retried);
+  // 逻辑请求快照必须在准备鉴权之前捕获，贯穿所有实际发送与重试。
+  const context = {
+    method,
+    path,
+    data,
+    query,
+    transport,
+    envVersion,
+    authMode,
+    recordSelfIdentity: recordSelfIdentity !== false,
+    startGeneration: resolveLoginGeneration(),
+    startUserId: resolveStoredUserId(),
+  };
+  const dispatch = (retried) => send(context, retried);
+  const finish = (result) => {
+    recordSelfIdentityUserId(context, result);
+    return result;
+  };
   if (transport === "cloud" || isAuthLoginRequest(path) || typeof authPreparer !== "function") {
-    return dispatch(false);
+    return dispatch(false).then(finish);
   }
   // auth "optional": public GETs that the server allows anonymously.
   // Skip authPreparer so an expired auth_session cannot trigger wx.login and
   // either block the request (previous bug) or delay the anonymous fallback.
   // Live sessions still send Bearer from storage in buildHttpHeaders; expired
   // or missing sessions go out with no Authorization.
-  if (authMode === "optional") return dispatch(false);
+  if (authMode === "optional") return dispatch(false).then(finish);
   return Promise.resolve(authPreparer()).then((authResult) => {
+    // 准备鉴权失败且未发业务请求：不记录身份。
     if (authResult && authResult.statusCode !== 200) return authResult;
     return dispatch(false);
-  });
+  }).then(finish);
 }
 
 module.exports = { request, setAccessTokenProvider, setAuthPreparer };

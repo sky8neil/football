@@ -406,16 +406,30 @@ Page({
 
   onShow() {
     this.visible = true;
+    const wasShown = this.hasShown;
+    // 入口先推进首次显示标记，登录返回、pending 与换号合并后不再走普通首显分支。
+    this.hasShown = true;
     if (this.pendingLoginRetry && this.loginReturnContext) {
-      // 登录返回优先级最高：先刷新身份基线，不再额外触发一次换号重载。
-      this.loginGeneration = currentLoginGeneration();
+      // 登录返回优先级最高：恢复保存路由后重新读取身份，换代次不沿用旧账号。
+      const generation = currentLoginGeneration();
+      const generationChanged = generation !== this.loginGeneration;
+      this.loginGeneration = generation;
       const loginUserId = this.resolveCurrentUserId();
-      if (loginUserId) this.authUserId = loginUserId;
+      this.authUserId = loginUserId || (generationChanged ? null : this.authUserId);
       this.pendingLoginRetry = false;
-      const isHttpTransport = (config.transport || "http") === "http";
-      if (isHttpTransport && !isAuthSessionActive(readAuthSession(), new Date())) return;
-      const context = this.loginReturnContext;
       this.pendingContextReload = false;
+      const isHttpTransport = (config.transport || "http") === "http";
+      if (isHttpTransport && !isAuthSessionActive(readAuthSession(), new Date())) {
+        // 登录未成功：保持登录提示，清旧敏感数据，不发起任何卡片请求。
+        this.rawPayload = null;
+        this.ownerView = false;
+        this.generatedAtMs = null;
+        this.receivedAtMs = null;
+        this.clearDeadlineTimer();
+        return Promise.resolve();
+      }
+      const context = this.loginReturnContext;
+      this.loginReturnContext = null;
       this.setData({
         mode: context.mode,
         sharerId: context.sharerId,
@@ -423,28 +437,28 @@ Page({
         selectedLeagueId: context.leagueId,
         selectedSeasonId: context.seasonId,
         selectedRoundId: context.roundId,
+        state: "loading",
+        card: null,
+        errorKind: "",
+        errorMessage: "",
       });
+      // 登录成功与 pending、换号合并为一次全量重载，发出前清相关标志。
       return this.loadCard();
     }
-    if (this.syncAuthContext()) {
-      this.hasShown = true;
-      return Promise.resolve();
-    }
-    const wasShown = this.hasShown;
-    this.hasShown = true;
+    if (this.syncAuthContext()) return Promise.resolve();
     if (this.pendingContextReload) {
       // 隐藏期间换号/换代次：返回时只按当前路由全量重载一次。
       this.pendingContextReload = false;
-      return this.loadCard();
+      return this.reloadRoute();
     }
     if (!wasShown) {
       // 首次 onShow 紧随 onLoad，首屏请求已经覆盖刷新需求，最多只补挂截止定时器。
-      if (this.data.state === "card") this.rerenderCard();
+      if (this.data.state === "card" && !this.syncOwnerView()) this.rerenderCard();
       return Promise.resolve();
     }
     if (this.data.state === "card") {
       // 先用估算的服务端时间重算截止状态，再静默刷新保持数据新鲜。
-      this.rerenderCard();
+      if (!this.syncOwnerView()) this.rerenderCard();
       return this.silentRefreshCard();
     }
     if (this.data.state === "loading") {
@@ -470,30 +484,85 @@ Page({
     return typeof readAuthUserId === "function" ? readAuthUserId() || "" : "";
   },
 
+  /** 本代次有效账号：实时账号优先，实时为空时沿用页面保留账号。 */
+  resolveEffectiveUserId() {
+    return this.resolveCurrentUserId() || this.authUserId || "";
+  },
+
+  /**
+   * 页面守卫通过后确认本人身份：缓存已是该值写零次，新确认值只写一次。
+   * 与页面保留身份或实时账号冲突时拒绝写入并返回 false。
+   */
+  confirmSelfIdentity(userId) {
+    const normalized = userId ? String(userId).trim() : "";
+    if (!normalized) return false;
+    const storedUserId = this.resolveCurrentUserId();
+    if (this.authUserId && this.authUserId !== normalized) return false;
+    if (storedUserId && storedUserId !== normalized) return false;
+    this.authUserId = normalized;
+    const context = this.requestContext;
+    if (context && this.ownsRequest(context)) context.authUserId = normalized;
+    if (storedUserId === normalized) return true;
+    if (typeof writeAuthUserId === "function") writeAuthUserId(normalized);
+    return true;
+  },
+
+  /**
+   * 按最新身份重算本人视角。只改视角，不复用旧响应重新 applyPayload。
+   * 返回 true 表示视角已变化并完成重绘。
+   */
+  syncOwnerView() {
+    if (this.unloaded || this.data.state !== "card" || !this.rawPayload) return false;
+    const payloadUserId = this.rawPayload.user_id ? String(this.rawPayload.user_id) : "";
+    const effectiveUserId = this.resolveEffectiveUserId();
+    const isOwner = this.data.mode === "preview"
+      || Boolean(effectiveUserId && payloadUserId === effectiveUserId);
+    if (isOwner === Boolean(this.ownerView)) return false;
+    this.ownerView = isOwner;
+    this.rerenderCard();
+    return true;
+  },
+
   /**
    * 统一校验登录代次与已知账号：代次变化或已知账号 A 变为非空 B 时作废旧上下文。
    * 同代次内 A 暂缺（续登录清缓存）仍记住 A；首次确认非空账号后再绑定。
    * 返回 true 表示已作废旧上下文（必要时已重载或置待重载）。
    */
   syncAuthContext() {
-    const generation = currentLoginGeneration();
-    const currentUserId = this.resolveCurrentUserId();
-    const generationChanged = generation !== this.loginGeneration;
+    const live = this.resolveLiveIdentity();
+    const generationChanged = live.generation !== this.loginGeneration;
     const accountChanged = Boolean(
-      currentUserId && this.authUserId && currentUserId !== this.authUserId,
+      live.userId && this.authUserId && live.userId !== this.authUserId,
     );
     if (!generationChanged && !accountChanged) {
-      if (currentUserId && !this.authUserId) this.authUserId = currentUserId;
+      if (live.userId && !this.authUserId) this.bindIdentity(live.userId);
       return false;
     }
-    this.loginGeneration = generation;
-    this.authUserId = currentUserId || (generationChanged ? null : this.authUserId);
-    this.invalidateAuthContext();
+    this.invalidateForIdentityChange(live);
+    return true;
+  },
+
+  resolveLiveIdentity() {
+    return {
+      generation: currentLoginGeneration(),
+      userId: this.resolveCurrentUserId(),
+    };
+  },
+
+  /** 首次确认非空身份：同步页面与本轮仍有效的请求上下文。缓存已是该值时零写入。 */
+  bindIdentity(userId) {
+    const normalized = userId ? String(userId).trim() : "";
+    if (!normalized) return false;
+    if (this.authUserId && this.authUserId !== normalized) return false;
+    this.authUserId = normalized;
+    const context = this.requestContext;
+    if (context && this.ownsRequest(context)) context.authUserId = normalized;
     return true;
   },
 
   /** 作废旧上下文：递增序号、清锁/队列/原始数据/展示卡/定时器并关闭分享菜单。 */
-  invalidateAuthContext() {
+  invalidateForIdentityChange(live) {
+    const generationChanged = live.generation !== this.loginGeneration;
     this.requestSerial += 1;
     this.requestContext = null;
     this.cardInFlight = false;
@@ -505,9 +574,19 @@ Page({
     this.receivedAtMs = null;
     this.clockFloorMs = null;
     this.clearDeadlineTimer();
-    if (this.data.mode === "picker") {
+    this.loginGeneration = live.generation;
+    if (live.userId) this.authUserId = live.userId;
+    else if (generationChanged) this.authUserId = null;
+    if (!this.canLoadRoute()) {
       this.pendingContextReload = false;
-      return;
+      this.setData({
+        state: "picker",
+        card: null,
+        errorKind: "",
+        errorMessage: "",
+      });
+      this.syncShareMenu();
+      return Promise.resolve();
     }
     this.setData({
       state: "loading",
@@ -516,12 +595,36 @@ Page({
       errorMessage: "",
     });
     this.syncShareMenu();
-    if (this.visible) {
+    return this.reloadRoute();
+  },
+
+  /** 路由完整性：picker 或联赛/赛季/规范化轮次任一缺失都不得发起卡片请求。 */
+  canLoadRoute() {
+    return this.data.state !== "picker"
+      && Boolean(this.data.selectedLeagueId)
+      && Boolean(this.data.selectedSeasonId)
+      && Boolean(this.data.selectedRoundId);
+  },
+
+  reloadRoute() {
+    if (this.unloaded) return Promise.resolve();
+    if (!this.canLoadRoute()) {
       this.pendingContextReload = false;
-      this.loadCard();
-    } else {
-      this.pendingContextReload = true;
+      this.setData({
+        state: "picker",
+        card: null,
+        errorKind: "",
+        errorMessage: "",
+      });
+      this.syncShareMenu();
+      return Promise.resolve();
     }
+    if (!this.visible) {
+      this.pendingContextReload = true;
+      return Promise.resolve();
+    }
+    this.pendingContextReload = false;
+    return this.loadCard();
   },
 
   /** 请求发起的上下文：序号 + 登录代次 + 账号 + 当前路由与卡片键。 */
@@ -539,43 +642,50 @@ Page({
     };
   },
 
-  /** 登录代次或已知账号在请求期间变化：不再信任该响应的任何写入。 */
-  isAuthContextChanged(context) {
-    if (!context) return false;
-    if (currentLoginGeneration() !== this.loginGeneration) return true;
-    const currentUserId = this.resolveCurrentUserId();
-    return Boolean(currentUserId && context.authUserId && currentUserId !== context.authUserId);
-  },
-
-  /** 卸载、序号、登录代次、卡片键不符时一律判定为失效上下文。 */
-  isContextCurrent(context) {
+  /**
+   * R05 只读归属检查：页面存活、同一请求上下文对象、序号、卡片键全部一致才拥有本次回调。
+   * 此阶段绝不改锁、队列、缓存、菜单、定时器或 setData。
+   */
+  ownsRequest(context) {
     if (!context || this.unloaded) return false;
+    if (context !== this.requestContext) return false;
     if (context.serial !== this.requestSerial) return false;
-    if (context.loginGeneration !== this.loginGeneration) return false;
     if (context.mode !== this.data.mode) return false;
     if (context.sharerId !== this.data.sharerId) return false;
     if (context.shareToken !== this.data.shareToken) return false;
     if (context.leagueId !== this.data.selectedLeagueId) return false;
     if (context.seasonId !== this.data.selectedSeasonId) return false;
     if (context.roundId !== this.data.selectedRoundId) return false;
-    const currentUserId = this.resolveCurrentUserId();
-    if (currentUserId && context.authUserId && currentUserId !== context.authUserId) return false;
     return true;
   },
 
-  /** 回调入口守卫：身份变化时作废旧上下文并重载，否则只放行当前序号。 */
+  /** 仅归属通过后比较请求、页面、实时三者的代次与已知非空身份。 */
+  isIdentityConflict(context, live) {
+    if (live.generation !== this.loginGeneration) return true;
+    if (live.generation !== context.loginGeneration) return true;
+    const identities = [context.authUserId, this.authUserId, live.userId]
+      .filter((value) => Boolean(value));
+    for (let index = 1; index < identities.length; index += 1) {
+      if (identities[index] !== identities[0]) return true;
+    }
+    return false;
+  },
+
+  /** 回调入口守卫：先只读判归属，再判身份；身份失效才作废旧上下文。 */
   guardContext(context) {
-    if (!context || this.unloaded) return false;
-    if (this.isAuthContextChanged(context)) {
-      this.syncAuthContext();
+    if (!this.ownsRequest(context)) return false;
+    const live = this.resolveLiveIdentity();
+    if (this.isIdentityConflict(context, live)) {
+      this.invalidateForIdentityChange(live);
       return false;
     }
-    return this.isContextCurrent(context);
+    return true;
   },
 
   /** 点击/转发前核对身份，失效时按当前上下文重载并拦截旧操作。 */
   ensureIdentityFresh() {
     if (this.syncAuthContext()) return false;
+    this.syncOwnerView();
     return true;
   },
 
@@ -626,7 +736,7 @@ Page({
     const session = readAuthSession();
     const sessionUserId = session && session.user_id ? String(session.user_id) : "";
     const storedUserId = typeof readAuthUserId === "function" ? readAuthUserId() : "";
-    const currentUserId = sessionUserId || storedUserId;
+    const currentUserId = sessionUserId || storedUserId || this.authUserId || "";
     const isOwner =
       this.data.mode === "preview" ||
       Boolean(currentUserId && payloadUserId === currentUserId);
@@ -725,7 +835,13 @@ Page({
     if (next === null) return;
     const delay = Math.min(Math.max(0, next - now), MAX_DEADLINE_TIMER_MS);
     const timer = setTimeout(() => {
+      // 只认当前句柄：被替换或已清理的旧定时器直接退出。
+      if (this.deadlineTimer !== timer) return;
       this.deadlineTimer = null;
+      if (this.unloaded || !this.visible || this.data.state !== "card") return;
+      // 重绘前核对身份：换号/换代次时走统一失效流程，不展示旧卡。
+      if (this.syncAuthContext()) return;
+      this.syncOwnerView();
       this.rerenderCard();
     }, delay);
     if (timer && typeof timer.unref === "function") timer.unref();
@@ -733,6 +849,19 @@ Page({
   },
 
   loadCard() {
+    if (this.unloaded) return Promise.resolve();
+    if (!this.canLoadRoute()) {
+      // 无参或缺参：保持 picker，不调用任何卡片服务。
+      this.pendingContextReload = false;
+      this.setData({
+        state: "picker",
+        card: null,
+        errorKind: "",
+        errorMessage: "",
+      });
+      this.syncShareMenu();
+      return Promise.resolve();
+    }
     this.clearDeadlineTimer();
     this.refreshPending = false;
     this.leftWhileLoading = false;
@@ -775,7 +904,12 @@ Page({
   failCard(errorMessage) {
     this.clearDeadlineTimer();
     this.rawPayload = null;
+    this.ownerView = false;
     this.refreshPending = false;
+    this.leftWhileLoading = false;
+    this.generatedAtMs = null;
+    this.receivedAtMs = null;
+    this.clockFloorMs = null;
     this.setData({
       state: "error",
       card: null,
@@ -795,9 +929,8 @@ Page({
         this.failCard("身份已变化，请重试");
         return undefined;
       }
-      if (this.data.mode === "preview" && payloadUserId && typeof writeAuthUserId === "function") {
-        writeAuthUserId(payloadUserId);
-        this.authUserId = payloadUserId;
+      if (this.data.mode === "preview" && payloadUserId) {
+        this.confirmSelfIdentity(payloadUserId);
       }
       this.applyPayload(payload, isOwner);
       const isHttpTransport = (config.transport || "http") === "http";
@@ -851,7 +984,8 @@ Page({
         return undefined;
       })
       .then(() => {
-        if (!this.isContextCurrent(context)) return;
+        // 只读归属：过期回调不得释放新请求的锁，也不得安排新定时器。
+        if (!this.ownsRequest(context)) return;
         this.cardInFlight = false;
         if (!this.visible) {
           // 页面隐藏时保留刷新需求，下次显示与正常刷新合并。
@@ -888,9 +1022,8 @@ Page({
         this.failCard("身份已变化，请重试");
         return;
       }
-      if (this.data.mode === "preview" && payloadUserId && typeof writeAuthUserId === "function") {
-        writeAuthUserId(payloadUserId);
-        this.authUserId = payloadUserId;
+      if (this.data.mode === "preview" && payloadUserId) {
+        this.confirmSelfIdentity(payloadUserId);
       }
       this.applyPayload(payload, isOwner);
       const isHttpTransport = (config.transport || "http") === "http";
@@ -937,40 +1070,46 @@ Page({
   async resolveOwnerIdentityFallback(payload, context) {
     if (!profileService || typeof profileService.getMyProfile !== "function") return;
     try {
-      const profileResult = await profileService.getMyProfile();
+      // 分享卡链路一律禁写，由页面守卫通过后自行确认身份。
+      const profileResult = await profileService.getMyProfile({ recordSelfIdentity: false });
       if (!this.guardContext(context)) return;
       if (!profileResult || profileResult.statusCode !== 200 || !profileResult.data) return;
       const myUserId = profileResult.data.user_id ? String(profileResult.data.user_id) : "";
       if (!myUserId) return;
       const payloadUserId = payload && payload.user_id ? String(payload.user_id) : "";
+      const storedUserId = this.resolveCurrentUserId();
       if (this.data.mode === "preview") {
         // 本人卡片与本机身份不一致：禁止写缓存或展示冲突预览，允许手动重试。
         if (myUserId !== payloadUserId) {
           this.failCard("身份已变化，请重试");
           return;
         }
-        if (typeof writeAuthUserId === "function") writeAuthUserId(myUserId);
-        this.authUserId = myUserId;
+        if (!this.confirmSelfIdentity(myUserId)) {
+          this.failCard("身份已变化，请重试");
+          return;
+        }
         this.ownerView = true;
         this.rerenderCard();
         return;
       }
-      if (this.authUserId && this.authUserId !== myUserId) {
-        // 补全身份与已确认账号冲突：作废旧上下文并按当前路由重载。
+      // 资料确认的本人身份与实时账号冲突：说明本机账号已切换，走 4.1 换号流程。
+      if (storedUserId && storedUserId !== myUserId) {
         this.syncAuthContext();
         return;
       }
-      if (typeof writeAuthUserId === "function") {
-        writeAuthUserId(myUserId);
+      // 资料与已确认账号冲突：丢弃这份资料，按已确认 ID 重算当前卡，不循环重载。
+      if (this.authUserId && this.authUserId !== myUserId) {
+        this.syncOwnerView();
+        return;
       }
-      this.authUserId = myUserId;
-      if (myUserId !== payloadUserId || this.data.state !== "card") return;
+      if (!this.confirmSelfIdentity(myUserId)) return;
+      if (this.data.state !== "card") return;
       const currentRawUserId = this.rawPayload && this.rawPayload.user_id
         ? String(this.rawPayload.user_id)
         : "";
-      if (currentRawUserId && currentRawUserId !== payloadUserId) return;
+      if (currentRawUserId !== payloadUserId) return;
       // 身份只改变视角：始终用最新原始响应重算，保留已补齐的喜爱球队资料。
-      this.ownerView = true;
+      this.ownerView = Boolean(payloadUserId && payloadUserId === this.resolveEffectiveUserId());
       this.rerenderCard();
     } catch (_error) {
       /* 身份补充失败时保持好友视角，不影响卡片展示 */
@@ -1181,6 +1320,8 @@ Page({
   },
 
   onRetry() {
+    // 手动重试前同样先同步身份：触发失效重载时结束本次手势。
+    if (this.syncAuthContext()) return Promise.resolve();
     return this.loadCard();
   },
 });

@@ -38,9 +38,19 @@ describe("miniprogram profile service", () => {
   it("keeps getMyProfile and updateMyProfile contracts intact", async () => {
     const { service, requestImpl } = loadProfileService();
     await service.getMyProfile();
+    await service.getMyProfile({ recordSelfIdentity: false });
     await service.updateMyProfile({ nickname: "Sky" });
-    expect(requestImpl).toHaveBeenNthCalledWith(1, { method: "GET", path: "/v1/profile/me" });
+    expect(requestImpl).toHaveBeenNthCalledWith(1, {
+      method: "GET",
+      path: "/v1/profile/me",
+      recordSelfIdentity: true,
+    });
     expect(requestImpl).toHaveBeenNthCalledWith(2, {
+      method: "GET",
+      path: "/v1/profile/me",
+      recordSelfIdentity: false,
+    });
+    expect(requestImpl).toHaveBeenNthCalledWith(3, {
       method: "POST",
       path: "/v1/profile/me",
       data: { nickname: "Sky" },

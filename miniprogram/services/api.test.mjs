@@ -12,6 +12,7 @@ function loadApi({ gatewayOrigin = "http://127.0.0.1:8787", URL, transport = "ht
   const callFunction = vi.fn();
   const warn = vi.fn();
   const store = new Map(Object.entries(stored));
+  const writes = [];
   const authModule = typeof auth === "function"
     ? auth({ store })
     : (auth || {
@@ -32,7 +33,7 @@ function loadApi({ gatewayOrigin = "http://127.0.0.1:8787", URL, transport = "ht
     cloud: { callFunction },
     getAccountInfoSync: () => ({ miniProgram: { envVersion } }),
     getStorageSync: (key) => store.get(key),
-    setStorageSync: (key, value) => store.set(key, value),
+    setStorageSync: (key, value) => { writes.push([key, value]); store.set(key, value); },
     removeStorageSync: (key) => store.delete(key),
   };
   const authStorageContext = {
@@ -56,7 +57,7 @@ function loadApi({ gatewayOrigin = "http://127.0.0.1:8787", URL, transport = "ht
     URLSearchParams: undefined,
   };
   runInNewContext(readFileSync(join(HERE, "api.js"), "utf8"), context, { filename: "api.js" });
-  return { api: context.module.exports, wxRequest, callFunction, warn, store, auth: authModule };
+  return { api: context.module.exports, wxRequest, callFunction, warn, store, writes, auth: authModule };
 }
 
 describe("mini program request URL compatibility", () => {
@@ -1002,5 +1003,246 @@ describe("HTTP 401 silent recovery", () => {
     expect(wxRequest).toHaveBeenCalledTimes(2);
     expect(wxRequest.mock.calls[0][0].header).toEqual({ Authorization: "Bearer stale-token" });
     expect(wxRequest.mock.calls[1][0].header).toEqual({});
+  });
+});
+
+describe("self identity recording (R01/T01)", () => {
+  const A = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const B = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+
+  function identityAuth({ generation = 0, ensureAuth } = {}) {
+    const state = { generation };
+    const auth = {
+      getLoginGeneration: () => state.generation,
+      clearAuth: vi.fn(),
+      ensureAuth: ensureAuth || vi.fn(() => Promise.resolve({ statusCode: 200 })),
+      recoverSession: vi.fn((staleToken) => {
+        auth.clearAuth(staleToken);
+        return Promise.resolve(auth.ensureAuth());
+      }),
+    };
+    return { auth, state };
+  }
+
+  function identityWrites(writes) {
+    return writes.filter(([key]) => key === "auth_user_id");
+  }
+
+  function respondHttp(wxRequest, index, body, statusCode = 200) {
+    wxRequest.mock.calls[index][0].success({
+      statusCode,
+      data: { data: body, request_id: `req-${index}` },
+    });
+  }
+
+  function respondCloud(callFunction, index, body, status = 200) {
+    callFunction.mock.calls[index][0].success({
+      result: { status, body: { data: body, request_id: `cloud-${index}` } },
+    });
+  }
+
+  it.each(["http", "cloud"])(
+    "stale preview response cannot overwrite a newer same-generation account (%s)",
+    async (transport) => {
+      const { auth, state } = identityAuth();
+      const loaded = loadApi({ transport, stored: { auth_user_id: A }, auth });
+      const pending = loaded.api.request({ method: "GET", path: "/v1/share-card/me" });
+      loaded.store.set("auth_user_id", B);
+      if (transport === "cloud") respondCloud(loaded.callFunction, 0, { user_id: A });
+      else respondHttp(loaded.wxRequest, 0, { user_id: A });
+      await expect(pending).resolves.toMatchObject({ statusCode: 200 });
+      expect(loaded.store.get("auth_user_id")).toBe(B);
+      expect(identityWrites(loaded.writes)).toHaveLength(0);
+      expect(state.generation).toBe(0);
+    },
+  );
+
+  it.each(["http", "cloud"])(
+    "stale profile response cannot overwrite a newer same-generation account (%s)",
+    async (transport) => {
+      const { auth } = identityAuth();
+      const loaded = loadApi({ transport, stored: { auth_user_id: A }, auth });
+      const pending = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+      loaded.store.set("auth_user_id", B);
+      if (transport === "cloud") respondCloud(loaded.callFunction, 0, { user_id: A });
+      else respondHttp(loaded.wxRequest, 0, { user_id: A });
+      await pending;
+      expect(loaded.store.get("auth_user_id")).toBe(B);
+      expect(identityWrites(loaded.writes)).toHaveLength(0);
+    },
+  );
+
+  it.each(["http", "cloud"])(
+    "refuses to write when the login generation changed before the response (%s)",
+    async (transport) => {
+      const { auth, state } = identityAuth();
+      const loaded = loadApi({ transport, stored: { auth_user_id: A }, auth });
+      const pending = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+      state.generation += 1;
+      if (transport === "cloud") respondCloud(loaded.callFunction, 0, { user_id: A });
+      else respondHttp(loaded.wxRequest, 0, { user_id: A });
+      await pending;
+      expect(loaded.store.get("auth_user_id")).toBe(A);
+      expect(identityWrites(loaded.writes)).toHaveLength(0);
+    },
+  );
+
+  it.each(["http", "cloud"])(
+    "an unknown start cannot adopt a response that conflicts with the current account (%s)",
+    async (transport) => {
+      const { auth } = identityAuth();
+      const loaded = loadApi({ transport, stored: { auth_user_id: B }, auth });
+      const pending = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+      if (transport === "cloud") respondCloud(loaded.callFunction, 0, { user_id: A });
+      else respondHttp(loaded.wxRequest, 0, { user_id: A });
+      await pending;
+      expect(loaded.store.get("auth_user_id")).toBe(B);
+      expect(identityWrites(loaded.writes)).toHaveLength(0);
+    },
+  );
+
+  it.each(["http", "cloud"])(
+    "reversed requests keep the newest account and write it only once (%s)",
+    async (transport) => {
+      const { auth } = identityAuth();
+      const loaded = loadApi({ transport, stored: { auth_user_id: A }, auth });
+      const first = loaded.api.request({ method: "GET", path: "/v1/share-card/me" });
+      loaded.store.set("auth_user_id", B);
+      const second = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+      if (transport === "cloud") {
+        respondCloud(loaded.callFunction, 1, { user_id: B });
+        respondCloud(loaded.callFunction, 0, { user_id: A });
+      } else {
+        respondHttp(loaded.wxRequest, 1, { user_id: B });
+        respondHttp(loaded.wxRequest, 0, { user_id: A });
+      }
+      await Promise.all([first, second]);
+      expect(loaded.store.get("auth_user_id")).toBe(B);
+      const writes = identityWrites(loaded.writes);
+      expect(writes).toHaveLength(1);
+      expect(writes[0][1]).toBe(B);
+    },
+  );
+
+  it.each(["http", "cloud"])("records a default self response exactly once (%s)", async (transport) => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({ transport, stored: { auth_user_id: A }, auth });
+    const pending = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+    if (transport === "cloud") respondCloud(loaded.callFunction, 0, { user_id: A });
+    else respondHttp(loaded.wxRequest, 0, { user_id: A });
+    await pending;
+    const writes = identityWrites(loaded.writes);
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).toBe(A);
+  });
+
+  it("still records session init by default and never records a receiver card path", async () => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({ stored: {}, auth });
+    const init = loaded.api.request({ method: "POST", path: "/v1/session/init", data: { nickname: "球友" } });
+    respondHttp(loaded.wxRequest, 0, { user_id: A }, 201);
+    await init;
+    expect(loaded.store.get("auth_user_id")).toBe(A);
+
+    const other = loaded.api.request({ method: "GET", path: `/v1/share-card/${B}`, auth: "optional" });
+    respondHttp(loaded.wxRequest, 1, { user_id: B });
+    await other;
+    expect(loaded.store.get("auth_user_id")).toBe(A);
+    expect(identityWrites(loaded.writes)).toHaveLength(1);
+  });
+
+  it("keeps recordSelfIdentity=false for share-service requests even when the id matches", async () => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({ stored: { auth_user_id: A }, auth });
+    const preview = loaded.api.request({
+      method: "GET",
+      path: "/v1/share-card/me",
+      recordSelfIdentity: false,
+    });
+    respondHttp(loaded.wxRequest, 0, { user_id: A });
+    await preview;
+    const profile = loaded.api.request({
+      method: "GET",
+      path: "/v1/profile/me",
+      recordSelfIdentity: false,
+    });
+    respondHttp(loaded.wxRequest, 1, { user_id: A });
+    await profile;
+    expect(identityWrites(loaded.writes)).toHaveLength(0);
+  });
+
+  it("preserves the write switch across 401 recovery replay", async () => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({
+      stored: { auth_user_id: A, auth_session: { access_token: "stale-token", expires_at: "2099-01-01T00:00:00.000Z" } },
+      auth,
+    });
+    loaded.api.setAccessTokenProvider(() => "stale-token");
+    const pending = loaded.api.request({
+      method: "GET",
+      path: "/v1/share-card/me",
+      recordSelfIdentity: false,
+    });
+    loaded.wxRequest.mock.calls[0][0].success({ statusCode: 401, data: { code: "UNAUTHORIZED", message: "需要重新登录" } });
+    await vi.waitFor(() => expect(loaded.wxRequest).toHaveBeenCalledTimes(2));
+    respondHttp(loaded.wxRequest, 1, { user_id: A });
+    await pending;
+    expect(identityWrites(loaded.writes)).toHaveLength(0);
+  });
+
+  it("records a default request once after a successful 401 recovery replay", async () => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({
+      stored: { auth_user_id: A, auth_session: { access_token: "stale-token", expires_at: "2099-01-01T00:00:00.000Z" } },
+      auth,
+    });
+    loaded.api.setAccessTokenProvider(() => "stale-token");
+    const pending = loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+    loaded.wxRequest.mock.calls[0][0].success({ statusCode: 401, data: { code: "UNAUTHORIZED", message: "需要重新登录" } });
+    await vi.waitFor(() => expect(loaded.wxRequest).toHaveBeenCalledTimes(2));
+    respondHttp(loaded.wxRequest, 1, { user_id: A });
+    await pending;
+    const writes = identityWrites(loaded.writes);
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).toBe(A);
+  });
+
+  it("never leaks the internal write switch into transport parameters", async () => {
+    const { auth } = identityAuth();
+    const httpLoaded = loadApi({ stored: { auth_user_id: A }, auth });
+    const httpPending = httpLoaded.api.request({
+      method: "GET",
+      path: "/v1/profile/me",
+      recordSelfIdentity: false,
+      query: { limit: 1 },
+    });
+    const httpOptions = httpLoaded.wxRequest.mock.calls[0][0];
+    expect(httpOptions).not.toHaveProperty("recordSelfIdentity");
+    expect(httpOptions.header).not.toHaveProperty("recordSelfIdentity");
+    expect(httpOptions.url).not.toContain("recordSelfIdentity");
+    respondHttp(httpLoaded.wxRequest, 0, { user_id: A });
+    await httpPending;
+
+    const cloudLoaded = loadApi({ transport: "cloud", stored: { auth_user_id: A }, auth });
+    const cloudPending = cloudLoaded.api.request({
+      method: "GET",
+      path: "/v1/profile/me",
+      recordSelfIdentity: false,
+    });
+    const cloudPayload = cloudLoaded.callFunction.mock.calls[0][0].data;
+    expect(cloudPayload).not.toHaveProperty("recordSelfIdentity");
+    respondCloud(cloudLoaded.callFunction, 0, { user_id: A });
+    await cloudPending;
+    expect(identityWrites(cloudLoaded.writes)).toHaveLength(0);
+  });
+
+  it("does not record when auth preparation fails before any business request", async () => {
+    const { auth } = identityAuth();
+    const loaded = loadApi({ stored: { auth_user_id: A }, auth });
+    loaded.api.setAuthPreparer(() => Promise.resolve({ statusCode: 401, code: "UNAUTHORIZED" }));
+    const result = await loaded.api.request({ method: "GET", path: "/v1/profile/me" });
+    expect(result.statusCode).toBe(401);
+    expect(loaded.wxRequest).not.toHaveBeenCalled();
+    expect(identityWrites(loaded.writes)).toHaveLength(0);
   });
 });

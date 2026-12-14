@@ -614,12 +614,6 @@ describe("match detail crowd card", () => {
     resolveSwitchedAccount({ statusCode: 201 });
     await accountPending;
     expect(accountCase.dirtyMarks).toEqual([]);
-
-    // 5) 标记可被真实工具消费：下一次预测页显示会走 dirty 刷新。
-    storage.set("auth_user_id", "user-a");
-    const dirtyUtil = loadCommonJs(join(HERE, "..", "..", "utils", "predictions-dirty.js"), {});
-    dirtyUtil.markPredictionsDirty({ userId: "user-a" });
-    expect(dirtyUtil.readPredictionsDirty("user-a")).toMatchObject({ pending: true, scope: "owned" });
   });
 
   it("[CR50-18] enters ready instead of sticking in loading when loginGeneration changes mid-request before next onShow", async () => {    let resolveOld;

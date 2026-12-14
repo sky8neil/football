@@ -1,9 +1,12 @@
 const { request } = require("./api.js");
 
-function getMyProfile() {
+function getMyProfile(options) {
+  // 分享卡身份补全使用禁写请求，由页面在身份守卫通过后决定是否记录。
+  const recordSelfIdentity = !(options && options.recordSelfIdentity === false);
   return request({
     method: "GET",
     path: "/v1/profile/me",
+    recordSelfIdentity,
   });
 }
 
