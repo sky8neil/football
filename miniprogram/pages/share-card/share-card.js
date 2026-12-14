@@ -10,6 +10,7 @@ const { presentTeam } = require("../../utils/team-presentation.js");
 const { findTeam } = require("../../utils/team-registry.js");
 const { PLACEHOLDER } = require("../../utils/logo-registry.js");
 const { isAuthSessionActive, readAuthSession, readAuthUserId, writeAuthUserId } = require("../../utils/auth-storage.js");
+const { normalizeRoundId } = require("../../utils/round-id.js");
 let profileService = null;
 try {
   profileService = require("../../services/profile.js");
@@ -45,13 +46,6 @@ function resolveFavoriteTeam(favoriteTeamId, isDeleted) {
     { findTeam, presentTeam, placeholder: PLACEHOLDER },
   );
   return team;
-}
-
-function normalizeRoundId(value) {
-  const text = readQueryValue(value);
-  if (!text) return null;
-  if (/^\d+$/.test(text)) return String(Number(text)).padStart(2, "0");
-  return text;
 }
 
 function pad2(value) {
@@ -383,9 +377,13 @@ Page({
     const userId = readQueryValue(options.user_id);
     const leagueId = readQueryValue(options.league_id);
     const seasonId = readQueryValue(options.season_id);
-    const roundId = normalizeRoundId(options.round_id);
     const shareToken = readQueryValue(options.share_token);
     const mode = userId ? "receiver" : "preview";
+    // 仅带签名的接收页保留单数字原文；无签名旧链接与预览入口仍补零。
+    const signedReceiver = mode === "receiver" && Boolean(shareToken);
+    const roundId = normalizeRoundId(options.round_id, {
+      preserveSingleDigit: signedReceiver,
+    });
     const hasAll = Boolean(leagueId && seasonId && roundId);
     this.setData({
       mode,
@@ -677,7 +675,7 @@ Page({
     return false;
   },
 
-  /** 回调入口守卫：先只读判归属，再判身份；身份失效才作废旧上下文。 */
+  /** 回调入口守卫：先只读判归属，再判身份，最后补齐当前已确认身份并重算视角。 */
   guardContext(context) {
     if (!this.ownsRequest(context)) return false;
     const live = this.resolveLiveIdentity();
@@ -685,6 +683,11 @@ Page({
       this.invalidateForIdentityChange(live);
       return false;
     }
+    const id = live.userId || this.authUserId || context.authUserId;
+    if (id && (!this.authUserId || !context.authUserId)) {
+      if (!this.bindIdentity(id)) return false;
+    }
+    this.syncOwnerView();
     return true;
   },
 
@@ -740,13 +743,12 @@ Page({
   resolveOwnerView(payload) {
     const payloadUserId = payload.user_id ? String(payload.user_id) : "";
     const session = readAuthSession();
-    const sessionUserId = session && session.user_id ? String(session.user_id) : "";
-    const storedUserId = typeof readAuthUserId === "function" ? readAuthUserId() : "";
-    const currentUserId = sessionUserId || storedUserId || this.authUserId || "";
+    // 只比较本代次有效身份；会话仅用于判断是否有效，不能覆盖已确认账号。
+    const effectiveUserId = this.resolveEffectiveUserId();
     const isOwner =
       this.data.mode === "preview" ||
-      Boolean(currentUserId && payloadUserId === currentUserId);
-    return { isOwner, payloadUserId, currentUserId, session };
+      Boolean(effectiveUserId && payloadUserId === effectiveUserId);
+    return { isOwner, payloadUserId, currentUserId: effectiveUserId, session };
   },
 
   /**
@@ -1121,7 +1123,8 @@ Page({
       this.ownerView = Boolean(payloadUserId && payloadUserId === this.resolveEffectiveUserId());
       this.rerenderCard();
     } catch (_error) {
-      /* 身份补充失败时保持好友视角，不影响卡片展示 */
+      // 资料请求真实 reject：先走身份守卫，已恢复的缓存身份立即重算视角。
+      this.guardContext(context);
     }
   },
 
@@ -1139,8 +1142,9 @@ Page({
         presentTeam,
         placeholder: PLACEHOLDER,
       });
-      if (!resolved) return;
+      // 身份守卫必须早于空值判断：换号后的 null 也不得继续动旧卡。
       if (!this.guardContext(context)) return;
+      if (!resolved) return;
       const currentCard = this.data.card;
       if (
         this.data.state !== "card" ||
@@ -1165,7 +1169,8 @@ Page({
         },
       });
     } catch (_error) {
-      /* 远端球队资料补全失败时保留兜底展示，不阻塞卡片 */
+      // 补全失败也要先判身份：换号时只负责清理与重载，不改锁/队列。
+      this.guardContext(context);
     }
   },
 

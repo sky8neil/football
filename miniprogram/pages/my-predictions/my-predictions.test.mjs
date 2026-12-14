@@ -161,6 +161,9 @@ function loadPage({ listMyPredictions, listMatches, listLeagueSeasons, getLoginG
   const authStorage = loadUtil("auth-storage.js", () => {
     throw new Error("auth-storage has no dependencies");
   });
+  const roundIdUtil = loadUtil("round-id.js", () => {
+    throw new Error("round-id has no dependencies");
+  });
   const predictionsDirty = loadUtil("predictions-dirty.js", (id) => {
     if (id === "./auth-storage.js") return authStorage;
     throw new Error(`Unexpected predictions-dirty require: ${id}`);
@@ -177,6 +180,7 @@ function loadPage({ listMyPredictions, listMatches, listLeagueSeasons, getLoginG
     if (id === "../../utils/prediction-history.js") return history;
     if (id === "../../utils/match-presentation.js") return matchPresentation;
     if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../utils/round-id.js") return roundIdUtil;
     if (id === "../../utils/predictions-dirty.js") return predictionsDirty;
     throw new Error(`Unexpected require: ${id}`);
   });
@@ -2366,5 +2370,79 @@ describe("my-predictions terminal cleanup matrix (F03)", () => {
     await loading;
     expect(loaded.page.data.state).not.toBe("unauthorized");
     expect(loaded.storage.get(DIRTY_KEY)).toEqual({ entries: { [USER_A]: 111 } });
+  });
+});
+
+describe("my-predictions round choices (R17)", () => {
+  function catalogWithRounds(roundIds) {
+    return vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [{
+          league_id: "premier_league",
+          season_id: "2026_2027",
+          season_label: "2026/27",
+          round_ids: roundIds,
+        }],
+      },
+    }));
+  }
+
+  it("keeps 01, 001 and 0001 as three catalog candidates and navigates by index", async () => {
+    const loaded = loadPage({ listLeagueSeasons: catalogWithRounds(["01", "001", "0001"]) });
+    await loaded.page.onLoad();
+    expect(loaded.page.data.roundsBySeason["premier_league|2026_2027"]).toEqual(["01", "001", "0001"]);
+
+    loaded.page.onShareLeagueChange({ detail: { value: "1" } });
+    loaded.page.onShareSeasonChange({ detail: { value: "1" } });
+    expect(loaded.page.data.shareRoundOptions).toHaveLength(4);
+
+    loaded.page.onShareRoundChange({ detail: { value: "2" } });
+    expect(loaded.page.data.shareRoundId).toBe("001");
+    loaded.page.onShareConfirm();
+    const url = loaded.navs.at(-1)[1];
+    expect(url).toContain("round_id=001");
+    expect(url).not.toContain("round_id=1&");
+  });
+
+  it("builds distinct quick choices from records and uses the dataset round id", async () => {
+    const listMyPredictions = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        items: [
+          prediction({ prediction_id: "p-1", round_id: "01" }),
+          prediction({ prediction_id: "p-2", round_id: "001" }),
+          prediction({ prediction_id: "p-3", round_id: "0001" }),
+        ],
+        page: { has_more: false, next_cursor: null },
+      },
+    }));
+    const loaded = loadPage({
+      listMyPredictions,
+      listLeagueSeasons: catalogWithRounds(["01", "001", "0001"]),
+    });
+    await loaded.page.onLoad();
+    loaded.page.onShareCardTap();
+    expect(loaded.page.data.shareRoundChoices).toHaveLength(3);
+    const keys = loaded.page.data.shareRoundChoices.map((choice) => choice.roundId);
+    expect(keys).toEqual(["01", "001", "0001"]);
+
+    loaded.page.onShareChoiceTap({
+      currentTarget: {
+        dataset: { leagueId: "premier_league", seasonId: "2026_2027", roundId: "0001" },
+      },
+    });
+    expect(loaded.navs.at(-1)[1]).toContain("round_id=0001");
+  });
+
+  it("does not write numeric values back into selected or navigated rounds", async () => {
+    const loaded = loadPage({ listLeagueSeasons: catalogWithRounds(["01", "001", "0001"]) });
+    await loaded.page.onLoad();
+    loaded.page.onShareLeagueChange({ detail: { value: "1" } });
+    loaded.page.onShareSeasonChange({ detail: { value: "1" } });
+    loaded.page.onShareRoundChange({ detail: { value: "3" } });
+    expect(loaded.page.data.shareRoundId).toBe("0001");
+    loaded.page.navigateToShareCard("premier_league", "2026_2027", "0001");
+    expect(loaded.navs.at(-1)[1]).toContain("round_id=0001");
   });
 });

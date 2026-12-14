@@ -920,4 +920,48 @@ describe("ShareCardQueryService", () => {
       round_id: "01",
     }, "any")).toBe(false);
   });
+  it("[R17] 001 凭证只对 001 生效，编号不去前导零", async () => {
+    const repo = new InMemoryRepository();
+    const user = makeUser();
+    await repo.users.insert(user);
+    const closed01 = makeMatch({ round_id: "01" });
+    const open001 = makeMatch({
+      round_id: "001",
+      kickoff_at: new Date(NOW.getTime() + 60 * 60 * 1000),
+      prediction_deadline_at: new Date(NOW.getTime() + 50 * 60 * 1000),
+      prediction_closed_at: null,
+      match_status: "scheduled",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+    });
+    await repo.matches.insert(closed01);
+    await repo.matches.insert(open001);
+    await repo.predictions.insert(makePrediction(user.user_id, open001.match_id));
+
+    const service = new ShareCardQueryService(repo, TEST_SHARE_SECRET);
+    const me = await service.getShareCard(user.user_id, {
+      league_id: "premier_league",
+      season_id: MVP_SEASON.season_id,
+      round_id: "001",
+    }, NOW);
+    expect(me.round_id).toBe("001");
+    expect(me.share_token).toEqual(expect.any(String));
+
+    const ok = await service.getPublicShareCard(user.user_id, {
+      league_id: "premier_league",
+      season_id: MVP_SEASON.season_id,
+      round_id: "001",
+    }, { shareToken: me.share_token, serverNow: NOW });
+    expect(ok.share_token).toBe(me.share_token);
+    expect(ok.matches.map((match) => match.match_id)).toContain(open001.match_id);
+
+    const crossRound = await service.getPublicShareCard(user.user_id, {
+      league_id: "premier_league",
+      season_id: MVP_SEASON.season_id,
+      round_id: "01",
+    }, { shareToken: me.share_token, serverNow: NOW });
+    expect(crossRound.share_token).toBeNull();
+  });
+
 });

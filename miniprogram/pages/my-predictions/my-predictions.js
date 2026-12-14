@@ -8,6 +8,7 @@ const { presentTeam } = require("../../utils/team-presentation.js");
 const { groupPredictionsByWeek } = require("../../utils/prediction-history.js");
 const { formatRound, formatKickoff, formatLeagueName } = require("../../utils/match-presentation.js");
 const { readAuthUserId } = require("../../utils/auth-storage.js");
+const { normalizeRoundId } = require("../../utils/round-id.js");
 const {
   readPredictionsDirty,
   isPredictionsDirtyUnchanged,
@@ -68,14 +69,6 @@ function resolveHistoryTeam(teamObj, teamId) {
 const SHARE_LEAGUE_PLACEHOLDER = "选择联赛";
 const SHARE_SEASON_PLACEHOLDER = "选择赛季";
 const SHARE_ROUND_PLACEHOLDER = "选择轮次";
-
-function normalizeRoundId(value) {
-  if (value === null || value === undefined) return null;
-  const text = String(value).trim();
-  if (!text) return null;
-  if (/^\d+$/.test(text)) return String(Number(text)).padStart(2, "0");
-  return text;
-}
 
 function sortedRounds(roundIds) {
   if (!Array.isArray(roundIds)) return [];

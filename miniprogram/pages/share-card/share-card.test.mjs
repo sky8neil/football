@@ -151,6 +151,7 @@ function loadPage({
   getShareCardForUser,
   getMyProfile,
   listTeams,
+  teamsRemote,
   stored,
   pages,
   transport = "http",
@@ -178,6 +179,9 @@ function loadPage({
     }
     throw new Error(`Unexpected require: ${id}`);
   });
+  if (typeof teamsRemote === "function") {
+    teamsService.resolveFavoriteTeamRemote = teamsRemote;
+  }
   const matchPresentation = loadUtil("match-presentation.js", () => {
     throw new Error("match-presentation has no dependencies");
   });
@@ -196,6 +200,9 @@ function loadPage({
   const authStorage = loadUtil("auth-storage.js", () => {
     throw new Error("auth-storage has no dependencies");
   });
+  const roundIdUtil = loadUtil("round-id.js", () => {
+    throw new Error("round-id has no dependencies");
+  });
   const config = capturePageConfig((id) => {
     if (id === "../../config.js") return { transport };
     if (id === "../../services/share-card.js") {
@@ -210,6 +217,7 @@ function loadPage({
     if (id === "../../utils/team-registry.js") return teamRegistry;
     if (id === "../../utils/logo-registry.js") return logoRegistry;
     if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../utils/round-id.js") return roundIdUtil;
     if (id === "../../services/auth.js") return authStub;
     throw new Error(`Unexpected require: ${id}`);
   });
@@ -1863,6 +1871,9 @@ function integratedPage({ transport = "http", stored } = {}) {
   const authStorage = loadUtil("auth-storage.js", () => {
     throw new Error("auth-storage has no dependencies");
   });
+  const roundIdUtil = loadUtil("round-id.js", () => {
+    throw new Error("round-id has no dependencies");
+  });
   const config = {
     transport,
     gatewayOrigin: "https://api.example.com",
@@ -1878,6 +1889,7 @@ function integratedPage({ transport = "http", stored } = {}) {
   });
   const shareService = loadCommonJs(join(ROOT, "services", "share-card.js"), (id) => {
     if (id === "./api.js") return api;
+    if (id === "../utils/round-id.js") return roundIdUtil;
     throw new Error(`Unexpected share-card require: ${id}`);
   });
   const profileService = loadCommonJs(join(ROOT, "services", "profile.js"), (id) => {
@@ -1913,6 +1925,7 @@ function integratedPage({ transport = "http", stored } = {}) {
     if (id === "../../utils/team-registry.js") return teamRegistry;
     if (id === "../../utils/logo-registry.js") return logoRegistry;
     if (id === "../../utils/auth-storage.js") return authStorage;
+    if (id === "../../utils/round-id.js") return roundIdUtil;
     if (id === "../../services/auth.js") return auth;
     throw new Error(`Unexpected page require: ${id}`);
   });
@@ -1946,7 +1959,7 @@ function settleRequest(stub, index, { status = 200, data, code, message } = {}) 
   });
 }
 
-function integratedMatch() {
+function integratedMatch(overrides = {}) {
   return {
     match_id: "match-open",
     home_team: { team_id: "t-home", name: "Home FC", name_zh: "主队", logo_url: null },
@@ -1962,6 +1975,7 @@ function integratedMatch() {
     match_score: null,
     wdl_hit: null,
     exact_hit: null,
+    ...overrides,
   };
 }
 
@@ -2476,5 +2490,590 @@ describe("share-card silent reject and follow-up review fixes (R09/R11/R12)", ()
     expect(loaded.page.data.card).toBeNull();
     expect(loaded.shareMenus.at(-1)[0]).toBe("hideShareMenu");
     expect(loaded.requests).toHaveLength(1);
+  });
+});
+
+describe("share-card round id transport (R17)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function requestRoundId(stub, index) {
+    const entry = stub.requests[index];
+    if (entry.kind === "cloud") return entry.options.data.query.round_id;
+    const url = new URL(entry.options.url);
+    return url.searchParams.get("round_id");
+  }
+
+  it.each(["http", "cloud"])("signed receiver keeps 001 and single-digit credentials (%s)", async (transport) => {
+    for (const roundId of ["001", "1"]) {
+      const loaded = integratedPage({ transport, stored: {} });
+      const loading = loaded.page.onLoad({
+        user_id: SHARER_ID,
+        ...QUERY,
+        round_id: roundId,
+        share_token: `sig-${roundId}`,
+      });
+      settleRequest(loaded, 0, { data: shareCardData({ user_id: SHARER_ID, round_id: roundId }) });
+      await loading;
+      expect(loaded.page.data.selectedRoundId).toBe(roundId);
+      expect(requestRoundId(loaded, 0)).toBe(roundId);
+    }
+  });
+
+  it.each(["http", "cloud"])("unsigned previews only pad exact single digits (%s)", async (transport) => {
+    for (const [input, expected] of [["1", "01"], ["001", "001"], ["0001", "0001"]]) {
+      const loaded = integratedPage({ transport, stored: {} });
+      const loading = loaded.page.onLoad({ ...QUERY, round_id: input });
+      settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_A, round_id: expected }) });
+      await loading;
+      expect(loaded.page.data.selectedRoundId).toBe(expected);
+      expect(requestRoundId(loaded, 0)).toBe(expected);
+    }
+  });
+
+  it.each(["http", "cloud"])("keeps the signed round across silent refresh and login return (%s)", async (transport) => {
+    const loaded = integratedPage({ transport, stored: { auth_user_id: USER_A } });
+    const loading = loaded.page.onLoad({
+      user_id: SHARER_ID,
+      ...QUERY,
+      round_id: "001",
+      share_token: "sig-001",
+    });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: SHARER_ID, round_id: "001" }) });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    settleRequest(loaded, 1, { status: 401, code: "UNAUTHORIZED", message: "需要重新登录" });
+    await show;
+    loaded.page.onLoginTap();
+    loaded.store.set(AUTH_SESSION_STORAGE_KEY, ACTIVE_SESSION);
+    loaded.store.set("auth_user_id", SHARER_ID);
+    const loginShow = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(3);
+    expect(requestRoundId(loaded, 2)).toBe("001");
+    settleRequest(loaded, 2, { data: shareCardData({ user_id: SHARER_ID, round_id: "001" }) });
+    await loginShow;
+    expect(loaded.page.data.selectedRoundId).toBe("001");
+  });
+
+  it("keeps 001 through catalog preview, forwarding, receiver and a second forward", async () => {
+    const preview = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = preview.page.onLoad({ ...QUERY, round_id: "001" });
+    settleRequest(preview, 0, {
+      data: shareCardData({ user_id: USER_A, round_id: "001", share_token: "sig-001" }),
+    });
+    await loading;
+    expect(requestRoundId(preview, 0)).toBe("001");
+
+    const firstShare = preview.page.onShareAppMessage();
+    expect(firstShare.path).toContain("round_id=001");
+    const queryString = firstShare.path.split("?")[1];
+    const receiver = integratedPage({ stored: {} });
+    const receiverLoading = receiver.page.onLoad(
+      Object.fromEntries(new URLSearchParams(queryString)),
+    );
+    settleRequest(receiver, 0, {
+      data: shareCardData({ user_id: USER_A, round_id: "001", share_token: "sig-001" }),
+    });
+    await receiverLoading;
+    expect(receiver.page.data.mode).toBe("receiver");
+    expect(requestRoundId(receiver, 0)).toBe("001");
+
+    const secondShare = receiver.page.onShareAppMessage();
+    expect(secondShare.path).toContain("round_id=001");
+  });
+
+  it.each(["http", "cloud"])("invalid long numeric rounds make zero network calls (%s)", async (transport) => {
+    const loaded = integratedPage({ transport, stored: {} });
+    await loaded.page.onLoad({ ...QUERY, round_id: "12345" });
+    expect(loaded.requests).toHaveLength(0);
+    expect(loaded.page.data.state).toBe("error");
+    expect(loaded.page.data.errorKind).toBe("badParams");
+  });
+});
+
+describe("share-card first identity confirmation and temporary account loss (R15)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function receiverPayload(overrides = {}) {
+    return shareCardData({
+      user_id: SHARER_ID,
+      display_name: "Sharer",
+      matches: [integratedMatch()],
+      ...overrides,
+    });
+  }
+
+  it("a first-page response confirms the in-flight request and page identity in place", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 0, { data: receiverPayload() });
+    await loading;
+
+    expect(loaded.page.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.requestContext.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.requests).toHaveLength(1);
+  });
+
+  it("a silent response confirms the request and page identity without a new card request", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, { data: receiverPayload() });
+    await loading;
+    expect(loaded.page.ownerView).toBe(false);
+
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 1, { data: receiverPayload() });
+    await show;
+
+    expect(loaded.page.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.requestContext.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.requests).toHaveLength(2);
+  });
+
+  it("keeps the confirmed owner after the cache is removed and never pre-fills either tap", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 0, { data: receiverPayload() });
+    await loading;
+
+    loaded.store.delete("auth_user_id");
+    loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(loaded.navs.at(-1)[1]).toBe("/pages/match-detail/match-detail?match_id=match-open");
+    loaded.page.onFollowTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(loaded.navs.at(-1)[1]).toBe("/pages/match-detail/match-detail?match_id=match-open");
+    expect(loaded.requests).toHaveLength(1);
+  });
+
+  it("A to empty keeps ownership; A to empty to B clears once and reloads once", async () => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 0, { data: receiverPayload() });
+    await loading;
+
+    loaded.store.delete("auth_user_id");
+    await loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(1);
+    expect(loaded.page.ownerView).toBe(true);
+
+    loaded.store.set("auth_user_id", USER_B);
+    await loaded.page.onShow();
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.cardInFlight).toBe(true);
+  });
+
+  it("a confirmed friend keeps pre-fill before the deadline but not after it", async () => {
+    const friendOpen = integratedPage({ stored: { auth_user_id: USER_A } });
+    const loading = friendOpen.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(friendOpen, 0, { data: receiverPayload() });
+    await loading;
+    expect(friendOpen.page.data.card.matches[0].canFollow).toBe(true);
+    friendOpen.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(friendOpen.navs.at(-1)[1]).toBe(
+      "/pages/match-detail/match-detail?match_id=match-open&prefill_home=2&prefill_away=1",
+    );
+
+    const friendClosed = integratedPage({ stored: { auth_user_id: USER_A } });
+    const closedLoading = friendClosed.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(friendClosed, 0, {
+      data: receiverPayload({
+        matches: [integratedMatch({ prediction_deadline_at: "2026-11-15T14:00:00.000Z" })],
+      }),
+    });
+    await closedLoading;
+    expect(friendClosed.page.data.card.matches[0].canFollow).toBe(false);
+    friendClosed.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(friendClosed.navs.at(-1)[1]).toBe("/pages/match-detail/match-detail?match_id=match-open");
+  });
+
+  it("preview mode always keeps the owner view", async () => {
+    const loaded = integratedPage({ stored: { auth_user_id: USER_B } });
+    const loading = loaded.page.onLoad({ ...QUERY });
+    settleRequest(loaded, 0, { data: shareCardData({ user_id: USER_B, matches: [integratedMatch()] }) });
+    await loading;
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+  });
+});
+
+describe("share-card recovered identity with failed profile (R16)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function openReceiverProfile() {
+    const loaded = integratedPage({ stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+    loaded.store.set("auth_user_id", SHARER_ID);
+    return loaded;
+  }
+
+  const PROFILE_RESULTS = [
+    { label: "200 A conflict", result: { data: { user_id: USER_A } } },
+    { label: "200 B", result: { data: { user_id: SHARER_ID } } },
+    { label: "200 no data", result: { data: undefined } },
+    { label: "200 missing user_id", result: { data: {} } },
+    { label: "401", result: { status: 401, code: "UNAUTHORIZED", message: "需要重新登录" } },
+    { label: "429", result: { status: 429, code: "RATE_LIMITED", message: "太频繁" } },
+    { label: "500", result: { status: 500, code: "SERVER_ERROR", message: "boom" } },
+    { label: "network fail", result: { status: 0, code: "NETWORK_ERROR", message: "网络异常" } },
+  ];
+
+  it.each(PROFILE_RESULTS)("$label keeps the recovered cache identity and recomputes owner view", async ({ result }) => {
+    const loaded = await openReceiverProfile();
+    settleRequest(loaded, 1, result);
+    await flushMicrotasks();
+
+    expect(loaded.store.get("auth_user_id")).toBe(SHARER_ID);
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(loaded.page.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.requestContext.authUserId).toBe(SHARER_ID);
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(loaded.requests).toHaveLength(2);
+
+    loaded.page.onMatchTap({ currentTarget: { dataset: { matchId: "match-open" } } });
+    expect(loaded.navs.at(-1)[1]).toBe("/pages/match-detail/match-detail?match_id=match-open");
+  });
+
+  it("a real profile reject with a recovered cache identity recomputes owner view", async () => {
+    let rejectProfile = null;
+    const getMyProfile = vi.fn(() => new Promise((_resolve, reject) => {
+      rejectProfile = reject;
+    }));
+    const loaded = loadPage({
+      getShareCardForUser: vi.fn(async () => ({
+        statusCode: 200,
+        data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+      })),
+      getMyProfile,
+      stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION },
+    });
+    await loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    await vi.waitFor(() => expect(rejectProfile).toBeTypeOf("function"));
+    loaded.store.set("auth_user_id", SHARER_ID);
+    rejectProfile(new Error("network"));
+    await vi.waitFor(() => expect(loaded.page.ownerView).toBe(true));
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(identityWriteCount(loaded)).toBe(0);
+    expect(getMyProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it("an unknown cache with a failed profile stays friend-viewed", async () => {
+    const loaded = integratedPage({ stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+    settleRequest(loaded, 1, { status: 500, code: "SERVER_ERROR" });
+    await flushMicrotasks();
+    expect(loaded.store.get("auth_user_id")).toBeUndefined();
+    expect(loaded.page.ownerView).toBe(false);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(true);
+  });
+
+  it("an unknown cache with a valid profile writes once and recomputes immediately", async () => {
+    const loaded = integratedPage({ stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION } });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(2));
+    settleRequest(loaded, 1, { data: { user_id: SHARER_ID } });
+    await flushMicrotasks();
+    expect(loaded.store.get("auth_user_id")).toBe(SHARER_ID);
+    expect(identityWriteCount(loaded)).toBe(1);
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+  });
+
+  it("a previously confirmed A with a live B reloads instead of keeping the card", async () => {
+    const loaded = await openReceiverProfile();
+    loaded.page.onShow();
+    loaded.page.authUserId = USER_A;
+    loaded.store.set("auth_user_id", USER_B);
+    settleRequest(loaded, 1, { data: { user_id: SHARER_ID } });
+    await vi.waitFor(() => expect(loaded.requests).toHaveLength(3));
+    expect(loaded.page.data.card).toBeNull();
+    expect(loaded.page.cardInFlight).toBe(true);
+  });
+
+  it.each([
+    { label: "429", result: { status: 429, code: "RATE_LIMITED", message: "太频繁" } },
+    { label: "500", result: { status: 500, code: "SERVER_ERROR", message: "boom" } },
+  ])("a silent $label after external first confirmation keeps the owner view", async ({ result }) => {
+    const loaded = integratedPage({ stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    settleRequest(loaded, 0, {
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(loaded.requests).toHaveLength(2);
+    loaded.store.set("auth_user_id", SHARER_ID);
+    settleRequest(loaded, 1, result);
+    await show;
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(loaded.requests).toHaveLength(2);
+    expect(loaded.page.deadlineTimer !== undefined).toBe(true);
+  });
+
+  it("a silent real reject after external first confirmation keeps the owner view", async () => {
+    const deferred = [];
+    const getShareCardForUser = vi.fn(() => new Promise((resolve, reject) => {
+      deferred.push({ resolve, reject });
+    }));
+    const loaded = loadPage({ getShareCardForUser, stored: {} });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    deferred[0].resolve({
+      statusCode: 200,
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [integratedMatch()] }),
+    });
+    await loading;
+    loaded.page.onShow();
+    loaded.page.onHide();
+    const show = loaded.page.onShow();
+    expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+    loaded.store.set("auth_user_id", SHARER_ID);
+    deferred[1].reject(new Error("network"));
+    await show;
+    expect(loaded.page.ownerView).toBe(true);
+    expect(loaded.page.data.card.matches[0].canFollow).toBe(false);
+    expect(getShareCardForUser).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("share-card favorite team and profile completion guards (R14)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function hydrationPayload(overrides = {}) {
+    return shareCardData({
+      user_id: USER_A,
+      display_name: "A",
+      favorite_team_id: "team-remote-x",
+      matches: [],
+      ...overrides,
+    });
+  }
+
+  function createHydrationEnv(path) {
+    const deferred = [];
+    let generation = 0;
+    let resolveTeams;
+    let resolveRemote;
+    let rejectRemote;
+    const getMyShareCard = vi.fn(() => new Promise((resolve, reject) => {
+      deferred.push({ resolve, reject });
+    }));
+    const listTeams = path === "http-500"
+      ? vi.fn(() => new Promise((resolve) => { resolveTeams = resolve; }))
+      : vi.fn(async () => ({ statusCode: 200, data: { items: [] } }));
+    const teamsRemote = path === "null"
+      ? vi.fn(() => new Promise((resolve) => { resolveRemote = resolve; }))
+      : path === "reject"
+        ? vi.fn(() => new Promise((_resolve, reject) => { rejectRemote = reject; }))
+        : path === "success"
+          ? vi.fn(async () => ({
+            favoriteTeamId: "team-remote-x",
+            favoriteTeamText: "远端队",
+            favoriteTeamLogo: "",
+          }))
+          : undefined;
+    const loaded = loadPage({
+      getMyShareCard,
+      listTeams,
+      teamsRemote,
+      stored: { auth_user_id: USER_A },
+      authService: { getLoginGeneration: () => generation },
+    });
+    return {
+      loaded,
+      deferred,
+      getMyShareCard,
+      settleTeams() {
+        if (path === "http-500") resolveTeams({ statusCode: 500, code: "SERVER_ERROR" });
+        else if (path === "null") resolveRemote(null);
+        else if (path === "reject") rejectRemote(new Error("network"));
+      },
+      bumpGeneration() { generation += 1; },
+    };
+  }
+
+  async function startHydration(env) {
+    const loading = env.loaded.page.onLoad({ ...QUERY });
+    env.deferred[0].resolve({ statusCode: 200, data: hydrationPayload() });
+    await vi.waitFor(() => expect(env.loaded.page.data.state).toBe("card"));
+    await flushMicrotasks();
+    env.loaded.page.onShow();
+  }
+
+  const IDENTITY_MODES = [
+    { label: "same-generation A to B", mode: "account" },
+    { label: "generation change with the same id", mode: "generation" },
+  ];
+  const FAILURE_PATHS = ["http-500", "null", "reject"];
+  const identityCases = [];
+  for (const path of FAILURE_PATHS) {
+    for (const identity of IDENTITY_MODES) {
+      for (const visibility of ["visible", "hidden"]) identityCases.push({ path, identity, visibility });
+    }
+  }
+
+  it.each(identityCases)("$path / $identity.label / $visibility invalidates the old card and reloads once", async ({ path, identity, visibility }) => {
+    const env = createHydrationEnv(path);
+    await startHydration(env);
+    expect(env.getMyShareCard).toHaveBeenCalledTimes(1);
+
+    if (visibility === "hidden") env.loaded.page.onHide();
+    if (identity.mode === "account") env.loaded.store.set("auth_user_id", USER_B);
+    else env.bumpGeneration();
+    env.settleTeams();
+    await flushMicrotasks();
+
+    if (visibility === "hidden") {
+      await vi.waitFor(() => expect(env.loaded.page.data.card).toBeNull());
+      expect(env.getMyShareCard).toHaveBeenCalledTimes(1);
+      expect(env.loaded.page.pendingContextReload).toBe(true);
+      expect(env.loaded.page.cardInFlight).toBe(false);
+      env.loaded.page.onShow();
+    }
+    await vi.waitFor(() => expect(env.getMyShareCard).toHaveBeenCalledTimes(2));
+    expect(env.loaded.page.data.card).toBeNull();
+    expect(env.loaded.page.data.state).toBe("loading");
+    expect(env.loaded.page.cardInFlight).toBe(true);
+    expect(env.loaded.page.pendingContextReload).toBe(false);
+    expect(env.loaded.page.rawPayload).toBeNull();
+    expect(env.loaded.page.ownerView).toBe(false);
+    expect(env.loaded.page.deadlineTimer).toBeNull();
+    expect(env.loaded.shareMenus.at(-1)[0]).toBe("hideShareMenu");
+
+    const expectedName = identity.mode === "account" ? "B" : "A";
+    const expectedId = identity.mode === "account" ? USER_B : USER_A;
+    env.deferred[1].resolve({
+      statusCode: 200,
+      data: hydrationPayload({ user_id: expectedId, display_name: expectedName }),
+    });
+    await vi.waitFor(() => expect(env.loaded.page.data.card?.displayName).toBe(expectedName));
+    expect(env.loaded.page.cardInFlight).toBe(false);
+  });
+
+  const sameAccountPaths = [...FAILURE_PATHS, "success"];
+  it.each(sameAccountPaths)("$path without an identity change keeps the card and placeholder data", async (path) => {
+    const env = createHydrationEnv(path);
+    await startHydration(env);
+    env.settleTeams();
+    await flushMicrotasks();
+    expect(env.getMyShareCard).toHaveBeenCalledTimes(1);
+    expect(env.loaded.page.data.state).toBe("card");
+    expect(env.loaded.page.data.card).not.toBeNull();
+    expect(env.loaded.page.cardInFlight).toBe(false);
+    if (path === "success") {
+      expect(env.loaded.page.data.card.favoriteTeamText).toBe("远端队");
+    }
+  });
+
+  const stalePaths = ["success", "null", "reject"];
+  const staleCases = [];
+  for (const path of stalePaths) for (const action of ["stale", "unload"]) staleCases.push({ path, action });
+
+  it.each(staleCases)("$path callback after $action has zero side effects", async ({ path, action }) => {
+    const env = createHydrationEnv(path);
+    await startHydration(env);
+    let nextCard;
+    if (action === "stale") {
+      nextCard = env.loaded.page.onRetry();
+      expect(env.getMyShareCard).toHaveBeenCalledTimes(2);
+    } else {
+      env.loaded.page.onUnload();
+    }
+    const setData = vi.spyOn(env.loaded.page, "setData");
+    const writes = env.loaded.writes.length;
+    const menus = env.loaded.shareMenus.length;
+    env.settleTeams();
+    await flushMicrotasks();
+    expect(setData).not.toHaveBeenCalled();
+    expect(env.loaded.writes.length).toBe(writes);
+    expect(env.loaded.shareMenus.length).toBe(menus);
+    expect(env.getMyShareCard).toHaveBeenCalledTimes(action === "stale" ? 2 : 1);
+    if (action === "stale") {
+      expect(env.loaded.page.cardInFlight).toBe(true);
+      env.deferred[1].resolve({ statusCode: 200, data: hydrationPayload({ display_name: "New" }) });
+      await vi.waitFor(() => expect(env.loaded.page.data.state).toBe("card"));
+    }
+  });
+
+  it.each([
+    { label: "visible", hidden: false, expectedCalls: 2 },
+    { label: "hidden", hidden: true, expectedCalls: 1 },
+  ])("a real profile reject with a generation change is invalidated ($label)", async ({ hidden, expectedCalls }) => {
+    let generation = 0;
+    let rejectProfile;
+    let resolveCard;
+    const getShareCardForUser = vi.fn(() => new Promise((resolve) => {
+      resolveCard = resolve;
+    }));
+    const getMyProfile = vi.fn(() => new Promise((_resolve, reject) => {
+      rejectProfile = reject;
+    }));
+    const loaded = loadPage({
+      getShareCardForUser,
+      getMyProfile,
+      stored: { [AUTH_SESSION_STORAGE_KEY]: ACTIVE_SESSION },
+      authService: { getLoginGeneration: () => generation },
+    });
+    const loading = loaded.page.onLoad({ user_id: SHARER_ID, ...QUERY, share_token: "tok" });
+    resolveCard({
+      statusCode: 200,
+      data: shareCardData({ user_id: SHARER_ID, display_name: "Sharer", matches: [] }),
+    });
+    await loading;
+    loaded.page.onShow();
+    if (hidden) loaded.page.onHide();
+    generation += 1;
+    rejectProfile(new Error("network"));
+    await flushMicrotasks();
+    expect(getShareCardForUser).toHaveBeenCalledTimes(expectedCalls);
+    if (hidden) {
+      expect(loaded.page.pendingContextReload).toBe(true);
+      expect(loaded.page.data.card).toBeNull();
+    } else {
+      expect(loaded.page.cardInFlight).toBe(true);
+    }
   });
 });

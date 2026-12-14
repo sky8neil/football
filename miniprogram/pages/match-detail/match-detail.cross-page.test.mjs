@@ -117,6 +117,7 @@ function createEnv() {
     "./logo-registry.js": logoRegistry,
   });
   const matchPresentation = loadUtil("match-presentation.js");
+  const roundIdUtil = loadUtil("round-id.js");
   const crowdCopy = loadUtil("crowd-copy.js");
   const crowdViewModel = loadUtil("crowd-view-model.js", { "./crowd-copy.js": crowdCopy });
 
@@ -162,6 +163,7 @@ function createEnv() {
     "../../utils/prediction-history.js": loadUtil("prediction-history.js"),
     "../../utils/match-presentation.js": matchPresentation,
     "../../utils/auth-storage.js": authStorage,
+    "../../utils/round-id.js": roundIdUtil,
     "../../utils/predictions-dirty.js": predictionsDirty,
   });
 

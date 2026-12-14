@@ -22,8 +22,12 @@ afterEach(() => {
 function loadService(name, request) {
   const file = new URL(name, import.meta.url);
   const module = { exports: {} };
+  const roundId = loadCommonJs(join(ROOT, "utils", "round-id.js"), () => {
+    throw new Error("round-id has no dependencies");
+  });
   runInThisContext(`(function(module, exports, require) {\n${readFileSync(file, "utf8")}\n})`)(module, module.exports, (id) => {
     if (id === "./api.js") return { request };
+    if (id === "../utils/round-id.js") return roundId;
     throw new Error(`Unexpected require: ${id}`);
   });
   return module.exports;
@@ -56,6 +60,9 @@ function loadShareCardStack({ stored = {} } = {}) {
   const authStorage = loadCommonJs(join(ROOT, "utils", "auth-storage.js"), () => {
     throw new Error("auth-storage.js 不应 require 其它模块");
   });
+  const roundId = loadCommonJs(join(ROOT, "utils", "round-id.js"), () => {
+    throw new Error("round-id.js 不应 require 其它模块");
+  });
   const api = loadCommonJs(join(HERE, "api.js"), (id) => {
     if (id === "../config.js") return config;
     if (id === "./cloud-diagnostics.js") return cloudDiagnostics;
@@ -71,6 +78,7 @@ function loadShareCardStack({ stored = {} } = {}) {
   });
   const shareCard = loadCommonJs(join(HERE, "share-card.js"), (id) => {
     if (id === "./api.js") return api;
+    if (id === "../utils/round-id.js") return roundId;
     throw new Error(`Unexpected require: ${id}`);
   });
   return { api, shareCard, wxRequest, store };
@@ -122,6 +130,7 @@ describe("getMyShareCard", () => {
   });
 
   const VALID_ROUND_IDS = [
+    "1",
     "01",
     "1234",
     "636",
@@ -142,6 +151,7 @@ describe("getMyShareCard", () => {
 
   const INVALID_ROUND_IDS = [
     "",
+    "00001",
     null,
     undefined,
     12345,
@@ -226,6 +236,7 @@ describe("getShareCardForUser", () => {
   });
 
   it.each([
+    "1",
     "01",
     "1234",
     "636",
@@ -244,6 +255,7 @@ describe("getShareCardForUser", () => {
 
   it.each([
     "",
+    "00001",
     null,
     undefined,
     12345,
