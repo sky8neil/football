@@ -28,6 +28,8 @@ export interface PredictionDetailData {
   match_score: 0 | 3 | 12 | null;
   wdl_hit: boolean | null;
   exact_hit: boolean | null;
+  eligibility?: "valid" | "cancelled_early_start";
+  cancelled_at?: string | null;
 }
 
 export interface PredictionHistoryQuery {
@@ -199,7 +201,9 @@ export class PredictionQueryService {
     }
     const hasFormalScore =
       match.regular_home_score !== null && match.regular_away_score !== null;
+    const cancelled = prediction.eligibility === "cancelled_early_start";
     const settled =
+      !cancelled &&
       hasFormalScore &&
       match.match_status !== MatchStatus.Cancelled &&
       match.settlement_status === SettlementStatus.Settled &&
@@ -220,6 +224,8 @@ export class PredictionQueryService {
       match_score: settled ? prediction.match_score : null,
       wdl_hit: settled ? prediction.wdl_hit : null,
       exact_hit: settled ? prediction.exact_hit : null,
+      eligibility: cancelled ? "cancelled_early_start" : "valid",
+      cancelled_at: prediction.cancelled_at?.toISOString() ?? null,
     };
   }
 }
@@ -344,7 +350,9 @@ export class PredictionHistoryQueryService {
       assertValidDate(match.kickoff_at, "kickoff_at");
       const hasFormalScore =
         match.regular_home_score !== null && match.regular_away_score !== null;
+      const cancelled = prediction.eligibility === "cancelled_early_start";
       const settled =
+        !cancelled &&
         hasFormalScore &&
         match.match_status !== MatchStatus.Cancelled &&
         match.settlement_status === SettlementStatus.Settled &&
@@ -392,6 +400,8 @@ export class PredictionHistoryQueryService {
         match_score: settled ? prediction.match_score : null,
         wdl_hit: settled ? prediction.wdl_hit : null,
         exact_hit: settled ? prediction.exact_hit : null,
+        eligibility: cancelled ? "cancelled_early_start" : "valid",
+        cancelled_at: prediction.cancelled_at?.toISOString() ?? null,
       });
     }
 

@@ -21,6 +21,8 @@ const data: PredictionDetailData = {
   match_score: 12,
   wdl_hit: true,
   exact_hit: true,
+  eligibility: "valid",
+  cancelled_at: null,
 };
 
 describe("GET /v1/predictions/me/:prediction_id", () => {

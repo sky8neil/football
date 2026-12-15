@@ -18,6 +18,15 @@ api.example.com {
 	@health path /health
 	respond @health 404
 
+	# B/C 反向探测 A 业务就绪；仅允许 B/C 固定出口，凭据在应用内校验。
+	@business_ready path /internal/v1/business-ready
+	handle @business_ready {
+		@from_overseas remote_ip B_EGRESS_IP C_EGRESS_IP
+		@denied not @from_overseas
+		respond @denied 403
+		reverse_proxy 127.0.0.1:8787
+	}
+
 	# 拦截扫描器常探测的敏感路径（项目公开/管理 API 前缀为 /v1/* 与 /admin/*）。
 	@blocked path /.env /.env.* /.git/* /phpinfo.php /*.php
 	respond @blocked 404

@@ -376,11 +376,13 @@ describe("postgres schema plan §6.1", () => {
       ...plan.tables.map((item) => item.table),
       AUTH_SESSIONS_TABLE,
       ADMIN_LOGIN_CONSUMED_JTIS_TABLE,
+      ...plan.opsTables.map((item) => item.table),
     ]);
     expect(first.created.indexes).toEqual([
       ...plan.indexes.map((item) => item.name),
       ...plan.authSessions.indexes.map((item) => item.name),
       ...plan.adminLoginConsumedJtis.indexes.map((item) => item.name),
+      ...plan.opsIndexes.map((item) => item.name),
     ]);
     expect(first.created.functions).toEqual([JSONB_UTC_TIMESTAMPTZ_FUNCTION]);
     expect(first.expected.tables).toEqual(first.created.tables);
@@ -402,11 +404,13 @@ describe("postgres schema plan §6.1", () => {
       ...plan.tables.map((item) => item.table),
       AUTH_SESSIONS_TABLE,
       ADMIN_LOGIN_CONSUMED_JTIS_TABLE,
+      ...plan.opsTables.map((item) => item.table),
     ];
     const expectedIndexes = [
       ...plan.indexes.map((item) => item.name),
       ...plan.authSessions.indexes.map((item) => item.name),
       ...plan.adminLoginConsumedJtis.indexes.map((item) => item.name),
+      ...plan.opsIndexes.map((item) => item.name),
     ];
     const expectedFunctions = [JSONB_UTC_TIMESTAMPTZ_FUNCTION];
     const uninspected = diffPostgresSchema(plan, null);
@@ -458,11 +462,13 @@ describe("postgres schema plan §6.1", () => {
       ...plan.tables.map((item) => item.table),
       AUTH_SESSIONS_TABLE,
       ADMIN_LOGIN_CONSUMED_JTIS_TABLE,
+      ...plan.opsTables.map((item) => item.table),
     ];
     const indexes = [
       ...plan.indexes.map((item) => item.name),
       ...plan.authSessions.indexes.map((item) => item.name),
       ...plan.adminLoginConsumedJtis.indexes.map((item) => item.name),
+      ...plan.opsIndexes.map((item) => item.name),
     ];
     const missingFnOnly = diffPostgresSchema(plan, {
       schemaExists: true,
@@ -710,6 +716,7 @@ describe("postgres schema plan §6.1", () => {
       ...plan.tables.map((t) => t.table),
       AUTH_SESSIONS_TABLE,
       ADMIN_LOGIN_CONSUMED_JTIS_TABLE,
+      ...plan.opsTables.map((t) => t.table),
     ]);
     expect(second.created).toEqual({ schema: false, tables: [], indexes: [], functions: [] });
   });

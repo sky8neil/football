@@ -38,6 +38,9 @@ export function filterChanges(body, eventIds) {
 }
 
 async function main() {
+  if (process.env.FOOTBALL_COLLECTOR_MODE === "remote") {
+    throw new Error("bsd-changes-probe 禁止在国内 remote 模式运行；生产来源探测仅在海外采集节点执行");
+  }
   const options = parseProbeArgs(process.argv.slice(2));
   const key = process.env.FOOTBALL_PROVIDER_KEY_BSD;
   if (!key) throw new Error("FOOTBALL_PROVIDER_KEY_BSD 未配置");

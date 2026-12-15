@@ -88,6 +88,9 @@ function buildPrediction(
     wdl_hit: null,
     exact_hit: null,
     applied_result_version: 0,
+    eligibility: "valid",
+    cancelled_at: null,
+    evidence_version: 0,
     created_at: serverNow,
     updated_at: serverNow,
   };

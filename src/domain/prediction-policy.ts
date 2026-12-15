@@ -93,6 +93,7 @@ export interface MatchLike {
   prediction_closed_at: Date | null;
   prediction_deadline_at: Date | null;
   superseded_by?: string | null;
+  actual_kickoff_at?: Date | null;
 }
 
 export type ExistingPrediction = Pick<Prediction, "prediction_id"> | null;
@@ -136,6 +137,7 @@ export function predictRejectReason(input: PredictRejectInput): PredictRejectRea
   }
   if (
     match.prediction_closed_at !== null ||
+    (match.actual_kickoff_at != null && serverNow.getTime() >= match.actual_kickoff_at.getTime()) ||
     !isDeadlineOpen(match.prediction_deadline_at, serverNow)
   ) {
     return "CLOSED";

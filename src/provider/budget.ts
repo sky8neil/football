@@ -354,4 +354,103 @@ export class ProviderBudget {
     }
     return result;
   }
+
+  /**
+   * 远程模式：一次尝试按 N 次预留（N 由调用方按窗口可用数计算），
+   * 同一 PG 事务/计数器内完成；确认未执行释放 N，已知实耗 k 释放 N-k。
+   */
+  async acquireRemote(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string,
+    leagueId: string | undefined,
+    units: number,
+  ): Promise<{ allowed: true; key_id: string; reserved: number; buckets: ProviderUsageBucket[] } | { allowed: false; reason: string; key_id?: string; retry_at?: Date }> {
+    const source = this.sources.get(sourceId);
+    if (source === undefined) return { allowed: false, reason: "source_unconfigured" };
+    const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
+    if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
+    const n = Math.max(1, Math.min(10, Math.floor(units)));
+    const stateKey = providerStateKey(sourceId, keyId);
+    const blocked = this.blockedUntil.get(stateKey);
+    if (blocked !== undefined && now.getTime() < blocked) {
+      return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
+    }
+    const observation = this.observedRemaining.get(stateKey);
+    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count <= 0) {
+      return { allowed: false, reason: "provider_quota", key_id: key.key_id, retry_at: new Date(observation.reset_at) };
+    }
+    const minute = minuteBucket(sourceId, now);
+    const keyMinute = sourceId === "fd" ? minuteBucket(sourceId, now, key.key_id) : minute;
+    const day = dayBucket(source, now);
+    const share = PRIORITY_SHARE[jobType];
+    const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
+    const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
+    const buckets: ProviderUsageBucket[] = [];
+    const reservedUnits = new Map<string, number>();
+    const releaseAll = async () => {
+      for (const [bucketKey, count] of reservedUnits) {
+        const bucket = buckets.find((item) => usageBucketId(item) === bucketKey);
+        if (bucket === undefined) continue;
+        for (let i = 0; i < count; i += 1) await this.store.release(bucket);
+      }
+    };
+    const reserveUnits = async (bucket: ProviderUsageBucket, cap: number, reason: string, retryAt: Date) => {
+      let reserved = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (!await this.store.reserve(bucket, cap, now)) {
+          for (let j = 0; j < reserved; j += 1) await this.store.release(bucket);
+          await releaseAll();
+          return { allowed: false as const, reason, key_id: key.key_id, retry_at: retryAt };
+        }
+        reserved += 1;
+      }
+      buckets.push(bucket);
+      reservedUnits.set(usageBucketId(bucket), reserved);
+      return null;
+    };
+    const deniedMinute = await reserveUnits(minute, source.max_per_minute, "minute_limit", nextMinuteStart(now));
+    if (deniedMinute) return deniedMinute;
+    if (keyMinute !== minute) {
+      const deniedKeyMinute = await reserveUnits(keyMinute, key.max_per_minute, "minute_limit", nextMinuteStart(now));
+      if (deniedKeyMinute) return deniedKeyMinute;
+    }
+    if (source.hourly_cap !== null) {
+      const denied = await reserveUnits(hourBucket(sourceId, now), Math.floor(source.hourly_cap * share), "hour_limit", nextHourStart(now));
+      if (denied) return denied;
+    }
+    if (dailyLimit > 0 || (pool && source.daily_cap > 0)) {
+      const denied = await reserveUnits(day, pool ? source.daily_cap : dailyLimit, "day_limit", nextDayStart(source, now));
+      if (denied) return denied;
+      if (pool) {
+        const deniedPool = await reserveUnits({ ...day, pool }, dailyLimit, "day_limit", nextDayStart(source, now));
+        if (deniedPool) return deniedPool;
+      }
+    }
+    if (source.monthly_cap !== null) {
+      const month = monthBucket(sourceId, now);
+      const denied = await reserveUnits(month, pool ? source.monthly_cap : Math.floor(source.monthly_cap * share), "month_limit", nextMonthStart(now));
+      if (denied) return denied;
+      if (pool) {
+        const deniedPool = await reserveUnits({ ...month, pool }, openFootPoolLimit(source.monthly_cap, pool), "month_limit", nextMonthStart(now));
+        if (deniedPool) return deniedPool;
+      }
+    }
+    if (leagueId) {
+      for (let i = 0; i < n; i += 1) await this.store.reserve(dayBucket(source, now, leagueId), Number.MAX_SAFE_INTEGER, now);
+    }
+    const currentObservation = this.observedRemaining.get(stateKey);
+    if (currentObservation && now.getTime() < currentObservation.reset_at) currentObservation.count -= n;
+    return { allowed: true, key_id: key.key_id, reserved: n, buckets };
+  }
+
+  async releaseRemote(buckets: readonly ProviderUsageBucket[], units: number): Promise<void> {
+    let remaining = Math.max(0, Math.floor(units));
+    for (const bucket of buckets) {
+      if (remaining <= 0) break;
+      await this.store.release(bucket);
+      remaining -= 1;
+    }
+  }
 }

@@ -31,8 +31,8 @@ describe("vps-db CLI plan", () => {
     expect(report.expected.tables).toEqual(expected.tables);
     expect(report.expected.indexes).toEqual(expected.indexes);
     expect(report.pending.tables).toEqual(expected.tables);
-    expect(report.counts.expected_tables).toBe(COLLECTION_DEFINITIONS.length + 2);
-    expect(report.counts.expected_indexes).toBe(UNIQUE_INDEXES.length + QUERY_INDEXES.length + 3);
+    expect(report.counts.expected_tables).toBe(COLLECTION_DEFINITIONS.length + 2 + plan.opsTables.length);
+    expect(report.counts.expected_indexes).toBe(UNIQUE_INDEXES.length + QUERY_INDEXES.length + 3 + plan.opsIndexes.length);
     expect(report.driftedIndexes).toEqual([]);
     expect(report.counts.drifted_indexes).toBe(0);
     expect(report.expected.tables).toContain(AUTH_SESSIONS_TABLE);

@@ -30,6 +30,8 @@ const MY_PREDICTION_OBJECT = {
   match_score: 12,
   wdl_hit: true,
   exact_hit: true,
+  eligibility: "valid",
+  cancelled_at: null,
 };
 
 const rankedWeek = (rank: unknown, topPercent: unknown) => ({

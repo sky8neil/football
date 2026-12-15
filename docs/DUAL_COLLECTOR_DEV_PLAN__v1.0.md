@@ -1,0 +1,301 @@
+# 方案二开发与验收规范 · 国内业务与海外双采集节点
+
+2026-12-15 · v1.0 · 待开发、待演练。对应[部署需求](DOUBLE_SERVER_DEPLOYMENT_REQUIREMENTS.md)。业务决定见需求第 12 节，本文固定实现契约和测试预期。下文新增模块、字段、命令入口均为交付要求，不能假定已存在。
+
+## 1. 运行边界与交付顺序
+
+| 批次 | 改动位置 | 完成条件 |
+|---|---|---|
+| P0 | A 的 PG 迁移、共享协议、测试时钟、上游桩 | 空库及现有库重复迁移通过，旧版本可读，回归基线归档 |
+| P1 | B、C 的 `src/collector/` 与 A 的 `src/provider/remote-client.ts` | 五源及 Wikidata 契约一致，A 禁止外网数据源后仍可采集 |
+| P2 | `src/jobs/worker.ts`、`src/jobs/tick.ts`、`src/runtime/`、`src/ops/main.ts` 及 football-ops.service | 先交付 ops_process 心跳、正向探测、路由租约与维护，再验收选路、额度、超时、故障恢复及并发写入测试通过 |
+| P3 | 预测、结算、更正、重建、查询及小程序 | 7B 从提交到历史统计全链路一致 |
+| P4 | 在 P2 的 ops 进程接入命令消费、年龄扫描、通知投递及日报，交付运维 API、admin 与海外反向探测 | 对每项操作验证权限、审计、幂等、失败及恢复 |
+| P5 | 本地与异机备份、容量和切换演练 | 从独立副本恢复、测量恢复点、演练降级和回滚后交付 |
+
+同仓同次构建，A 运行现有 HTTP、Worker 和 periodic，B、C 各运行 `dist/collector/http.js` 和独立 `dist/ops/relay.js`。A 新增 football-ops.service，入口 `dist/ops/main.js`。本机 watchdog 用 systemd timer 检查各进程心跳。禁止启用第二套实时 timer。B、C 不加载业务运行时或 PG，不持有用户资料。A 的微信登录、邮件及已配置备份传输保留。三机无外部监控服务。
+
+### 1.1 国内进程职责
+
+- football-ops 独占常规定时正向探测及 ops_health、ops_route 写入，每 15 秒检查数据年龄，每秒领取到期命令及通知，每分钟检查日报。各循环独立定时、同类不重入，采用数据库租约防重。API、Worker、periodic 读取路由并上报失败，单任务可立即改派，不能自行改全局主节点。
+- Worker 保留最长 30 分钟业务休眠，独立每 15 秒上报心跳、下次唤醒时间及正在执行的 tick 起始时间。football-ops 每 15 秒独立续报心跳。当前持租实例心跳缺失或距数据库当前时间达到 45 秒时告警，业务进程按 4.3 兜底。恢复后过期租约重新领取，禁止重发结果未知的写操作。
+- 本版统一采用 UUID v4 的 request_id 和 attempt_id，日志另记 job、provider、node、ordinal。需求中的可读编号仅作展示。需求中原由 Worker 承担的常驻运维职责按本节实施。
+
+## 2. 数据结构与事务边界
+
+在 `src/infrastructure/postgres-schema.ts` 现有 schema 内增加运维专用关系表，复用命名空间和标识符转义。所有时刻用 timestamptz，协议用带 Z 的 ISO 8601 毫秒值，耗时用整数毫秒。键默认 UUID，版本 bigint 从 1 递增。以下括号为唯一键，未列出的状态禁止写入。
+
+| 表及唯一键 | 必备列和规则 |
+|---|---|
+| ops_config(version) | body jsonb、actor、reason、created_at，追加写 |
+| ops_route(singleton=1) | config_version、epoch、active_node、mode、switched_at、lease_owner、lease_until、drill_state jsonb。无演练为 SQL NULL，否则必须含 command_id、actor、prev_mode、prev_node、prev_epoch、drill_epoch、started_at、until，时间以 PG 为准 |
+| ops_health(node,scope) | scope 取 node、来源代号或 key 加密钥编号，记录 state、seq、observed_at、healthy_since、失败计数、blocked_until、trial_id、last_success、last_error。拒绝旧 seq |
+| collector_task(request_id) | 唯一业务去重键为 (job,provider,query_hash,scheduled_at,batch_id,start_page)，六列均非空。query_hash 排除游标和页码。首派按前四项稳定派生 batch_id，首次页码统一为 1，单页任务同样处理。续查沿用原批次，start_page 取下一页，重试不换批次或起始页。保存 config_version、deadline、active_attempt、state、result_digest |
+| collector_attempt(request_id,ordinal) | ordinal 限 1/2，attempt_id 全局唯一，保存 node、key_ref、额度窗口、预留、已知实耗、结果类别、起止时刻、reconciled_at |
+| ops_event(event_id) | kind、target、phase、severity、opened_at、resolved_at、摘要。未恢复同类同目标仅一条活动事件 |
+| ops_delivery(event_id,phase_seq,channel) | 目的地配置编号、状态、租约、next_at、tries、accepted_at、脱敏错误。到期未完成项建部分索引 |
+| ops_command(command_id) | actor、payload_hash、action、reason、before、after、status、created_at、finished_at。含失败和回滚审计 |
+| collector_page(batch_id,page_no) | request_id、query_hash、node、key_ref、cursor_scope、next_cursor、已验证 rows、digest、expires_at。按 collector_task 的批次关联 |
+| ops_process(node,role,instance_id) | boot_id、heartbeat_at、applied_version、next_wake_at、tick_started_at、build、protocol、config_digest、clock_offset_ms。仅当前活动实例参与就绪判断 |
+| ops_key_binding(key_ref,revision) | expected_fingerprint、activated_at、操作者，单一生效版本。各节点在 ops_health 的 key 作用域记录实际指纹和验证状态 |
+| prediction_risk(match_id,window_id) | opened_at、original_deadline_at、closed_at。首次进入时锁定比赛并保存截止，重复告警不得覆盖，单场最多一个开放窗口 |
+| ops_daily(report_date) | 北京日期主键、唯一 event_id、统计快照及创建时间。与 ops_event 和投递同事务插入，事件 target 使用日期，冲突读取原记录 |
+| backup_status(target) | enabled、base_id、timeline、连续 WAL 终点、recoverable_at、verified_at、last_error、bytes。每目标独立更新 |
+
+所有外部 I/O 在事务外。出站前同事务锁任务、检查当前路由版本并预留配额，写入派发记录再提交。租约领取采用短事务和 SKIP LOCKED，只有当前租约所有者能完成。进程重启后按数据库期限恢复，过期已派发按未知消耗处理。不能从海外日志重建权威账本。任务、尝试和投递明细保留 30 天，未对账和未解决项不清理。配置、管理审计和取消证据独立保留。
+
+## 3. 海外采集契约
+
+共享类型放入 `src/shared/collector-contract.ts`，同时提交运行时校验和契约样例。Caddy 仅向 A 固定出口开放，按节点配置不同 Bearer 凭据，通知与采集凭据分离。HTTPS 校验域名及证书，禁止跨域重定向、任意 URL、原始 SPARQL 和透传认证头。日志只留请求编号、来源、阶段、状态、耗时、计数及错误码。
+
+| 路径 | 输入与输出 |
+|---|---|
+| GET /healthz | Caddy 本地 200。不能用于判断业务就绪 |
+| GET /readyz | 200 或 503，返回 node、build、protocol、ready、reason、inflight、oldest_age_ms、capabilities。做本地模拟解析，不调用上游 |
+| GET /internal/v1/status | 各来源最近成功、错误、版本、内存及队列摘要，不返回原始密钥 |
+| POST /internal/v1/fixtures | league 为 ProviderAdapterLeague，mode=season 或 range，后者必填 from/to（YYYY-MM-DD，含首尾）。返回 ApiFootballFixture[] |
+| POST /internal/v1/live | 同 range，任务优先级为实时 |
+| POST /internal/v1/match | league、event_id，调用支持 fetchFixtureById 的适配器，返回单项或 null |
+| POST /internal/v1/teams | league，返回 ApiFootballTeam[] |
+| POST /internal/v1/champion | league_id、season_id，返回 WikidataChampionResult |
+| POST /internal/v1/search | 仅注册过的查询类型。首版只支持 team，参数 league、name，在 fetchTeams 结果中按规范化名称过滤；其他类型 422 |
+
+POST 统一信封示例，示例中来源对应的联赛引用从国内映射读出。
+
+```json
+{
+  "protocol": 1, "request_id": "d646dbc6-c225-4600-b971-df621312be7b",
+  "attempt_id": "e8df65ee-d966-4a56-a897-60926c975916",
+  "node": "B", "provider": "bsd", "key_ref": "bsd#1", "cursor": null,
+  "budget_ms": 12000, "max_calls": 3, "job": "live",
+  "query": {"league":{"league_id":"premier_league","source_league_ref":"1","season_ref":"2026"},"mode":"range","from":"2026-12-15","to":"2026-12-15"}
+}
+```
+
+- provider 枚举 fd、bsd、5d、of、sp、wikidata。无凭据时 key_ref=null。job 枚举 live、verify、fixtures、teams、champion、search。请求上限 64 KiB，解压后响应上限 8 MiB，超限返回 PAYLOAD_LIMIT。按联赛和日期拆分超限查询，不能把截断结果当空赛程。
+- 响应必含 protocol、request_id、attempt_id、node、provider、ok、execution（none/started/complete/unknown）、calls、observed_at、elapsed_ms、upstream_ms、complete、data、error。未知 calls 为 null。最终入库仅接受 HTTP 200、身份与编号完全一致、complete=true 且结构验证通过。错误含 code、stage、upstream_status、retry_after_ms；无对应值填 null。保留配额响应头的规范化数值，禁止原样返回上游报错正文。
+- 400 参数、401/403 内部认证、409 版本或尝试编号与内容冲突、422 能力不足、429 本机满载、503 未就绪均须在外呼前拒绝。上游失败统一 502 加需求 5.2 的 P_* 错误，超时 504。网关未带有效信封时一律视为执行未知，除非传输层证明未发出。重复 attempt_id 同内容在内存合并，缓存 5 分钟、最多 1000 条且总计不超过 16 MiB，先到上限先淘汰。
+
+### 3.1 分页、限额与条件请求
+
+请求 cursor 首次为 null。响应增加 next_cursor、rate_limit、cache_status。rate_limit 为 null 或含 limit、remaining、reset_at、scope 的对象，计数为非负整数，重置时间为 UTC，未知字段为 null，scope 限 account/key/source 或 null。多次调用按同窗口最小剩余量报告，未知值不能清空冷却。
+
+- HTTP 206 专用于已验证分页续查，ok=true、complete=false、execution=started、data 为本段记录、next_cursor 为非空不透明字符串。只写暂存表，禁止发布。最终 200 才允许 complete=true、next_cursor=null。错误时 ok=false、data=null、next_cursor=null。禁止携带完整上游地址或密钥。
+- cursor_scope 由适配器声明。固定页码或 offset 仅在查询、排序及快照标识均一致时可跨节点。密钥绑定游标还须同 key_ref、同指纹且上游允许。会话绑定仅限原节点原会话。未知、失效或无法验证时舍弃整批暂存，从第一页重取，原消耗照计。每个来源登记能力，默认禁止跨节点续查。
+- 每段使用新 request_id、原 batch_id，改派沿用段编号并更换 attempt_id。续查在下轮新预算执行，禁止靠派生分段重置当前任务的两次尝试限制。批次从首段起 10 分钟过期，哈希覆盖来源、联赛、赛季、日期及排序。发布前检查页码连续、无游标循环、无冲突记录，过期或发布后删除暂存。
+- SP 的 ETag 与原始行仅在各节点本地按来源、凭据版本和规范化查询共同缓存，受第 3 节内存总限约束。只有两者同时存在才发送 If-None-Match。cache_status 取 fresh、validated_304、miss 或 null。匹配的 304 复用数据，更新有效观测时间，比分不变则不更新变更时间。无匹配缓存返回 502/CACHE_MISS，禁止返回空数组，下次有预算时全量获取。
+
+### 3.2 错误码白名单
+
+| HTTP | error.code |
+|---|---|
+| 400 | INVALID_REQUEST |
+| 401 / 403 | AUTH_REQUIRED / ACCESS_DENIED |
+| 409 | PROTOCOL_CONFLICT、ATTEMPT_CONFLICT、CURSOR_INVALID |
+| 413 | PAYLOAD_LIMIT（请求过大） |
+| 422 | UNSUPPORTED_CAPABILITY |
+| 429 | COLLECTOR_BUSY（节点满载） |
+| 502 | P_RATE_LIMIT、P_UNAUTHORIZED、P_SERVER_ERROR、P_INVALID_DATA、COLLECTOR_PARSE_ERROR、CACHE_MISS、PAYLOAD_LIMIT（上游正文过大） |
+| 503 | COLLECTOR_NOT_READY、COLLECTOR_CONFIG_ERROR |
+| 504 | P_TIMEOUT、COLLECTOR_TIMEOUT |
+
+200/206 的 error 为 null。其他组合视为 A 端 N_INVALID_ENVELOPE，按结果未知处理。A_*、N_* 仅由国内生成。内部 429 不触发来源冷却，上游限流按 P_RATE_LIMIT 处理。
+
+## 4. 接线、额度和选路
+
+### 4.1 拆分点
+
+1. A 抽取 `src/runtime/provider-factory.ts`，由 `application-runtime.ts` 与 `vps-runtime.ts` 共同调用，`src/jobs/tick.ts` 在同一运行上下文只构造并传递一份 registry。工厂注入实现 ProviderAdapter 的 RemoteAdapter 及远程冠军查询，保留 registry、strategy、budget、key-pool、league state 及 PG 写入。沿用 `src/provider/sources.ts` 的比赛角色，FD 当前 archive_only，不因迁移改成主源。修正环境模板注释。远程模式下由 FOOTBALL_COLLECTOR_MODE=remote 显式开启（不按地址自动切换），loadProviderSources 读取按源配置的 FOOTBALL_PROVIDER_KEY_REFS_<SOURCE>（逗号分隔，如 FOOTBALL_PROVIDER_KEY_REFS_FD=fd#1,fd#2），省略 api_key 并跳过本地密钥必填检查。仅 B/C 本地模式校验真实密钥，禁止占位值。
+2. B、C 通过 `src/provider/adapter.ts` 使用原五个适配器和 `wikidata-champion-client.ts`，仅加载本机凭据。适配器 beforeRequest 和底层 transport 不能重复计费。在实际发出 HTTP 前执行唯一计数闸门，每页、缓存验证、失败外呼各算一次。BSD 分页校验固定主机，SP 保留 ETag，304 且无匹配缓存时报告未取得快照。强制 disableTransientRetry，Wikidata 原内部超时取任务剩余值与 40 秒较小者。
+3. 同时覆盖 Worker、periodic、`vps-runtime.ts` 的 sync_match_now、后台球队映射、`scripts/providers-map-teams.mjs`、`scripts/providers-suggest-team-mappings.mjs`、`scripts/bsd-changes-probe.mjs` 和线上监测脚本。生产来源探测只可在海外运行并经 A 授予额度，未迁移前停用独立 BSD monitor。关闭其他环境指向生产的 Cloud Timer。保留现有 sync:{job} 锁，禁止 B、C 运行 sync job。用测试拦截 A 的 DNS/HTTP，逐入口验证无直连数据源。
+4. 将原来限制为 8 秒的父调用显式传递 deadline，不能默默延长用户 HTTP 请求。后台手动复核返回 202 和 command_id，由 football-ops 领取并调用同一 sync_match_now 服务执行。既有短预算路径不足完整窗口时记录 deferred 并交给后台调度，禁止在短请求内重复派发。
+
+### 4.1.1 密钥与配置一致性
+
+key_ref 直接复用 sources.ts 的 key_id（fd#1、bsd#1），保留既有顺序、历史用量与冷却。改造 key-pool.ts，远程分支使用经核准的 key_fingerprint，不对空值计算指纹。迁移前由原部署导出编号和指纹清单，沿用已有指纹算法，A 仅保留清单。轮换时显式启用新 revision，仅对确认更换的密钥重新判断旧失效状态，不清空账号配额。
+
+B、C 在启动、配置变化和每次重新加入前通过受认证的 status 返回各编号指纹、来源与联赛映射摘要、协议及解析版本。A 按核准清单逐项比较，未知或不匹配的密钥只禁用该节点该密钥，映射不符隔离对应来源，协议不兼容隔离整机。后台显示差异及最后验证时间，隐藏指纹原值。滚动期允许不同构建号，须先验证契约兼容。
+
+### 4.2 额度账本
+
+改造 registry 的 prepareRequest 和 budget 的 reserve，使远程模式按尝试一次预留 N 次，不再走本地逐页扣额。复用现有 provider_usage 和 key 冷却，A 的 API 与 Worker 必须共享来源暂停、限流、5xx 断路状态。按来源、账号、密钥和适用的分钟/小时/日/月窗口固定顺序锁定，与尝试记录同 PG 事务。禁止先提交一个系统再异步补记另一个。
+
+- 单场和单次冠军默认 N=1，其余 N=min(10, 各窗口可用数)，为零则沿用 provider-sync-job 的 deferred 和 reset 时间。跨窗口前停止开始新外呼，返回未完成并分段重排。若某页仍有 next 且预算耗尽，返回不可入库的续查结果，A 保存仅限同批次的已验证分页及不透明游标，下次在新预算内续查。游标仅包含经校验的分页参数，查询哈希不匹配或超过 10 分钟即作废并缩小日期范围。整个批次完成才发布快照。
+- 确认未执行释放 N，已知实耗 k 释放 N−k，未知暂扣 N。只对原窗口对账一次，绝不抵扣新窗口。第三方 429 遵循重置时间，无提示等待 60 秒，禁止跨出口规避。对同一来源每个逻辑任务最多两次派发，切换来源须走原策略、共享父期限，不能重置调用预算。
+- 任务状态 queued → dispatched → applied / deferred / expired / failed。更新 active_attempt 前锁定任务且比较旧尝试。成功应用时在国内业务写入事务中校验编号、截止、比赛版本、人工控制和冻结条件，再落业务结果及 applied。过期或已被替换的响应只对账。不能保证上游仅扣费一次。
+
+### 4.3 统一判定顺序
+
+A 重启由 football-ops 先获取路由写租约，读回 epoch、上次活动节点、偏好、人工禁用及到期时间、隔离和冷却记录。核对未完成尝试及预留，未知结果保守记账。旧进程心跳和试用租约失效后，并行重新探测 B/C。原活动节点合格则续用，原节点不可用才切换。禁止启动时重置为 B。恢复前未验证节点不可派发，自动回切仍需完整观察期。恢复时先按 9.3 核对演练状态，禁止重置截止时间。
+
+**运维进程失联时的临时选路**
+
+- API、Worker、periodic 只在有任务且满足 1.1 失联条件时触发。每次派发先读取当前禁用、隔离、额度及路由状态。PG 不可用或无法预留时停止派发。排除被禁用、隔离、冷却或配置不匹配的路径，不允许自行解除限制或发起恢复试用。
+- 每个进程按节点、路由 epoch 和配置版本合并并发探测，成功与失败均从完成起缓存 15 秒。并行探测候选节点，使用当前 probe_timeout（默认 3 秒），等待计入任务总期限。只为当前任务选择探测成功的节点，优先保留原活动节点，演练过期则忽略演练偏好。无合格节点时 deferred。临时探测不写 ops_health 或 ops_route，不计入隔离或回切次数。正常任务、尝试和额度仍按原事务记录。
+- ops 取得有效租约并完成首轮探测后发布新 epoch 和心跳。业务进程看到新状态立即清空本地缓存，丢弃旧探测的迟到结果。旧租约持有者的全局写入必须校验 lease_owner、lease_until 和 epoch。
+
+需求 8.2、10、11 的数值是唯一默认配置来源，生成单一默认配置及边界测试。优先级依次为国内可写和任务有效性、人工禁用、来源能力及配额、就绪或隔离状态、管理偏好、自动 B 优先。节点与来源分别记状态。切换用 route.epoch 比较交换，跨进程只能领取一个 trial_id。失败切换重新读路由，不得超出两次尝试。
+
+| 输入 | 确定动作 |
+|---|---|
+| 正常模式启动或健康记录年龄达到 3×probe_interval（默认 45 秒） | unknown，立即并行探测，首次成功可接单。之前已隔离者仍走试用 |
+| 每 15 秒探测，3 秒截止 | 一次失败 suspect 暂停新派发，下一轮成功恢复。连续三次 isolated，正常调度时从故障起最多约 48 秒。反向心跳不能抵消失败 |
+| 业务假死 | 按需求 11.3 滚动 90 秒统计，单源连续两次隔离该路径 60 秒，两个不同来源达到条件隔离节点。明确上游错误不计入 |
+| 两台常规探测仅因超时均失败 | 按需求 11.2 独立 12 秒慢探测，间隔 30 秒，首个成功者仅试用一个实时任务，并发 1。三次常规成功加真实任务成功才退出慢速。无实时任务时等首个到期任务 |
+| 隔离恢复 | 有可用节点时连续健康 300 秒且至少五次成功，再试一个到期任务；失败重置。无可用节点时允许一次紧急试用，失败等 60 秒。人工禁用始终优先 |
+| 定时验证 C | 每来源距验证满 24 小时选首个普通到期任务，替代原派发，不复制。无到期任务显示未验证，禁止为测试激活 archive_only 来源 |
+
+普通请求 3 秒连接、12 秒尝试、25 秒总限，均含在上级期限内。Wikidata 40/45 秒。超时用 AbortSignal 取消读取、分页和排队；先写失效标记，再放行备用。只有可证明未执行，或结果未知且属于直播/完赛只读任务并有新增预算，才允许改派。剩余不足完整窗口时不得改派。未完成任务按资源键合并到下一轮。实时采集阶段最多 50 秒，整个 Worker 仍有 90 秒保护。
+
+## 5. 提前开赛和自动取消（7B）
+
+### 5.1 证据与范围
+
+本条仅覆盖单条预测资格，优先于旧 MVP 中有关此场景的限制。继续禁止物理删除预测或将整场置为 voided。自功能启用起覆盖仍开放、在赛及本次故障涉及的比赛，不批量改写启用前已归档赛事。
+
+- 在 `src/provider/types.ts` 的规范化结果增加可选 actual_start 证据，包含 utc、source、event_id、field、precision、observed_at、payload_digest。只有明确表示实际第一节开球、时区明确、精度到秒或更细、与比赛映射一致的字段才能注册。每个字段随代码提交脱敏样本和语义证明，默认不信任未登记字段。预计 kickoff_at、fixture.timestamp、首次 LIVE、period_anchor_at、倒推分钟和服务器收到时间均不能单独作为实际开球。
+- 一条已登记实际时间且无矛盾即可确认。多条按秒归一后不一致、证据缺失或比赛映射冲突时显示待核实，立即告警；后台用现有比赛复核入口补录实际时间、时区、证据出处和理由，必须有明确证据。确认后自动执行，无逐条审批。只对疑似提前开赛或中断期间仍开放且有潜在受影响提交的比赛设置结算阻断，不能因全源缺少实际时间冻结正常赛事。上线前逐源列明 supported / unavailable，无法证明的源必须走复核。
+- A 保存风险窗口开始时的原截止。提交仍走 `PredictionService.submit` 和 `predictRejectReason`，按服务器时间判断。真实开赛 T 确认后，所有同一 canonical_match_id 的预测中 submitted_at >= T 均取消，T 前保留。T 恰好等于提交时刻也取消。原封盘标记只能提前关闭，不能重开。恢复期间收到的确认 LIVE 立即按现有规则封盘，不能等待证据补齐。
+
+### 5.2 写入与重算
+
+1. 扩展 `src/domain/types.ts`、`src/schema/collections.ts`、codec、仓储和 API 契约。matches 增加可空的 last_request_at、last_success_at、last_valid_observed_at、last_data_changed_at，依次记录发起、成功响应、有效观测、业务内容变化。仅单调推进，旧记录初始为空。风险截止取 prediction_risk.original_deadline_at。另增加 actual_kickoff_at、evidence_version、eligibility_state（clear/pending/applying）；predictions 增加 eligibility（旧记录缺省 valid，另值 cancelled_early_start）、cancelled_at、evidence_version。新增 kickoff_evidence(match_id,version) 与 prediction_adjustment(prediction_id,evidence_version)；记录前后资格、已应用赛果版本、旧分数、命中和有效次数、差量、操作者与原因。原始提交与唯一键不变。
+2. 在 provider-status-sync、match-poll-apply、人工复核和提交入口使用同一逻辑比赛锁。先锁 canonical 对应比赛及关联比赛（ID 排序），锁内重读状态和时间。证据变化递增版本、置 applying，首次结算、更正、重试和在途 item 提交前均检查资格版本；冲突回滚重读。每批按 prediction_id 顺序处理 100 条，以唯一调整记录防重放，崩溃后从未完成项继续。
+3. 未入账预测由 settlement-item-preparation 排除，取消后显示无分数，命中字段为空。已入账预测按实际已应用贡献冲回分数、有效次数、胜平负命中及精确命中，零分也要扣回有效次数。原 settlement_items.valid_prediction_delta 只支持 0/1，负数写独立 adjustment 账本，在同一 PG 事务内更新预测及用户聚合。禁止伪造赛果版本或复用整场取消。待处理旧 item 标记跳过并计入处理进度，不能卡住结算。
+4. 更正、重建、等级、连胜、个人统计、赛季及各榜查询统一仅计 valid。按受影响用户及赛季调用 stats-rebuild-service、ranking-rebuild-service，刷新周等级及快照。重建从有效记录重算，不再叠加历史负差量。成功才清理 applying 并通知。证据纠错创建新版本，重算资格和最新有效赛果贡献，恢复合格记录也不得重新开放提交。
+5. 更新 `src/api/v1/openapi.yaml`、prediction-query、比赛详情、个人预测、分享卡及管理后台。保留原预测并显示“已取消，提交时比赛已开赛”。在列表与详情返回 last_valid_observed_at、freshness 和 server_now。响应同时返回 freshness_thresholds_s（三个递增整数）和 freshness_since（首次应观测时间，未进入直播可为空）。小程序按服务端时间和随响应下发的阈值推进。空快照、时间倒退和不完整分页不刷新。页面恢复前台时重新校时。
+
+freshness 固定为下表六值，按顺序首次命中即返回。仅 live 进入观测判断，含中场休息。年龄取 server_now 与 last_valid_observed_at 之差，下限为零。t1、t2、t3 使用当前生效配置，默认依次为 90、180、300 秒。
+
+| 条件 | freshness | 展示 |
+|---|---|---|
+| 非进行中或已归档 | not_applicable | 隐藏直播新鲜度提示，即使无观测也不提示缺比分 |
+| 进行中且无有效观测 | no_observation | 暂未获取比分。按 freshness_since 计时，到 t2 追加延迟提示，后台照常升级 |
+| 年龄小于 t1 | fresh | 正常展示 |
+| t1 ≤ 年龄 < t2 | stale | 显示最后更新时间 |
+| t2 ≤ 年龄 < t3 | delayed | 另加数据更新延迟提示 |
+| 年龄 ≥ t3 | critical | 用户提示同 delayed，管理告警升级 |
+
+## 6. 管理后台和配置
+
+`src/gateway/assemble.ts` 同时注册允许方法与处理器，沿用 `src/gateway/admin-auth.ts` 和 active admin 校验，复用现有防跨站请求与审计路径。修改 admin/index.html、app.js、api.js、state.js、styles.css 和 admin-frontend.test.mjs，新增“采集与运维”，分概览、节点与来源、任务、通知、备份、配置与审计。状态每 15 秒刷新，页面隐藏时暂停，失败保留最后数据并标明时间。
+
+| HTTP，统一前缀 /v1/admin/ops | 行为 |
+|---|---|
+| GET /status | 三机观测方向、角色、版本、内存、延迟、来源能力、最近有效采集、当前事件、投递和各副本恢复点 |
+| GET /history?kind=&cursor=&limit= | kind 限 command/config/event/delivery，按时间及 ID 倒序，默认 20、最大 100 |
+| GET /commands/{id} | 返回 pending/running/succeeded/failed、错误码和完成摘要 |
+| POST /commands | 统一执行下表枚举，返回 202 和 command_id，前端每 2 秒查询，60 秒后停止轮询并保留历史入口 |
+
+请求体固定为 command_id、expected_version、action、params、reason（1～200 字）、confirmed=true。当前配置版本不符 409，同一 ID 同一操作者和内容重放原结果，不同内容 409。失败也记审计。401 未登录，403 非有效管理员，422 不合法参数，429 超出操作频率。拒绝未知字段。每次提交展示影响范围并二次确认，操作者和时间由后端生成。
+
+| action | params 与约束 |
+|---|---|
+| set_mode | mode=auto/prefer_b/prefer_c。偏好节点不可用时继续使用健康节点，不绕过隔离 |
+| set_node / set_source | target 为 B/C 或来源枚举，enabled 布尔。停用时 until 必填，未来 1 分钟至 24 小时。最后一个可用节点禁止手工停用。到期恢复候选，先探测再用 |
+| drill | target=C，固定 10 分钟，执行第 9.3 节受控演练，重复启动返回 409 |
+| probe | node=B/C/all，仅健康检查，不扣上游额度，不伪造恢复轮次 |
+| recheck_match | match_id，复用 sync_match_now 及原预算，按比赛合并重复任务 |
+| confirm_kickoff | match_id、实际 UTC 时间、原时区、证据出处、预期 evidence_version。禁止未来时间。仅记录证据并触发第 5 节，不给浏览器任意取消预测能力 |
+| test_delivery | channel=email/telegram/all，每管理员每分钟一次，固定测试模板、固定收件人 |
+| patch_config / rollback_config | patch 仅允许下表参数，回滚指定历史 version，二者生成新版本，不能恢复旧任务、密钥或旧故障状态 |
+
+可编辑参数均为整数。秒为单位，connect 1～5、probe_timeout 1～5、probe_interval 10～30、upstream 3～10、attempt 8～20、task 17～45、wiki_attempt 15～40、wiki_task 20～50、stable 60～1800、freshness 三档各 60～1800。probe_failures 2～5，concurrency 1～3。默认取需求第 8、11、12 节。必须满足 probe_timeout < probe_interval、connect 和 upstream 各小于 attempt、task ≥ 2×attempt+1、wiki_task ≥ wiki_attempt+connect、三档严格递增。探测记录过期取 3×probe_interval。变更 15 秒内拉取并报告 applied_version，在途任务保留旧版本。降低并发不撤销已执行任务。后台不提供数据库恢复、任意 URL、Shell、凭据或 Bot 目标编辑。
+
+probe_interval、probe_timeout、probe_failures 只作用于 A 的正向探测，反向 relay 固定使用第 7 节参数。Wikidata 改派时仍按实际剩余时间检查完整窗口。API、Worker、ops 每 15 秒拉取并报告版本，periodic 启动读取，运行超过 15 秒时同步刷新。B/C 按请求预算及本机上限执行。
+
+在 `src/gateway/http.ts` 增加独立 GET /internal/v1/business-ready 处理器，使用按节点分配的 Bearer 凭据，缺失返回 401，错误返回 403。Caddy 入口先按 B/C 固定出口过滤。通过后仅返回第 7 节健康摘要，禁止复用管理员会话。
+
+## 7. 互监、通知和日报
+
+- A 保留现有 Caddy 对外 /health 的 404。在 `ops/vps/Caddyfile` 增加 /internal/v1/business-ready，仅 B/C 固定出口和独立凭据可访问。A 复用 vps-runtime 健康检查并分别返回 API、PG、Worker、ops 最近心跳时刻。B/C 每 15 秒检查一次，3 秒截止。C 连续失败三轮先报，B 从首次失败起满 90 秒仍失败才补报；连续成功三轮报恢复。仅报告观测方向。独立 systemd 服务承载反向检测与通知，不复用采集进程、队列或 DB。禁用采集不自动关闭观察服务。三机全失效无法告警。
+- A 以同一事务写事件和 email、telegram 两条投递，后台实时可见。A 发邮件，Telegram 经 C 的 POST /internal/v1/notify 发送，确认未发送再用 B。请求固定 delivery_id、template、params、expires_at，按模板白名单校验，禁止任意转发。响应 200 表示已受理；发往 Telegram 前拒绝的 400/401/403/422/429/503（含 execution=none）或传输层证明未发出才视为未发送并改派 B；502/504、超时或断连视为结果未知，不改派，保留原 delivery_id 走重试。B/C 共用同一 Bot 和目标 chat，各自具备邮件能力。A 不持有 Bot token。观察端本机只保存最近事件编号与发送阶段的原子状态文件，无 SQLite。
+- 按需求 12.2 的首次、30 秒、120 秒、300 秒投递。每次单渠道限时 8 秒，领取租约 30 秒，网络等待不占业务事务。每次重试前检查事件是否已恢复，过期故障用恢复摘要替代。响应不确定时保留同一编号，允许重复提示。投递接受和管理员已读分开。不能因通知失败停止采集、预测或封盘。
+- 汇总键为类型、观测节点、来源或风险批次。阶段变化递增 phase_seq。预测仍开放及实际封盘分别触发，不能被一般故障去重。持续严重每 15 分钟提醒。新风险、提前开赛自动取消结果、恢复、备份链断裂均按三渠道处理。批量封盘按北京时间分钟合并。无用户身份或原始预测内容进入消息。
+- football-ops 每分钟检查北京时间 09:00 是否已到。唯一键 daily_report + 前一自然日日期，区间为北京时间前一日 00:00 含至当日 00:00 不含。通过同一 Telegram 通道发送一次，不另发邮件日报。当天重启补发最近一期并标注延迟。当天无告警也发。字段按需求 12.4，成功率为有完整有效结果的逻辑任务数除以实际派发且终结的逻辑任务数，跨节点重试只算一个，分母零显示无样本。统计按完成时刻归日，状态快照标明采样时间。Bot 失败走邮件告警且不递归。
+
+每次正反向 TLS 新连接检查对端证书有效期，连接复用时每天另建一次验证连接。按域名及证书序列号记录 tls_expiry，剩余 ≤14 天预警、≤7 天升级，换证验证成功后恢复。证书失效拒绝连接并报告 N_TLS_ERROR。海外观察端在 A 不可达时独立发送并在恢复后补录。
+
+## 8. 独立备份与恢复
+
+### 8.1 部署边界
+
+仓库的部署包和身份迁移备份均不能替代数据库备份。选择 A 本机 PostgreSQL 物理基线和连续 WAL，异机通过 A 上独立 restic 仓库加密复制。按目标分别配置 BACKUP_CN_ENABLED、BACKUP_C_ENABLED，默认 false。国内目标为已验证兼容 S3 接口的国内对象存储，海外目标为 C 的隔离 SFTP 账户。每目标单独仓库、密钥、配额和定时器。C 仅存密文，解密密钥在 A 受限配置和独立离线恢复介质，不能与仓库同放。跨境副本须在运营方确认数据范围及适用要求后启用。
+
+| 国内 | 海外 | 预期 |
+|---|---|---|
+| 关 | 关 | 本地继续，保护不足告警。API、Worker、采集及结算照常 |
+| 开 | 关 | 仅校验国内目标，C 备份无需凭据 |
+| 关 | 开 | 仅校验海外目标，国内桶无需配置 |
+| 开 | 开 | 独立执行、独立告警、分别显示恢复点，任一失败不中断另一目标 |
+
+禁止把备份单元作为业务 systemd Requires、启动前置、readiness 条件或业务配置必填项。已启用目标凭据缺失只使该目标失败。数据库恢复仅限受控 CLI。
+
+### 8.2 数据链和资源保护
+
+1. 用与生产 PG 主版本匹配的工具。独立本地复制账号、限制为本机、只读备份用途。每天北京时间 03:15 用 pg_basebackup plain 格式和流式 WAL 写入独立卷临时目录，使用 pg_verifybackup 验证后在同卷原子发布。失败保留上一有效基线，绝不暴露半成品。另存恢复所需的脱敏配置清单、版本和表空间映射。
+2. 独立 pg_receivewal 异步接收 WAL 到备份卷，不使用同步提交、永久复制槽或等待远端上传的 archive_command。每 3 分钟提交一条 UTC 恢复标记，记录提交后 LSN 并请求 pg_switch_wal()，仅将已关闭且连续的段、时间线历史及标记清单发布。排除 .partial。断流后缺段立即报断链并重做基线，不得声称已追平。按实际段大小压测每日磁盘及传输量。
+3. 每分钟每个已启用目标独立上传已发布且不可变的文件，先发布数据再发布包含 base_id、timeline、起止 LSN、段名及校验值的清单。每目标互斥，基线传输不能阻塞上一基线的 WAL 增量，分开安排流和仓库路径。校验远端对象存在及摘要后才推进该目标 recoverable_at。恢复点为该基线后连续覆盖的最后已提交标记时间，不用最近上传时间代替。每目标年龄 >5 分钟预警、>15 分钟严重；无可用基线或断链立即严重。首次初始化显示建立中且未达标。异机整体取启用且合格目标的最新恢复点，逐目标失败仍告警。
+4. 本地保留最近两个验证通过的基线及依赖 WAL，异机保留 7 天完整链。每日 05:30 清理前按依赖清单确认新链可恢复，禁止删除唯一合格链。备份独立卷和配额，使用率 80% 告警，90% 暂停新增大基线、优先清理已过期完整链，95% 停止本地接收并报保护中断。恢复空间后检查缺段。单进程串行、低 CPU/IO 优先级，A 备份运行预算 200 MiB，单元合计硬上限 256 MiB，C 限制备份存储配额。超过预算只终止备份任务并告警。上线实测短间隔强制切段的成本与恢复点。
+5. 每周日 04:00 在隔离目录、独立端口离线验证各已启用目标，逐一恢复基线，核验清单及 WAL，配置 restore_command 和 recovery_target_time 回放到选定标记，禁止连接生产应用或启动调度。验证最后标记、预测唯一性、已应用结算与用户积分抽样、运维表和权限，记录实际 RPO、耗时、失败段及日志。容量不足改用隔离运维环境，禁止挤占生产数据卷。真实灾难恢复先隔离旧主和写入，保留现场，人工核准恢复点，恢复校验后只开放一个写主，先对账再恢复调度及通知。
+
+工具依据可查 [PostgreSQL 基线备份](https://www.postgresql.org/docs/current/app-pgbasebackup.html)、[WAL 接收](https://www.postgresql.org/docs/current/app-pgreceivewal.html)、[时间点恢复](https://www.postgresql.org/docs/current/continuous-archiving.html)、[基线校验](https://www.postgresql.org/docs/current/app-pgverifybackup.html) 和 [restic 仓库配置](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html)。目标版本、对象存储兼容性及 5～15 分钟恢复点均须实测。
+
+## 9. 交付物、验收和回滚
+
+### 9.1 部署交付
+
+- 补齐 `ops/vps/` 的 A 模板和 `ops/collector/` 的 B/C 模板、Caddy 路由、systemd 单元、环境变量说明、依赖版本、探测脚本、备份恢复手册、日报预览和配置校验。B、C 同一构建，A 各客户端从统一配置取地址。B/C 为采集与通知分配独立进程和内存限制。日志轮转与磁盘限额必须覆盖三台。
+- 环境清单至少包含 A 的 FOOTBALL_COLLECTOR_MODE、FOOTBALL_PROVIDER_KEY_REFS_<SOURCE>、COLLECTOR_B_URL、COLLECTOR_C_URL 及分节点认证引用，B/C 的 NODE_ID、A_READY_URL、来源密钥映射、TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，三台的邮件服务和固定收件人配置。备份配置只加载到 A 的备份单元。敏感值来自受限配置文件，样例只留占位符。不得把真实地址凭据、用户快照或实例备份提交仓库。
+- 现有 schema-migration.ts 不能自动完成本次升级。扩展 scripts/vps-db.mjs 的 plan/apply 及校验，业务文档兼容缺失字段。按新增表及索引、读兼容版本、写入新字段、功能开关的顺序推进。上线前在恢复副本上对现有约束、所有状态枚举及旧数据执行两次迁移。保留生产 --allow-prod 保护，禁止自动删表或重置版本。
+- 提交 OpenAPI、采集契约样本、脱敏上游证据矩阵、数据字典、报警模板、配置上下限及对应自动化测试。每批运行 npm run typecheck、npm run build、npm test，另跑隔离 PG 集成和 admin 前端测试。报告中列出跳过项，缺 PG 环境的跳过不得记作通过。
+
+### 9.1.1 资源与进程保护
+
+以下为首发预算，单位 MiB。按实际峰值复核，不能把各进程上限之和当作可用内存。
+
+| 主机 | 运行预算 | systemd 初始 MemoryMax |
+|---|---|---|
+| A 2048 | 系统 250、PG 400、API 300、Worker 200、periodic 150、ops 100、Caddy 50、日志 50、备份 200，余量 348 | API 512M、Worker 256M、periodic 256M、ops 128M、备份合计 256M |
+| B 1024 | 系统 200、Caddy 50、collector 250、relay 100、日志 50，余量 374 | collector 320M、relay 128M |
+| C 8192 | 采集与通知沿用 B 预算，备份账户隔离 | collector 320M、relay 128M，备份传输另设 512M |
+
+- A 的 football-ops.service 单独设置 FOOTBALL_PG_POOL_MAX=3，Worker 保持 2。命令和通知共用一个池，领取后释放连接再执行外部请求，recheck_match 不另建池。记录连接等待 p95、峰值占用、获取超时、心跳延误及整机可用内存。仅在压测确认短事务排队影响探测或投递且 PG 总连接和内存有余量时调到 4。基线、恢复演练、清理任务互斥，避开 periodic 与直播高峰。A 的 MemAvailable 低于 384 MiB 时延后大任务 5 分钟再检查，不停 WAL 接收和已关闭段传输。持续延后 30 分钟告警。
+- 三机使用 chrony 或现有 NTP 服务。每分钟记录同步状态，偏差绝对值超过 1 秒或未同步连续两轮报警，超过 5 秒升级并标记时间证据待核实。单调时钟控制超时。校时不得自动重开预测。
+- 常驻单元在 [Unit] 设置 StartLimitIntervalSec=300、StartLimitBurst=3、OnFailure=football-failure@%n.service，在 [Service] 设置 Restart=on-failure、RestartSec=5s。300 秒窗口最多启动三次，触发 start-limit-hit 即隔离并告警。钩子只记录主机、单元、失败阶段和时间。ops/relay 按同一事件合并，独立 watchdog 在通知进程失效时兜底，钩子自身不递归触发。修复后执行 reset-failed、启动、就绪验证及试用，禁止定时清零重启限制。
+
+### 9.2 最低验收矩阵
+
+| ID | 输入 | 通过条件 |
+|---|---|---|
+| T01 | B、C 分别单机覆盖五源、Wikidata、映射及搜索 | 分页、限流、空响应、条件请求和错误类型符合原适配器契约，A 没有直接访问数据源 |
+| T02 | 对 B、C、双链路分别注入 1/5/10/30/180/300 秒延迟，分连接、首包、正文停顿及回程 | 逐项满足需求 11.2、14；每个截止前 1ms、等于、后 1ms 均断言；到点拒绝迟到结果 |
+| T03 | 停进程、仅 Caddy 正常、队列卡死、单源及双源假死、交替失败 | 隔离范围正确，恢复计时重置，C 真接管；慢速模式无并发抢跑 |
+| T04 | A 重启、两进程争抢、提交后断连、B 响应迟于 C、跨额度窗口、429 | 一次业务生效，未知消耗暂扣，最多两次节点派发，无绕过冷却 |
+| T05 | 原截止前提前开赛，T−1ms、T、T+1ms 三条提交，重复证据、来源冲突、取消后证据修正 | 第一次确认只保留第一条资格；无可信证据不误取消。补证自动执行，审计与页面一致 |
+| T06 | 未结算、结算中崩溃重启、已结算 0/3/12 分、已更正、同场合并、随后全量重建 | 取消记录存在，统计与仅保留合格预测的基准完全相同，重放三次不再扣分 |
+| T07 | 数据年龄跨 90/180/300 秒、首次无观测、健康心跳配旧缓存、风险期开盘和封盘 | 提示和通知逐级触发，旧缓存不解除，恢复后核对预测并发摘要 |
+| T08 | A 停机、PG 只读、邮件失败、Telegram 超时、Bot 无效、跨境全断 | 实际收到可用渠道消息，A 失联由海外独立报告，失败重试有上限，业务不等待投递 |
+| T09 | 北京时间 08:59、09:00、多进程重启、无样本日、跨年 | 同一 Bot 每日仅一条逻辑日报，统计前一日，补发带标识，邮件不重复发日报 |
+| T10 | 遍历第 6 节全部命令，模拟无权限、重放、并发旧版本、无效参数及回滚 | 日志可追溯，配置不重启生效，拒绝明文凭据、错误目标及越权 |
+| T11 | 两个异机开关四种组合、一个目标缺凭据、单目标断网、备份盘满、WAL 缺段 | A 业务、封盘、采集继续；未启用目标不误报；启用失败单独告警；完整副本独立恢复 |
+| T12 | 还原测试库后持续写入，分别从国内或海外副本恢复 | 可用目标恢复点不超过 15 分钟，记录每次测量和最近可恢复标记。保护不足显示未达标，不阻断生产服务 |
+| T13 | 直播高峰叠加 periodic、日报、备份和 Wikidata，B/C 分别单独承载 | 记录三机峰值 RSS、磁盘、队列、事件循环延迟、任务超时率及最新比分年龄。无 OOM 或重复结算，低优先级限流有效 |
+| T14 | 两个 runtime 及球队建议脚本无本地密钥启动，单节点指纹或映射不符 | A 无直连，额度历史连续，隔离范围正确，配置修复后重新验证 |
+| T15 | 分页中途换机、游标过期、304 有缓存与无缓存、全部错误码 | 页不重不漏，残缺结果不发布，无缓存不刷新时间，消耗逐次对账 |
+| T16 | Worker 休眠 30 分钟或卡死，ops 重启，C 正在接管 | 探测、命令、日报及重试独立运行，旧租约无效，未错误切回 B |
+| T17 | 证书剩余 14/7 天、时间偏移、启动限流、非法反向凭据 | 告警准确去重，双层访问限制生效，正向参数不改变反向检查 |
+| T18 | 10 分钟演练、备用升级失败、主机升级失败、演练期间人工禁用 | 全程保留可用节点，失败即停止升级，禁用不被覆盖，报告未验证项 |
+| T19 | ops 失联 45 秒，多进程并发派发、探测迟到、ops 恢复 | 每进程同节点同版本 15 秒内复用成功或失败结果，业务进程零全局路由及健康写入，恢复后旧结果无效 |
+| T20 | 重复首派、续页改派、非直播空观测、直播无观测、阈值动态修改 | 首派只落一条任务，续页独立去重，六种 freshness 与实际配置边界一致 |
+| T21 | 演练中和到期后分别重启 ops，叠加人工切换、复核、通知及日报 | 原截止不延长，恢复最多一次，人工指令不被覆盖。记录池上限 3 时等待与心跳，正常负载下不因池排队触发失联 |
+
+### 9.3 切换与撤回
+
+先完成本地基线和隔离恢复验证，应用增量迁移，部署 C、B，再部署 A 的兼容读写版本。按联赛逐批切换，每任务唯一派发入口。先在测试环境完成强制故障，再在生产用受控任务验证每个出口、通知和恢复。未启用某个异机目标不得成为发布或启动条件。交付报告列出配置版本、构建号、逐源能力、实测切换及首次新比分时间、RPO、未通过项。
+
+后台接管演练仅限 B 正常主用且 C 就绪、无其他演练或升级时发起。先验证 C 的配置、认证及通知。通过后由 ops 在同一事务锁定 ops_route，复查资格及 epoch，保存原模式、节点、epoch 和命令操作者，将路由切至 C，epoch 加一并记为 drill_epoch，写入 drill_state 和命令运行状态。until 固定为 started_at 加 10 分钟。演练期间暂停例行回切，正常到期任务交给 C。检查各源实际调用、配额反馈和国内入库，无样本来源标未验证。C 故障立即中止。ops 重启先核对 command_id 和 drill_epoch，仍有效且未到期则仅继续剩余时间，续接租约产生的新 epoch 与 drill_epoch 同事务更新。到期或中止时锁行重读，只有命令及版本仍匹配且原节点健康可用才恢复原模式和节点。若 B 不可用则走正常故障选路并告警。新人工路由指令优先，在同一事务结束旧演练。结束时原子清空 drill_state、递增 epoch 并记录命令结果，迟到结束操作不得覆盖新路由。演练过程和结果写 ops_command，禁止复制同一采集任务。
+
+滚动升级仅一次操作一台。以 B 在用为例，先确认 B 健康，摘除 C 并排空在途请求，升级 C，检查摘要、协议、实际任务与入库。C 未通过立即终止，保持 B 并回滚 C。通过后切流到 C，再摘除和升级 B。B 失败则留在 C，回滚 B。任何阶段当前承载节点异常均停止下一步。B 恢复经完整观察和试用后恢复自动模式。原主为 C 时交换顺序。禁止两台同时无人值守升级。
+
+首发无旧采集版本时暂停外采，保留国内只读比赛展示和按可信时间封盘，禁止直连海外兜底。出现取消记录后只能回退到理解资格字段的版本；若无兼容版本，暂停相关结算和统计发布，保留预测与账本，修复后幂等重放。配置回滚不得撤销有效取消、清空任务或改写额度历史。

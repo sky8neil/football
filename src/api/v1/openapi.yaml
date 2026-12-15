@@ -1008,6 +1008,79 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /admin/ops/status:
+    get:
+      summary: 采集与运维状态
+      responses:
+        '200':
+          description: 成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /admin/ops/history:
+    get:
+      summary: 采集与运维历史
+      parameters:
+        - name: kind
+          in: query
+          schema: { type: string, enum: [command, config, event, delivery] }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: 成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /admin/ops/commands:
+    post:
+      summary: 提交受控运维命令
+      responses:
+        '202':
+          description: 已受理，返回 command_id
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /admin/ops/commands/{command_id}:
+    get:
+      summary: 查询运维命令状态
+      parameters:
+        - name: command_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
   /admin/auth/login:
     post:
       tags: [admin]
@@ -2103,7 +2176,7 @@ components:
     MatchListItem:
       type: object
       additionalProperties: false
-      required: [match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed]
+      required: [match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed, last_valid_observed_at, freshness, freshness_thresholds_s, freshness_since, server_now]
       properties:
         match_id:
           type: string
@@ -2192,6 +2265,25 @@ components:
           anyOf:
             - $ref: '#/components/schemas/MyMatchPrediction'
             - type: 'null'
+        last_valid_observed_at:
+          type: [string, 'null']
+          format: date-time
+        freshness:
+          type: string
+          enum: [not_applicable, no_observation, fresh, stale, delayed, critical]
+        freshness_thresholds_s:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: integer
+            minimum: 1
+        freshness_since:
+          type: [string, 'null']
+          format: date-time
+        server_now:
+          type: string
+          format: date-time
         is_prediction_closed:
           type: boolean
     MatchesData:
@@ -2216,7 +2308,7 @@ components:
     MyMatchPrediction:
       type: object
       additionalProperties: false
-      required: [prediction_id, pred_home_score, pred_away_score, derived_result, submitted_at, match_score, wdl_hit, exact_hit]
+      required: [prediction_id, pred_home_score, pred_away_score, derived_result, submitted_at, match_score, wdl_hit, exact_hit, eligibility, cancelled_at]
       properties:
         prediction_id:
           type: string
@@ -2244,10 +2336,16 @@ components:
         exact_hit:
           type: boolean
           nullable: true
+        eligibility:
+          type: string
+          enum: [valid, cancelled_early_start]
+        cancelled_at:
+          type: [string, 'null']
+          format: date-time
     MatchDetailData:
       type: object
       additionalProperties: false
-      required: [match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed]
+      required: [match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed, last_valid_observed_at, freshness, freshness_thresholds_s, freshness_since, server_now]
       properties:
         match_id:
           type: string
@@ -2336,6 +2434,25 @@ components:
           anyOf:
             - $ref: '#/components/schemas/MyMatchPrediction'
             - type: 'null'
+        last_valid_observed_at:
+          type: [string, 'null']
+          format: date-time
+        freshness:
+          type: string
+          enum: [not_applicable, no_observation, fresh, stale, delayed, critical]
+        freshness_thresholds_s:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: integer
+            minimum: 1
+        freshness_since:
+          type: [string, 'null']
+          format: date-time
+        server_now:
+          type: string
+          format: date-time
         is_prediction_closed:
           type: boolean
     MatchDetailEnvelope:
@@ -3206,6 +3323,12 @@ components:
         exact_hit:
           type: boolean
           nullable: true
+        eligibility:
+          type: string
+          enum: [valid, cancelled_early_start]
+        cancelled_at:
+          type: [string, 'null']
+          format: date-time
     PredictionDetailEnvelope:
       type: object
       required: [data, request_id]
@@ -3285,6 +3408,12 @@ components:
         exact_hit:
           type: boolean
           nullable: true
+        eligibility:
+          type: string
+          enum: [valid, cancelled_early_start]
+        cancelled_at:
+          type: [string, 'null']
+          format: date-time
     PredictionHistoryData:
       type: object
       additionalProperties: false

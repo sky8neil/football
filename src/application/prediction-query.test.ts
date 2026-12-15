@@ -144,6 +144,8 @@ describe("PredictionQueryService.getMyPrediction", () => {
         match_score: 12,
         wdl_hit: true,
         exact_hit: true,
+        eligibility: "valid",
+        cancelled_at: null,
       });
   });
 

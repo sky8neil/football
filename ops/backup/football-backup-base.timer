@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily PostgreSQL base backup at 03:15 Beijing
+[Timer]
+OnCalendar=*-*-* 03:15:00 Asia/Shanghai
+Persistent=true
+Unit=football-backup-base.service
+[Install]
+WantedBy=timers.target

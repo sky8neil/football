@@ -1,0 +1,6 @@
+[Unit]
+Description=Record unit failure for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t football-failure "host=%H unit=%i stage=failed"

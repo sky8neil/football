@@ -1,4 +1,7 @@
 [Unit]
+StartLimitIntervalSec=300
+StartLimitBurst=3
+OnFailure=football-failure@%n.service
 Description=Football scheduled jobs
 After=network-online.target
 Wants=network-online.target

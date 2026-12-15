@@ -18,6 +18,7 @@ import {
 } from "../infrastructure/postgres-auth-sessions.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
+import { randomUUID } from "node:crypto";
 import { createGatewayRepositoryHandle } from "./repository-factory.js";
 import { handleGatewayRequest } from "./assemble.js";
 import {
@@ -37,6 +38,7 @@ import {
 import type { WechatCode2SessionHttp } from "./wechat-login.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
 import type { ProviderRegistry } from "../provider/registry.js";
+import type { AdminOpsService } from "../application/admin-ops.js";
 
 export const GATEWAY_LISTEN_HOST = "127.0.0.1";
 export const GATEWAY_LISTEN_PORT = 8787;
@@ -309,6 +311,8 @@ export async function startGatewayServer(options: {
   let syncMatchNow: ImmediateMatchSync | undefined;
   let providerSources: ProviderSourcesConfig | undefined;
   let providerRegistry: ProviderRegistry | undefined;
+  let ops: AdminOpsService | undefined;
+  let businessReady: (() => Promise<Record<string, unknown>>) | undefined;
   let healthCheck: () => Promise<boolean> = async () => true;
   let closeHandle: () => Promise<void>;
 
@@ -329,8 +333,29 @@ export async function startGatewayServer(options: {
     syncMatchNow = runtime.services.sync_match_now;
     providerSources = runtime.providerSources;
     providerRegistry = runtime.providerRegistry;
+    ops = runtime.ops;
+    businessReady = () => runtime.businessReady();
     healthCheck = () => runtime.healthCheck();
-    closeHandle = () => runtime.close();
+    const apiInstanceId = randomUUID();
+    const apiBootId = randomUUID();
+    const apiHeartbeat = () => {
+      void runtime.heartbeatProcess({
+        role: "api",
+        instance_id: apiInstanceId,
+        boot_id: apiBootId,
+        heartbeat_at: new Date(),
+        build: (options.env ?? process.env).FOOTBALL_BUILD ?? null,
+        protocol: 1,
+      }).catch(() => undefined);
+    };
+    apiHeartbeat();
+    const apiHeartbeatTimer = setInterval(apiHeartbeat, 15_000);
+    if (typeof apiHeartbeatTimer.unref === "function") apiHeartbeatTimer.unref();
+    const closeRuntime = () => runtime.close();
+    closeHandle = async () => {
+      clearInterval(apiHeartbeatTimer);
+      await closeRuntime();
+    };
   } else {
     let handle;
     try {
@@ -380,6 +405,40 @@ export async function startGatewayServer(options: {
           writeJson(res, ok ? 200 : 503, { ok });
           return;
         }
+        if (requestUrl.pathname === "/internal/v1/business-ready") {
+          if (method !== "GET") {
+            writeJson(res, 405, { code: "METHOD_NOT_ALLOWED" });
+            return;
+          }
+          const envNow = options.env ?? process.env;
+          const provided = typeof req.headers.authorization === "string"
+            ? req.headers.authorization.replace(/^Bearer\s+/i, "").trim()
+            : "";
+          const tokens = [
+            envNow.FOOTBALL_BUSINESS_READY_TOKEN_B,
+            envNow.FOOTBALL_BUSINESS_READY_TOKEN_C,
+            envNow.FOOTBALL_BUSINESS_READY_TOKEN,
+          ].map((value) => value?.trim()).filter((value): value is string => value !== undefined && value.length > 0);
+          if (!req.headers.authorization || provided.length === 0) {
+            writeJson(res, 401, { code: "AUTH_REQUIRED" });
+            return;
+          }
+          if (!tokens.includes(provided)) {
+            writeJson(res, 403, { code: "ACCESS_DENIED" });
+            return;
+          }
+          if (businessReady === undefined) {
+            writeJson(res, 503, { node: "A", ready: false, reason: "A_DB_ERROR" });
+            return;
+          }
+          try {
+            const summary = await businessReady();
+            writeJson(res, summary.ready === true ? 200 : 503, summary);
+          } catch {
+            writeJson(res, 503, { node: "A", ready: false, reason: "A_DB_ERROR" });
+          }
+          return;
+        }
         if (await tryServeAdminStatic(method, requestUrl.pathname, res)) {
           return;
         }
@@ -412,6 +471,7 @@ export async function startGatewayServer(options: {
           ...(wechatHttp !== undefined ? { wechat_http: wechatHttp } : {}),
           ...(providerSources !== undefined ? { provider_sources: providerSources } : {}),
           ...(providerRegistry !== undefined ? { provider_registry: providerRegistry } : {}),
+          ...(ops !== undefined ? { ops } : {}),
         });
         writeJson(res, result.status, result.body, result.headers);
       } catch (err) {

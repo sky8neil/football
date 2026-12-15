@@ -1,4 +1,7 @@
 [Unit]
+StartLimitIntervalSec=300
+StartLimitBurst=3
+OnFailure=football-failure@%n.service
 Description=Football resident jobs worker (VPS realtime profile)
 After=network-online.target
 Wants=network-online.target

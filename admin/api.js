@@ -213,6 +213,22 @@ export function createAdminApiClient(options = {}) {
       });
     },
 
+    getOpsStatus() {
+      return request("GET", "/admin/ops/status");
+    },
+
+    getOpsHistory(params = {}) {
+      return request("GET", "/admin/ops/history", { query: params });
+    },
+
+    getOpsCommand(commandId) {
+      return request("GET", `/admin/ops/commands/${encodeURIComponent(commandId)}`);
+    },
+
+    submitOpsCommand(body) {
+      return request("POST", "/admin/ops/commands", { body });
+    },
+
     listLeagueSeasons(params = {}) {
       return request("GET", "/admin/league-seasons", { query: params });
     },

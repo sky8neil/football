@@ -1,0 +1,224 @@
+import http from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import type { CollectorConfig } from "./config.js";
+import { loadCollectorConfig } from "./config.js";
+import { CollectorService } from "./service.js";
+import { COLLECTOR_MAX_REQUEST_BYTES, COLLECTOR_PROTOCOL_VERSION } from "../shared/collector-contract.js";
+
+const PUBLIC_PATHS = new Set(["/healthz"]);
+
+function writeJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+  const payload = JSON.stringify(body);
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  if (extraHeaders !== undefined) {
+    for (const [name, value] of Object.entries(extraHeaders)) res.setHeader(name, value);
+  }
+  res.end(payload);
+}
+
+function unauthorizedBody() {
+  return {
+    protocol: COLLECTOR_PROTOCOL_VERSION,
+    ok: false,
+    execution: "none",
+    calls: null,
+    data: null,
+    error: { code: "AUTH_REQUIRED", stage: "auth", upstream_status: null, retry_after_ms: null },
+  };
+}
+
+function tokenMatches(expected: string, provided: string | undefined): boolean {
+  if (provided === undefined) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(provided, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function bearerToken(req: http.IncomingMessage): string | undefined {
+  const raw = req.headers.authorization;
+  if (typeof raw !== "string") return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  return match?.[1]?.trim();
+}
+
+async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<{ ok: true; value: unknown } | { ok: false; reason: "limit" | "invalid" }> {
+  const declared = req.headers["content-length"];
+  if (typeof declared === "string" && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+    return { ok: false, reason: "limit" };
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > maxBytes) return { ok: false, reason: "limit" };
+    chunks.push(buffer);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (text.trim().length === 0) return { ok: false, reason: "invalid" };
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+}
+
+export interface CollectorServerHandle {
+  server: http.Server;
+  service: CollectorService;
+  close(): Promise<void>;
+}
+
+export function createCollectorServer(
+  config: CollectorConfig,
+  options: { fetchImpl?: typeof fetch; now?: () => Date; log?: (entry: Record<string, unknown>) => void } = {},
+): CollectorServerHandle {
+  const service = new CollectorService(config, options);
+  const server = http.createServer((req, res) => {
+    void handle(req, res).catch((error) => {
+      const message = error instanceof Error ? error.message : "internal error";
+      if (!res.headersSent) {
+        writeJson(res, 500, {
+          protocol: COLLECTOR_PROTOCOL_VERSION,
+          ok: false,
+          execution: "unknown",
+          calls: null,
+          data: null,
+          error: { code: "P_SERVER_ERROR", stage: "internal", upstream_status: null, retry_after_ms: null },
+          message,
+        });
+      } else {
+        res.destroy();
+      }
+    });
+  });
+
+  async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = url.pathname;
+    if (pathname === "/healthz") {
+      if (req.method !== "GET") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.end("ok");
+      return;
+    }
+    if (!PUBLIC_PATHS.has(pathname) && !tokenMatches(config.authToken, bearerToken(req))) {
+      return writeJson(res, 401, unauthorizedBody());
+    }
+    if (pathname === "/readyz") {
+      if (req.method !== "GET") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      const ready = service.readyz();
+      return writeJson(res, ready.status, ready.body);
+    }
+    if (pathname === "/internal/v1/status") {
+      if (req.method !== "GET") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      return writeJson(res, 200, service.status());
+    }
+    const allowedPosts = new Set([
+      "/internal/v1/fixtures",
+      "/internal/v1/live",
+      "/internal/v1/match",
+      "/internal/v1/teams",
+      "/internal/v1/champion",
+      "/internal/v1/search",
+    ]);
+    if (!allowedPosts.has(pathname)) {
+      return writeJson(res, 404, { ok: false, error: "NOT_FOUND" });
+    }
+    if (req.method !== "POST") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+    const body = await readBody(req, Math.min(COLLECTOR_MAX_REQUEST_BYTES, config.maxRequestBytes));
+    if (!body.ok) {
+      if (body.reason === "limit") {
+        return writeJson(res, 413, {
+          protocol: COLLECTOR_PROTOCOL_VERSION,
+          ok: false,
+          execution: "none",
+          calls: 0,
+          observed_at: new Date().toISOString(),
+          elapsed_ms: 0,
+          upstream_ms: 0,
+          complete: false,
+          data: null,
+          error: { code: "PAYLOAD_LIMIT", stage: "request", upstream_status: null, retry_after_ms: null },
+          next_cursor: null,
+          rate_limit: null,
+          cache_status: null,
+        });
+      }
+      return writeJson(res, 400, {
+        protocol: COLLECTOR_PROTOCOL_VERSION,
+        ok: false,
+        execution: "none",
+        calls: 0,
+        observed_at: new Date().toISOString(),
+        elapsed_ms: 0,
+        upstream_ms: 0,
+        complete: false,
+        data: null,
+        error: { code: "INVALID_REQUEST", stage: "request", upstream_status: null, retry_after_ms: null },
+        next_cursor: null,
+        rate_limit: null,
+        cache_status: null,
+      });
+    }
+    const result = await service.handle(pathname, body.value);
+    const payload = JSON.stringify(result.response);
+    if (Buffer.byteLength(payload, "utf8") > config.maxResponseBytes) {
+      return writeJson(res, 502, {
+        ...result.response,
+        ok: false,
+        complete: false,
+        data: null,
+        error: { code: "PAYLOAD_LIMIT", stage: "response", upstream_status: null, retry_after_ms: null },
+      });
+    }
+    writeJson(res, result.status, result.response);
+  }
+
+  return {
+    server,
+    service,
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    }),
+  };
+}
+
+export async function startCollectorServer(env: Record<string, string | undefined> = process.env): Promise<CollectorServerHandle> {
+  const config = loadCollectorConfig(env);
+  const handle = createCollectorServer(config);
+  await new Promise<void>((resolve, reject) => {
+    handle.server.once("error", reject);
+    handle.server.listen(config.port, config.host, () => resolve());
+  });
+  console.log(JSON.stringify({
+    event: "collector_started",
+    node: config.node,
+    host: config.host,
+    port: config.port,
+    protocol: config.protocol,
+    build: config.build,
+  }));
+  const shutdown = () => {
+    void handle.close().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+  return handle;
+}
+
+const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invoked) {
+  startCollectorServer().catch((error) => {
+    console.error(JSON.stringify({
+      event: "collector_startup_error",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    process.exitCode = 1;
+  });
+}

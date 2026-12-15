@@ -36,6 +36,8 @@ const ITEM: PredictionHistoryItem = {
   match_score: 12,
   wdl_hit: true,
   exact_hit: true,
+  eligibility: "valid",
+  cancelled_at: null,
 };
 
 const RESULT: PredictionHistoryResult = {

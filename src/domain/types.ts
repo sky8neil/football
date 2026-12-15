@@ -299,6 +299,13 @@ export interface Match extends BaseDoc {
   /** 复查连续失败次数；成功或人工处理后清零，缺失等价于 0。 */
   recheck_attempts?: number;
   result_provider_used?: string | null;
+  last_request_at?: Date | null;
+  last_success_at?: Date | null;
+  last_valid_observed_at?: Date | null;
+  last_data_changed_at?: Date | null;
+  actual_kickoff_at?: Date | null;
+  evidence_version?: number;
+  eligibility_state?: "clear" | "pending" | "applying";
   result_version: number;
   settled_result_version: number;
   result_source: ResultSource | null;
@@ -388,8 +395,38 @@ export interface Prediction extends BaseDoc {
   wdl_hit: boolean | null;
   exact_hit: boolean | null;
   applied_result_version: number;
+  eligibility?: "valid" | "cancelled_early_start";
+  cancelled_at?: Date | null;
+  evidence_version?: number;
   created_at: Date;
   updated_at: Date;
+}
+
+export interface KickoffEvidence extends BaseDoc {
+  match_id: string;
+  version: number;
+  actual_start_at: Date;
+  timezone: string;
+  source: string;
+  evidence_ref: string;
+  reason: string;
+  operator: string;
+  created_at: Date;
+}
+
+export interface PredictionAdjustment extends BaseDoc {
+  prediction_id: string;
+  evidence_version: number;
+  before_eligibility: string;
+  after_eligibility: string;
+  applied_result_version: number | null;
+  old_score: number;
+  hit_delta: number;
+  valid_delta: number;
+  points_delta: number;
+  operator: string;
+  reason: string;
+  created_at: Date;
 }
 
 export interface RankingEntry extends BaseDoc {

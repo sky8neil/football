@@ -233,6 +233,12 @@ async function applyManualControlObservation(
   }
 
   fields.manual_poll_unchanged_count = unchangedCount;
+  fields.last_request_at = now;
+  if (success) {
+    fields.last_success_at = now;
+    fields.last_valid_observed_at = now;
+    if (snapshot !== null) fields.last_data_changed_at = now;
+  }
   const kickoffForClamp = snapshot?.kickoff_at ?? previous?.kickoff_at ?? null;
   const nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
   fields.next_poll_at = nextPollAt;
@@ -345,8 +351,18 @@ export async function applyMatchPollSchedule(
     }
   }
 
+  fields.last_request_at = now;
+  if (observed !== null && observed.primary_failure == null) {
+    fields.last_success_at = now;
+    fields.last_valid_observed_at = now;
+  }
   if (Object.keys(fields).length === 0) return change;
 
+  const businessFieldsChanged = Object.keys(fields).some((key) =>
+    !["last_request_at", "last_success_at", "last_valid_observed_at", "last_data_changed_at", "last_polled_at", "next_poll_at"].includes(key));
+  if (observed !== null && observed.primary_failure == null && businessFieldsChanged) {
+    fields.last_data_changed_at = now;
+  }
   await persistMatchFields(repo, match.match_id, match, fields, now);
   return change;
 }

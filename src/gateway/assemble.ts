@@ -83,6 +83,8 @@ import { AdminRebuildRankingsService } from "../application/admin-rebuild-rankin
 import { AdminLeagueSeasonsService } from "../application/admin-league-seasons.js";
 import { AdminTeamsService } from "../application/admin-teams.js";
 import type { ProviderSourceId, ProviderSourcesConfig } from "../provider/sources.js";
+import type { AdminOpsService } from "../application/admin-ops.js";
+import { AdminAuthorizationService } from "../application/admin.js";
 import type { ProviderRegistry } from "../provider/registry.js";
 import { UserStatus } from "../domain/enums.js";
 import { DomainError, conflictError, notFoundError, validationError } from "../domain/errors.js";
@@ -124,6 +126,8 @@ export interface GatewayRequestInput {
   provider_sources?: ProviderSourcesConfig;
   /** 可选：仅需按源拉取球队列表的 provider registry 能力。 */
   provider_registry?: Pick<ProviderRegistry, "fetchTeamsFromSource">;
+  /** 可选：方案二管理后台运维服务（需要 PG ops 表）。 */
+  ops?: AdminOpsService;
   services: {
     session: Pick<SessionService, "init">;
     matches: Pick<MatchQueryService, "list" | "get">;
@@ -322,6 +326,9 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/teams/mapping-candidates": ["GET"],
   "/v1/admin/matches": ["GET"],
   "/v1/admin/rebuild/rankings": ["POST"],
+  "/v1/admin/ops/status": ["GET"],
+  "/v1/admin/ops/history": ["GET"],
+  "/v1/admin/ops/commands": ["POST"],
   "/v1/groups": ["POST"],
   "/v1/groups/join": ["POST"],
   "/v1/groups/me": ["GET"],
@@ -379,6 +386,9 @@ function allowedMethods(path: string): readonly string[] | null {
   }
   if (singlePathParameter(path, "/v1/admin/rebuild/users/") !== null) {
     return ["POST"];
+  }
+  if (singlePathParameter(path, "/v1/admin/ops/commands/") !== null) {
+    return ["GET"];
   }
   if (/^\/v1\/groups\/[^/]+\/leave$/.test(path)) {
     return ["POST"];
@@ -1205,6 +1215,44 @@ export async function handleGatewayRequest(
       });
       logGateway(requestId, path, result.status, undefined);
       return result;
+    }
+
+    if (path === "/v1/admin/ops/status" || path === "/v1/admin/ops/history" || path === "/v1/admin/ops/commands" || singlePathParameter(path, "/v1/admin/ops/commands/") !== null) {
+      if (input.ops === undefined) {
+        throw conflictError("OPS_UNAVAILABLE", "运维服务未启用");
+      }
+      if (typeof trustedOpenid !== "string" || trustedOpenid.length === 0) {
+        throw conflictError("AUTH_REQUIRED", "需要可信管理员身份");
+      }
+      await new AdminAuthorizationService().requireActiveAdmin(input.repo, trustedOpenid);
+      await input.rate_limiter.check("admin_apis", trustedOpenid, input.server_now);
+      if (method === "GET" && path === "/v1/admin/ops/status") {
+        assertUnknownFields(input.query, new Set());
+        const data = await input.ops.getStatus();
+        logGateway(requestId, path, 200, undefined);
+        return { status: 200, body: { data, request_id: requestId } };
+      }
+      if (method === "GET" && path === "/v1/admin/ops/history") {
+        assertUnknownFields(input.query, new Set(["kind", "cursor", "limit"]));
+        const data = await input.ops.getHistory(input.query.kind, input.query.cursor, input.query.limit);
+        logGateway(requestId, path, 200, undefined);
+        return { status: 200, body: { data, request_id: requestId } };
+      }
+      if (method === "POST" && path === "/v1/admin/ops/commands") {
+        assertUnknownFields(input.query, new Set());
+        const body = resolveJsonObjectBody(input.body);
+        const result = await input.ops.submitCommand(body, trustedOpenid);
+        logGateway(requestId, path, 202, undefined);
+        return { status: 202, body: { data: result, request_id: requestId } };
+      }
+      const commandId = singlePathParameter(path, "/v1/admin/ops/commands/");
+      if (method === "GET" && commandId !== null) {
+        assertUnknownFields(input.query, new Set());
+        const data = await input.ops.getCommand(commandId);
+        logGateway(requestId, path, 200, undefined);
+        return { status: 200, body: { data, request_id: requestId } };
+      }
+      throw conflictError("METHOD_NOT_ALLOWED", "方法不允许");
     }
 
     const groups = new GroupsService(input.repo, {

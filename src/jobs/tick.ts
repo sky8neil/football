@@ -23,10 +23,24 @@ import { buildSettlementHealth } from "../application/settlement-health.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 import { createDedupLog } from "./log-dedup.js";
+import { randomUUID } from "node:crypto";
 
 export interface JobsTickHandle {
   application: ApplicationRuntime;
   counter: DbOpCounter;
+  heartbeatProcess?: (input: {
+    role: "api" | "worker" | "periodic";
+    instance_id: string;
+    boot_id: string;
+    heartbeat_at: Date;
+    next_wake_at?: Date | null;
+    tick_started_at?: Date | null;
+    applied_version?: number | null;
+    build?: string | null;
+    protocol?: number | null;
+    config_digest?: string | null;
+    clock_offset_ms?: number | null;
+  }) => Promise<void>;
   close(): Promise<void>;
 }
 
@@ -148,6 +162,15 @@ export function createJobsTickHandle(
   }
   const postgres = config.postgres_repository;
   const vps = createVpsRuntime({ postgres, env });
+  void vps.heartbeatProcess({
+    role: "periodic",
+    instance_id: randomUUID(),
+    boot_id: randomUUID(),
+    heartbeat_at: new Date(),
+    tick_started_at: new Date(),
+    build: env.FOOTBALL_BUILD ?? null,
+    protocol: 1,
+  }).catch(() => undefined);
   const counted = createCountingDb(vps.db);
   const repo = new CloudBaseAppRepository(
     { resource_namespace: postgres.resource_namespace },
@@ -164,6 +187,7 @@ export function createJobsTickHandle(
       log,
     }),
     counter: counted.counter,
+    heartbeatProcess: (input) => vps.heartbeatProcess(input),
     close: () => vps.close(),
   };
 }

@@ -19,6 +19,7 @@ import { internalError, notFoundError, validationError } from "../domain/errors.
 import { getCupTierFilterConfig, isCupMatchEligibleByTier } from "../domain/cup-tier-policy.js";
 import { isValidUuid } from "../domain/ids.js";
 import { addMinutes } from "../domain/time.js";
+import { computeFreshness } from "../domain/freshness.js";
 import type { Match, Prediction, Team, User } from "../domain/types.js";
 import type { AppRepository, MatchRepository, TeamRepository } from "../infrastructure/repositories.js";
 
@@ -88,6 +89,11 @@ export interface MatchListItem {
   settlement_status: PublicSettlementStatus;
   my_prediction: MyMatchPrediction | null;
   is_prediction_closed: boolean;
+  last_valid_observed_at: string | null;
+  freshness: string;
+  freshness_thresholds_s: [number, number, number];
+  freshness_since: string | null;
+  server_now: string;
 }
 
 export interface MatchListResult {
@@ -105,6 +111,8 @@ export interface MyMatchPrediction {
   match_score: Prediction["match_score"];
   wdl_hit: Prediction["wdl_hit"];
   exact_hit: Prediction["exact_hit"];
+  eligibility: "valid" | "cancelled_early_start";
+  cancelled_at: string | null;
 }
 
 export type MatchDetailResult = MatchListItem;
@@ -363,7 +371,8 @@ function mapMyPrediction(
   if (prediction.user_id !== userId || actualCanonical !== expectedCanonical) {
     throw internalError(`prediction 归属不一致（prediction_id=${prediction.prediction_id}）`);
   }
-  const settled = match.settlement_status === SettlementStatus.Settled &&
+  const cancelled = prediction.eligibility === "cancelled_early_start";
+  const settled = !cancelled && match.settlement_status === SettlementStatus.Settled &&
     prediction.applied_result_version === match.result_version;
   return {
     prediction_id: prediction.prediction_id,
@@ -374,6 +383,8 @@ function mapMyPrediction(
     match_score: settled ? prediction.match_score : null,
     wdl_hit: settled ? prediction.wdl_hit : null,
     exact_hit: settled ? prediction.exact_hit : null,
+    eligibility: cancelled ? "cancelled_early_start" : "valid",
+    cancelled_at: prediction.cancelled_at?.toISOString() ?? null,
   };
 }
 
@@ -391,6 +402,14 @@ function toItem(
   if ((reason === null) !== canPredict) {
     throw internalError(`match 可预测状态不一致（match_id=${match.match_id}）`);
   }
+  const inProgress = match.match_status === MatchStatus.Live || match.live_phase === "halftime";
+  const freshness = computeFreshness({
+    in_progress: inProgress,
+    archived: match.match_status === MatchStatus.Finished && match.kickoff_at.getTime() < serverNow.getTime() - 48 * 3600_000,
+    last_valid_observed_at: match.last_valid_observed_at ?? null,
+    server_now: serverNow,
+    freshness_since: match.last_request_at ?? null,
+  });
   return {
     match_id: match.match_id,
     league_id: match.league_id,
@@ -423,6 +442,11 @@ function toItem(
     settlement_status: toPublicSettlementStatus(match.settlement_status),
     my_prediction: prediction === null || user === null ? null : mapMyPrediction(prediction, user.user_id, match),
     is_prediction_closed: isPredictionClosed(match, serverNow),
+    last_valid_observed_at: match.last_valid_observed_at?.toISOString() ?? null,
+    freshness: freshness.freshness,
+    freshness_thresholds_s: freshness.freshness_thresholds_s,
+    freshness_since: freshness.freshness_since,
+    server_now: serverNow.toISOString(),
   };
 }
 

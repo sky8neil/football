@@ -124,7 +124,7 @@ describe("GET /v1/matches", () => {
     expect(specification).toMatch(/MatchListItem:/);
     expect(specification).toMatch(/can_predict_reason/);
     expect(specification).toMatch(
-      /    MatchListItem:[\s\S]*?required: \[match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed\]/,
+      /    MatchListItem:[\s\S]*?required: \[match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed, last_valid_observed_at, freshness, freshness_thresholds_s, freshness_since, server_now\]/,
     );
     expect(specification).toMatch(
       /    MatchListItem:[\s\S]*?settlement_status:[\s\S]*?enum: \[not_ready, waiting, settling, settled, correcting, voided\]/,
@@ -166,7 +166,7 @@ describe("GET /v1/matches", () => {
     expect(specification).toMatch(/\/matches\/\{match_id\}:\s*\n\s+get:/);
     expect(specification).toMatch(/MatchDetailData:/);
     expect(specification).toMatch(
-      /    MatchDetailData:[\s\S]*?required: \[match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed\]/,
+      /    MatchDetailData:[\s\S]*?required: \[match_id, league_id, season_id, round_id, home_team, away_team, kickoff_at, prediction_deadline_at, prediction_closed_at, match_status, regular_home_score, regular_away_score, can_predict, can_predict_reason, settlement_status, my_prediction, is_prediction_closed, last_valid_observed_at, freshness, freshness_thresholds_s, freshness_since, server_now\]/,
     );
     expect(specification).toMatch(
       /    MatchDetailData:[\s\S]*?is_prediction_closed:\n          type: boolean/,

@@ -1,0 +1,27 @@
+[Unit]
+Description=Football ops process (route lease, probe, command, notify, daily)
+After=network-online.target postgresql.service
+Wants=network-online.target
+PartOf=football.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+OnFailure=football-failure@%n.service
+
+[Service]
+Type=simple
+User=neilxu
+WorkingDirectory=/home/neilxu/football/current
+EnvironmentFile=/home/neilxu/football/shared/football.env
+Environment=FOOTBALL_PG_POOL_MAX=3
+Environment=FOOTBALL_PG_APPLICATION_NAME=football-ops
+ExecStart=/usr/bin/node /home/neilxu/football/current/dist/ops/main.js
+Restart=on-failure
+RestartSec=5s
+MemoryMax=128M
+LimitNOFILE=32768
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target football.target

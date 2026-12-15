@@ -1,0 +1,27 @@
+[Unit]
+Description=Football overseas collector (B/C)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+OnFailure=football-failure@%n.service
+
+[Service]
+Type=simple
+User=football
+WorkingDirectory=/opt/football/current
+EnvironmentFile=/etc/football/collector.env
+Environment=FOOTBALL_PG_APPLICATION_NAME=football-collector
+ExecStart=/usr/bin/node /opt/football/current/dist/collector/http.js
+Restart=on-failure
+RestartSec=5s
+MemoryMax=320M
+LimitNOFILE=65536
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -36,6 +36,10 @@ export async function prepareSettlementItems(
   const canonicalId = match?.canonical_match_id ?? settlement.match_id;
   const predictions = await tx.predictions.findByCanonicalMatch(canonicalId);
   for (const prediction of predictions) {
+    if (prediction.eligibility === "cancelled_early_start") {
+      // 已取消资格：未入账预测直接排除，已入账贡献由 prediction_adjustment 账本冲回。
+      continue;
+    }
     const existing = await tx.settlementItems.findBySettlementAndPrediction(
       settlement.settlement_id,
       prediction.prediction_id,

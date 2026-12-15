@@ -5,6 +5,8 @@ export interface ProviderAdapterCallOptions {
   jobType: ProviderBudgetJob;
   serverNow: Date;
   beforeRequest?: () => Promise<void>;
+  /** 远程模式：一次尝试预留 N 次后的实际消耗回传，用于释放 N-k。 */
+  onRemoteResult?: (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => Promise<void> | void;
   /** 跳过传输层瞬时故障重试（用于 8 秒同步预算的接口）。 */
   disableTransientRetry?: boolean;
 }

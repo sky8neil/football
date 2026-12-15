@@ -1,0 +1,7 @@
+[Unit]
+Description=Football overseas collector target (B/C)
+After=network-online.target
+Wants=football-collector.service football-relay.service
+
+[Install]
+WantedBy=multi-user.target

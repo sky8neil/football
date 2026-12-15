@@ -1,0 +1,8 @@
+[Unit]
+Description=Upload published immutable backup files every minute
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Unit=football-backup-upload@%i.service
+[Install]
+WantedBy=timers.target

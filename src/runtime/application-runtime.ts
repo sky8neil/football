@@ -21,20 +21,19 @@ import { ProviderSyncDispatcher } from "../application/provider-sync-dispatcher.
 import { createImmediateMatchSync } from "../application/manual-match-sync.js";
 import type { ImmediateMatchSync } from "../application/manual-match-control.js";
 import { fetchWikidataChampion, resolveChampionSelection } from "../provider/wikidata-champion-client.js";
+import { fetchWikidataChampionViaCollector } from "../provider/remote-client.js";
+import { createProviderFactory } from "../provider/provider-factory.js";
 import type { SettlementTimerOptions } from "../application/settlement-timer.js";
 import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SyncJobType } from "../domain/enums.js";
 import { parseLevelFirstEvalAsOf } from "../gateway/config.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 import type { AuthSessionStore } from "../infrastructure/postgres-auth-sessions.js";
-import { CloudBaseProviderUsageStore } from "../infrastructure/cloudbase-provider-usage.js";
-import { CloudBaseProviderKeyStateStore } from "../infrastructure/cloudbase-provider-key-state.js";
-import { CloudBaseProviderLeagueStateStore } from "../infrastructure/cloudbase-provider-league-state.js";
 import { CloudBaseSchedulerStateStore, type SchedulerStateStore } from "../infrastructure/cloudbase-scheduler-state.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { ProviderBudget } from "../provider/budget.js";
 import { ProviderRegistry } from "../provider/registry.js";
-import { loadProviderSources, type ProviderSourcesConfig } from "../provider/sources.js";
+import type { ProviderSourcesConfig } from "../provider/sources.js";
 import { providerJobIntervalMs } from "../sync/config.js";
 
 export interface ApplicationRuntimeInput {
@@ -79,7 +78,13 @@ export interface ApplicationRuntime {
 
 export function createApplicationRuntime(input: ApplicationRuntimeInput): ApplicationRuntime {
   const logger = input.log ?? ((entry) => console.log(JSON.stringify(entry)));
-  const providerSources = loadProviderSources(input.env);
+  const factory = createProviderFactory({
+    env: input.env,
+    db: input.db,
+    namespace: input.namespace,
+    log: logger,
+  });
+  const { providerSources, providerBudget, providerRegistry, remoteClient } = factory;
   const providerLeagueRefs = providerSources.league_refs;
   const configuredProviderLeagues = new Set(
     providerSources.sources.flatMap((source) => source.leagues.map((league) => league.league_id)),
@@ -92,21 +97,8 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
       league_id: league.league_id,
     });
   }
-  const providerBudget = new ProviderBudget(
-    providerSources.sources,
-    new CloudBaseProviderUsageStore(input.db, input.namespace),
-    logger,
-  );
-  const providerRegistry = new ProviderRegistry({
-    config: providerSources,
-    budget: providerBudget,
-    keyStateStore: new CloudBaseProviderKeyStateStore(input.db, input.namespace),
-    leagueStateStore: new CloudBaseProviderLeagueStateStore(input.db, input.namespace),
-    minimumGapMs: Number(input.env.FOOTBALL_PROVIDER_MIN_GAP_SECONDS ?? "3") * 1000,
-    log: logger,
-  });
   const schedulerState = new CloudBaseSchedulerStateStore(input.db, input.namespace);
-  const providerClient = providerRegistry.asClient();
+  const providerClient = factory.providerClient;
   const profile = providerSources.sync_profile;
   const providerDispatcher = new ProviderSyncDispatcher({
     [SyncJobType.FutureSchedule]: (now, leagueId) => new ProviderFutureScheduleService(input.repo, providerClient, {}, {
@@ -161,7 +153,9 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
       input.repo,
       logger,
       async (leagueId, seasonId) => {
-        const champion = await fetchWikidataChampion({ league_id: leagueId, season_id: seasonId });
+        const champion = remoteClient !== null
+          ? await fetchWikidataChampionViaCollector(remoteClient, { league_id: leagueId, season_id: seasonId })
+          : await fetchWikidataChampion({ league_id: leagueId, season_id: seasonId });
         const teamsRepo = input.repo.teams;
         const localTeams = teamsRepo === undefined || teamsRepo.findAll === undefined ? [] : await teamsRepo.findAll();
         return resolveChampionSelection(champion.candidates, localTeams);

@@ -198,6 +198,10 @@ export async function loadAppliedSettlementFacts(
     }
 
     const prediction = await loadPrediction(item.prediction_id);
+    if (prediction !== null && prediction.eligibility === "cancelled_early_start") {
+      // 提前开赛取消资格：重建从有效记录重算，不再叠加历史负差量。
+      continue;
+    }
     if (
       prediction === null ||
       prediction.user_id !== item.user_id ||

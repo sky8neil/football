@@ -55,6 +55,9 @@ export interface ProviderSource {
   base_url: string;
   api_key: string;
   api_keys: ProviderSourceKey[];
+  /** remote=true 时 api_key 为空，实际密钥仅保存在 B/C，A 只持有 key_ref。 */
+  remote?: boolean;
+  key_refs?: string[];
   auth: { header: string; scheme: ProviderAuthScheme };
   max_per_minute: number;
   daily_cap: number;
@@ -71,6 +74,8 @@ export interface ProviderSourcesConfig {
   league_refs?: ProviderLeagueRefs;
   sync_profile: "test" | "prod";
   sync_leagues: Set<SupportedLeagueId>;
+  /** 仅显式 FOOTBALL_COLLECTOR_MODE=remote 时开启，不按地址自动切换。 */
+  remote?: boolean;
 }
 
 type SourceDefinition = Omit<ProviderSource, "api_key" | "api_keys" | "max_per_minute" | "daily_cap" | "hourly_cap" | "monthly_cap" | "pool_strategy" | "leagues"> & {
@@ -206,6 +211,7 @@ function configuredRefs(
 }
 
 export function loadProviderSources(env: Record<string, string | undefined>): ProviderSourcesConfig {
+  const remote = env.FOOTBALL_COLLECTOR_MODE === "remote";
   const enabled = (env.FOOTBALL_PROVIDER_SOURCES ?? "")
     .split(",").map((value) => value.trim().toLowerCase())
     .filter((value): value is ProviderSourceId => value in DEFINITIONS);
@@ -230,11 +236,24 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
       ? ["FOOTBALL_PROVIDER_KEY_FD_1", "FOOTBALL_PROVIDER_KEY_FD_2"]
       : [...defaults.key_envs];
     const legacyFdKey = sourceId === "fd" ? env.FOOTBALL_PROVIDER_KEY_FD?.trim() : undefined;
-    const keys = envNames.flatMap((envName, index) => {
-      const apiKey = env[envName]?.trim() || (index === 0 ? legacyFdKey : undefined) || "";
-      return apiKey ? [{ key_id: `${sourceId}#${index + 1}`, api_key: apiKey, env_name: envName, max_per_minute: numberSetting(env, `FOOTBALL_PROVIDER_PERMIN_${sourceId.toUpperCase()}_${index + 1}`, defaults.per_minute) }] : [];
-    });
-    if (keys.length === 0) {
+    const keys: ProviderSourceKey[] = remote
+      ? (() => {
+          const refsRaw = env[`FOOTBALL_PROVIDER_KEY_REFS_${sourceId.toUpperCase()}`]?.trim();
+          const refs = (refsRaw ? refsRaw.split(",").map((value) => value.trim()).filter((value) => value.length > 0) : [])
+            .filter((value) => /^[a-z0-9]+#\d+$/.test(value));
+          const effectiveRefs = refs.length > 0 ? refs : [`${sourceId}#1`];
+          return effectiveRefs.map((keyId, index) => ({
+            key_id: keyId,
+            api_key: "",
+            env_name: `FOOTBALL_PROVIDER_KEY_REFS_${sourceId.toUpperCase()}`,
+            max_per_minute: numberSetting(env, `FOOTBALL_PROVIDER_PERMIN_${sourceId.toUpperCase()}_${index + 1}`, defaults.per_minute),
+          }));
+        })()
+      : envNames.flatMap((envName, index) => {
+          const apiKey = env[envName]?.trim() || (index === 0 ? legacyFdKey : undefined) || "";
+          return apiKey ? [{ key_id: `${sourceId}#${index + 1}`, api_key: apiKey, env_name: envName, max_per_minute: numberSetting(env, `FOOTBALL_PROVIDER_PERMIN_${sourceId.toUpperCase()}_${index + 1}`, defaults.per_minute) }] : [];
+        });
+    if (!remote && keys.length === 0) {
       throw new ProviderDataError(`DIAG_PROVIDER_KEY_MISSING source_id=${sourceId} variable=${envNames[0]}`);
     }
     if (sourceId !== "fd" && keys.length !== 1) {
@@ -265,6 +284,7 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
       monthly_cap: monthlyCap,
       pool_strategy: env.FOOTBALL_PROVIDER_POOL_FD === "failover" ? "failover" : "least_used",
       leagues: configuredLeagues,
+      ...(remote ? { remote: true, key_refs: keys.map((key) => key.key_id) } : {}),
     };
   });
 
@@ -287,5 +307,6 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
     league_refs: leagueRefs,
     sync_profile: syncProfile,
     sync_leagues: new Set([...requestedLeagueIds].filter((id) => enabledLeagues.has(id))),
+    ...(remote ? { remote: true } : {}),
   };
 }

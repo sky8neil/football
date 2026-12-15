@@ -125,6 +125,8 @@ function printDiff(diff, plan, pendingStatements) {
       existing_functions: diff.existing.functions.length,
       pending: pendingCount,
       drifted_indexes: diff.driftedIndexes.length,
+      ops_tables: plan.opsTables.length,
+      ops_indexes: plan.opsIndexes.length,
     },
   }, null, 2));
   const sql = pendingStatements(plan, diff);
@@ -136,7 +138,15 @@ function printDiff(diff, plan, pendingStatements) {
   for (const statement of sql) console.log(statement);
 }
 
+function expectedTablesCount(plan) {
+  return plan.tables.length + 2 + plan.opsTables.length;
+}
+function expectedIndexesCount(plan) {
+  return plan.indexes.length + 3 + plan.opsIndexes.length;
+}
+
 export async function main(args = process.argv.slice(2), env = process.env) {
+  const validateOnly = hasFlag(args, "--validate");
   const apply = hasFlag(args, "--apply");
   const allowProd = hasFlag(args, "--allow-prod");
   if (apply && (hasFlag(args, "--plan") || hasFlag(args, "--dry-run"))) {
@@ -167,6 +177,28 @@ export async function main(args = process.argv.slice(2), env = process.env) {
     pendingPostgresSchemaStatements,
   } = await loadSchema();
   const plan = buildPostgresSchemaPlan(namespace, schema);
+  if (validateOnly) {
+    const requiredOps = [
+      "ops_config", "ops_route", "ops_health", "collector_task", "collector_attempt",
+      "ops_event", "ops_delivery", "ops_command", "collector_page", "ops_process",
+      "ops_key_binding", "prediction_risk", "ops_daily", "backup_status",
+      "kickoff_evidence", "prediction_adjustment",
+    ];
+    const tables = new Set(plan.opsTables.map((item) => item.table));
+    const missing = requiredOps.filter((name) => !tables.has(name));
+    if (missing.length > 0) throw new Error(`missing ops tables in schema plan: ${missing.join(",")}`);
+    console.log(JSON.stringify({
+      valid: true,
+      schema,
+      namespace,
+      ops_tables: plan.opsTables.length,
+      ops_indexes: plan.opsIndexes.length,
+      expected_tables: expectedTablesCount(plan),
+      expected_indexes: expectedIndexesCount(plan),
+      migration_order: ["new_tables_and_indexes", "read_compatible_version", "write_new_fields", "feature_flags"],
+    }, null, 2));
+    return;
+  }
   if (!apply) {
     let inspection = null;
     if (trimmedUrl.length > 0) {

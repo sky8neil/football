@@ -69,6 +69,7 @@
         <button type="button" class="nav-tab" data-tab="seasons">赛季收官与冠军</button>
         <button type="button" class="nav-tab" data-tab="rebuild">统计与榜单重建</button>
         <button type="button" class="nav-tab" data-tab="audit">只读审计日志</button>
+        <button type="button" class="nav-tab" data-tab="ops">采集与运维</button>
       </nav>
 
       <!-- Tab 1: Anomalies -->
@@ -725,6 +726,72 @@
         <div class="pager-bar">
           <button id="audit-prev-btn" type="button" class="btn btn-secondary" disabled>上一页</button>
           <button id="audit-next-btn" type="button" class="btn btn-secondary" disabled>下一页</button>
+        </div>
+      </section>
+
+      <!-- Tab: 采集与运维 -->
+      <section id="tab-ops" class="panel tab-panel">
+        <div class="panel-header">
+          <h2>采集与运维</h2>
+          <div class="toolbar">
+            <span id="ops-updated-at" class="hint">尚未加载</span>
+            <button id="ops-refresh-btn" type="button" class="btn btn-primary">刷新状态</button>
+          </div>
+        </div>
+        <div class="subnav" id="ops-subnav">
+          <button type="button" class="btn btn-secondary ops-section-btn active" data-ops-section="overview">概览</button>
+          <button type="button" class="btn btn-secondary ops-section-btn" data-ops-section="nodes">节点与来源</button>
+          <button type="button" class="btn btn-secondary ops-section-btn" data-ops-section="tasks">任务</button>
+          <button type="button" class="btn btn-secondary ops-section-btn" data-ops-section="notify">通知</button>
+          <button type="button" class="btn btn-secondary ops-section-btn" data-ops-section="backup">备份</button>
+          <button type="button" class="btn btn-secondary ops-section-btn" data-ops-section="config">配置与审计</button>
+        </div>
+        <div id="ops-error" class="error-box hidden"></div>
+        <div id="ops-section-overview" class="ops-section">
+          <p id="ops-overview-route" class="info-box"></p>
+          <pre id="ops-overview-json" class="result-box"></pre>
+        </div>
+        <div id="ops-section-nodes" class="ops-section hidden">
+          <div id="ops-nodes-grid" class="subcard"></div>
+          <div class="actions-row">
+            <button type="button" class="btn btn-secondary" id="ops-probe-all-btn">探测全部节点</button>
+            <button type="button" class="btn btn-secondary" id="ops-set-mode-auto-btn">恢复自动选路</button>
+            <button type="button" class="btn btn-secondary" id="ops-drill-btn">发起 C 节点 10 分钟演练</button>
+          </div>
+        </div>
+        <div id="ops-section-tasks" class="ops-section hidden">
+          <p class="hint">命令与任务历史（最近 20 条）</p>
+          <pre id="ops-commands-json" class="result-box"></pre>
+        </div>
+        <div id="ops-section-notify" class="ops-section hidden">
+          <p class="hint">最近事件与投递状态</p>
+          <pre id="ops-notify-json" class="result-box"></pre>
+        </div>
+        <div id="ops-section-backup" class="ops-section hidden">
+          <div id="ops-backup-grid" class="subcard"></div>
+        </div>
+        <div id="ops-section-config" class="ops-section hidden">
+          <form id="ops-command-form" class="form-stack">
+            <label><span>操作（action）</span>
+              <select id="ops-command-action">
+                <option value="set_mode">set_mode</option>
+                <option value="set_node">set_node</option>
+                <option value="set_source">set_source</option>
+                <option value="drill">drill</option>
+                <option value="probe">probe</option>
+                <option value="recheck_match">recheck_match</option>
+                <option value="confirm_kickoff">confirm_kickoff</option>
+                <option value="test_delivery">test_delivery</option>
+                <option value="patch_config">patch_config</option>
+                <option value="rollback_config">rollback_config</option>
+              </select>
+            </label>
+            <label><span>参数 JSON（params）</span><textarea id="ops-command-params" rows="3">{}</textarea></label>
+            <label><span>原因（1～200 字）</span><input id="ops-command-reason" type="text" maxlength="200" required></label>
+            <label><span>影响确认</span><input id="ops-command-confirm" type="checkbox"> 我已确认影响范围并二次确认</label>
+            <button type="submit" class="btn btn-danger">提交受控命令</button>
+          </form>
+          <pre id="ops-config-json" class="result-box"></pre>
         </div>
       </section>
     </main>

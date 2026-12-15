@@ -125,10 +125,12 @@ export async function main(args = process.argv.slice(2), deps = {}) {
   const { createPostgresAppRepository } = await import("../dist/gateway/repository-factory.js");
   const { loadProviderSources } = await import("../dist/provider/sources.js");
   const { createProviderRegistry } = await import("../dist/provider/registry.js");
+  const { RemoteCollectorClient } = await import("../dist/provider/remote-client.js");
   const { suggestTeamMappingCandidates } = await import("../dist/application/team-mapping-candidates.js");
 
   const sourcesConfig = loadProviderSources(env);
-  const registry = createProviderRegistry(sourcesConfig);
+  const remoteClient = sourcesConfig.remote === true ? RemoteCollectorClient.fromEnv(env) : undefined;
+  const registry = createProviderRegistry(sourcesConfig, undefined, undefined, remoteClient);
   if (typeof registry.fetchTeamsFromSource !== "function") {
     throw new Error("provider registry does not support fetchTeamsFromSource; rebuild dist/");
   }

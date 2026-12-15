@@ -8,6 +8,7 @@ import {
   type JobsTickResult,
 } from "./tick.js";
 import { createDedupLog } from "./log-dedup.js";
+import { randomUUID } from "node:crypto";
 
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
@@ -198,6 +199,12 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   let stopPromise: Promise<void> | undefined;
   let lastSettlementCheckAt: number | null = null;
   let settlementPending = false;
+  let heartbeatTimer: unknown;
+  let heartbeatActive = false;
+  let heartbeatTickStartedAt: Date | null = null;
+  let heartbeatNextWakeAt: Date | null = null;
+  const instanceId = randomUUID();
+  const bootId = randomUUID();
 
   const runTick = options.runTick
     ?? ((tickHandle: JobsTickHandle, serverNow: Date) => executeJobsTick(tickHandle, {
@@ -347,6 +354,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         ? null
         : lastSettlementCheckAt + WORKER_MAX_IDLE_SLEEP_MS,
     });
+    heartbeatNextWakeAt = new Date(plan.wakeAtMs);
     log({
       event: "jobs_worker_heartbeat",
       at: wakeNow.toISOString(),
@@ -355,7 +363,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       db_ops: summaryDbOps(result.summary),
       duration_ms: numberValue(result.summary?.duration_ms),
       next_wake_in_ms: plan.delayMs,
-      next_wake_at: new Date(plan.wakeAtMs).toISOString(),
+      next_wake_at: heartbeatNextWakeAt.toISOString(),
     });
     if (stopping) return;
     timer = setTimer(onTimer, plan.delayMs);
@@ -369,6 +377,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
 
   const tickAndSchedule = async (): Promise<void> => {
     const tickStartedAt = now();
+    heartbeatTickStartedAt = tickStartedAt;
     await withTickTimeout(async () => {
       try {
         const result = await runOnce(tickStartedAt, false);
@@ -395,6 +404,10 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         clearTimer(timer);
         timer = undefined;
       }
+      if (heartbeatTimer !== undefined) {
+        clearTimer(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
       if (active !== undefined) {
         await active.catch(() => undefined);
       }
@@ -415,6 +428,28 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     throw error;
   }
 
+  const sendHeartbeat = (): void => {
+    if (heartbeatActive || stopping) return;
+    const hb = handle?.heartbeatProcess;
+    if (hb === undefined) return;
+    heartbeatActive = true;
+    void hb({
+      role: "worker",
+      instance_id: instanceId,
+      boot_id: bootId,
+      heartbeat_at: now(),
+      next_wake_at: heartbeatNextWakeAt,
+      tick_started_at: heartbeatTickStartedAt,
+      build: env.FOOTBALL_BUILD ?? null,
+      protocol: 1,
+    }).catch(() => undefined).finally(() => {
+      heartbeatActive = false;
+    });
+  };
+  if (handle?.heartbeatProcess !== undefined) {
+    sendHeartbeat();
+    heartbeatTimer = setTimer(sendHeartbeat, 15_000);
+  }
   timer = setTimer(onTimer, minuteDelay(now().getTime()));
   log({ event: "jobs_worker_started", mode: "realtime" });
   return { runOnce, stop };

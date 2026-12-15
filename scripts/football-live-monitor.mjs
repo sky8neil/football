@@ -1620,6 +1620,9 @@ export async function main(args = process.argv.slice(2), env = process.env) {
   }
 
   const merged = { ...parseEnvFile(options.envFile), ...env };
+  if (merged.FOOTBALL_COLLECTOR_MODE === "remote") {
+    throw new Error("football-live-monitor 禁止在国内 remote 模式直连 BSD；请在海外节点运行");
+  }
   const bsdKey = merged.FOOTBALL_PROVIDER_KEY_BSD;
   const databaseUrl = merged.FOOTBALL_DATABASE_URL;
   if (!bsdKey) throw new Error("FOOTBALL_PROVIDER_KEY_BSD 未配置");

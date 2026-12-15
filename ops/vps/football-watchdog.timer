@@ -1,0 +1,11 @@
+[Unit]
+Description=Check football process heartbeats every 15 seconds
+
+[Timer]
+OnCalendar=*:*:00/15
+AccuracySec=2s
+Persistent=true
+Unit=football-watchdog.service
+
+[Install]
+WantedBy=timers.target football.target

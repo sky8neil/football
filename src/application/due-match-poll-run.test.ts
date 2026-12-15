@@ -128,8 +128,8 @@ describe("pollDueMatches", () => {
       recheck: { checked: 0, passed: 0, changed: 0, errors: [] },
       second_confirm: { checked: 0, errors: [] },
     });
-    expect(await repo.matches.findById(first.match_id)).toEqual(first);
-    expect(await repo.matches.findById(second.match_id)).toEqual(second);
+    expect(await repo.matches.findById(first.match_id)).toEqual({ ...first, last_request_at: NOW, updated_at: NOW });
+    expect(await repo.matches.findById(second.match_id)).toEqual({ ...second, last_request_at: NOW, updated_at: NOW });
   });
 
   it("第一场 observe 抛错时继续写回第二场", async () => {
@@ -1243,7 +1243,7 @@ describe("pollDueMatches BSD 兜底消费 needs_bsd_fallback", () => {
     expect(result.errors).toEqual([]);
     expect(observeFallback).toHaveBeenCalledTimes(1);
     const stored = await repo.matches.findById(due.match_id);
-    expect(stored).toEqual(due);
+    expect(stored).toEqual({ ...due, last_request_at: NOW, updated_at: NOW });
     expect(stored?.regular_home_score).toBe(2);
     expect(stored?.regular_away_score).toBe(1);
   });

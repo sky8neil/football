@@ -90,6 +90,8 @@ export interface PostgresSchemaPlan {
     sql: string;
     indexes: PostgresIndexPlan[];
   };
+  opsTables: PostgresTablePlan[];
+  opsIndexes: PostgresIndexPlan[];
 }
 
 function collectionTableSql(schema: string, table: string): string {
@@ -165,6 +167,8 @@ export function buildPostgresSchemaPlan(namespace: string, schema: string): Post
       sql: `CREATE INDEX IF NOT EXISTS ${quoteIdent("ix_auth_sessions_openid")} ON ${qualifiedTable(schema, authTable)} (openid)`,
     },
   ];
+  const opsTables = buildOpsTablePlans(schema);
+  const opsIndexes = buildOpsIndexPlans(schema);
   const jtiTable = ADMIN_LOGIN_CONSUMED_JTIS_TABLE;
   const jtiIndexes: PostgresIndexPlan[] = [
     {
@@ -196,7 +200,59 @@ export function buildPostgresSchemaPlan(namespace: string, schema: string): Post
       sql: `CREATE TABLE IF NOT EXISTS ${qualifiedTable(schema, jtiTable)} (jti text PRIMARY KEY, expires_at timestamptz NOT NULL)`,
       indexes: jtiIndexes,
     },
+    opsTables,
+    opsIndexes,
   };
+}
+
+/** 方案二运维与采集专用关系表（同 schema 命名空间）。 */
+function buildOpsTablePlans(schema: string): PostgresTablePlan[] {
+  const defs: Array<{ logical: string; columns: string; extra?: string }> = [
+    { logical: "ops_config", columns: `version bigint PRIMARY KEY, body jsonb NOT NULL, actor text NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()` },
+    { logical: "ops_route", columns: `singleton smallint PRIMARY KEY DEFAULT 1 CHECK (singleton = 1), config_version bigint NOT NULL, epoch bigint NOT NULL, active_node text NOT NULL CHECK (active_node IN ('B','C')), mode text NOT NULL CHECK (mode IN ('auto','prefer_b','prefer_c')), switched_at timestamptz NOT NULL, lease_owner text, lease_until timestamptz, drill_state jsonb` },
+    { logical: "ops_health", columns: `node text NOT NULL, scope text NOT NULL, state text NOT NULL CHECK (state IN ('healthy','suspect','isolated','unknown','disabled','config_mismatch','cooldown')), seq bigint NOT NULL DEFAULT 0, observed_at timestamptz NOT NULL, healthy_since timestamptz, failure_count integer NOT NULL DEFAULT 0, blocked_until timestamptz, trial_id text, last_success timestamptz, last_error jsonb, PRIMARY KEY (node, scope)` },
+    { logical: "collector_task", columns: `request_id uuid PRIMARY KEY, job text NOT NULL, provider text NOT NULL, query_hash text NOT NULL, scheduled_at timestamptz NOT NULL, batch_id uuid NOT NULL, start_page integer NOT NULL DEFAULT 1, config_version bigint NOT NULL, deadline timestamptz NOT NULL, active_attempt uuid, state text NOT NULL CHECK (state IN ('queued','dispatched','applied','deferred','expired','failed')), result_digest text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE (job, provider, query_hash, scheduled_at, batch_id, start_page)` },
+    { logical: "collector_attempt", columns: `request_id uuid NOT NULL REFERENCES ${qualifiedTable(schema, "collector_task")}(request_id) ON DELETE CASCADE, ordinal integer NOT NULL CHECK (ordinal IN (1,2)), attempt_id uuid NOT NULL UNIQUE, node text NOT NULL, key_ref text, quota_window jsonb, reserved integer NOT NULL DEFAULT 0, known_used integer, result_class text, started_at timestamptz NOT NULL, finished_at timestamptz, reconciled_at timestamptz, PRIMARY KEY (request_id, ordinal)` },
+    { logical: "ops_event", columns: `event_id uuid PRIMARY KEY, kind text NOT NULL, target text NOT NULL, phase text NOT NULL, phase_seq integer NOT NULL DEFAULT 1, severity text NOT NULL CHECK (severity IN ('info','warning','error','critical')), opened_at timestamptz NOT NULL, resolved_at timestamptz, summary jsonb NOT NULL` },
+    { logical: "ops_delivery", columns: `event_id uuid NOT NULL REFERENCES ${qualifiedTable(schema, "ops_event")}(event_id) ON DELETE CASCADE, phase_seq integer NOT NULL, channel text NOT NULL CHECK (channel IN ('email','telegram')), destination_ref text NOT NULL, status text NOT NULL CHECK (status IN ('pending','leased','sent','failed','accepted')), lease_owner text, lease_until timestamptz, next_at timestamptz NOT NULL, tries integer NOT NULL DEFAULT 0, accepted_at timestamptz, redacted_error jsonb, PRIMARY KEY (event_id, phase_seq, channel)` },
+    { logical: "ops_command", columns: `command_id uuid PRIMARY KEY, actor text NOT NULL, payload_hash text NOT NULL, action text NOT NULL, reason text NOT NULL, before jsonb, after jsonb, status text NOT NULL CHECK (status IN ('pending','running','succeeded','failed','rolled_back')), created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz` },
+    { logical: "collector_page", columns: `batch_id uuid NOT NULL, page_no integer NOT NULL, request_id uuid NOT NULL, query_hash text NOT NULL, node text NOT NULL, key_ref text, cursor_scope text, next_cursor text, verified_rows jsonb NOT NULL, digest text NOT NULL, expires_at timestamptz NOT NULL, PRIMARY KEY (batch_id, page_no)` },
+    { logical: "ops_process", columns: `node text NOT NULL, role text NOT NULL, instance_id text NOT NULL, boot_id uuid NOT NULL, heartbeat_at timestamptz NOT NULL, applied_version bigint, next_wake_at timestamptz, tick_started_at timestamptz, build text, protocol integer, config_digest text, clock_offset_ms integer, PRIMARY KEY (node, role, instance_id)` },
+    { logical: "ops_key_binding", columns: `key_ref text NOT NULL, revision integer NOT NULL, expected_fingerprint text NOT NULL, activated_at timestamptz NOT NULL, operator text NOT NULL, active boolean NOT NULL DEFAULT true, PRIMARY KEY (key_ref, revision)` },
+    { logical: "prediction_risk", columns: `match_id uuid NOT NULL, window_id uuid NOT NULL, opened_at timestamptz NOT NULL, original_deadline_at timestamptz NOT NULL, closed_at timestamptz, PRIMARY KEY (match_id, window_id)` },
+    { logical: "ops_daily", columns: `report_date date PRIMARY KEY, event_id uuid NOT NULL UNIQUE REFERENCES ${qualifiedTable(schema, "ops_event")}(event_id), snapshot jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()` },
+    { logical: "backup_status", columns: `target text PRIMARY KEY CHECK (target IN ('cn','overseas')), enabled boolean NOT NULL DEFAULT false, base_id text, timeline integer, wal_end_lsn text, recoverable_at timestamptz, verified_at timestamptz, last_error jsonb, bytes bigint, updated_at timestamptz NOT NULL DEFAULT now()` },
+    { logical: "kickoff_evidence", columns: `match_id uuid NOT NULL, version integer NOT NULL, actual_start_at timestamptz NOT NULL, timezone text NOT NULL, source text NOT NULL, evidence_ref text NOT NULL, reason text NOT NULL, operator text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (match_id, version)` },
+    { logical: "prediction_adjustment", columns: `prediction_id uuid NOT NULL, evidence_version integer NOT NULL, before_eligibility text NOT NULL, after_eligibility text NOT NULL, applied_result_version integer, old_score integer NOT NULL DEFAULT 0, hit_delta integer NOT NULL DEFAULT 0, valid_delta integer NOT NULL DEFAULT 0, points_delta integer NOT NULL DEFAULT 0, operator text NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (prediction_id, evidence_version)` },
+  ];
+  return defs.map((item) => ({
+    logical: item.logical,
+    table: item.logical,
+    sql: `CREATE TABLE IF NOT EXISTS ${qualifiedTable(schema, item.logical)} (${item.columns})`,
+  }));
+}
+
+function buildOpsIndexPlans(schema: string): PostgresIndexPlan[] {
+  const mk = (logical: string, name: string, unique: boolean, columns: string): PostgresIndexPlan => ({
+    logical,
+    table: logical,
+    name,
+    unique,
+    sql: `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(name)} ON ${qualifiedTable(schema, logical)} (${columns})`,
+  });
+  return [
+    mk("collector_task", "ix_collector_task_state_deadline", false, "state, deadline"),
+    mk("collector_attempt", "ix_collector_attempt_node_started", false, "node, started_at DESC"),
+    mk("ops_health", "ix_ops_health_state", false, "state, observed_at DESC"),
+    mk("ops_event", "ix_ops_event_kind_target_open", true, "kind, target, phase_seq DESC"),
+    mk("ops_delivery", "ix_ops_delivery_due", false, "next_at"),
+    mk("ops_command", "ix_ops_command_created", false, "created_at DESC, command_id DESC"),
+    mk("collector_page", "ix_collector_page_expires", false, "expires_at"),
+    mk("ops_process", "ix_ops_process_heartbeat", false, "heartbeat_at DESC"),
+    mk("ops_key_binding", "ix_ops_key_binding_active", true, "key_ref WHERE active"),
+    mk("prediction_risk", "ix_prediction_risk_open", true, "match_id WHERE closed_at IS NULL"),
+    mk("kickoff_evidence", "ix_kickoff_evidence_match_version", false, "match_id, version DESC"),
+  ];
 }
 
 export function postgresSchemaStatements(plan: PostgresSchemaPlan): string[] {
@@ -207,6 +263,8 @@ export function postgresSchemaStatements(plan: PostgresSchemaPlan): string[] {
     plan.authSessions.sql,
     plan.adminLoginConsumedJtis.sql,
     ...plan.indexes.map((item) => item.sql),
+    ...plan.opsTables.map((item) => item.sql),
+    ...plan.opsIndexes.map((item) => item.sql),
     ...plan.authSessions.indexes.map((item) => item.sql),
     ...plan.adminLoginConsumedJtis.indexes.map((item) => item.sql),
   ];
@@ -262,11 +320,13 @@ export function expectedPostgresSchemaObjects(plan: PostgresSchemaPlan): Postgre
       ...plan.tables.map((item) => item.table),
       plan.authSessions.table,
       plan.adminLoginConsumedJtis.table,
+      ...plan.opsTables.map((item) => item.table),
     ],
     indexes: [
       ...plan.indexes.map((item) => item.name),
       ...plan.authSessions.indexes.map((item) => item.name),
       ...plan.adminLoginConsumedJtis.indexes.map((item) => item.name),
+      ...plan.opsIndexes.map((item) => item.name),
     ],
     functions: plan.functions.map((item) => item.name),
   };
@@ -368,7 +428,7 @@ function indexDefinitionDrifted(schema: string, expectedSql: string, actualDef: 
 }
 
 function plannedIndexes(plan: PostgresSchemaPlan): PostgresIndexPlan[] {
-  return [...plan.indexes, ...plan.authSessions.indexes, ...plan.adminLoginConsumedJtis.indexes];
+  return [...plan.indexes, ...plan.authSessions.indexes, ...plan.adminLoginConsumedJtis.indexes, ...plan.opsIndexes];
 }
 
 function driftedPostgresIndexes(
@@ -493,6 +553,7 @@ function postgresSchemaApplyStatements(plan: PostgresSchemaPlan): string[] {
     ...plan.tables.map((table) => table.sql),
     plan.authSessions.sql,
     plan.adminLoginConsumedJtis.sql,
+    ...plan.opsTables.map((table) => table.sql),
     ...plannedIndexes(plan).map((index) => index.sql),
   ];
 }

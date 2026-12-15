@@ -28,6 +28,9 @@ let seasonsRequestSerial = 0;
 let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
+let opsPollTimer = null;
+let opsRequestSerial = 0;
+let opsLastStatus = null;
 const BATCH_ANOMALY_MAX = 25;
 let batchAnomalyItems = [];
 let batchAnomalyPrechecked = false;
@@ -287,6 +290,12 @@ function switchTab(tab) {
   if (tab === "teams") void Promise.all([loadTeams(), loadTeamMappingCandidates()]);
   if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
+  if (tab === "ops") {
+    void loadOpsStatus();
+    startOpsPolling();
+  } else {
+    stopOpsPolling();
+  }
 }
 
 function makeCell(text, className) {
@@ -1810,6 +1819,140 @@ function bindEvents() {
     const next = auditPager.planAdvance();
     if (next) void loadAuditLogs(next);
   });
+
+  if (el("ops-refresh-btn")) {
+    el("ops-refresh-btn").addEventListener("click", () => void loadOpsStatus());
+    for (const btn of document.querySelectorAll(".ops-section-btn")) {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".ops-section-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".ops-section").forEach((sec) => setVisible(sec, sec.id === `ops-section-${btn.dataset.opsSection}`));
+      });
+    }
+    el("ops-command-form").addEventListener("submit", (event) => void submitOpsCommand(event));
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && currentTab === "ops") void loadOpsStatus();
+      });
+    }
+    el("ops-probe-all-btn").addEventListener("click", () => void quickOpsCommand("probe", { node: "all" }));
+    el("ops-set-mode-auto-btn").addEventListener("click", () => void quickOpsCommand("set_mode", { mode: "auto" }));
+    el("ops-drill-btn").addEventListener("click", () => void quickOpsCommand("drill", { target: "C" }));
+  }
+}
+
+async function quickOpsCommand(action, params) {
+  if (!opsLastStatus) return;
+  if (!window.confirm(`确认执行 ${action}？`)) return;
+  const commandId = (crypto.randomUUID && crypto.randomUUID()) || "00000000-0000-4000-8000-000000000000";
+  try {
+    const result = await api.submitOpsCommand({
+      command_id: commandId,
+      expected_version: opsLastStatus.config.version,
+      action,
+      params,
+      reason: "管理后台受控操作",
+      confirmed: true,
+    });
+    showToast(`命令已提交：${result.command_id}`);
+    void pollOpsCommand(result.command_id, 0);
+  } catch (err) {
+    showToast(formatApiError(err), "error");
+  }
+}
+
+
+function stopOpsPolling() {
+  if (opsPollTimer !== null) {
+    clearInterval(opsPollTimer);
+    opsPollTimer = null;
+  }
+}
+
+function startOpsPolling() {
+  stopOpsPolling();
+  opsPollTimer = setInterval(() => {
+    if (document.hidden || currentTab !== "ops") return;
+    void loadOpsStatus();
+  }, 15_000);
+}
+
+async function loadOpsStatus() {
+  const serial = ++opsRequestSerial;
+  const errorBox = el("ops-error");
+  try {
+    const [status, commands] = await Promise.all([
+      api.getOpsStatus(),
+      api.getOpsHistory({ kind: "command", limit: 20 }),
+    ]);
+    if (serial !== opsRequestSerial) return;
+    opsLastStatus = status;
+    setVisible(errorBox, false);
+    el("ops-updated-at").textContent = `更新于 ${formatReviewCreatedAt(status.server_now)}`;
+    el("ops-overview-route").textContent = `当前主节点：${status.route.active_node} · 模式：${status.route.mode} · epoch ${status.route.epoch} · 配置 v${status.config.version}`;
+    el("ops-overview-json").textContent = JSON.stringify(status, null, 2);
+    const nodesGrid = el("ops-nodes-grid");
+    while (nodesGrid.firstChild) nodesGrid.removeChild(nodesGrid.firstChild);
+    for (const node of status.nodes || []) {
+      const row = document.createElement("p");
+      row.textContent = `${node.node} · ${node.role} · 健康：${node.health} · 心跳：${formatReviewCreatedAt(node.heartbeat_at)} · 构建：${node.build ?? "—"}`;
+      nodesGrid.appendChild(row);
+    }
+    el("ops-commands-json").textContent = JSON.stringify(commands, null, 2);
+    el("ops-notify-json").textContent = JSON.stringify({ events: status.events, deliveries: status.deliveries }, null, 2);
+    el("ops-backup-grid").textContent = JSON.stringify(status.backups, null, 2);
+    el("ops-config-json").textContent = JSON.stringify({ config: status.config, keys: status.keys }, null, 2);
+  } catch (err) {
+    if (serial !== opsRequestSerial) return;
+    errorBox.textContent = `加载失败（保留上次数据）：${formatApiError(err)}`;
+    setVisible(errorBox, true);
+  }
+}
+
+async function submitOpsCommand(event) {
+  event.preventDefault();
+  if (!opsLastStatus) return showToast("请先刷新状态", "error");
+  if (!el("ops-command-confirm").checked) return showToast("请先确认影响范围", "error");
+  const reason = el("ops-command-reason").value.trim();
+  const reasonErr = validateReason(reason, "原因");
+  if (reasonErr) return showToast(reasonErr, "error");
+  let params;
+  try {
+    params = JSON.parse(el("ops-command-params").value || "{}");
+  } catch {
+    return showToast("params 必须是合法 JSON", "error");
+  }
+  const commandId = (crypto.randomUUID && crypto.randomUUID()) || "00000000-0000-4000-8000-000000000000";
+  try {
+    const result = await api.submitOpsCommand({
+      command_id: commandId,
+      expected_version: opsLastStatus.config.version,
+      action: el("ops-command-action").value,
+      params,
+      reason,
+      confirmed: true,
+    });
+    showToast(`命令已提交：${result.command_id}`);
+    el("ops-command-confirm").checked = false;
+    void pollOpsCommand(result.command_id, 0);
+    void loadOpsStatus();
+  } catch (err) {
+    showToast(formatApiError(err), "error");
+  }
+}
+
+async function pollOpsCommand(commandId, attempts) {
+  if (attempts >= 30) return;
+  try {
+    const result = await api.getOpsCommand(commandId);
+    if (result.status === "pending" || result.status === "running") {
+      setTimeout(() => void pollOpsCommand(commandId, attempts + 1), 2000);
+      return;
+    }
+    showToast(`命令 ${commandId}：${result.status}`);
+    void loadOpsStatus();
+  } catch {
+    setTimeout(() => void pollOpsCommand(commandId, attempts + 1), 2000);
+  }
 }
 
 async function bootstrap() {

@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly backup restore verification at Sunday 04:00 Beijing
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 Asia/Shanghai
+Persistent=true
+Unit=football-backup-verify.service
+[Install]
+WantedBy=timers.target

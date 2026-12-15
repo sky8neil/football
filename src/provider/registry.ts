@@ -16,6 +16,7 @@ import { KeyPool, InMemoryProviderKeyStateStore, type ProviderKeyStateStore } fr
 import { InMemoryProviderLeagueStateStore, type ProviderLeagueState, type ProviderLeagueStateStore } from "./league-state.js";
 import { SyncJobType } from "../domain/enums.js";
 import { planRequests } from "./strategy.js";
+import { RemoteAdapter, type RemoteCollectorClient } from "./remote-client.js";
 
 export interface ProviderRegistryClient {
   getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
@@ -47,6 +48,8 @@ export interface ProviderRegistryOptions {
   log?: (entry: Record<string, unknown>) => void;
   /** 测试可注入瞬时故障重试等待函数；生产默认 setTimeout。 */
   sleepImpl?: (ms: number) => Promise<void>;
+  /** 远程模式采集客户端；仅 remote sources 使用。 */
+  remoteClient?: RemoteCollectorClient;
 }
 
 class PooledProviderHttpClient implements ProviderHttpClient {
@@ -236,6 +239,7 @@ export class ProviderRegistry {
   private readonly lastResponseMetadata = new Map<string, ProviderResponseMetadata>();
   private readonly keyResponseMetadata = new Map<string, ProviderResponseMetadata>();
   private readonly activeRequestContext = new Map<string, { key_id: string; now: number }>();
+  private readonly remoteReservations = new Map<string, { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] }>();
   private readonly lastSentAt = new Map<string, number>();
   private readonly requestTails = new Map<string, Promise<void>>();
   private readonly pools = new Map<ProviderSourceId, KeyPool>();
@@ -275,29 +279,37 @@ export class ProviderRegistry {
       this.sources.set(source.source_id, source);
       const pool = new KeyPool(source, keyStateStore, this.log);
       this.pools.set(source.source_id, pool);
-      const transports = new Map<string, FetchProviderHttpClient>();
-      for (const key of source.api_keys) {
-        transports.set(key.key_id, new FetchProviderHttpClient({
-          apiKey: key.api_key,
-          baseUrl: source.base_url,
-          authHeaderName: source.auth.header,
-          authScheme: source.auth.scheme,
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.sleepImpl ? { sleepImpl: options.sleepImpl } : {}),
-          onResponse: (metadata) => this.observeProviderResponse(source.source_id, key.key_id, metadata),
-          onRetry: (info) => this.log?.({
-            event: "provider_transient_retry",
-            source_id: source.source_id,
-            key_id: key.key_id,
-            ...info,
-          }),
-        }));
+      let adapter: ProviderAdapter;
+      if (source.remote === true) {
+        if (options.remoteClient === undefined) {
+          throw new ProviderDataError(`remote collector client missing for source ${source.source_id}`);
+        }
+        adapter = new RemoteAdapter(options.remoteClient, source);
+      } else {
+        const transports = new Map<string, FetchProviderHttpClient>();
+        for (const key of source.api_keys) {
+          transports.set(key.key_id, new FetchProviderHttpClient({
+            apiKey: key.api_key,
+            baseUrl: source.base_url,
+            authHeaderName: source.auth.header,
+            authScheme: source.auth.scheme,
+            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.sleepImpl ? { sleepImpl: options.sleepImpl } : {}),
+            onResponse: (metadata) => this.observeProviderResponse(source.source_id, key.key_id, metadata),
+            onRetry: (info) => this.log?.({
+              event: "provider_transient_retry",
+              source_id: source.source_id,
+              key_id: key.key_id,
+              ...info,
+            }),
+          }));
+        }
+        const http = new PooledProviderHttpClient(source, transports, pool, this.log, () => this.waitForSourceGap(source.source_id));
+        this.httpBySource.set(source.source_id, http);
+        adapter = adapterForSource(source, http, this.log, (remaining, resetAt, now) => {
+          this.budget?.observeRemoteQuota("of", remaining, resetAt, now);
+        }, options.config.league_refs);
       }
-      const http = new PooledProviderHttpClient(source, transports, pool, this.log, () => this.waitForSourceGap(source.source_id));
-      this.httpBySource.set(source.source_id, http);
-      const adapter = adapterForSource(source, http, this.log, (remaining, resetAt, now) => {
-        this.budget?.observeRemoteQuota("of", remaining, resetAt, now);
-      }, options.config.league_refs);
       this.adapters.set(source.source_id, adapter);
       for (const league of source.leagues) {
         const entries = this.sourceLeagues.get(league.league_id) ?? [];
@@ -854,6 +866,21 @@ export class ProviderRegistry {
           trackLeagueUsage ? entry.league.league_id : undefined,
         );
       },
+      ...(entry.source.remote === true
+        ? {
+            onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
+              const reservation = this.remoteReservations.get(entry.source.source_id);
+              if (reservation === undefined) return;
+              this.remoteReservations.delete(entry.source.source_id);
+              if (execution === "none") {
+                await this.budget?.releaseRemote(reservation.buckets, reservation.reserved);
+              } else if (execution === "complete" && calls !== null) {
+                await this.budget?.releaseRemote(reservation.buckets, Math.max(0, reservation.reserved - calls));
+              }
+              // started/unknown：结果未知暂扣 N，迟到对账由上层处理。
+            },
+          }
+        : {}),
     };
   }
 
@@ -876,8 +903,37 @@ export class ProviderRegistry {
     leagueId?: string,
   ): Promise<string> {
     const pool = this.pools.get(sourceId)!;
-    const http = this.httpBySource.get(sourceId)!;
-    http.setContext(jobType, now, (retryExcluded) => this.chooseKey(sourceId, jobType, now, retryExcluded, leagueId));
+    const http = this.httpBySource.get(sourceId);
+    http?.setContext(jobType, now, (retryExcluded) => this.chooseKey(sourceId, jobType, now, retryExcluded, leagueId));
+    if (this.sources.get(sourceId)?.remote === true) {
+      const preferred = this.budget
+        ? await this.budget.candidateKeys(sourceId, now, excluded)
+        : (this.sources.get(sourceId)?.api_keys.map((key) => key.key_id).filter((id) => !excluded.includes(id)) ?? []);
+      const candidates = (await pool.candidates(now, preferred)).filter((id) => !excluded.includes(id));
+      if (candidates.length === 0) {
+        const recoveryAt = await pool.nextRecoveryAt(now);
+        if (recoveryAt !== null) throw new ProviderBudgetDeferredError("provider_cooldown", recoveryAt);
+        throw new ProviderBudgetDeniedError("provider_cooldown");
+      }
+      let lastReason = "provider_cooldown";
+      let lastRetryAt: Date | undefined;
+      for (const keyId of candidates) {
+        if (this.budget === undefined) {
+          this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
+          return keyId;
+        }
+        const decision = await this.budget.acquireRemote(sourceId, jobType, now, keyId, leagueId, 10);
+        if (decision.allowed) {
+          this.remoteReservations.set(sourceId, { reserved: decision.reserved, buckets: decision.buckets });
+          this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
+          return keyId;
+        }
+        lastReason = decision.reason;
+        lastRetryAt = decision.retry_at;
+      }
+      if (lastRetryAt !== undefined) throw new ProviderBudgetDeferredError(lastReason, lastRetryAt);
+      throw new ProviderBudgetDeniedError(lastReason);
+    }
     const preferred = this.budget
       ? await this.budget.candidateKeys(sourceId, now, excluded)
       : (this.source(sourceId)?.api_keys.map((key) => key.key_id).filter((id) => !excluded.includes(id)) ?? []);
@@ -892,7 +948,7 @@ export class ProviderRegistry {
     for (const keyId of candidates) {
       const decision = this.budget ? await this.budget.acquire(sourceId, jobType, now, keyId, leagueId) : { allowed: true as const, key_id: keyId, minute_used: 0, daily_used: 0, daily_limit: 0 };
       if (decision.allowed) {
-        http.selectKey(keyId);
+        http?.selectKey(keyId);
         this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
         return keyId;
       }
@@ -1175,7 +1231,13 @@ export function createProviderRegistry(
   config: ProviderSourcesConfig,
   legacyHttp?: LegacyProviderHttpClient,
   fetchImpl?: typeof fetch,
+  remoteClient?: RemoteCollectorClient,
 ): ProviderRegistry {
   const legacyClient = legacyHttp === undefined ? undefined : new ApiFootballClient(legacyHttp);
-  return new ProviderRegistry({ config, ...(fetchImpl ? { fetchImpl } : {}), ...(legacyClient ? { legacyClient } : {}) });
+  return new ProviderRegistry({
+    config,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(legacyClient ? { legacyClient } : {}),
+    ...(remoteClient ? { remoteClient } : {}),
+  });
 }

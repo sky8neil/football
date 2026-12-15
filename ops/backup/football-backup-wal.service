@@ -1,0 +1,18 @@
+[Unit]
+Description=Football continuous WAL receiver
+After=postgresql.service
+OnFailure=football-failure@%n.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=neilxu
+EnvironmentFile=/etc/football/backup.env
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=56M
+ExecStart=/opt/football/current/ops/backup/football-backup-wal.sh
+Restart=on-failure
+RestartSec=5s

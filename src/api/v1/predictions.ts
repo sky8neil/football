@@ -261,6 +261,8 @@ function toPublicPredictionHistoryItem(item: PredictionHistoryItem): PredictionH
     match_score: item.match_score,
     wdl_hit: item.wdl_hit,
     exact_hit: item.exact_hit,
+    eligibility: item.eligibility ?? "valid",
+    cancelled_at: item.cancelled_at ?? null,
   };
 }
 

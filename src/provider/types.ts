@@ -24,6 +24,17 @@ export interface ApiFootballScorePeriod {
 }
 
 /** fixture 对象（31 节只读契约的输入）。 */
+export interface ActualStartEvidence {
+  /** 实际第一节开球 UTC 时间（带 Z 的 ISO 8601）。 */
+  utc: string;
+  source: string;
+  event_id: string;
+  field: string;
+  precision: "second" | "millisecond";
+  observed_at: string;
+  payload_digest: string;
+}
+
 export interface ApiFootballFixture {
   /** Source tag for fixtures normalized by the multi-provider adapters. */
   provider?: "api_football" | "football_data" | "bsd" | "5dollar" | "openfoot" | "sportapi";
@@ -58,6 +69,8 @@ export interface ApiFootballFixture {
   live_phase?: MatchLivePhase | null;
   display_minute?: number | null;
   stoppage_time?: number | null;
+  /** 可选：已登记字段提供的实际开球证据；默认不信任未登记字段。 */
+  actual_start?: ActualStartEvidence | null;
 }
 
 export interface ApiFootballTeam {

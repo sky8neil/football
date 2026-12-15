@@ -532,6 +532,8 @@ describe("MatchQueryService", () => {
       match_score: null,
       wdl_hit: null,
       exact_hit: null,
+      eligibility: "valid",
+      cancelled_at: null,
     });
 
     const guest = await service.list({ ...query, authenticated_user_id: null });

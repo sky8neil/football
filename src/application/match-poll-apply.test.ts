@@ -138,7 +138,7 @@ describe("applyMatchPollSchedule", () => {
 
     const stored = await repo.matches.findById(match.match_id);
     expect(result).toEqual({ needs_bsd_fallback: "http_error" });
-    expect(stored).toEqual(before);
+    expect(stored).toEqual({ ...before, last_request_at: NOW, updated_at: NOW });
   });
 
   it("可冻结时调用 freeze 且只写回 recheck 字段，不写常规比分", async () => {

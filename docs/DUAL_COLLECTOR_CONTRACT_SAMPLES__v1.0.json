@@ -1,0 +1,80 @@
+{
+  "protocol": 1,
+  "samples": {
+    "request_live_range": {
+      "protocol": 1,
+      "request_id": "d646dbc6-c225-4600-b971-df621312be7b",
+      "attempt_id": "e8df65ee-d966-4a56-a897-60926c975916",
+      "node": "B",
+      "provider": "bsd",
+      "key_ref": "bsd#1",
+      "cursor": null,
+      "budget_ms": 12000,
+      "max_calls": 3,
+      "job": "live",
+      "query": {
+        "league": { "league_id": "premier_league", "source_league_ref": "1", "season_ref": "2026" },
+        "mode": "range",
+        "from": "2026-12-15",
+        "to": "2026-12-15"
+      }
+    },
+    "response_200_complete": {
+      "protocol": 1,
+      "request_id": "d646dbc6-c225-4600-b971-df621312be7b",
+      "attempt_id": "e8df65ee-d966-4a56-a897-60926c975916",
+      "node": "B",
+      "provider": "bsd",
+      "ok": true,
+      "execution": "complete",
+      "calls": 1,
+      "observed_at": "2026-12-15T10:00:00.000Z",
+      "elapsed_ms": 182,
+      "upstream_ms": 120,
+      "complete": true,
+      "data": [],
+      "error": null,
+      "next_cursor": null,
+      "rate_limit": { "limit": 30, "remaining": 29, "reset_at": "2026-12-15T10:01:00.000Z", "scope": "key" },
+      "cache_status": "fresh"
+    },
+    "response_206_partial": {
+      "protocol": 1,
+      "request_id": "d646dbc6-c225-4600-b971-df621312be7c",
+      "attempt_id": "e8df65ee-d966-4a56-a897-60926c975917",
+      "node": "B",
+      "provider": "bsd",
+      "ok": true,
+      "execution": "started",
+      "calls": 1,
+      "observed_at": "2026-12-15T10:00:01.000Z",
+      "elapsed_ms": 120,
+      "upstream_ms": 90,
+      "complete": false,
+      "data": [],
+      "error": null,
+      "next_cursor": "eyJ2IjoxLCJuZXh0X2RheSI6MX0",
+      "rate_limit": null,
+      "cache_status": "fresh"
+    },
+    "response_502_upstream": {
+      "protocol": 1,
+      "request_id": "d646dbc6-c225-4600-b971-df621312be7b",
+      "attempt_id": "e8df65ee-d966-4a56-a897-60926c975916",
+      "node": "B",
+      "provider": "bsd",
+      "ok": false,
+      "execution": "unknown",
+      "calls": 1,
+      "observed_at": "2026-12-15T10:00:02.000Z",
+      "elapsed_ms": 3000,
+      "upstream_ms": 3000,
+      "complete": false,
+      "data": null,
+      "error": { "code": "P_TIMEOUT", "stage": "upstream", "upstream_status": null, "retry_after_ms": null },
+      "next_cursor": null,
+      "rate_limit": null,
+      "cache_status": null
+    }
+  }
+}

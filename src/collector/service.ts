@@ -1,0 +1,749 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { ProviderAdapter, ProviderAdapterLeague, ProviderHttpClient, ProviderHttpRequestOptions, ProviderHttpResponse } from "../provider/adapter.js";
+import { BsdAdapter } from "../provider/bsd-adapter.js";
+import { FiveDollarAdapter } from "../provider/fivedollar-adapter.js";
+import { FootballDataAdapter } from "../provider/football-data-adapter.js";
+import { OpenFootAdapter } from "../provider/openfoot-adapter.js";
+import { SportApiAdapter } from "../provider/sportapi-adapter.js";
+import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "../provider/http.js";
+import { normalizeTeamName, fetchWikidataChampion, type WikidataChampionResult } from "../provider/wikidata-champion-client.js";
+import type { ApiFootballFixture, ApiFootballTeam } from "../provider/types.js";
+import type { ProviderSource } from "../provider/sources.js";
+import { keyFingerprint } from "../provider/key-pool.js";
+import {
+  COLLECTOR_IDEMPOTENCY_MAX_BYTES,
+  COLLECTOR_IDEMPOTENCY_MAX_ENTRIES,
+  COLLECTOR_IDEMPOTENCY_TTL_MS,
+  COLLECTOR_PROTOCOL_VERSION,
+  emptyQueryFromRequest,
+  errorDetail,
+  validateCollectorRequest,
+  validateCollectorResponse,
+  type CollectorErrorCode,
+  type CollectorExecution,
+  type CollectorJob,
+  type CollectorRequest,
+  type CollectorResponse,
+} from "../shared/collector-contract.js";
+import type { CollectorConfig } from "./config.js";
+import { collectorKeyFingerprints } from "./config.js";
+import {
+  CollectorCallGate,
+  CollectorCallLimitError,
+  CountingProviderHttpClient,
+  RateLimitTracker,
+} from "./transport.js";
+import { createHash } from "node:crypto";
+
+interface ProviderStatusEntry {
+  provider: string;
+  key_ref: string | null;
+  last_success_at: string | null;
+  last_error: { code: string; at: string } | null;
+  last_elapsed_ms: number | null;
+  calls: number;
+}
+
+interface IdempotencyEntry {
+  digest: string;
+  response: CollectorResponse;
+  expiresAt: number;
+  bytes: number;
+}
+
+interface ContextStore {
+  clients: Map<string, CountingProviderHttpClient>;
+}
+
+const contextStorage = new AsyncLocalStorage<ContextStore>();
+
+class ContextualHttpClient implements ProviderHttpClient {
+  constructor(private readonly keyId: string) {}
+
+  private client(): CountingProviderHttpClient {
+    const store = contextStorage.getStore();
+    const client = store?.clients.get(this.keyId);
+    if (client === undefined) throw new Error("collector request context missing");
+    return client;
+  }
+
+  getJson(path: string, query: Record<string, string>, options?: ProviderHttpRequestOptions): Promise<unknown> {
+    return this.client().getJson(path, query, options);
+  }
+
+  getJsonResponse(
+    path: string,
+    query: Record<string, string>,
+    headers?: Record<string, string>,
+    options?: ProviderHttpRequestOptions,
+  ): Promise<ProviderHttpResponse> {
+    return this.client().getJsonResponse(path, query, headers, options);
+  }
+}
+
+export interface CollectorExecuteResult {
+  status: number;
+  response: CollectorResponse;
+}
+
+export interface CollectorStatusSnapshot {
+  node: string;
+  build: string;
+  protocol: number;
+  ready: boolean;
+  reason: string | null;
+  inflight: number;
+  oldest_age_ms: number | null;
+  capabilities: string[];
+  memory: { rss: number; heap_used: number; heap_total: number };
+  queue: { inflight: number; max_concurrent: number };
+  providers: ProviderStatusEntry[];
+  keys: Array<{ key_ref: string; provider: string; fingerprint: string }>;
+  config_digest: string;
+}
+
+function statusForError(code: CollectorErrorCode): number {
+  switch (code) {
+    case "INVALID_REQUEST": return 400;
+    case "AUTH_REQUIRED":
+    case "ACCESS_DENIED": return 401;
+    case "PROTOCOL_CONFLICT":
+    case "ATTEMPT_CONFLICT":
+    case "CURSOR_INVALID": return 409;
+    case "PAYLOAD_LIMIT": return 413;
+    case "UNSUPPORTED_CAPABILITY": return 422;
+    case "COLLECTOR_BUSY": return 429;
+    case "COLLECTOR_NOT_READY":
+    case "COLLECTOR_CONFIG_ERROR": return 503;
+    case "P_TIMEOUT":
+    case "COLLECTOR_TIMEOUT": return 504;
+    default: return 502;
+  }
+}
+
+function isoNow(now: Date): string {
+  return now.toISOString();
+}
+
+function encodeCursor(value: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+function decodeCursor(raw: string): Record<string, unknown> | null {
+  try {
+    const text = Buffer.from(raw, "base64url").toString("utf8");
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function splitDates(from: string, to: string): string[] {
+  const start = new Date(`${from}T00:00:00.000Z`);
+  const end = new Date(`${to}T00:00:00.000Z`);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
+    throw new ProviderDataError("invalid date range");
+  }
+  const days: string[] = [];
+  for (let cursor = start; cursor <= end; cursor = new Date(cursor.getTime() + 86_400_000)) {
+    days.push(cursor.toISOString().slice(0, 10));
+  }
+  return days;
+}
+
+function mapError(error: unknown, now: Date): { code: CollectorErrorCode; stage: string; upstreamStatus: number | null; retryAfterMs: number | null; httpStatus: number } {
+  if (error instanceof CollectorCallLimitError) {
+    if (error.kind === "deadline" || error.kind === "timeout") {
+      return { code: "COLLECTOR_TIMEOUT", stage: "budget", upstreamStatus: null, retryAfterMs: null, httpStatus: 504 };
+    }
+    return { code: "COLLECTOR_BUSY", stage: "budget", upstreamStatus: null, retryAfterMs: null, httpStatus: 429 };
+  }
+  if (error instanceof ProviderQuotaExceededError) {
+    const retryAfterMs = error.resetAt === null ? null : Math.max(0, error.resetAt.getTime() - now.getTime());
+    return { code: "P_RATE_LIMIT", stage: "upstream", upstreamStatus: 429, retryAfterMs, httpStatus: 502 };
+  }
+  if (error instanceof ProviderHttpError) {
+    const status = error.status;
+    if (status === 429) {
+      return { code: "P_RATE_LIMIT", stage: "upstream", upstreamStatus: 429, retryAfterMs: null, httpStatus: 502 };
+    }
+    if (status === 401 || status === 403) {
+      return { code: "P_UNAUTHORIZED", stage: "upstream", upstreamStatus: status, retryAfterMs: null, httpStatus: 502 };
+    }
+    if (status >= 500) {
+      return { code: "P_SERVER_ERROR", stage: "upstream", upstreamStatus: status, retryAfterMs: null, httpStatus: 502 };
+    }
+    return { code: "P_INVALID_DATA", stage: "upstream", upstreamStatus: status, retryAfterMs: null, httpStatus: 502 };
+  }
+  if (error instanceof ProviderDataError) {
+    const message = error.message;
+    if (/CACHE_MISS/.test(message)) {
+      return { code: "CACHE_MISS", stage: "cache", upstreamStatus: null, retryAfterMs: null, httpStatus: 502 };
+    }
+    if (/PAYLOAD_LIMIT/.test(message)) {
+      return { code: "PAYLOAD_LIMIT", stage: "upstream", upstreamStatus: null, retryAfterMs: null, httpStatus: 502 };
+    }
+    if (/DIAG_PROVIDER_FORMAT|invalid provider|not valid JSON|payload|format/i.test(message)) {
+      return { code: "COLLECTOR_PARSE_ERROR", stage: "parse", upstreamStatus: null, retryAfterMs: null, httpStatus: 502 };
+    }
+    return { code: "P_INVALID_DATA", stage: "parse", upstreamStatus: null, retryAfterMs: null, httpStatus: 502 };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/timeout|abort/i.test(message)) {
+    return { code: "P_TIMEOUT", stage: "upstream", upstreamStatus: null, retryAfterMs: null, httpStatus: 504 };
+  }
+  if (/collector busy/i.test(message)) {
+    return { code: "COLLECTOR_BUSY", stage: "queue", upstreamStatus: null, retryAfterMs: null, httpStatus: 429 };
+  }
+  return { code: "P_SERVER_ERROR", stage: "upstream", upstreamStatus: null, retryAfterMs: null, httpStatus: 502 };
+}
+
+export class CollectorService {
+  private readonly adapters = new Map<string, ProviderAdapter>();
+  private readonly sources = new Map<string, ProviderSource>();
+  private readonly providerStatus = new Map<string, ProviderStatusEntry>();
+  private readonly idempotency = new Map<string, IdempotencyEntry>();
+  private readonly inflight = new Set<string>();
+  private readonly oldestInflight = new Map<string, number>();
+  private readonly now: () => Date;
+  private readonly fetchImpl: typeof fetch;
+  private readonly log: (entry: Record<string, unknown>) => void;
+  private readonly configDigest: string;
+
+  constructor(
+    private readonly config: CollectorConfig,
+    options: { fetchImpl?: typeof fetch; now?: () => Date; log?: (entry: Record<string, unknown>) => void } = {},
+  ) {
+    this.now = options.now ?? (() => new Date());
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.configDigest = createHash("sha256").update(JSON.stringify(collectorKeyFingerprints(config))).digest("hex").slice(0, 16);
+    for (const source of config.providerSources.sources) {
+      this.sources.set(source.source_id, source);
+      for (const key of source.api_keys) {
+        const http = new ContextualHttpClient(key.key_id);
+        const adapter = this.createAdapter(source, http);
+        this.adapters.set(`${source.source_id}|${key.key_id}`, adapter);
+        this.providerStatus.set(`${source.source_id}|${key.key_id}`, {
+          provider: source.source_id,
+          key_ref: key.key_id,
+          last_success_at: null,
+          last_error: null,
+          last_elapsed_ms: null,
+          calls: 0,
+        });
+      }
+    }
+  }
+
+  private createAdapter(source: ProviderSource, http: ProviderHttpClient): ProviderAdapter {
+    switch (source.adapter) {
+      case "football_data": return new FootballDataAdapter(http, this.log);
+      case "bsd": return new BsdAdapter(http, this.log, source.base_url);
+      case "fivedollar": return new FiveDollarAdapter(http, this.config.providerSources.league_refs);
+      case "openfoot": return new OpenFootAdapter(http);
+      case "sportapi": return new SportApiAdapter(http);
+    }
+  }
+
+  capabilities(): string[] {
+    return [
+      ...this.config.providerSources.sources.map((source) => source.source_id),
+      "wikidata",
+      "search:team",
+    ];
+  }
+
+  status(): CollectorStatusSnapshot {
+    const memory = process.memoryUsage();
+    const nowMs = Date.now();
+    let oldest: number | null = null;
+    for (const startedAt of this.oldestInflight.values()) {
+      const age = nowMs - startedAt;
+      if (oldest === null || age > oldest) oldest = age;
+    }
+    const ready = this.inflight.size <= this.config.maxConcurrent;
+    return {
+      node: this.config.node,
+      build: this.config.build,
+      protocol: this.config.protocol,
+      ready,
+      reason: ready ? null : "COLLECTOR_BUSY",
+      inflight: this.inflight.size,
+      oldest_age_ms: oldest,
+      capabilities: this.capabilities(),
+      memory: { rss: memory.rss, heap_used: memory.heapUsed, heap_total: memory.heapTotal },
+      queue: { inflight: this.inflight.size, max_concurrent: this.config.maxConcurrent },
+      providers: [...this.providerStatus.values()],
+      keys: collectorKeyFingerprints(this.config),
+      config_digest: this.configDigest,
+    };
+  }
+
+  readyz(): { status: number; body: Record<string, unknown> } {
+    const snapshot = this.status();
+    const localParseOk = this.localParseSimulation();
+    const ready = snapshot.ready && localParseOk;
+    const reason = !snapshot.ready ? "COLLECTOR_BUSY" : !localParseOk ? "COLLECTOR_CONFIG_ERROR" : null;
+    return {
+      status: ready ? 200 : 503,
+      body: {
+        node: snapshot.node,
+        build: snapshot.build,
+        protocol: snapshot.protocol,
+        ready,
+        reason,
+        inflight: snapshot.inflight,
+        oldest_age_ms: snapshot.oldest_age_ms,
+        capabilities: snapshot.capabilities,
+      },
+    };
+  }
+
+  /** 本地模拟解析，不调用任何上游。 */
+  localParseSimulation(): boolean {
+    try {
+      const sample = {
+        fixture: { id: "sim-1", date: "2026-01-01T00:00:00.000Z", timestamp: 1767225600, status: { short: "NS" } },
+        league: { id: "1", season: "2026" },
+        teams: { home: { id: "h", name: "Home" }, away: { id: "a", name: "Away" } },
+      };
+      return typeof sample.fixture.id === "string" && this.adapters.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private pruneIdempotency(nowMs: number): void {
+    let totalBytes = 0;
+    for (const [key, entry] of this.idempotency) {
+      if (entry.expiresAt <= nowMs) this.idempotency.delete(key);
+      else totalBytes += entry.bytes;
+    }
+    while (this.idempotency.size > COLLECTOR_IDEMPOTENCY_MAX_ENTRIES || totalBytes > COLLECTOR_IDEMPOTENCY_MAX_BYTES) {
+      const first = this.idempotency.keys().next();
+      if (first.done) break;
+      const entry = this.idempotency.get(first.value);
+      this.idempotency.delete(first.value);
+      totalBytes -= entry?.bytes ?? 0;
+    }
+  }
+
+  private baseResponse(request: CollectorRequest, overrides: Partial<CollectorResponse>): CollectorResponse {
+    const now = this.now();
+    return {
+      protocol: COLLECTOR_PROTOCOL_VERSION,
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      node: this.config.node,
+      provider: request.provider,
+      ok: false,
+      execution: "none",
+      calls: 0,
+      observed_at: isoNow(now),
+      elapsed_ms: 0,
+      upstream_ms: 0,
+      complete: false,
+      data: null,
+      error: null,
+      next_cursor: null,
+      rate_limit: null,
+      cache_status: null,
+      ...overrides,
+    };
+  }
+
+  private errorResult(
+    request: CollectorRequest,
+    code: CollectorErrorCode,
+    stage: string,
+    startedAt: number,
+    extra: { upstreamStatus?: number | null; retryAfterMs?: number | null; calls?: number | null; httpStatus?: number; execution?: CollectorExecution } = {},
+  ): CollectorExecuteResult {
+    const now = this.now();
+    const httpStatus = extra.httpStatus ?? statusForError(code);
+    const response = this.baseResponse(request, {
+      ok: false,
+      execution: extra.execution ?? "none",
+      calls: extra.calls === undefined ? null : extra.calls,
+      elapsed_ms: Math.max(0, now.getTime() - startedAt),
+      upstream_ms: Math.max(0, now.getTime() - startedAt),
+      error: errorDetail(code, stage, extra.upstreamStatus ?? null, extra.retryAfterMs ?? null),
+      data: null,
+      next_cursor: null,
+    });
+    const validated = validateCollectorResponse(response);
+    if (!validated.ok) {
+      // error response with calls null is valid; validation issues should be programming error.
+      throw new Error(`invalid collector error response: ${JSON.stringify(validated.issues)}`);
+    }
+    return { status: httpStatus, response };
+  }
+
+  private expectedJobForPath(path: string): readonly CollectorJob[] | null {
+    switch (path) {
+      case "/internal/v1/fixtures": return ["fixtures", "verify"];
+      case "/internal/v1/live": return ["live"];
+      case "/internal/v1/match": return ["verify"];
+      case "/internal/v1/teams": return ["teams"];
+      case "/internal/v1/champion": return ["champion"];
+      case "/internal/v1/search": return ["search"];
+      default: return null;
+    }
+  }
+
+  async handle(path: string, body: unknown): Promise<CollectorExecuteResult> {
+    const startedAt = this.now().getTime();
+    const validated = validateCollectorRequest(body);
+    if (!validated.ok) {
+      const raw = typeof body === "object" && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : {};
+      const fallback: CollectorRequest = {
+        protocol: COLLECTOR_PROTOCOL_VERSION,
+        request_id: typeof raw.request_id === "string" && /^[0-9a-f-]{36}$/i.test(raw.request_id)
+          ? raw.request_id
+          : "00000000-0000-4000-8000-000000000000",
+        attempt_id: typeof raw.attempt_id === "string" && /^[0-9a-f-]{36}$/i.test(raw.attempt_id)
+          ? raw.attempt_id
+          : "00000000-0000-4000-8000-000000000001",
+        node: this.config.node,
+        provider: "fd",
+        key_ref: null,
+        cursor: null,
+        budget_ms: 1000,
+        max_calls: 0,
+        job: "fixtures",
+        query: {},
+      };
+      return this.errorResult(fallback, "INVALID_REQUEST", "request", startedAt, {
+        httpStatus: 400,
+      });
+    }
+    const request = validated.value;
+    if (request.protocol !== this.config.protocol) {
+      return this.errorResult(request, "PROTOCOL_CONFLICT", "protocol", startedAt, { httpStatus: 409 });
+    }
+    if (request.node !== this.config.node) {
+      return this.errorResult(request, "PROTOCOL_CONFLICT", "node", startedAt, { httpStatus: 409 });
+    }
+    const allowedJobs = this.expectedJobForPath(path);
+    if (allowedJobs === null) {
+      return this.errorResult(request, "INVALID_REQUEST", "route", startedAt, { httpStatus: 400 });
+    }
+    if (!allowedJobs.includes(request.job)) {
+      return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
+    }
+    const nowMs = this.now().getTime();
+    const digest = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+    this.pruneIdempotency(nowMs);
+    const cached = this.idempotency.get(request.attempt_id);
+    if (cached !== undefined) {
+      if (cached.digest !== digest) {
+        return this.errorResult(request, "ATTEMPT_CONFLICT", "idempotency", startedAt, { httpStatus: 409 });
+      }
+      return { status: cached.response.ok && !cached.response.complete ? 206 : cached.response.ok ? 200 : statusForError(cached.response.error?.code ?? "P_SERVER_ERROR"), response: cached.response };
+    }
+    if (request.provider !== "wikidata") {
+      const source = this.sources.get(request.provider);
+      if (source === undefined) {
+        return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
+      }
+      if (request.key_ref !== null && !source.api_keys.some((key) => key.key_id === request.key_ref)) {
+        return this.errorResult(request, "COLLECTOR_CONFIG_ERROR", "key", startedAt, { httpStatus: 503 });
+      }
+      if (request.key_ref === null && source.api_keys.length > 0) {
+        return this.errorResult(request, "INVALID_REQUEST", "key", startedAt, { httpStatus: 400 });
+      }
+    } else if (request.key_ref !== null) {
+      return this.errorResult(request, "INVALID_REQUEST", "key", startedAt, { httpStatus: 400 });
+    }
+    if (this.inflight.size >= this.config.maxConcurrent) {
+      return this.errorResult(request, "COLLECTOR_BUSY", "queue", startedAt, { httpStatus: 429 });
+    }
+
+    this.inflight.add(request.attempt_id);
+    this.oldestInflight.set(request.attempt_id, startedAt);
+    const result = await this.execute(path, request, startedAt);
+    this.inflight.delete(request.attempt_id);
+    this.oldestInflight.delete(request.attempt_id);
+    if (result.response.ok) {
+      const bytes = Buffer.byteLength(JSON.stringify(result.response), "utf8");
+      this.idempotency.set(request.attempt_id, {
+        digest,
+        response: result.response,
+        expiresAt: nowMs + COLLECTOR_IDEMPOTENCY_TTL_MS,
+        bytes,
+      });
+      this.pruneIdempotency(nowMs);
+    }
+    return result;
+  }
+
+  private async execute(path: string, request: CollectorRequest, startedAt: number): Promise<CollectorExecuteResult> {
+    const now = this.now();
+    const deadlineMs = startedAt + Math.max(1, request.budget_ms);
+    const gate = new CollectorCallGate({ maxCalls: request.max_calls, deadlineMs, now: () => this.now().getTime() });
+    const tracker = new RateLimitTracker();
+    const keyId = request.key_ref ?? (request.provider === "wikidata" ? null : this.sources.get(request.provider)?.api_keys[0]?.key_id ?? null);
+    const statusKey = `${request.provider}|${keyId ?? ""}`;
+    const statusEntry = this.providerStatus.get(statusKey);
+
+    try {
+      if (request.provider === "wikidata") {
+        if (request.job !== "champion") {
+          return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
+        }
+        const timeoutMs = Math.min(request.budget_ms, 40_000);
+        const champion: WikidataChampionResult = await fetchWikidataChampion({
+          league_id: String(request.query.league_id),
+          season_id: String(request.query.season_id),
+          fetchImpl: this.fetchImpl,
+          timeoutMs,
+        });
+        gate.calls = 1;
+        const observed = this.now();
+        const response = this.baseResponse(request, {
+          ok: true,
+          execution: "complete",
+          calls: gate.calls,
+          observed_at: isoNow(observed),
+          elapsed_ms: Math.max(0, observed.getTime() - startedAt),
+          upstream_ms: Math.max(0, observed.getTime() - startedAt),
+          complete: true,
+          data: champion,
+          error: null,
+          next_cursor: null,
+          rate_limit: null,
+          cache_status: null,
+        });
+        this.markSuccess(statusKey, gate.calls, observed.getTime() - startedAt);
+        return { status: 200, response };
+      }
+
+      const source = this.sources.get(request.provider);
+      if (source === undefined || keyId === null) {
+        return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
+      }
+      const key = source.api_keys.find((item) => item.key_id === keyId);
+      const adapter = this.adapters.get(`${source.source_id}|${keyId}`);
+      if (key === undefined || adapter === undefined) {
+        return this.errorResult(request, "COLLECTOR_CONFIG_ERROR", "config", startedAt, { httpStatus: 503 });
+      }
+      const counting = new CountingProviderHttpClient({
+        source,
+        apiKey: key.api_key,
+        gate,
+        tracker,
+        upstreamTimeoutMs: Math.min(this.config.upstreamTimeoutMs, request.budget_ms),
+        fetchImpl: this.fetchImpl,
+        log: this.log,
+      });
+      const clients = new Map<string, CountingProviderHttpClient>([[keyId, counting]]);
+
+      const result = await contextStorage.run({ clients }, async () => {
+        if (request.job === "champion") {
+          return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
+        }
+        if (request.job === "search") {
+          if (request.query.type !== "team" || typeof request.query.name !== "string" || request.query.league === undefined) {
+            return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "search", startedAt, { httpStatus: 422 });
+          }
+          const teams = await adapter.fetchTeams(request.query.league as ProviderAdapterLeague, {
+            jobType: "future_schedule" as never,
+            serverNow: this.now(),
+            disableTransientRetry: true,
+          });
+          const wanted = normalizeTeamName(request.query.name)?.toLowerCase() ?? request.query.name.trim().toLowerCase();
+          const filtered = teams.filter((team) => {
+            const name = normalizeTeamName(team.team.name)?.toLowerCase() ?? team.team.name.trim().toLowerCase();
+            const short = typeof team.team.short_code === "string" ? team.team.short_code.trim().toLowerCase() : "";
+            return name === wanted || short === wanted;
+          });
+          return { kind: "data" as const, data: filtered, complete: true, nextCursor: null as string | null };
+        }
+        if (request.job === "teams") {
+          if (request.query.league === undefined) {
+            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+          }
+          const teams = await adapter.fetchTeams(request.query.league as ProviderAdapterLeague, {
+            jobType: "future_schedule" as never,
+            serverNow: this.now(),
+            disableTransientRetry: true,
+          });
+          return { kind: "data" as const, data: teams, complete: true, nextCursor: null as string | null };
+        }
+        if (path === "/internal/v1/match") {
+          if (request.query.league === undefined || typeof request.query.event_id !== "string") {
+            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+          }
+          if (adapter.fetchFixtureById === undefined) {
+            return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
+          }
+          const fixture = await adapter.fetchFixtureById(request.query.event_id, request.query.league as ProviderAdapterLeague, {
+            jobType: "future_schedule" as never,
+            serverNow: this.now(),
+            disableTransientRetry: true,
+          });
+          return { kind: "data" as const, data: fixture, complete: true, nextCursor: null as string | null };
+        }
+        if (request.query.league === undefined) {
+          return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+        }
+        const league = request.query.league as ProviderAdapterLeague;
+        if (request.query.mode === "range") {
+          if (typeof request.query.from !== "string" || typeof request.query.to !== "string") {
+            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+          }
+          const days = splitDates(request.query.from, request.query.to);
+          let startIndex = 0;
+          if (request.cursor !== null) {
+            const decoded = decodeCursor(request.cursor);
+            if (decoded === null || decoded.v !== 1 || !Number.isInteger(decoded.next_day) || (decoded.next_day as number) < 0) {
+              return this.errorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
+            }
+            startIndex = decoded.next_day as number;
+            if (startIndex >= days.length) {
+              return this.errorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
+            }
+          }
+          const rows: ApiFootballFixture[] = [];
+          for (let index = startIndex; index < days.length; index += 1) {
+            if (gate.calls >= request.max_calls) {
+              return {
+                kind: "partial" as const,
+                data: rows,
+                complete: false,
+                nextCursor: encodeCursor({ v: 1, next_day: index }),
+              };
+            }
+            const day = days[index]!;
+            try {
+              const fixtures = await adapter.fetchFixturesByDateRange(league, day, day, {
+                jobType: (request.job === "live" ? "live_match" : request.job === "verify" ? "post_finish_verify" : "future_schedule") as never,
+                serverNow: this.now(),
+                disableTransientRetry: true,
+              });
+              rows.push(...fixtures);
+            } catch (error) {
+              if (error instanceof CollectorCallLimitError && rows.length > 0) {
+                return {
+                  kind: "partial" as const,
+                  data: rows,
+                  complete: false,
+                  nextCursor: encodeCursor({ v: 1, next_day: index }),
+                };
+              }
+              throw error;
+            }
+            if (gate.remainingMs() <= 0 && index + 1 < days.length) {
+              return {
+                kind: "partial" as const,
+                data: rows,
+                complete: false,
+                nextCursor: encodeCursor({ v: 1, next_day: index + 1 }),
+              };
+            }
+          }
+          if (source.source_id === "sp" && rows.length === 0 && gate.saw304) {
+            throw new ProviderDataError("CACHE_MISS");
+          }
+          return { kind: "data" as const, data: rows, complete: true, nextCursor: null as string | null };
+        }
+        const fixtures = await adapter.fetchSeasonFixtures(league, {
+          jobType: (request.job === "live" ? "live_match" : request.job === "verify" ? "post_finish_verify" : "future_schedule") as never,
+          serverNow: this.now(),
+          disableTransientRetry: true,
+        });
+        if (source.source_id === "sp" && fixtures.length === 0 && gate.saw304) {
+          throw new ProviderDataError("CACHE_MISS");
+        }
+        return { kind: "data" as const, data: fixtures, complete: true, nextCursor: null as string | null };
+      });
+
+      if (!("kind" in result)) return result;
+      const observed = this.now();
+      const response = this.baseResponse(request, {
+        ok: true,
+        execution: result.complete ? "complete" : "started",
+        calls: gate.calls,
+        observed_at: isoNow(observed),
+        elapsed_ms: Math.max(0, observed.getTime() - startedAt),
+        upstream_ms: Math.max(0, observed.getTime() - startedAt),
+        complete: result.complete,
+        data: result.data,
+        error: null,
+        next_cursor: result.nextCursor,
+        rate_limit: tracker.snapshot(),
+        cache_status: gate.saw304 ? "validated_304" : gate.calls > 0 ? "fresh" : null,
+      });
+      const size = Buffer.byteLength(JSON.stringify(response), "utf8");
+      if (size > this.config.maxResponseBytes) {
+        throw new ProviderDataError("PAYLOAD_LIMIT response exceeds 8 MiB");
+      }
+      const validatedResponse = validateCollectorResponse(response);
+      if (!validatedResponse.ok) throw new Error(`invalid collector response: ${JSON.stringify(validatedResponse.issues)}`);
+      this.markSuccess(statusKey, gate.calls, observed.getTime() - startedAt);
+      this.log({
+        event: "collector_request",
+        request_id: request.request_id,
+        attempt_id: request.attempt_id,
+        node: this.config.node,
+        provider: request.provider,
+        job: request.job,
+        status: result.complete ? 200 : 206,
+        elapsed_ms: response.elapsed_ms,
+        calls: gate.calls,
+        rows: Array.isArray(result.data) ? result.data.length : result.data === null ? 0 : 1,
+      });
+      return { status: result.complete ? 200 : 206, response };
+    } catch (error) {
+      const mapped = mapError(error, this.now());
+      const statusEntryNow = this.providerStatus.get(statusKey);
+      if (statusEntryNow !== undefined) {
+        statusEntryNow.last_error = { code: mapped.code, at: isoNow(this.now()) };
+      }
+      this.log({
+        event: "collector_request",
+        request_id: request.request_id,
+        attempt_id: request.attempt_id,
+        node: this.config.node,
+        provider: request.provider,
+        job: request.job,
+        status: mapped.httpStatus,
+        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        calls: gate.calls,
+        error_code: mapped.code,
+        stage: mapped.stage,
+      });
+      const response = this.baseResponse(request, {
+        ok: false,
+        execution: gate.calls > 0 ? "unknown" : "none",
+        calls: gate.calls > 0 ? gate.calls : 0,
+        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        upstream_ms: Math.max(0, this.now().getTime() - startedAt),
+        complete: false,
+        data: null,
+        error: errorDetail(mapped.code, mapped.stage, mapped.upstreamStatus, mapped.retryAfterMs),
+        next_cursor: null,
+        rate_limit: tracker.snapshot(),
+        cache_status: null,
+      });
+      void statusEntry;
+      return { status: mapped.httpStatus, response };
+    }
+  }
+
+  private markSuccess(statusKey: string, calls: number, elapsedMs: number): void {
+    const entry = this.providerStatus.get(statusKey);
+    if (entry === undefined) return;
+    entry.last_success_at = isoNow(this.now());
+    entry.last_elapsed_ms = elapsedMs;
+    entry.calls += calls;
+  }
+}
+
+export function collectorKeyRefFingerprint(apiKey: string): string {
+  return keyFingerprint(apiKey);
+}

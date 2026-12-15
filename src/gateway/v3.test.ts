@@ -35,6 +35,8 @@ const FROZEN_HISTORY_ITEM_KEYS = [
   "match_score",
   "wdl_hit",
   "exact_hit",
+  "eligibility",
+  "cancelled_at",
 ] as const;
 
 type HistoryItem = Record<string, unknown> & {
