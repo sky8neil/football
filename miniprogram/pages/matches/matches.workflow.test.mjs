@@ -35,6 +35,12 @@ function loadCommonJs(file, requires) {
   return module.exports;
 }
 
+function loadFreshness() {
+  return loadCommonJs(join(HERE, "..", "..", "utils", "freshness.js"), () => {
+    throw new Error("freshness has no dependencies");
+  });
+}
+
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 
 function loadPage({
@@ -76,6 +82,7 @@ function loadPage({
   const logoRegistry = { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
   const nickname = { resolveNickname: () => "球友", truncateNickname: (value) => value };
   loadCommonJs(MATCHES_JS, (id) => {
+    if (id === "../../utils/freshness.js") return loadFreshness();
     if (id === "../../services/auth.js") {
       return { getLoginGeneration: getLoginGeneration || (() => loginGeneration) };
     }
@@ -908,6 +915,7 @@ describe("matches page gateway workflows", () => {
       const pageConfig = {};
       Object.defineProperty(globalThis, "Page", { value: (config) => Object.assign(pageConfig, config), configurable: true });
       loadCommonJs(MATCHES_JS, (id) => {
+        if (id === "../../utils/freshness.js") return loadFreshness();
         if (id === "../../services/auth.js") return { getLoginGeneration: () => 0 };
         if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
         if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };
@@ -1136,6 +1144,7 @@ describe("matches page gateway workflows", () => {
       configurable: true,
     });
     loadCommonJs(MATCHES_JS, (id) => {
+      if (id === "../../utils/freshness.js") return loadFreshness();
       if (id === "../../services/auth.js") return { getLoginGeneration: () => 0 };
       if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
       if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };
@@ -1427,6 +1436,7 @@ describe("matches page gateway workflows", () => {
       configurable: true,
     });
     loadCommonJs(MATCHES_JS, (id) => {
+      if (id === "../../utils/freshness.js") return loadFreshness();
       if (id === "../../services/auth.js") return auth;
       if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
       if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };

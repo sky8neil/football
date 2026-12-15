@@ -25,6 +25,11 @@ import { AdminOpsService } from "../application/admin-ops.js";
 import { OpsStore } from "../ops/store.js";
 import { qualifiedTable } from "../infrastructure/postgres-schema.js";
 import type { ImmediateMatchSync } from "../application/manual-match-control.js";
+import { createActualStartOps, type ActualStartRuntime } from "../application/actual-start-ops.js";
+import type { ActualStartOps } from "../application/actual-start-gate.js";
+import { RebuildUserStatsService } from "../application/stats-rebuild-service.js";
+import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
+import { PeriodType } from "../domain/enums.js";
 
 export interface VpsRuntime {
   db: CloudBaseDb;
@@ -37,6 +42,7 @@ export interface VpsRuntime {
   providerRegistry: ProviderRegistry;
   providerFactory: ProviderFactoryResult;
   ops: AdminOpsService;
+  actualStartOps: ActualStartOps;
   heartbeatProcess(input: {
     role: "api" | "worker" | "periodic";
     instance_id: string;
@@ -86,6 +92,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     namespace: input.postgres.resource_namespace,
     log: logger,
     selectNode: (provider?: string, job?: string) => routeSelector.selectNode(provider, job),
+    onDispatchSettled: (node) => routeSelector.releaseDispatch(node),
     ledger,
     configVersionProvider: async () => (await opsStore.getLatestConfig()).version,
   });
@@ -111,6 +118,26 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     } catch { /* retry next interval */ }
   };
   void refreshKeyBindings(true);
+  const statsRebuild = new RebuildUserStatsService(repo, null);
+  const rankingRebuild = new RebuildPeriodRankingsService(repo);
+  const rebuildAfterKickoff: ActualStartRuntime["rebuildAfterKickoff"] = async ({ affected_user_ids, period_key }) => {
+    const now = new Date();
+    for (const userId of affected_user_ids) {
+      await statsRebuild.rebuildUserStats(userId, now);
+    }
+    if (period_key !== null) {
+      await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now);
+    }
+    for (const board of ["career", "strength", "season"] as const) {
+      await rankingRebuild.rebuildBoardSnapshot(board as never, now);
+    }
+  };
+  const actualStartOps = createActualStartOps({
+    store: opsStore,
+    repo,
+    env,
+    rebuildAfterKickoff,
+  });
   const syncMatchNow = createImmediateMatchSync({
     repo,
     client: factory.providerClient,
@@ -145,6 +172,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     providerRegistry,
     providerFactory,
     ops,
+    actualStartOps,
     async heartbeatProcess(input) {
       await refreshKeyBindings();
       await pool.query(

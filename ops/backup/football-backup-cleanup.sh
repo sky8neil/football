@@ -32,14 +32,15 @@ if [ -n "${VERIFIED}${LATEST_BASE}" ]; then
     fi
   done < <(LC_ALL=C ls -1dt "${FOOTBALL_BACKUP_ROOT}"/base/* 2>/dev/null || true)
 fi
-# 清理 wal_receive 已关闭段与 wal_published/markers/manifests 中早于最旧保留基线起点的旧数据。
-find "${FOOTBALL_BACKUP_ROOT}/wal_receive" -maxdepth 1 -type f -name '[0-9A-F]*' -mtime +7 ! -name '*.partial' -delete 2>/dev/null || true
+# 清理早于最旧保留基线起点的已关闭 WAL。24 位段名在 backup_label 截断行的第 6 列。
 OLDEST_KEEP=$(echo ${KEEP_DIRS} | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort | head -1 || true)
 if [ -n "${OLDEST_KEEP}" ]; then
-  START_SEG=$(grep -o 'START WAL LOCATION: [^)]*' "${FOOTBALL_BACKUP_ROOT}/base/${OLDEST_KEEP}/backup_label" 2>/dev/null | awk '{print $4}' | grep -oE '[0-9A-F]{24}' | head -1 || true)
+  START_SEG=$(grep -o 'START WAL LOCATION: [^)]*' "${FOOTBALL_BACKUP_ROOT}/base/${OLDEST_KEEP}/backup_label" 2>/dev/null | awk '{print $6}' | grep -oE '[0-9A-F]{24}' | head -1 || true)
   if [ -n "${START_SEG}" ]; then
-    for seg in $(LC_ALL=C ls -1 "${FOOTBALL_BACKUP_ROOT}/wal_published" 2>/dev/null | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort || true); do
-      if [[ "$seg" < "$START_SEG" ]]; then rm -f "${FOOTBALL_BACKUP_ROOT}/wal_published/${seg}"; fi
+    for dir in wal_receive wal_published; do
+      for seg in $(LC_ALL=C ls -1 "${FOOTBALL_BACKUP_ROOT}/${dir}" 2>/dev/null | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort || true); do
+        if [[ "$seg" < "$START_SEG" ]]; then rm -f "${FOOTBALL_BACKUP_ROOT}/${dir}/${seg}"; fi
+      done
     done
   fi
 fi

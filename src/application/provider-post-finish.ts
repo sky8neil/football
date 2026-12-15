@@ -18,6 +18,7 @@ import {
   type ProviderFixtureSyncRetryOptions,
 } from "./provider-sync-job.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import type { ActualStartOps } from "./actual-start-gate.js";
 import {
   type ProviderTeamClient,
   type ProviderTeamSyncOutcome,
@@ -79,10 +80,11 @@ export class ProviderPostFinishVerifyService {
     lockOptions: ProviderFixtureSyncLockOptions = {},
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly schedulerState?: Pick<SchedulerStateStore, "getPeriodicJobCycle" | "upsertPeriodicJobCycle">,
+    actualStartOps?: ActualStartOps,
   ) {
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
-      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs),
+      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps),
       retryOptions,
       lockOptions,
     );

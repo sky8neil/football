@@ -12,6 +12,7 @@ import {
   type ProviderFixtureSyncRetryOptions,
 } from "./provider-sync-job.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import type { ActualStartOps } from "./actual-start-gate.js";
 import {
   ProviderTeamSyncService,
   type ProviderTeamClient,
@@ -50,12 +51,13 @@ export class ProviderFullScheduleVerifyService {
     retryOptions: ProviderFixtureSyncRetryOptions = {},
     lockOptions: ProviderFixtureSyncLockOptions = {},
     providerLeagueRefs?: ProviderLeagueRefs,
+    actualStartOps?: ActualStartOps,
   ) {
     this.client = client;
     this.teamSync = new ProviderTeamSyncService(repo, client);
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
-      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs),
+      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps),
       retryOptions,
       lockOptions,
     );

@@ -24,7 +24,13 @@ record_error() {
 }
 usage_pct() { df --output=pcent "$1" | tail -1 | tr -dc '0-9'; }
 if [ "$(usage_pct "${FOOTBALL_BACKUP_ROOT}")" -ge 95 ]; then record_error "volume >=95%"; echo "backup volume >=95%" >&2; exit 75; fi
+exec 6>"${LOCK_DIR}/restic-init-${TARGET}.lock"
+flock 6
 restic -r "${REPO}" snapshots >/dev/null 2>&1 || restic -r "${REPO}" init
+flock -u 6
+snapshot_id() {
+  { restic -r "${REPO}" backup "$@" --host football-a --json || true; } | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const lines=d.trim().split("\n").filter(Boolean);const j=JSON.parse(lines.length?lines[lines.length-1]:"{}");process.stdout.write(j.snapshot_id||"")}catch{process.stdout.write("")}})'
+}
 BASE_ID="$(cat "${FOOTBALL_BACKUP_ROOT}/latest_base_id" 2>/dev/null || true)"
 [ -n "${BASE_ID}" ] || { record_error "no verified base_id"; echo "no verified base_id yet" >&2; exit 1; }
 
@@ -38,14 +44,14 @@ upload_base() {
   TIMELINE=$(pg_controldata "${BASE_DIR}" 2>/dev/null | awk -F: '/Latest checkpoint.s TimeLineID/{gsub(/ /,"",$2);print $2}' || true)
   [ -n "${TIMELINE}" ] || TIMELINE=$(psqlq -c "SELECT timeline_id FROM pg_control_checkpoint()" 2>/dev/null || echo 1)
   BASE_BYTES=$(du -sb "${BASE_DIR}" | awk '{print $1}')
-  BASE_SNAP=$(restic -r "${REPO}" backup "${BASE_DIR}" --tag "${TARGET}-base" --host football-a --json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d.trim().split("\n").pop());process.stdout.write(j.snapshot_id||"")})')
+  BASE_SNAP=$(snapshot_id "${BASE_DIR}" --tag "${TARGET}-base")
   [ -n "${BASE_SNAP}" ] || { record_error "base snapshot failed"; exit 1; }
   restic -r "${REPO}" snapshots "${BASE_SNAP}" >/dev/null || { record_error "base snapshot verify failed"; exit 1; }
   printf '%s\n' "${BASE_ID}" > "${MARKER}"
   printf '%s\n' "${BASE_BYTES}" > "${LOCK_DIR}/base-bytes-${TARGET}"
   psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" (target, enabled, base_id, timeline, bytes, updated_at)
     VALUES ('${TARGET}', true, '${BASE_ID}', ${TIMELINE}, ${BASE_BYTES}, now())
-    ON CONFLICT (target) DO UPDATE SET enabled=true, base_id=EXCLUDED.base_id, timeline=EXCLUDED.timeline, bytes=COALESCE(backup_status.bytes,0)+${BASE_BYTES}, updated_at=now()" >/dev/null
+    ON CONFLICT (target) DO UPDATE SET enabled=true, base_id=EXCLUDED.base_id, timeline=EXCLUDED.timeline, bytes=EXCLUDED.bytes, updated_at=now()" >/dev/null
 }
 
 upload_wal() {
@@ -74,15 +80,19 @@ upload_wal() {
   cat > "${MANIFEST}" <<JSON
 {"target":"${TARGET}","base_id":"${BASE_ID}","timeline":${TIMELINE},"start_lsn":"${START_LSN}","end_lsn":"${LATEST_LSN}","recoverable_at":"${LATEST_AT}","segments":"${WAL_FILES}","wal_sha256":"${CHECKSUM}","bytes":${WAL_BYTES:-0}}
 JSON
-  WAL_SNAP=$(restic -r "${REPO}" backup "${WAL_DIR}" "${FOOTBALL_BACKUP_ROOT}/markers" --tag "${TARGET}-wal" --host football-a --json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d.trim().split("\n").pop());process.stdout.write(j.snapshot_id||"")})')
-  MANIFEST_SNAP=$(restic -r "${REPO}" backup "${MANIFEST}" --tag "${TARGET}-manifest" --host football-a --json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d.trim().split("\n").pop());process.stdout.write(j.snapshot_id||"")})')
+  WAL_SNAP=$(snapshot_id "${WAL_DIR}" "${FOOTBALL_BACKUP_ROOT}/markers" --tag "${TARGET}-wal")
+  MANIFEST_SNAP=$(snapshot_id "${MANIFEST}" --tag "${TARGET}-manifest")
   if [ -n "${WAL_SNAP}" ] && [ -n "${MANIFEST_SNAP}" ] && restic -r "${REPO}" snapshots "${WAL_SNAP}" >/dev/null && restic -r "${REPO}" snapshots "${MANIFEST_SNAP}" >/dev/null; then
-    BASE_BYTES=$(cat "${LOCK_DIR}/base-bytes-${TARGET}" 2>/dev/null || echo 0)
+    UPLOADED_BASE=$(cat "${LOCK_DIR}/uploaded-base-${TARGET}" 2>/dev/null || true)
+    BASE_BYTES=0
+    if [ "${UPLOADED_BASE}" = "${BASE_ID}" ]; then
+      BASE_BYTES=$(cat "${LOCK_DIR}/base-bytes-${TARGET}" 2>/dev/null || echo 0)
+    fi
     TOTAL_BYTES=$((BASE_BYTES + WAL_BYTES))
     if [ -n "${LATEST_AT}" ]; then
-      psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" (target, enabled, recoverable_at, wal_end_lsn, bytes, last_error, updated_at)
-        VALUES ('${TARGET}', true, '${LATEST_AT}'::timestamptz, '${LATEST_LSN}', ${TOTAL_BYTES}, NULL, now())
-        ON CONFLICT (target) DO UPDATE SET recoverable_at=EXCLUDED.recoverable_at, wal_end_lsn=EXCLUDED.wal_end_lsn, bytes=EXCLUDED.bytes, last_error=NULL, updated_at=now()" >/dev/null
+      psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" (target, enabled, recoverable_at, wal_end_lsn, bytes, updated_at)
+        VALUES ('${TARGET}', true, '${LATEST_AT}'::timestamptz, '${LATEST_LSN}', ${TOTAL_BYTES}, now())
+        ON CONFLICT (target) DO UPDATE SET recoverable_at=EXCLUDED.recoverable_at, wal_end_lsn=EXCLUDED.wal_end_lsn, bytes=EXCLUDED.bytes, updated_at=now()" >/dev/null
     fi
   else
     record_error "snapshot verify failed"

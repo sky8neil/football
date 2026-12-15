@@ -44,6 +44,8 @@ export interface RemoteCollectorClientOptions {
   ledger?: CollectorLedger;
   configVersionProvider?: () => Promise<number> | number;
   reserveExtraAttempt?: () => Promise<boolean> | boolean;
+  /** 采集结束（成功或失败）后释放最初选中节点的 slow/trial 槽位。 */
+  onDispatchSettled?: (node: CollectorNode) => Promise<void> | void;
 }
 
 export interface RemotePostOptions {
@@ -76,6 +78,7 @@ export class RemoteCollectorClient {
   private readonly ledger: CollectorLedger | undefined;
   private readonly configVersionProvider: (() => Promise<number> | number) | undefined;
   private readonly reserveExtraAttempt: (() => Promise<boolean> | boolean) | undefined;
+  private readonly onDispatchSettled: ((node: CollectorNode) => Promise<void> | void) | undefined;
 
   constructor(options: RemoteCollectorClientOptions) {
     this.nodes = new Map();
@@ -91,6 +94,7 @@ export class RemoteCollectorClient {
     this.ledger = options.ledger;
     this.configVersionProvider = options.configVersionProvider;
     this.reserveExtraAttempt = options.reserveExtraAttempt;
+    this.onDispatchSettled = options.onDispatchSettled;
   }
 
   static fromEnv(
@@ -102,6 +106,7 @@ export class RemoteCollectorClient {
       ledger?: CollectorLedger;
       configVersionProvider?: () => Promise<number> | number;
       reserveExtraAttempt?: () => Promise<boolean> | boolean;
+      onDispatchSettled?: (node: CollectorNode) => Promise<void> | void;
     } = {},
   ): RemoteCollectorClient {
     const nodes: RemoteNodeEndpoint[] = [];
@@ -121,6 +126,7 @@ export class RemoteCollectorClient {
       ...(options.ledger ? { ledger: options.ledger } : {}),
       ...(options.configVersionProvider ? { configVersionProvider: options.configVersionProvider } : {}),
       ...(options.reserveExtraAttempt ? { reserveExtraAttempt: options.reserveExtraAttempt } : {}),
+      ...(options.onDispatchSettled ? { onDispatchSettled: options.onDispatchSettled } : {}),
     });
   }
 
@@ -177,6 +183,20 @@ export class RemoteCollectorClient {
   }
 
   async collect(node: CollectorNode, path: string, request: CollectorRequest, timeoutMs?: number, callOptions?: { reserveExtraAttempt?: () => Promise<boolean> }): Promise<CollectorResponse> {
+    try {
+      return await this.collectUnlocked(node, path, request, timeoutMs, callOptions);
+    } finally {
+      if (this.onDispatchSettled !== undefined) {
+        try {
+          await this.onDispatchSettled(node);
+        } catch {
+          // 槽位释放失败不能掩盖采集结果。
+        }
+      }
+    }
+  }
+
+  private async collectUnlocked(node: CollectorNode, path: string, request: CollectorRequest, timeoutMs?: number, callOptions?: { reserveExtraAttempt?: () => Promise<boolean> }): Promise<CollectorResponse> {
     const isWiki = request.provider === "wikidata";
     const totalBudget = Math.min(request.budget_ms, isWiki ? 45_000 : 25_000);
     const attemptWindow = isWiki ? 40_000 : 12_000;
@@ -216,7 +236,9 @@ export class RemoteCollectorClient {
       if (pages.length > 0) {
         const nowMs = this.now().getTime();
         const valid = pages.every((page, index) => page.page_no === index + 1 && page.expires_at.getTime() > nowMs);
-        if (!valid) {
+        const sessionMismatch = pages.some((page) => page.cursor_scope === "node_session"
+          && (page.node !== node || page.key_ref !== request.key_ref));
+        if (!valid || sessionMismatch) {
           await this.ledger.deletePages(batchId);
         } else {
           const last = pages[pages.length - 1]!;
@@ -281,8 +303,9 @@ export class RemoteCollectorClient {
     for (let segmentIndex = 0; segmentIndex < 50; segmentIndex += 1) {
       const remainingBefore = deadlineMs - this.now().getTime();
       if (remainingBefore <= 0) {
-        await finishLedger(totalCalls !== null && totalCalls > 0 ? "unknown" : "none", false, false, null);
-        attachMeta(new ProviderHttpError(504, "collector task timeout"), totalCalls !== null && totalCalls > 0 ? "unknown" : "none", totalCalls);
+        const execution = resolveEffectiveExecution("none", totalCalls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(new ProviderHttpError(504, "collector task timeout"), execution, totalCalls);
       }
       let result: RemotePostResult | null = null;
       let transportError: unknown = null;
@@ -292,8 +315,9 @@ export class RemoteCollectorClient {
         const attemptTimeout = Math.min(attemptWindow, remainingMs);
         const remainingCalls = totalCalls === null ? 1 : Math.max(0, reserved - totalCalls);
         if (remainingCalls <= 0) {
-          await finishLedger(totalCalls !== null && totalCalls > 0 ? "unknown" : "none", false, false, accumulated);
-          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), "unknown", totalCalls);
+          const execution = resolveEffectiveExecution("none", totalCalls);
+          await finishLedger(execution, false, false, accumulated);
+          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), execution, totalCalls);
         }
         const envelopeBudgetMs = Math.min(request.budget_ms, Math.max(1, deadlineMs - this.now().getTime()));
         segmentRequest = { ...segmentRequest, node: currentNode, budget_ms: envelopeBudgetMs, max_calls: remainingCalls };
@@ -310,7 +334,7 @@ export class RemoteCollectorClient {
           transportError = error;
           const remainingAfter = deadlineMs - this.now().getTime();
           const notSent = error instanceof ProviderErrorFromTransport && !error.unknownSent;
-          const execution: "none" | "unknown" = notSent ? "none" : "unknown";
+          const execution = resolveEffectiveExecution(notSent ? "none" : "unknown", totalCalls);
           let canSwitch = nodeOrder.length > 1 && dispatchCount < 2 && remainingAfter >= attemptWindow;
           if (canSwitch && notSent) {
             // 证明未发出：同预留内改派，无需新预算。
@@ -358,14 +382,16 @@ export class RemoteCollectorClient {
         }
       }
       if (result === null) {
-        await finishLedger(transportError === null ? "none" : "unknown", false, false, null);
-        attachMeta(new ProviderHttpError(504, "collector timeout"), "unknown", totalCalls);
+        const execution = resolveEffectiveExecution(transportError === null ? "none" : "unknown", totalCalls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(new ProviderHttpError(504, "collector timeout"), execution, totalCalls);
       }
       const currentResult = result as RemotePostResult;
       const response = currentResult.response;
       if (response === null) {
-        await finishLedger("unknown", false, false, null);
-        attachMeta(new ProviderDataError("collector invalid envelope"), "unknown", totalCalls);
+        const execution = resolveEffectiveExecution("unknown", totalCalls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(new ProviderDataError("collector invalid envelope"), execution, totalCalls);
       }
       const validResponse = response as CollectorResponse;
       addCalls(validResponse.calls, validResponse.execution);
@@ -448,7 +474,7 @@ export class RemoteCollectorClient {
             node: currentNode,
             cursor,
           };
-          await finishLedger(execution, false, false, null);
+          await finishLedger(resolveEffectiveExecution(execution, totalCalls), false, false, null);
           if (this.ledger !== undefined) {
             ledgerHandle = await this.ledger.recordStart(segmentRequest, {
               scheduled_at: scheduledAt,
@@ -463,10 +489,7 @@ export class RemoteCollectorClient {
         }
       }
       const segmentCallsForError = totalCalls;
-      const effectiveExecution: "none" | "started" | "complete" | "unknown" =
-        execution === "none" && (totalCalls === null || totalCalls > 0)
-          ? (totalCalls === null ? "unknown" : "started")
-          : execution;
+      const effectiveExecution = resolveEffectiveExecution(execution, totalCalls);
       if (detail?.code === "P_RATE_LIMIT") {
         const error = new ProviderQuotaExceededError(
           detail.retry_after_ms === null ? null : new Date(this.now().getTime() + detail.retry_after_ms),
@@ -500,9 +523,20 @@ export class RemoteCollectorClient {
       await finishLedger(effectiveExecution, false, false, null);
       attachMeta(error, effectiveExecution, segmentCallsForError);
     }
-    await finishLedger("unknown", false, false, accumulated);
+    const execution = resolveEffectiveExecution("unknown", totalCalls);
+    await finishLedger(execution, false, false, accumulated);
     throw new ProviderHttpError(504, "collector segment limit exceeded");
   }
+}
+
+export function resolveEffectiveExecution(
+  execution: "none" | "started" | "complete" | "unknown",
+  totalCalls: number | null,
+): "none" | "started" | "complete" | "unknown" {
+  if (execution === "none" && (totalCalls === null || totalCalls > 0)) {
+    return totalCalls === null ? "unknown" : "started";
+  }
+  return execution;
 }
 
 class ProviderErrorFromTransport extends Error {

@@ -25,6 +25,9 @@ function loadCommonJs(file, requires) {
         },
       };
     }
+    if (id === "../../utils/freshness.js") {
+      return loadCommonJs(join(HERE, "..", "..", "utils", "freshness.js"), {});
+    }
     if (id === "../../utils/predictions-dirty.js") {
       return {
         markPredictionsDirty: ({ userId } = {}) => {

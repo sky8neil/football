@@ -1,7 +1,7 @@
 import type { CollectorNode } from "../shared/collector-contract.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import type { OpsStore } from "./store.js";
-import { selectRouteNode, type NodeCandidate, type NodeHealth } from "./route.js";
+import { selectRouteNode, type NodeCandidate, type NodeHealth, type RouteSelectionInput } from "./route.js";
 import type { OpsConfig } from "./config-defaults.js";
 
 interface ProbeCacheEntry {
@@ -22,6 +22,8 @@ export class LocalRouteSelector {
   private readonly now: () => Date;
   private readonly fetchImpl: typeof fetch;
   private lastConfig: { at: number; value: OpsConfig } | null = null;
+  private readonly slowInFlight = new Set<CollectorNode>();
+  private readonly trialInFlight = new Map<string, CollectorNode>();
 
   constructor(
     private readonly store: OpsStore,
@@ -146,15 +148,14 @@ export class LocalRouteSelector {
           capability_ok: !sourceBlocked(node),
         };
       });
-      const trialNodes = nodes.filter((node) => node.health.state === "isolated" && node.health.trial_id !== null);
-      const selection = selectRouteNode({
+      const chosen = this.takeSelection(
         route,
         nodes,
         now,
-        allow_trial: trialNodes.length > 0,
-        ...(job === undefined ? {} : { job: job as "live" | "verify" | "fixtures" | "teams" | "champion" | "search" }),
-      });
-      if (selection.node !== null) return selection.node;
+        job,
+        nodes.some((item) => item.health.state === "isolated" && item.health.trial_id !== null),
+      );
+      if (chosen !== null) return chosen;
       throw new ProviderBudgetDeferredError("collector_unavailable", new Date(now.getTime() + 15_000));
     }
 
@@ -190,14 +191,57 @@ export class LocalRouteSelector {
         capability_ok: !sourceBlocked(node),
       };
     });
-    const selection = selectRouteNode({
+    const chosen = this.takeSelection(
       route,
       nodes,
       now,
-      allow_trial: nodes.some((node) => node.health.state === "isolated" && node.health.trial_id !== null),
-      ...(job === undefined ? {} : { job: job as "live" | "verify" | "fixtures" | "teams" | "champion" | "search" }),
-    });
-    if (selection.node !== null) return selection.node;
+      job,
+      nodes.some((item) => item.health.state === "isolated" && item.health.trial_id !== null),
+    );
+    if (chosen !== null) return chosen;
     throw new ProviderBudgetDeferredError("collector_unavailable", new Date(now.getTime() + 15_000));
+  }
+
+  /** 同一时刻每个 slow 节点、每个 trial_id 只放行一个任务。 */
+  private takeSelection(
+    route: RouteSelectionInput["route"],
+    nodes: NodeCandidate[],
+    now: Date,
+    job: string | undefined,
+    allowTrial: boolean,
+  ): CollectorNode | null {
+    const prepared = nodes.map((node) => {
+      if (node.health.slow_mode === true && this.slowInFlight.has(node.node)) {
+        return { ...node, health: { ...node.health, slow_trial_ok: false } };
+      }
+      return node;
+    });
+    const jobArg = job === undefined ? {} : { job: job as "live" | "verify" | "fixtures" | "teams" | "champion" | "search" };
+    let selection = selectRouteNode({ route, nodes: prepared, now, allow_trial: allowTrial, ...jobArg });
+    if (selection.node !== null) {
+      const chosen = prepared.find((item) => item.node === selection.node);
+      const trialId = chosen?.health.trial_id ?? null;
+      if (trialId !== null && chosen?.health.state === "isolated" && this.trialInFlight.has(trialId)) {
+        selection = selectRouteNode({ route, nodes: prepared, now, allow_trial: false, ...jobArg });
+      }
+    }
+    if (selection.node === null) return null;
+    const chosen = prepared.find((item) => item.node === selection.node);
+    if (chosen?.health.slow_mode === true && chosen.health.slow_trial_ok === true) {
+      this.slowInFlight.add(chosen.node);
+    }
+    if (chosen?.health.state === "isolated" && chosen.health.trial_id !== null) {
+      this.trialInFlight.set(chosen.health.trial_id, chosen.node);
+    }
+    return selection.node;
+  }
+
+  async releaseDispatch(node: CollectorNode): Promise<void> {
+    this.slowInFlight.delete(node);
+    for (const [trialId, owner] of [...this.trialInFlight]) {
+      if (owner !== node) continue;
+      this.trialInFlight.delete(trialId);
+      await this.store.clearTrial(node, trialId);
+    }
   }
 }

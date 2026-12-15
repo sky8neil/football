@@ -1441,6 +1441,7 @@ export async function runScheduledJobs(input: {
           : { matchProviderMappings };
         dueMatchPoll = await pollDueMatches({
           repo: runtime.repo,
+          ...(runtime.actualStartOps === undefined ? {} : { actualStart: runtime.actualStartOps }),
           observe: createDueMatchObserver({
             repo: observerRepo,
             client: {

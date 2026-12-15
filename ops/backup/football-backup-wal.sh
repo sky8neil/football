@@ -43,9 +43,14 @@ publish_closed_segments() {
     if [ -n "$prev" ]; then
       local expected; expected="$(next_seg "$prev")"
       if [ "$seg" != "$expected" ]; then
-        record_status_error "WAL gap detected: ${prev} -> ${seg}"
-        echo "WAL gap detected: ${prev} -> ${seg}" >&2
-        return 1
+        local seg_tl prev_tl
+        seg_tl=$((16#${seg:0:8}))
+        prev_tl=$((16#${prev:0:8}))
+        if [ "${seg_tl}" -le "${prev_tl}" ]; then
+          record_status_error "WAL gap detected: ${prev} -> ${seg}"
+          echo "WAL gap detected: ${prev} -> ${seg}" >&2
+          return 1
+        fi
       fi
     fi
     prev="$seg"
@@ -59,12 +64,18 @@ while kill -0 "${RECV_PID}" 2>/dev/null; do
     echo "backup volume >=95%" >&2
     exit 75
   fi
-  LSN=$(psqlq -c "SELECT pg_current_wal_lsn()" 2>/dev/null || true)
-  if [ -n "${LSN}" ]; then
-    NOW_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
-    # 先写真实恢复标记行并取插入后的 LSN，再切段、发布关闭段，最后写本地标记文件。
-    INSERTED_LSN=$(psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" (committed_at, lsn) VALUES ('${NOW_UTC}'::timestamptz, '${LSN}') RETURNING lsn" | head -1)
-    [ -n "${INSERTED_LSN}" ] || INSERTED_LSN="${LSN}"
+  NOW_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+  INSERTED_LSN=$(psqlq -c "WITH inserted AS (
+      INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" (committed_at, lsn)
+      VALUES ('${NOW_UTC}'::timestamptz, '0/0')
+      RETURNING id
+    )
+    UPDATE \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" AS marker
+    SET lsn = pg_current_wal_lsn()
+    FROM inserted
+    WHERE marker.id = inserted.id
+    RETURNING marker.lsn" 2>/dev/null | head -1 || true)
+  if [ -n "${INSERTED_LSN}" ]; then
     psqlq -c "SELECT pg_switch_wal()" >/dev/null 2>&1 || true
     publish_closed_segments || exit $?
     printf '{"committed_at":"%s","lsn":"%s"}\n' "${NOW_UTC}" "${INSERTED_LSN}" > "${MARKER_DIR}/.${NOW_UTC}.tmp"

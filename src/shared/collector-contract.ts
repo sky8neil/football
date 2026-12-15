@@ -244,7 +244,9 @@ export function validateCollectorRequest(input: unknown): CollectorValidation<Co
   if (job === "champion") {
     if (typeof q.league_id !== "string" || typeof q.season_id !== "string") push("query", "league_id and season_id required");
   } else if (job === "search") {
-    if (q.type !== "team" || typeof q.name !== "string" || !isRecord(q.league)) push("query", "search team requires league and name");
+    if (typeof q.type !== "string" || q.type.trim().length === 0 || typeof q.name !== "string" || q.name.trim().length === 0 || !isRecord(q.league)) {
+      push("query", "search requires type, name and league");
+    }
   } else if (job === "teams") {
     if (!isRecord(q.league)) push("query.league", "required");
   } else if (job === "match") {

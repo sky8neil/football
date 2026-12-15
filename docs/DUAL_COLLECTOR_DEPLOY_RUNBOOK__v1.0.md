@@ -54,7 +54,7 @@ curl -sS -H "Authorization: Bearer $COLLECTOR_AUTH_TOKEN" https://collector.exam
 
 # 备份：先本地基线再按目标启用，验证后看 backup_status
 sudo systemctl start football-backup-base.service
-sudo systemctl start football-backup-upload@cn.service football-backup-upload@overseas.service
+sudo systemctl start football-backup-upload-base@cn.service football-backup-upload-base@overseas.service football-backup-upload-wal@cn.service football-backup-upload-wal@overseas.service
 sudo systemctl start football-backup-verify.service
 psql "$FOOTBALL_DATABASE_URL" -c "SELECT target, enabled, base_id, recoverable_at, verified_at, last_error FROM football_prod.backup_status"
 ```

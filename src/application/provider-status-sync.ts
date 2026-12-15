@@ -29,7 +29,7 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { computeNextPollAt, isExtraOrPenaltyLivePhase } from "./match-poll-scheduler.js";
 import { assertValidServerNow } from "./period-finalize.js";
-import { resolveActualStartFields } from "../domain/actual-start.js";
+import { planActualStartFields, type ActualStartOps, type ActualStartPlan } from "./actual-start-gate.js";
 
 function shouldClearLiveState(match: Match): boolean {
   return (match.live_home_score ?? null) !== null ||
@@ -252,49 +252,43 @@ async function lockEffectiveMatchForUpdate(
 }
 
 
-async function applyActualStartToMatch(
+function matchFieldsForPlan(plan: ActualStartPlan, hasOps: boolean): Partial<Match> {
+  if (plan.kind === "clear" || plan.kind === "pending") return plan.fields;
+  if (plan.kind === "needs_7b" && !hasOps) return { eligibility_state: "pending" };
+  return {};
+}
+
+/** 只做 7B 判定。受影响预测不在本事务里改预测表，提交后再走 confirmKickoff。 */
+async function loadActualStartPlan(
   tx: UnitOfWork,
   match: Match,
   fixture: NormalizedFixture,
   serverNow: Date,
-): Promise<{ fields: Partial<Match>; pending: boolean }> {
-  if (fixture.actualStartEvidence == null) return { fields: {}, pending: false };
-  const actual = resolveActualStartFields(match, fixture.actualStartEvidence, serverNow, {
-    source: fixture.provider ?? "api_football",
-    event_id: fixture.providerMatchId,
-  });
-  if (actual.status === "none") return { fields: {}, pending: false };
-  if (actual.status === "pending") {
+): Promise<ActualStartPlan> {
+  if (fixture.actualStartEvidence == null) return { kind: "none", fields: {} };
+  const canonicalId = match.canonical_match_id ?? match.match_id;
+  const predictions = await tx.predictions.findByCanonicalMatch(canonicalId);
+  const plan = planActualStartFields(
+    match,
+    fixture.actualStartEvidence,
+    serverNow,
+    {
+      source: fixture.provider ?? fixture.actualStartEvidence.source,
+      event_id: fixture.providerMatchId,
+    },
+    predictions,
+  );
+  if (plan.kind === "pending") {
     await persistAnomalyInTransaction(
       tx,
       match.match_id,
       AnomalyType.ProviderDataInvalid,
       { open: true, blocking: true },
-      { field: "actual_start", reason: actual.reason ?? "actual_start_pending", provider: fixture.provider ?? null },
+      { field: "actual_start", reason: plan.reason, provider: fixture.provider ?? null },
       serverNow,
     );
-    return { fields: { eligibility_state: "pending" }, pending: true };
   }
-  const fields: Partial<Match> = { ...actual.fields, eligibility_state: "clear" };
-  const actualStart = actual.fields.actual_kickoff_at;
-  const evidenceVersion = actual.fields.evidence_version;
-  if (actualStart !== undefined) {
-    const canonicalId = match.canonical_match_id ?? match.match_id;
-    const predictions = await tx.predictions.findByCanonicalMatch(canonicalId);
-    for (const prediction of predictions) {
-      if (prediction.eligibility === "cancelled_early_start") continue;
-      if (prediction.submitted_at.getTime() >= actualStart.getTime()) {
-        await tx.predictions.update({
-          ...prediction,
-          eligibility: "cancelled_early_start",
-          cancelled_at: serverNow,
-          ...(evidenceVersion === undefined ? {} : { evidence_version: evidenceVersion }),
-          updated_at: serverNow,
-        });
-      }
-    }
-  }
-  return { fields, pending: false };
+  return plan;
 }
 
 type ManualStatusOutcome =
@@ -332,7 +326,40 @@ async function isolateManualStatusObservation(
 
 /** 应用 mapper 已验证的 Provider 状态；不连接真实 Provider，也不启动结算。 */
 export class ProviderStatusSyncService {
-  constructor(private readonly repo: AppRepository) {}
+  constructor(
+    private readonly repo: AppRepository,
+    private readonly actualStartOps?: ActualStartOps,
+  ) {}
+
+  private async finishActualStartPlan(
+    plan: ActualStartPlan | null,
+    fixture: NormalizedFixture,
+    serverNow: Date,
+    matchId: string,
+  ): Promise<void> {
+    if (plan === null || this.actualStartOps === undefined) return;
+    if (plan.kind === "pending") {
+      await this.actualStartOps.alertPending({
+        match_id: matchId,
+        reason: plan.reason,
+        provider: fixture.provider ?? null,
+        now: serverNow,
+      });
+      return;
+    }
+    if (plan.kind !== "needs_7b") return;
+    await this.actualStartOps.runFullCancel({
+      match_id: matchId,
+      actual_start_at: plan.actual_start_at,
+      timezone: plan.timezone,
+      source: plan.source,
+      evidence_ref: plan.evidence_ref,
+      reason: plan.reason,
+      operator: "system",
+      expected_version: plan.expected_version,
+      now: serverNow,
+    });
+  }
 
   async applyScheduledFixture(
     fixture: NormalizedFixture,
@@ -340,7 +367,8 @@ export class ProviderStatusSyncService {
     serverNow: Date,
   ): Promise<ProviderStatusSyncOutcome> {
     assertValidServerNow(serverNow);
-    return this.repo.withTransaction(async (tx) => {
+    const actualBox: { plan: ActualStartPlan | null; matchId: string | null } = { plan: null, matchId: null };
+    const outcome: ProviderStatusSyncOutcome = await this.repo.withTransaction(async (tx) => {
       requireProviderPorts(tx);
       if (fixture.status.kind !== MatchStatus.Scheduled) {
         throw internalError("Provider 状态同步只接受 mapper 已验证的 scheduled 状态");
@@ -520,9 +548,10 @@ export class ProviderStatusSyncService {
         ? pollChange.next_poll_at
         : (match.next_poll_at ?? null);
       const nextPollChanged = nextPollAt?.getTime() !== match.next_poll_at?.getTime();
-      const actualResult = await applyActualStartToMatch(tx, match, fixture, serverNow);
-      const actualFields = actualResult.fields;
-      const actualPending = actualResult.pending;
+      const actualPlan = await loadActualStartPlan(tx, match, fixture, serverNow);
+      actualBox.plan = actualPlan;
+      actualBox.matchId = match.match_id;
+      const actualFields = matchFieldsForPlan(actualPlan, this.actualStartOps !== undefined);
       const changed =
         !sameStatus ||
         kickoffChanged ||
@@ -551,7 +580,6 @@ export class ProviderStatusSyncService {
         ...actualFields,
         updated_at: serverNow,
       });
-      void actualPending;
       if (kickoffChanged) {
         await saveSnapshot(
           tx,
@@ -578,6 +606,10 @@ export class ProviderStatusSyncService {
         match_status: MatchStatus.Scheduled,
       };
     });
+    if (actualBox.matchId !== null) {
+      await this.finishActualStartPlan(actualBox.plan, fixture, serverNow, actualBox.matchId);
+    }
+    return outcome;
   }
 
   async applyTeamChange(
@@ -899,7 +931,8 @@ export class ProviderStatusSyncService {
     options?: { enforce_kickoff_gate?: boolean },
   ): Promise<ProviderStatusSyncOutcome> {
     assertValidServerNow(serverNow);
-    return this.repo.withTransaction(async (tx) => {
+    const actualBox: { plan: ActualStartPlan | null; matchId: string | null } = { plan: null, matchId: null };
+    const outcome: ProviderStatusSyncOutcome = await this.repo.withTransaction(async (tx) => {
       requireProviderPorts(tx);
       if (fixture.status.kind !== MatchStatus.Live) {
         throw internalError("Provider 状态同步只接受 mapper 已验证的 live 状态");
@@ -922,8 +955,6 @@ export class ProviderStatusSyncService {
         return manualOutcome;
       }
 
-      const liveActual = await applyActualStartToMatch(tx, match, fixture, serverNow);
-      const liveActualFields = liveActual.fields;
       const sameStatus = match.match_status === MatchStatus.Live;
 
       // 5dollar/BSD 会提前 10~13 分钟报 in_play：开球前 2 分钟之外严格拦截
@@ -1007,6 +1038,11 @@ export class ProviderStatusSyncService {
           anomaly_type: AnomalyType.KickoffChangeAfterAnchor,
         };
       }
+
+      const livePlan = await loadActualStartPlan(tx, match, fixture, serverNow);
+      actualBox.plan = livePlan;
+      actualBox.matchId = match.match_id;
+      const liveActualFields = matchFieldsForPlan(livePlan, this.actualStartOps !== undefined);
 
       const predictionClosedAt = decidePredictionClosedAt(
         {
@@ -1144,6 +1180,10 @@ export class ProviderStatusSyncService {
         match_status: MatchStatus.Live,
       };
     });
+    if (actualBox.matchId !== null) {
+      await this.finishActualStartPlan(actualBox.plan, fixture, serverNow, actualBox.matchId);
+    }
+    return outcome;
   }
 
   async applyCancelledFixture(

@@ -12,6 +12,7 @@ import { ProviderBudgetDeniedError } from "../provider/budget.js";
 import { ProviderQuotaExceededError } from "../provider/http.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import type { ActualStartOps } from "./actual-start-gate.js";
 import {
   ProviderFixtureSyncJobService,
   type ProviderFixtureBatchItem,
@@ -380,8 +381,9 @@ export class ProviderStaleRecoveryService {
       SchedulerStateStore,
       "getStaleRecoveryCursor" | "upsertStaleRecoveryCursor"
     > = new InMemorySchedulerStateStore(),
+    actualStartOps?: ActualStartOps,
   ) {
-    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs), retryOptions, lockOptions);
+    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps), retryOptions, lockOptions);
     this.schedulerState = schedulerState;
   }
 

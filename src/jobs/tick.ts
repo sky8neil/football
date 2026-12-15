@@ -186,6 +186,7 @@ export function createJobsTickHandle(
       authSessions: vps.sessions,
       log,
       providerFactory: vps.providerFactory,
+      ...(vps.actualStartOps === undefined ? {} : { actualStartOps: vps.actualStartOps }),
     }),
     counter: counted.counter,
     heartbeatProcess: (input) => vps.heartbeatProcess(input),

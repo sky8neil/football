@@ -101,7 +101,7 @@ export function selectRouteNode(input: RouteSelectionInput): RouteSelectionResul
   const drillExpired = input.route.drill_state !== null && !drillActive;
   const allowTrial = input.allow_trial === true;
   const candidates = input.nodes.filter((node) => {
-    if (node.health.slow_mode === true && input.job !== undefined && input.job !== "live" && input.job !== "verify") {
+    if (node.health.slow_mode === true && input.job !== "live" && input.job !== "verify") {
       return false;
     }
     return isUsable(node, now, allowTrial);
@@ -119,8 +119,9 @@ export function selectRouteNode(input: RouteSelectionInput): RouteSelectionResul
     }
   }
 
-  const healthy = candidates.filter((node) => node.health.state !== "isolated" || node.health.trial_id !== null);
-  const pool = healthy.length > 0 ? healthy : allowTrial ? candidates : [];
+  const healthy = candidates.filter((node) => node.health.state !== "isolated");
+  const isolatedTrials = candidates.filter((node) => node.health.state === "isolated" && node.health.trial_id !== null);
+  const pool = healthy.length > 0 ? healthy : allowTrial ? isolatedTrials : [];
   if (pool.length === 0) {
     return { node: null, reason: "no_available_node", trial: false, ignored_drill: drillExpired };
   }
@@ -202,6 +203,7 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
       last_success: now,
       observed_at: now,
       blocked_until: shouldRecover ? null : health.blocked_until,
+      trial_id: shouldRecover ? null : health.trial_id,
     };
   }
   if (health.slow_mode === true && health.state === "healthy") {
@@ -209,6 +211,7 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
       ...health,
       failure_count: health.failure_count,
       observed_at: now,
+      trial_id: null,
     };
   }
   const failureCount = health.failure_count + 1;
@@ -220,6 +223,7 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
     healthy_since: null,
     consecutive_successes: 0,
     observed_at: now,
+    trial_id: null,
   };
 }
 

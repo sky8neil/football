@@ -43,7 +43,7 @@ describe("复审 11.2/11.3/11.4 回归", () => {
     };
     const confirmed = resolveActualStartFields({}, evidence, NOW, { source: "bsd", event_id: "12345" });
     expect(confirmed.status).toBe("confirmed");
-    expect(confirmed.fields.eligibility_state).toBe("clear");
+    expect(confirmed.fields.eligibility_state).toBeUndefined();
     expect(confirmed.fields.actual_kickoff_at?.toISOString()).toBe("2026-12-15T11:59:00.000Z");
     const mismatch = resolveActualStartFields({}, evidence, NOW, { source: "bsd", event_id: "other" });
     expect(mismatch.status).toBe("pending");

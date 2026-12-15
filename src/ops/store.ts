@@ -1030,6 +1030,13 @@ export class OpsStore {
     }));
   }
 
+  async clearTrial(node: string, trialId: string): Promise<void> {
+    await this.query(
+      `UPDATE ${this.table("ops_health")} SET trial_id = NULL WHERE node = $1 AND trial_id = $2`,
+      [node, trialId],
+    );
+  }
+
   async confirmKickoff(input: {
     match_id: string;
     actual_start_at: Date;
@@ -1048,16 +1055,16 @@ export class OpsStore {
     restored_count?: number;
     affected_user_ids?: string[];
     period_key?: string | null;
+    supplemental_prediction_ids?: string[];
   }> {
-    return this.withTransaction(async (tx) => {
+    const header = await this.withTransaction(async (tx) => {
       const initialRows = await tx.query(
         `SELECT _id, document FROM ${tx.collectionTable("matches")} WHERE document->>'match_id' = $1`,
         [input.match_id],
       );
-      if (initialRows.rows[0] === undefined) return { ok: false, error: "MATCH_NOT_FOUND" };
+      if (initialRows.rows[0] === undefined) return { ok: false as const, error: "MATCH_NOT_FOUND" };
       const initialDoc = parseJson<Record<string, unknown>>(initialRows.rows[0].document, {});
       const canonicalId = String(initialDoc.canonical_match_id ?? initialDoc.match_id ?? input.match_id);
-      // 统一按 ID 排序锁 canonical 及关联比赛，避免与其他同步/结算并发死锁。
       const related = await tx.query(
         `SELECT _id, document FROM ${tx.collectionTable("matches")}
          WHERE document->>'match_id' = $1
@@ -1066,11 +1073,32 @@ export class OpsStore {
         [input.match_id, canonicalId],
       );
       const matchRow = related.rows.find((row) => parseJson<Record<string, unknown>>(row.document, {}).match_id === input.match_id) ?? related.rows[0];
-      if (matchRow === undefined) return { ok: false, error: "MATCH_NOT_FOUND" };
+      if (matchRow === undefined) return { ok: false as const, error: "MATCH_NOT_FOUND" };
       const doc = parseJson<Record<string, unknown>>(matchRow.document, {});
       const currentVersion = Number(doc.evidence_version ?? 0);
-      if (currentVersion !== input.expected_version) return { ok: false, error: "EVIDENCE_VERSION_CONFLICT" };
-      if (input.actual_start_at.getTime() > input.now.getTime()) return { ok: false, error: "FUTURE_KICKOFF" };
+      const matchSettled = Number(doc.result_version ?? 0) > 0 || doc.settlement_status === "settled";
+      const anchorRaw = doc.period_anchor_at ?? doc.kickoff_at ?? null;
+      let periodKey: string | null = null;
+      if (typeof anchorRaw === "string") {
+        const anchor = new Date(anchorRaw);
+        if (Number.isFinite(anchor.getTime())) {
+          const { calculatePeriodKey } = await import("../domain/time.js");
+          periodKey = calculatePeriodKey("week" as never, anchor);
+        }
+      }
+      if (currentVersion !== input.expected_version) {
+        const evidence = await tx.query(
+          `SELECT actual_start_at FROM ${tx.table("kickoff_evidence")} WHERE match_id = $1 AND version = $2`,
+          [input.match_id, currentVersion],
+        );
+        const storedStart = evidence.rows[0] === undefined ? null : asDate(evidence.rows[0].actual_start_at);
+        const sameStart = storedStart !== null && storedStart.getTime() === input.actual_start_at.getTime();
+        if (!sameStart || doc.eligibility_state !== "applying") {
+          return { ok: false as const, error: "EVIDENCE_VERSION_CONFLICT" };
+        }
+        return { ok: true as const, nextVersion: currentVersion, canonicalId, matchSettled, periodKey };
+      }
+      if (input.actual_start_at.getTime() > input.now.getTime()) return { ok: false as const, error: "FUTURE_KICKOFF" };
       const nextVersion = currentVersion + 1;
       for (const row of related.rows) {
         const relatedDoc = parseJson<Record<string, unknown>>(row.document, {});
@@ -1093,19 +1121,34 @@ export class OpsStore {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [input.match_id, nextVersion, input.actual_start_at, input.timezone, input.source, input.evidence_ref, input.reason, input.operator, input.now],
       );
-      const preds = await tx.query(
-        `SELECT _id, document FROM ${tx.collectionTable("predictions")}
-         WHERE COALESCE(document->>'canonical_match_id', document->>'match_id') = $1
-         ORDER BY document->>'prediction_id'
-         FOR UPDATE`,
-        [canonicalId],
-      );
-      let cancelled = 0;
-      let restored = 0;
-      const affectedUsers = new Set<string>();
-      for (let offset = 0; offset < preds.rows.length; offset += 100) {
-        const batch = preds.rows.slice(offset, offset + 100);
-        for (const row of batch) {
+      return { ok: true as const, nextVersion, canonicalId, matchSettled, periodKey };
+    });
+    if (!header.ok) return header;
+
+    const predRows = await this.query(
+      `SELECT _id, document->>'prediction_id' AS prediction_id
+       FROM ${this.collectionTable("predictions")}
+       WHERE COALESCE(document->>'canonical_match_id', document->>'match_id') = $1
+       ORDER BY document->>'prediction_id'`,
+      [header.canonicalId],
+    );
+    let cancelled = 0;
+    let restored = 0;
+    const affectedUsers = new Set<string>();
+    for (let offset = 0; offset < predRows.rows.length; offset += 100) {
+      const batchIds = predRows.rows.slice(offset, offset + 100).map((row) => String(row._id));
+      const counts = await this.withTransaction(async (tx) => {
+        const locked = await tx.query(
+          `SELECT _id, document FROM ${tx.collectionTable("predictions")}
+           WHERE _id = ANY($1::text[])
+           ORDER BY document->>'prediction_id'
+           FOR UPDATE`,
+          [batchIds],
+        );
+        let batchCancelled = 0;
+        let batchRestored = 0;
+        const batchUsers = new Set<string>();
+        for (const row of locked.rows) {
           const pred = parseJson<Record<string, unknown>>(row.document, {});
           const submittedAt = new Date(String(pred.submitted_at ?? ""));
           const shouldCancel = submittedAt.getTime() >= input.actual_start_at.getTime();
@@ -1125,7 +1168,6 @@ export class OpsStore {
               validDelta = -1;
               pointsDelta = -oldScore;
             }
-            cancelled += 1;
           } else if (!shouldCancel && alreadyCancelled) {
             nextEligibility = "valid";
             if (applied) {
@@ -1133,7 +1175,6 @@ export class OpsStore {
               validDelta = 1;
               pointsDelta = oldScore;
             }
-            restored += 1;
           } else {
             continue;
           }
@@ -1141,7 +1182,7 @@ export class OpsStore {
             ...pred,
             eligibility: nextEligibility,
             cancelled_at: nextEligibility === "cancelled_early_start" ? input.now.toISOString() : null,
-            evidence_version: nextVersion,
+            evidence_version: header.nextVersion,
             updated_at: input.now.toISOString(),
           };
           await tx.query(
@@ -1155,15 +1196,17 @@ export class OpsStore {
              ON CONFLICT (prediction_id, evidence_version) DO NOTHING
              RETURNING 1`,
             [
-              String(pred.prediction_id), nextVersion,
+              String(pred.prediction_id), header.nextVersion,
               String(pred.eligibility ?? "valid"), nextEligibility,
               pred.applied_result_version === undefined ? null : Number(pred.applied_result_version),
               oldScore, hitDelta, validDelta, pointsDelta, input.operator, input.reason, input.now,
             ],
           );
           if (adjustmentInserted.rows.length === 0) continue;
+          if (nextEligibility === "cancelled_early_start") batchCancelled += 1;
+          else batchRestored += 1;
           const userId = String(pred.user_id);
-          affectedUsers.add(userId);
+          batchUsers.add(userId);
           if (applied) {
             const userRows = await tx.query(
               `SELECT _id, document FROM ${tx.collectionTable("users")} WHERE document->>'user_id' = $1 FOR UPDATE`,
@@ -1187,25 +1230,39 @@ export class OpsStore {
             }
           }
         }
+        return { cancelled: batchCancelled, restored: batchRestored, users: [...batchUsers] };
+      });
+      cancelled += counts.cancelled;
+      restored += counts.restored;
+      for (const userId of counts.users) affectedUsers.add(userId);
+    }
+
+    let supplemental: string[] = [];
+    if (header.matchSettled && predRows.rows.length > 0) {
+      const predictionIds = predRows.rows.map((row) => String(row.prediction_id ?? "")).filter((id) => id.length > 0);
+      if (predictionIds.length > 0) {
+        const found = await this.query(
+          `SELECT prediction_id::text AS prediction_id
+           FROM ${this.table("prediction_adjustment")}
+           WHERE evidence_version = $1
+             AND before_eligibility = 'cancelled_early_start'
+             AND after_eligibility = 'valid'
+             AND COALESCE(applied_result_version, 0) = 0
+             AND prediction_id = ANY($2::uuid[])`,
+          [header.nextVersion, predictionIds],
+        );
+        supplemental = found.rows.map((row) => String(row.prediction_id));
       }
-      const anchorRaw = doc.period_anchor_at ?? doc.kickoff_at ?? null;
-      let periodKey: string | null = null;
-      if (typeof anchorRaw === "string") {
-        const anchor = new Date(anchorRaw);
-        if (Number.isFinite(anchor.getTime())) {
-          const { calculatePeriodKey } = await import("../domain/time.js");
-          periodKey = calculatePeriodKey("week" as never, anchor);
-        }
-      }
-      return {
-        ok: true,
-        evidence_version: nextVersion,
-        cancelled_count: cancelled,
-        restored_count: restored,
-        affected_user_ids: [...affectedUsers],
-        period_key: periodKey,
-      };
-    });
+    }
+    return {
+      ok: true,
+      evidence_version: header.nextVersion,
+      cancelled_count: cancelled,
+      restored_count: restored,
+      affected_user_ids: [...affectedUsers],
+      period_key: header.periodKey,
+      supplemental_prediction_ids: supplemental,
+    };
   }
 
   async getStatusRaw(): Promise<{

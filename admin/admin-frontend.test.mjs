@@ -130,12 +130,12 @@ async function mountAdminApp(fetchHandler) {
     btn.dataset.authMode = mode;
     return btn;
   });
-  const navTabBtns = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) => {
+  const navTabBtns = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit", "ops"].map((tab) => {
     const btn = makeElement("button");
     btn.dataset.tab = tab;
     return btn;
   });
-  const tabPanels = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) =>
+  const tabPanels = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit", "ops"].map((tab) =>
     getEl(`tab-${tab}`),
   );
 
@@ -2089,16 +2089,86 @@ describe("采集与运维后台前端", () => {
     expect(JSON.parse(calls[1].init.body).action).toBe("probe");
   });
 
-  it("生成 UUID v4 兜底并包含采集与运维分区与历史分页控件", () => {
-    const id = generateCommandId();
-    expect(isValidUuid(id)).toBe(true);
-    const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
-    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-    for (const id of ["tab-ops", "ops-history-kind", "ops-history-next-btn", "ops-history-prev-btn", "ops-history-json", "ops-command-form"]) {
-      expect(html).toContain(`id="${id}"`);
+  it("运维历史下一页与上一页会按游标重新加载，离开页面后停止轮询", async () => {
+    const historyUrls = [];
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(JSON.stringify({
+          data: {
+            access_token: "admin-bearer-token",
+            token_type: "Bearer",
+            admin: { admin_id: "a1", role: "admin", status: "active" },
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({
+          data: { enabled: false, max_team_tier: null, mode: "either", source: "env", env_keys: [], readonly: true },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/ops/status") {
+        return new Response(JSON.stringify({
+          data: {
+            server_now: "2026-12-15T00:00:00.000Z",
+            route: { active_node: "B", mode: "auto", epoch: 3 },
+            config: { version: 4 },
+            nodes: [],
+            events: [],
+            deliveries: [],
+            backups: [],
+            keys: [],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/history")) {
+        historyUrls.push(url);
+        const cursor = new URL(url, "http://admin.local").searchParams.get("cursor");
+        const page = cursor === "cursor-2"
+          ? { items: [{ id: "page-2" }], next_cursor: null }
+          : { items: [{ id: "page-1" }], next_cursor: "cursor-2" };
+        return new Response(JSON.stringify({ data: page }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      const opsTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "ops");
+      await opsTab.trigger("click");
+      await waitFor(
+        () => el("ops-history-json").textContent.includes("page-1"),
+        "ops history first page did not load",
+      );
+      expect(el("ops-overview-route").textContent).toContain("当前主节点：B");
+      expect(el("ops-history-next-btn").disabled).toBe(false);
+      expect(historyUrls.some((url) => url.includes("kind=command") && !url.includes("cursor="))).toBe(true);
+
+      await el("ops-history-next-btn").trigger("click");
+      await waitFor(
+        () => el("ops-history-json").textContent.includes("page-2"),
+        "ops history next page did not load",
+      );
+      expect(historyUrls.some((url) => url.includes("cursor=cursor-2"))).toBe(true);
+      expect(el("ops-history-next-btn").disabled).toBe(true);
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+
+      await el("ops-history-prev-btn").trigger("click");
+      await waitFor(
+        () => el("ops-history-json").textContent.includes("page-1"),
+        "ops history previous page did not load",
+      );
+      expect(el("ops-history-prev-btn").disabled).toBe(true);
+    } finally {
+      const anomaliesTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "anomalies");
+      if (anomaliesTab) await anomaliesTab.trigger("click");
+      await flushTasks();
+      await flushTasks();
+      app.cleanup();
     }
-    expect(app).toContain("loadOpsHistory");
-    expect(app).toContain("已停止轮询");
-    expect(app).not.toContain("crypto.randomUUID() ||");
   });
 });

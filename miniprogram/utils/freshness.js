@@ -21,7 +21,7 @@ function computeFreshnessClient(input) {
   const since = parseMs(input && input.freshness_since);
   const base = { freshness_thresholds_s: thresholds, freshness_since: since === null ? null : new Date(since).toISOString() };
   if (!(input && input.in_progress) || (input && input.archived === true)) {
-    return Object.assign(base, { freshness: "not_applicable", age_s: null, show_delayed_notice: false });
+    return Object.assign(base, { freshness: "not_applicable", age_s: null, show_delayed_notice: false, freshness_text: "" });
   }
   if (observed === null) {
     const elapsed = Math.max(0, Math.floor((nowMs - (since !== null ? since : nowMs)) / 1000));

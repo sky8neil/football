@@ -20,6 +20,11 @@ function loadCommonJs(file, requires) {
 function loadHintHelpers() {
   Object.defineProperty(globalThis, "Page", { value: () => {}, configurable: true });
   return loadCommonJs(MATCHES_JS, (id) => {
+    if (id === "../../utils/freshness.js") {
+      return loadCommonJs(join(HERE, "..", "..", "utils", "freshness.js"), () => {
+        throw new Error("freshness has no dependencies");
+      });
+    }
     if (id === "../../utils/ui-layout.js") return { headerHeight: () => 88 };
     if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "", getLeagueLogo: () => "" };
     if (id === "../../utils/team-presentation.js") {

@@ -45,6 +45,11 @@ function createPage({ statuses = [status("chinese_super_league", "completed", { 
   const factory = runInThisContext(`(function(module, exports, require) {\n${readFileSync(join(HERE, "matches.js"), "utf8")}\n})`);
   const module = { exports: {} };
   factory(module, module.exports, (id) => {
+    if (id === "../../utils/freshness.js") {
+      const freshness = { exports: {} };
+      runInThisContext(`(function(module, exports) {\n${readFileSync(join(HERE, "../../utils/freshness.js"), "utf8")}\n})`)(freshness, freshness.exports);
+      return freshness.exports;
+    }
     if (id === "../../utils/ui-layout.js") return { headerHeight: () => 88 };
     if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "", getLeagueLogo: () => "" };
     if (id === "../../utils/team-presentation.js") {

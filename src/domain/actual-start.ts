@@ -132,12 +132,12 @@ export function resolveActualStartFields(
     }
     return { status: "confirmed", fields: {} };
   }
+  // 资格 clear 由 7B 闸门决定：无受影响预测才写 clear，有则走取消/冲正。
   return {
     status: "confirmed",
     fields: {
       actual_kickoff_at: nextStart,
       evidence_version: (match.evidence_version ?? 0) + 1,
-      eligibility_state: "clear",
     },
   };
 }

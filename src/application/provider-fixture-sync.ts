@@ -27,6 +27,7 @@ import {
   type ProviderStatusSyncOutcome,
 } from "./provider-status-sync.js";
 import { ProviderScheduleSyncService } from "./provider-schedule-sync.js";
+import type { ActualStartOps } from "./actual-start-gate.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { AnomalyEvaluationService } from "./anomaly-evaluation.js";
@@ -389,8 +390,9 @@ export class ProviderFixtureSyncService {
     anomalyEvaluation?: AnomalyEvaluationService,
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly freezePolicy: HistoricalFreezePolicy = resolveHistoricalFreezePolicy(),
+    actualStartOps?: ActualStartOps,
   ) {
-    this.statusSync = new ProviderStatusSyncService(repo);
+    this.statusSync = new ProviderStatusSyncService(repo, actualStartOps);
     this.resultSync = new ProviderResultSyncService(repo);
     this.scheduleSync = new ProviderScheduleSyncService(repo, providerLeagueRefs);
     this.anomalyEvaluation = anomalyEvaluation ?? new AnomalyEvaluationService(repo);

@@ -157,9 +157,9 @@ export class CollectorLedger {
     });
   }
 
-  async getPages(batchId: string): Promise<Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null }>> {
+  async getPages(batchId: string): Promise<Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null; node: string | null; key_ref: string | null }>> {
     const result = await this.query(
-      `SELECT page_no, request_id, next_cursor, verified_rows, digest, expires_at, cursor_scope
+      `SELECT page_no, request_id, next_cursor, verified_rows, digest, expires_at, cursor_scope, node, key_ref
        FROM ${this.table("collector_page")} WHERE batch_id = $1 ORDER BY page_no ASC`,
       [batchId],
     );
@@ -171,6 +171,8 @@ export class CollectorLedger {
       digest: String(row.digest),
       expires_at: new Date(String(row.expires_at)),
       cursor_scope: row.cursor_scope === null ? null : String(row.cursor_scope),
+      node: row.node === null || row.node === undefined ? null : String(row.node),
+      key_ref: row.key_ref === null || row.key_ref === undefined ? null : String(row.key_ref),
     }));
   }
 

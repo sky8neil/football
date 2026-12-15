@@ -854,7 +854,13 @@ export class ProviderRegistry {
     disableTransientRetry = false,
     remoteMaxUnits = 10,
   ) {
-    let reservation: { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] } | undefined;
+    type RemoteReservation = { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] };
+    let attempt1: RemoteReservation | undefined;
+    let extra: RemoteReservation | undefined;
+    const releaseUnused = async (reservation: RemoteReservation | undefined, unused: number): Promise<void> => {
+      if (reservation === undefined || unused <= 0) return;
+      await this.budget?.releaseRemote(reservation.buckets, unused);
+    };
     return {
       jobType,
       serverNow,
@@ -866,10 +872,10 @@ export class ProviderRegistry {
           serverNow,
           [],
           trackLeagueUsage ? entry.league.league_id : undefined,
-          (value) => { reservation = value; },
+          (value) => { attempt1 = value; },
           remoteMaxUnits,
         );
-        return { keyId, reserved: reservation?.reserved ?? remoteMaxUnits };
+        return { keyId, reserved: attempt1?.reserved ?? remoteMaxUnits };
       },
       ...(entry.source.remote === true
         ? {
@@ -890,26 +896,35 @@ export class ProviderRegistry {
                 1,
               );
               if (!decision.allowed) return false;
-              if (reservation !== undefined) {
-                reservation.reserved += decision.reserved;
-                reservation.buckets.push(...decision.buckets);
-              } else {
-                reservation = { reserved: decision.reserved, buckets: [...decision.buckets] };
-              }
+              extra = {
+                reserved: (extra?.reserved ?? 0) + decision.reserved,
+                buckets: [...(extra?.buckets ?? []), ...decision.buckets],
+              };
               return true;
             },
             onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
-              const current = reservation;
-              reservation = undefined;
-              if (current === undefined) return;
-              if (execution === "none") {
-                await this.budget?.releaseRemote(current.buckets, current.reserved);
-              } else if (execution === "complete" && calls !== null) {
-                await this.budget?.releaseRemote(current.buckets, Math.max(0, current.reserved - calls));
-              } else if (execution === "started" && calls !== null) {
-                await this.budget?.releaseRemote(current.buckets, Math.max(0, current.reserved - calls));
+              const first = attempt1;
+              const more = extra;
+              attempt1 = undefined;
+              extra = undefined;
+              if (execution === "unknown") {
+                // 第 1 次执行未知时保留预留给对账，只按已知消耗释放第 2 次。
+                if (more !== undefined && calls !== null) {
+                  const consumedByExtra = Math.max(0, calls - (first?.reserved ?? 0));
+                  await releaseUnused(more, Math.max(0, more.reserved - consumedByExtra));
+                }
+                return;
               }
-              // 未知结果暂扣 N，等待对账。
+              if (execution === "none") {
+                if (first !== undefined) await this.budget?.releaseRemote(first.buckets, first.reserved);
+                if (more !== undefined) await this.budget?.releaseRemote(more.buckets, more.reserved);
+                return;
+              }
+              if (calls === null) return;
+              const usedFirst = Math.min(first?.reserved ?? 0, calls);
+              const usedExtra = Math.min(more?.reserved ?? 0, Math.max(0, calls - usedFirst));
+              await releaseUnused(first, (first?.reserved ?? 0) - usedFirst);
+              await releaseUnused(more, (more?.reserved ?? 0) - usedExtra);
             },
           }
         : {}),

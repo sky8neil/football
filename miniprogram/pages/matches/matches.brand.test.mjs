@@ -129,6 +129,11 @@ function instantiate(config, overrides = {}) {
 function loadHomePage({ stored } = {}) {
   const wxStub = installWxStub({ stored });
   const config = capturePageConfig(join(HERE, "matches.js"), (id) => {
+    if (id === "../../utils/freshness.js") {
+      return loadCommonJs(join(HERE, "..", "..", "utils", "freshness.js"), () => {
+        throw new Error("freshness has no dependencies");
+      });
+    }
     if (id === "../../utils/logo-registry.js") {
       return {
         getTeamLogo: () => "team-placeholder.png",

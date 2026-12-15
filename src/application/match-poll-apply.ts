@@ -10,7 +10,7 @@ import {
 } from "./match-poll-scheduler.js";
 import { advanceLiveState, derivePeriodStartedAt, isLiveKickoffAllowed, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
-import { resolveActualStartFields } from "../domain/actual-start.js";
+import { planActualStartFields, type ActualStartOps, type ActualStartPredictionRef } from "./actual-start-gate.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
 const MANUAL_OBSERVATION_POLL_MS = 3 * 60_000;
@@ -251,6 +251,10 @@ async function applyManualControlObservation(
   return { next_poll_at: nextPollAt };
 }
 
+export interface MatchPollActualStartHooks extends ActualStartOps {
+  findPredictions(canonicalMatchId: string): Promise<readonly ActualStartPredictionRef[]>;
+}
+
 export async function applyMatchPollSchedule(
   repo: MatchPollApplyRepository,
   match: Match,
@@ -258,6 +262,7 @@ export async function applyMatchPollSchedule(
   now: Date,
   freeze: MatchPollFreeze,
   log?: (entry: Record<string, unknown>) => void,
+  actualStart?: MatchPollActualStartHooks,
 ): Promise<MatchPollScheduleChange> {
   logDelayedKickoffObserved(match, observed, now, log);
 
@@ -278,15 +283,49 @@ export async function applyMatchPollSchedule(
     fields.finish_first_snapshot = change.finish_first_snapshot;
   }
 
-  if (observed?.actual_start_evidence != null) {
-    const actual = resolveActualStartFields(match, observed.actual_start_evidence, now, {
+  let actualFollowup: (() => Promise<void>) | null = null;
+  const persistPoll = async (base: Match, extra: Partial<Match>, touchUpdatedAt = true): Promise<void> => {
+    await persistMatchFields(repo, match.match_id, base, extra, now, touchUpdatedAt);
+    if (actualFollowup === null) return;
+    const followup = actualFollowup;
+    actualFollowup = null;
+    await followup();
+  };
+
+  if (observed?.actual_start_evidence != null && actualStart !== undefined) {
+    const predictions = await actualStart.findPredictions(match.canonical_match_id ?? match.match_id);
+    const plan = planActualStartFields(match, observed.actual_start_evidence, now, {
       source: observed.provider ?? observed.actual_start_evidence.source,
       event_id: observed.provider_match_id ?? observed.actual_start_evidence.event_id,
-    });
-    if (actual.status === "confirmed") {
-      Object.assign(fields, actual.fields);
-    } else if (actual.status === "pending") {
-      fields.eligibility_state = "pending";
+    }, predictions);
+    if (plan.kind === "clear" || plan.kind === "pending") {
+      Object.assign(fields, plan.fields);
+    } else if (plan.kind === "needs_7b") {
+      const captured = plan;
+      actualFollowup = () => actualStart.runFullCancel({
+        match_id: match.match_id,
+        actual_start_at: captured.actual_start_at,
+        timezone: captured.timezone,
+        source: captured.source,
+        evidence_ref: captured.evidence_ref,
+        reason: captured.reason,
+        operator: "system",
+        expected_version: captured.expected_version,
+        now,
+      });
+    }
+    if (plan.kind === "pending") {
+      const reason = plan.reason;
+      const cancelFollowup = actualFollowup;
+      actualFollowup = async () => {
+        if (cancelFollowup !== null) await cancelFollowup();
+        await actualStart.alertPending({
+          match_id: match.match_id,
+          reason,
+          provider: observed.provider ?? null,
+          now,
+        });
+      };
     }
   }
 
@@ -318,7 +357,7 @@ export async function applyMatchPollSchedule(
       const { finish_confirmation: _ignoredConfirmation, ...unfrozenChange } = change;
       if (latest.result_source === ResultSource.Admin) {
         fields.next_poll_at = null;
-        await persistMatchFields(repo, match.match_id, latest, fields, now);
+        await persistPoll(latest, fields);
         return { ...unfrozenChange, next_poll_at: null, frozen: false };
       }
       if (
@@ -327,7 +366,11 @@ export async function applyMatchPollSchedule(
         latest.result_source !== ResultSource.Provider
       ) {
         if (Object.keys(fields).length > 0) {
-          await persistMatchFields(repo, match.match_id, latest, fields, now);
+          await persistPoll(latest, fields);
+        } else if (actualFollowup !== null) {
+          const followup = actualFollowup;
+          actualFollowup = null;
+          await followup();
         }
         return { ...unfrozenChange, frozen: false };
       }
@@ -335,7 +378,7 @@ export async function applyMatchPollSchedule(
       fields.recheck_at = recheckAt;
       fields.next_poll_at = recheckAt;
       fields.recheck_status = "pending";
-      await persistMatchFields(repo, match.match_id, latest, fields, now);
+      await persistPoll(latest, fields);
       return change;
     }
   }
@@ -373,14 +416,17 @@ export async function applyMatchPollSchedule(
     fields.last_success_at = mono(match.last_success_at);
     fields.last_valid_observed_at = mono(match.last_valid_observed_at);
   }
-  if (Object.keys(fields).length === 0) return change;
+  if (Object.keys(fields).length === 0) {
+    if (actualFollowup !== null) await actualFollowup();
+    return change;
+  }
 
   const businessFieldsChanged = Object.keys(fields).some((key) =>
     !["last_request_at", "last_success_at", "last_valid_observed_at", "last_data_changed_at", "last_polled_at", "next_poll_at"].includes(key));
   if (observed !== null && observed.primary_failure == null && businessFieldsChanged) {
     fields.last_data_changed_at = mono(match.last_data_changed_at);
   }
-  await persistMatchFields(repo, match.match_id, match, fields, now);
+  await persistPoll(match, fields);
   return change;
 }
 

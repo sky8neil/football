@@ -25,7 +25,7 @@ import { createProviderFactory } from "../provider/provider-factory.js";
 import { createImmediateMatchSync } from "../application/manual-match-sync.js";
 import { RebuildUserStatsService } from "../application/stats-rebuild-service.js";
 import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
-import { PeriodType } from "../domain/enums.js";
+import { PeriodType, SyncJobType } from "../domain/enums.js";
 import { CollectorLedger } from "../provider/collector-ledger.js";
 import { evaluateBusinessTimeouts, claimRecoveryTrial, selectCValidationTask } from "./route.js";
 import { execFile } from "node:child_process";
@@ -33,6 +33,8 @@ import { promisify } from "node:util";
 import { collectClockOffset, evaluateClockOffset } from "./clock.js";
 import { checkTlsCertificate, urlHostPort } from "./tls-check.js";
 import { loadProviderSources } from "../provider/sources.js";
+import { settleRestoredUnbookedPredictions } from "../application/kickoff-supplemental-settlement.js";
+import { buildCollectorRequest } from "../provider/remote-client.js";
 import { collectorLeagueMappingDigest, COLLECTOR_PARSER_VERSION } from "../collector/config.js";
 import { OPS_CONFIG_DEFAULTS as DEFAULTS } from "./config-defaults.js";
 
@@ -45,6 +47,8 @@ export interface OpsDaemonOptions {
   sendEmail?: EmailSender;
   recheckMatch?: (matchId: string) => Promise<void>;
   rebuildAfterKickoff?: (input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>;
+  settleRestoredPredictions?: (input: { match_id: string; prediction_ids: readonly string[]; now: Date }) => Promise<void>;
+  runCValidation?: (input: { provider: string; now: Date }) => Promise<boolean>;
   instanceId?: string;
   bootId?: string;
   build?: string;
@@ -61,6 +65,8 @@ export class OpsDaemon {
   private readonly sendEmail: EmailSender | null;
   private readonly recheckMatch: ((matchId: string) => Promise<void>) | null;
   private readonly rebuildAfterKickoff: ((input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>) | null;
+  private readonly settleRestoredPredictions: ((input: { match_id: string; prediction_ids: readonly string[]; now: Date }) => Promise<void>) | null;
+  private readonly runCValidation: ((input: { provider: string; now: Date }) => Promise<boolean>) | null;
   private readonly build: string;
   private config: OpsConfig = { ...OPS_CONFIG_DEFAULTS };
   private configVersion = 0;
@@ -104,6 +110,8 @@ export class OpsDaemon {
     }
     this.recheckMatch = options.recheckMatch ?? null;
     this.rebuildAfterKickoff = options.rebuildAfterKickoff ?? null;
+    this.settleRestoredPredictions = options.settleRestoredPredictions ?? null;
+    this.runCValidation = options.runCValidation ?? null;
   }
 
   async refreshConfig(): Promise<void> {
@@ -582,9 +590,31 @@ export class OpsDaemon {
       lastValidated,
       now,
     );
-    if (candidate !== null) {
-      this.log({ event: "c_validation_task_selected", task_id: candidate.request_id, provider: candidate.provider, node: "C" });
+    if (candidate === null || this.runCValidation === null) return;
+    this.log({ event: "c_validation_task_selected", task_id: candidate.request_id, provider: candidate.provider, node: "C" });
+    let ok = false;
+    try {
+      ok = await this.runCValidation({ provider: candidate.provider, now });
+    } catch (error) {
+      this.log({ event: "c_validation_failed", provider: candidate.provider, message: redactError(error) });
+      return;
     }
+    if (!ok) return;
+    await this.store.upsertHealth({
+      node: "C",
+      scope: `source:${candidate.provider}`,
+      health: {
+        node: "C",
+        state: "healthy",
+        failure_count: 0,
+        healthy_since: now,
+        blocked_until: null,
+        trial_id: null,
+        last_success: now,
+        observed_at: now,
+      },
+      seq: await this.nextHealthSeq("C", `source:${candidate.provider}`),
+    });
   }
 
   private async evaluateBusinessTimeouts(now: Date): Promise<void> {
@@ -974,6 +1004,10 @@ export class OpsDaemon {
           return;
         }
         try {
+          const supplemental = result.supplemental_prediction_ids ?? [];
+          if (supplemental.length > 0 && this.settleRestoredPredictions !== null) {
+            await this.settleRestoredPredictions({ match_id: matchId, prediction_ids: supplemental, now });
+          }
           if (this.rebuildAfterKickoff !== null) {
             await this.rebuildAfterKickoff({
               match_id: matchId,
@@ -1270,6 +1304,63 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
       }
       for (const board of ["career", "strength", "season"] as const) {
         await rankingRebuild.rebuildBoardSnapshot(board as never, now);
+      }
+    },
+    settleRestoredPredictions: (input) => settleRestoredUnbookedPredictions(repo, input),
+    runCValidation: async ({ provider: sourceId }) => {
+      const remote = provider.remoteClient;
+      if (remote === null || !remote.hasNode("C")) return false;
+      const sources = loadProviderSources(env);
+      const source = sources.sources.find((item) => item.source_id === sourceId);
+      const league = source?.leagues[0];
+      if (source === undefined || league === undefined) return false;
+      const keyRef = source.key_refs?.[0] ?? source.api_keys[0]?.key_id ?? null;
+      if (keyRef === null) return false;
+      const reservedAt = new Date();
+      const reservation = await provider.providerBudget.acquireRemote(
+        source.source_id,
+        SyncJobType.PostFinishVerify,
+        reservedAt,
+        keyRef,
+        league.league_id,
+        1,
+      );
+      if (!reservation.allowed) return false;
+      let execution: "none" | "started" | "complete" | "unknown" = "none";
+      let calls: number | null = 0;
+      try {
+        const request = buildCollectorRequest({
+          node: "C",
+          provider: sourceId as never,
+          keyRef,
+          job: "verify",
+          maxCalls: 1,
+          query: {
+            league: {
+              league_id: league.league_id,
+              source_league_ref: league.source_league_ref,
+              season_ref: league.season_ref,
+            },
+            mode: "season",
+          },
+        });
+        const response = await remote.collect("C", "/internal/v1/fixtures", request);
+        execution = response.execution;
+        calls = response.calls;
+        return response.ok === true && execution !== "none";
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "collectorExecution" in error) {
+          const tagged = error as { collectorExecution?: "none" | "started" | "complete" | "unknown"; collectorCalls?: number | null };
+          execution = tagged.collectorExecution ?? "unknown";
+          calls = tagged.collectorCalls ?? null;
+        }
+        throw error;
+      } finally {
+        if (execution === "none") {
+          await provider.providerBudget.releaseRemote(reservation.buckets, reservation.reserved);
+        } else if (execution !== "unknown" && calls !== null) {
+          await provider.providerBudget.releaseRemote(reservation.buckets, Math.max(0, reservation.reserved - calls));
+        }
       }
     },
   });

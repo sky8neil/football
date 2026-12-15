@@ -20,7 +20,7 @@
 
 - `ops/backup/football-backup-base.sh`：物理基线（由 `football-backup-base.timer` 03:15 触发）。
 - `ops/backup/football-backup-wal.service`：`pg_receivewal` 常驻。
-- `ops/backup/football-backup-upload.sh`：每目标独立 restic 上传（`football-backup-upload@cn/overseas.timer`）。
+- `ops/backup/football-backup-upload.sh`：每目标独立 restic 上传（`football-backup-upload-base@` 与 `football-backup-upload-wal@`）。
 - `ops/backup/football-backup-verify.sh`：每周隔离恢复验证。
 - `ops/backup/football-backup-status.mjs`：把状态写入 `backup_status` 表供后台显示。
 - 解密密钥仅保存在 A 受限配置和独立离线恢复介质，不得与仓库同放。

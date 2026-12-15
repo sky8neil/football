@@ -54,6 +54,9 @@ describe("shared mini program bottom navigation", () => {
     const page = {
       getTabBar: () => ({ setData }),
       setData: vi.fn(),
+      data: { items: [] },
+      refreshFreshness() {},
+      startFreshnessTimer() {},
       resetLoginGeneration: vi.fn(),
       forgetInvalidGroup: vi.fn(),
       loadFirstPage: vi.fn(),

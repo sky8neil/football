@@ -9,7 +9,8 @@ import type {
 } from "../infrastructure/repositories.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { acquireDueMatchPollLease, runDueMatchPoll } from "./due-match-poll.js";
-import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
+import { applyMatchPollSchedule, type MatchPollActualStartHooks, type MatchPollFreeze } from "./match-poll-apply.js";
+import type { ActualStartOps } from "./actual-start-gate.js";
 import { isManualControlActive } from "./manual-match-control.js";
 import {
   isKickoffTightWindow,
@@ -49,7 +50,11 @@ export interface DueMatchPollRunDeps {
     jobLocks?: JobLockRepository;
     anomalies?: AnomalyRepository;
     withTransaction?: AppRepository["withTransaction"];
+    predictions?: {
+      findByCanonicalMatch(canonicalMatchId: string): Promise<readonly { submitted_at: Date; eligibility?: string | null }[]>;
+    };
   };
+  actualStart?: ActualStartOps;
   observe(match: Match): Promise<MatchPollObservation | null>;
   observeFallback?: ((match: Match) => Promise<MatchPollObservation | null>) | undefined;
   freeze: MatchPollFreeze;
@@ -132,6 +137,13 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
     };
   }
 
+  const predictions = deps.repo.predictions;
+  const pollHooks: MatchPollActualStartHooks | undefined = deps.actualStart !== undefined && predictions?.findByCanonicalMatch !== undefined
+    ? {
+        ...deps.actualStart,
+        findPredictions: (canonicalMatchId) => predictions.findByCanonicalMatch(canonicalMatchId),
+      }
+    : undefined;
   const lease = await acquireDueMatchPollLease(deps.repo, deps.serverNow, deps.log);
   if (lease === null) {
     return {
@@ -238,6 +250,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
           deps.serverNow,
           freeze,
           deps.log,
+          pollHooks,
         );
         let effectiveObservation = observation;
         if (change.needs_bsd_fallback !== undefined) {
@@ -265,6 +278,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
               deps.serverNow,
               freeze,
               deps.log,
+              pollHooks,
             );
             if (fallbackChange.needs_bsd_fallback === undefined) {
               change = fallbackChange;
@@ -284,6 +298,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
               deps.serverNow,
               freeze,
               deps.log,
+              pollHooks,
             );
           }
         }

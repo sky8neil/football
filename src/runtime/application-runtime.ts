@@ -35,6 +35,7 @@ import { ProviderBudget } from "../provider/budget.js";
 import { ProviderRegistry } from "../provider/registry.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
 import { providerJobIntervalMs } from "../sync/config.js";
+import type { ActualStartOps } from "../application/actual-start-gate.js";
 
 export interface ApplicationRuntimeInput {
   env: Record<string, string | undefined>;
@@ -46,6 +47,7 @@ export interface ApplicationRuntimeInput {
   log?: (entry: Record<string, unknown>) => void;
   /** 可选：复用已构造的 provider 工厂产物，避免 tick 重复创建 registry。 */
   providerFactory?: ProviderFactoryResult;
+  actualStartOps?: ActualStartOps;
 }
 
 export interface ApplicationRuntime {
@@ -70,6 +72,7 @@ export interface ApplicationRuntime {
   boardSnapshot: BoardSnapshotService;
   maintenanceCleanup?: MaintenanceCleanupService;
   settlementTimerOptions: SettlementTimerOptions;
+  actualStartOps?: ActualStartOps;
   services: {
     session: SessionService;
     matches: MatchQueryService;
@@ -102,27 +105,28 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
   const schedulerState = new CloudBaseSchedulerStateStore(input.db, input.namespace);
   const providerClient = factory.providerClient;
   const profile = providerSources.sync_profile;
+  const actualStartOps = input.actualStartOps;
   const providerDispatcher = new ProviderSyncDispatcher({
     [SyncJobType.FutureSchedule]: (now, leagueId) => new ProviderFutureScheduleService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.FutureSchedule, profile),
-    }, providerLeagueRefs).run(now, leagueId),
+    }, providerLeagueRefs, actualStartOps).run(now, leagueId),
     [SyncJobType.FullScheduleVerify]: (now, leagueId) => new ProviderFullScheduleVerifyService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.FullScheduleVerify, profile),
-    }, providerLeagueRefs).run(now, leagueId),
+    }, providerLeagueRefs, actualStartOps).run(now, leagueId),
     [SyncJobType.NearMatch]: (now) => new ProviderNearMatchService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.NearMatch, profile),
-    }, providerLeagueRefs).run(now),
+    }, providerLeagueRefs, actualStartOps).run(now),
     [SyncJobType.LiveMatch]: (now) => new ProviderLiveMatchService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.LiveMatch, profile),
-    }, providerLeagueRefs).run(now),
+    }, providerLeagueRefs, actualStartOps).run(now),
     [SyncJobType.PostFinishVerify]: (now) => new ProviderPostFinishVerifyService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.PostFinishVerify, profile),
-    }, providerLeagueRefs, schedulerState).run(now),
+    }, providerLeagueRefs, schedulerState, actualStartOps).run(now),
   });
   const providerReconcile = new ProviderReconcileService(input.repo, providerClient, providerLeagueRefs);
   const providerStaleRecovery = new ProviderStaleRecoveryService(input.repo, providerClient, {}, {
     dueIntervalMs: providerJobIntervalMs(SyncJobType.StaleRecovery, profile),
-  }, providerLeagueRefs, logger, schedulerState);
+  }, providerLeagueRefs, logger, schedulerState, actualStartOps);
   const levelFirstEvalAsOf = parseLevelFirstEvalAsOf(input.env, input.env.FOOTBALL_ENVIRONMENT);
   const periodFinalize = new PeriodFinalizeService(input.repo);
   const dailyConsistency = new DailyConsistencyService(
@@ -177,6 +181,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     boardSnapshot,
     maintenanceCleanup,
     settlementTimerOptions: { env: input.env, schedulerState, levelFirstEvalAsOf },
+    ...(actualStartOps === undefined ? {} : { actualStartOps }),
     services: {
       session: new SessionService(input.repo),
       matches: new MatchQueryService(input.repo, input.matchCursorSecret),

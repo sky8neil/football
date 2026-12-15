@@ -71,6 +71,14 @@ describe("collector contract", () => {
     expect(validateCollectorRequest(request({ provider: "api_football" as never })).ok).toBe(false);
     expect(validateCollectorRequest(request({ query: { mode: "range", league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" } } })).ok).toBe(false);
     expect(validateCollectorRequest(request({ query: { type: "player" as never } })).ok).toBe(false);
+    expect(validateCollectorRequest(request({
+      job: "search",
+      query: {
+        type: "player" as never,
+        name: "阿森纳",
+        league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" },
+      },
+    })).ok).toBe(true);
   });
 
   it("accepts complete 200 and partial 206 envelopes and rejects invalid combinations", () => {

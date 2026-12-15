@@ -39,13 +39,13 @@ MARKER_TIME=$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.c
 RESTORE_DATA="${RESTORE}/data"
 cp -a "${BASE_DIR}" "${RESTORE_DATA}"
 chmod 700 "${RESTORE_DATA}"
-printf 'local all all trust\nhost all all 127.0.0.1/32 trust\n' > "${RESTORE_DATA}/pg_hba.conf"
+printf 'local all all trust\n' > "${RESTORE_DATA}/pg_hba.conf"
 cat >> "${RESTORE_DATA}/postgresql.auto.conf" <<CONF
 restore_command = 'cp "${WAL_RESTORE}/%f" "%p"'
 recovery_target_time = '${RECOVERY_TARGET}'
 recovery_target_action = 'promote'
 port = ${PGPORT_RESTORE}
-listen_addresses = '127.0.0.1'
+listen_addresses = ''
 unix_socket_directories = '${RESTORE}'
 CONF
 touch "${RESTORE_DATA}/recovery.signal"
@@ -61,7 +61,12 @@ for _ in $(seq 1 60); do
 done
 [ "${READY}" = "1" ] || { echo "restore instance did not finish recovery" >&2; exit 1; }
 MANIFEST_WAL_SHA=$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.wal_sha256||"")' "${MANIFEST}")
-RESTORED_WAL_SHA=$(cd "${WAL_RESTORE}" && sha256sum $(LC_ALL=C ls -1 | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort) 2>/dev/null | sha256sum | awk '{print $1}')
+WAL_SEGS=$(cd "${WAL_RESTORE}" && LC_ALL=C ls -1 | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort || true)
+if [ -z "${WAL_SEGS}" ]; then
+  RESTORED_WAL_SHA="empty"
+else
+  RESTORED_WAL_SHA=$(cd "${WAL_RESTORE}" && sha256sum ${WAL_SEGS} | sha256sum | awk '{print $1}')
+fi
 [ "${MANIFEST_WAL_SHA}" = "${RESTORED_WAL_SHA}" ] || { echo "wal checksum mismatch" >&2; exit 1; }
 [ -n "${MARKER_TIME}" ] || { echo "recovery marker empty" >&2; exit 1; }
 PRED_DUP=$("${PSQL[@]}" -c "SELECT COUNT(*) FROM (SELECT document->>'prediction_id' id, COUNT(*) c FROM \"${FOOTBALL_DATABASE_SCHEMA}\".\"${FOOTBALL_RESOURCE_NAMESPACE}_predictions\" GROUP BY 1 HAVING COUNT(*)>1) t")
