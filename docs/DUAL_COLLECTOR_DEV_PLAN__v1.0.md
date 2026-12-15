@@ -779,3 +779,104 @@ probe_interval、probe_timeout、probe_failures 只作用于 A 的正向探测�
 1. **真实 PG 集成测试**：迁移幂等、`claimCommands`/`drill` 长租约、7B 取消 + `Skipped` 明细 + 已结算 0/3/12 分冲正与 3 次重放、`CollectorLedger` 并发与第 2 页改派（T04、T05、T06、T10、T16、T21）。
 2. **模拟时钟与故障注入测试**：1/5/10/30/180/300s 延迟边界、慢速模式/90s 假死/恢复试用/24h C 验证、206 续查与多段失败额度对账、ops 失联 15s 缓存失效（T01～T03、T07～T09、T14～T15、T17～T20）。
 3. **运维实跑验证**：`caddy validate`、备份 `wal`/`upload`/`cleanup`/`verify` 在测试 PG 实跑（T11/T12）、`admin/admin-frontend.test.mjs` 翻页行为测试。
+
+## 13. 四审问题与修复清单（提交 `34b9469` 对照第 12 节）
+
+> 复审日期：2026-12-15 · 针对 `feat/dual-collector` 分支提交 `34b9469`（基于 `0f5ddd1`）逐项核对第 12 节修复结果与新引入回退。
+
+### 13.1 已确认修复通过（无需返工）
+
+- `SettlementItemStatus.Skipped` 编排层与重试进度修复（#1）、第 2 页 `COLLECTOR_BUSY` 改派生成新 `request_id`（#3）、`wal-segment.mjs` `0xFF -> 0x00` 进位、传输层异常改派 `finishLedger` 与不吞错（#9）、`recordFinish` `applied` 保护（#11）、`setEligibilityState` 同步全部 canonical 关联比赛（#8 部分）、来源 `cooldown` 到期解禁（#7 部分）、`admin/app.js` 翻页栈与 15 秒轮询保页（#12）、`relay.ts` 时钟偏移告警去重、`main.ts` 映射摘要检查移出 `expected.size > 0`、`remote-client.ts`/`provider-factory.ts`/`vps-runtime.ts` `selectNode(provider, job)`、`backup_wal_marker` 建表进 `postgres-schema.ts`、`base.sh` 共享锁/配置外置/`PG_VERSION`、`cleanup.sh` 本地旧基线删除与 `--group-by host,tags`、`verify.sh` `-U` 与 `pg_is_in_recovery()` 等待及 `RPO_S <= 900` 校验均已准确修复。
+
+---
+
+### 13.2 P0 阻断性问题（3 项，必须优先修复）
+
+1. **[未修完 · #2] `match-poll-apply.ts` 仍直接写 `eligibility_state: "clear"` 跳过 7B，且会阻断后续同步触发取消**
+   - **位置**：`src/application/match-poll-apply.ts:281-291`、`src/domain/actual-start.ts:135-142`
+   - **问题**：`resolveActualStartFields` 无条件返回 `eligibility_state: "clear"`，`match-poll-apply.ts` 直接落库既不检查 `submitted_at >= actual_kickoff_at` 预测也不写 `kickoff_evidence`/触发 7B；先落库 `actual_kickoff_at` 后会导致后续 `provider-status-sync.ts` 命中 `fields: {}` 直接跳过取消；`pending` 冲突无 `ops_event` 告警。
+   - **修复**：`resolveActualStartFields` 不再无条件写 `clear`；`match-poll-apply.ts` 与 `provider-status-sync.ts` 走同一 7B 判定（无受影响预测才直接写 `clear`，存在受影响预测则触发完整 7B 流程；`pending` 写 `ops_event` + 投递告警）。
+
+2. **[未修完 + 新引入回退 · #2] `provider-status-sync.ts` 绕过完整 7B，且 `applyLiveFixture` 在早退分支前就改了预测表**
+   - **位置**：`src/application/provider-status-sync.ts:255-298, 925-975`
+   - **问题**：
+     - `applyActualStartToMatch` 直接 `UPDATE predictions` 并写 `clear`，绕过了 `kickoff_evidence`、`prediction_adjustment`、canonical 从比赛同步及已结算预测冲正/重建；`pending` 仅写 anomaly 未写 `ops_event` 告警。
+     - `applyLiveFixture` 在 `kickoffGatedProvider`（934 行）和 `!validateMatchTransition`（958 行）提前返回**之前**就调用了 `applyActualStartToMatch`（925 行），早退正常提交事务时预测取消已落库，但比赛的 `actual_kickoff_at`/`evidence_version` 被丢弃未写。
+   - **修复**：将 `applyActualStartToMatch` / 7B 触发移至所有早退分支之后（975 行之后）；存在受影响预测时统一调用 `confirmKickoff` + 重建流水线；`pending` 经注入的 ops 回调写 `ops_event` + 投递。
+
+3. **[新引入 · #13] `football-backup-cleanup.sh` 提取 `START_SEG` 取错 `awk` 列，`wal_published` 清理是死代码**
+   - **位置**：`ops/backup/football-backup-cleanup.sh:36, 39-44`
+   - **问题**：PG `backup_label` 行格式为 `START WAL LOCATION: 0/2000028 (file 000000010000000000000002)`，第 39 行 `awk '{print $4}'` 取到的是 LSN `0/2000028`（24 位段名在 `$6`），导致 `START_SEG` 恒为空、`wal_published` 永不清理；第 36 行 `wal_receive` 未按 `START_SEG` 过滤且 `-name '[0-9A-F]*'` 可能误删 `.history`。
+   - **修复**：改 `awk '{print $6}'` 提取 `START_SEG`，按 `^[0-9A-F]{24}$` 且 `< START_SEG` 统一清理 `wal_receive`（排除 `.partial`/`.history`）与 `wal_published`。
+
+---
+
+### 13.3 P1 主要问题（7 项）
+
+4. **[新引入回退 · #11] `reserveExtraAttempt` 重复 push `buckets` 导致双倍释放额度，且误释放尝试 1 的 `unknown` 预留**
+   - **位置**：`src/provider/registry.ts:876-913`、`src/provider/remote-client.ts:317-352`
+   - **修复**：分开维护尝试 1 与追加尝试的 `{ reserved, buckets }`（禁止把同窗口桶重复 `push` 进同一数组）；尝试 1 为 `unknown` 时保留其预留待对账，仅对尝试 2 的预留按实耗释放。
+
+5. **[新引入回退 · #7] `trial_id` 永不清除且把 `isolated` 节点直接放进 `healthy` 池，无并发 1 保护**
+   - **位置**：`src/ops/route.ts:122, 196-223`、`src/ops/route-selector.ts:149-156`、`src/ops/main.ts:551-567`
+   - **修复**：`applyProbeOutcome` 在失败或恢复 `healthy` 时清空 `trial_id: null`；单 `trial_id` 限并发 1 且任务完成/失败后消费销毁；`selectRouteNode` 不应将 `isolated` 试用节点排在健康节点之前。
+
+6. **[新引入回退 · #2] `applyActualStartToMatch` 每次直播轮询都强写 `eligibility_state: "clear"`**
+   - **位置**：`src/application/provider-status-sync.ts:278, 1097`
+   - **修复**：`actual.fields.actual_kickoff_at === undefined`（已记录相同开球时间）时直接返回 `{ fields: {}, pending: false }`，避免每次轮询多余写库并防止覆盖 `pending`/`applying`。
+
+7. **[未修完 · #7] `slow_mode` 缺并发 1 限制与 `job === undefined` 过滤；`evaluateCValidation` 仅打日志未执行**
+   - **位置**：`src/ops/route.ts:87-89, 103-108`、`src/ops/main.ts:569-588`
+   - **修复**：`route.ts:104` 改为 `input.job !== "live" && input.job !== "verify"` 并在选路/客户端加 `slow_mode` 并发 1 槽位；`evaluateCValidation` 实际钉选 C 执行一次到期任务并在成功后更新 `source:<provider>` `last_success`。
+
+8. **[未修完 · #9/#10] `remote-client.ts` 传输异常/超时仍漏用 `effectiveExecution`；`getPages()` 未校验 `node`/`key_ref`**
+   - **位置**：`src/provider/remote-client.ts:218, 283-297, 353-357`、`src/provider/collector-ledger.ts:160-175`
+   - **修复**：提取共享 `resolveEffectiveExecution(execution, totalCalls)` 用到全部超时/传输错误分支（`totalCalls === null` 判 `"unknown"` 而非 `"none"`）；`getPages()` 返回 `node`/`key_ref`，当 `cursor_scope === "node_session"` 且节点或 `key_ref` 变化时清暂存并从第 1 页重拉。
+
+9. **[未修完 · #8] `confirmKickoff` 100 条分批仍在单事务内，且纠错恢复的未结算预测未补算**
+   - **位置**：`src/ops/store.ts:1033-1190`、`src/ops/main.ts:959-1010`
+   - **修复**：拆为头部事务（全量 canonical 置 `applying` + 写 `kickoff_evidence`）+ 独立 100 条子事务；已结算比赛将原未入账取消预测恢复 `valid` 时触发补算后再执行 `rebuildAfterKickoff` 与 `clear`。
+
+10. **[未修完 · #4/#6/#13/#14/#15] 备份脚本剩余 5 处实跑缺陷**
+    - `ops/backup/football-backup-wal.sh:42-51, 62-67`：时间线递增时 `next_seg` 仍停留在旧时间线误报断链（`16#${seg:0:8} > 16#${prev:0:8}` 应放行）；`LSN` 改在 `INSERT` 之后通过 `RETURNING pg_current_wal_lsn()` 获取。
+    - `ops/backup/football-backup-verify.sh:42, 48, 64`：改为 `listen_addresses = ''` + `chmod 700 "${RESTORE}"` + 仅 `local all all trust`（移除 `127.0.0.1/32 trust`）；空 `WAL_RESTORE` 时返回 `RESTORED_WAL_SHA="empty"`，避免 `grep` 在 `set -e` 下退出 1。
+    - `ops/backup/football-backup-upload.sh:27-28, 41, 48, 51-91`：`restic backup | node` 改为容错捕获以便 `record_error` 真正执行；`bytes` 改为 `BASE_BYTES + WAL_BYTES`（不累加膨胀）；`upload_wal` 改读 `${LOCK_DIR}/uploaded-base-${TARGET}` 且不清空 `upload_base` 的 `last_error`；`restic init` 加锁防双流并发竞争。
+    - 删除旧的阻塞式 `ops/backup/football-backup-upload@.{service,timer}` 并更新 `ops/backup/README.md` 与 `docs/DUAL_COLLECTOR_DEPLOY_RUNBOOK__v1.0.md` 指向 `upload-base@` / `upload-wal@`；为两个新 service 补回 `Nice=15`、`IOSchedulingClass=best-effort`、`IOSchedulingPriority=7`。
+
+---
+
+### 13.4 P2 细节（4 项）与 §12.4 验收测试要求
+
+11. `src/shared/collector-contract.ts:247`（#16 漏改）：将 `q.type !== "team"` 改为 `typeof q.type !== "string" || q.type.trim().length === 0`，放行 `service.ts:591` 返回 422 `UNSUPPORTED_CAPABILITY`。
+12. `miniprogram/pages/matches/matches.js` & `match-detail.js`：改为 `require("../../utils/freshness.js")` 移除重复实现，并在 `miniprogram/utils/freshness.js:24` `not_applicable` 分支补 `freshness_text: ""`。
+13. `ops/backup/football-backup-status.mjs`：CLI 单目标模式检查 `Object.keys(data).length > 0 && !(target in data)`，区分 `last_error === undefined`（保留）与 `null`（清空），并由备份脚本统一调用。
+14. `admin/admin-frontend.test.mjs`：将第 2092～2103 行的静态 `readFileSync + toContain` 替换为驱动 `ops-history-next-btn`/`ops-history-prev-btn`/`loadOpsStatus()` 的真实翻页行为测试。
+15. **§12.4 验收测试（尚未补齐）**：补齐并实际运行真实 PG 集成测试（T04/T05/T06/T10/T16/T21）、模拟时钟故障注入 E2E 测试（T01～T03/T07～T09/T14～T20）以及测试 PG 实跑备份/恢复脚本（T11/T12），移除以 `readFile + toContain` 冒充功能验收的用例。
+
+## 14. 五审收尾清单（worktree `feat/dual-collector` 未提交改动对照第 13 节）
+
+> 复审日期：2026-12-15 · 针对 `/root/.local/share/opencode/worktree/0dd671/feat/dual-collector`（基于 `34b9469` 的工作区改动）逐项核对第 13 节修复结果并实跑 `typecheck` 与相关单测。
+
+### 14.1 已确认修复通过（无需返工）
+
+- 第 13 节的 14 项代码、脚本与单测问题均已基本修到位：7B 抽取 `actual-start-gate.ts` / `actual-start-ops.ts` / `kickoff-supplemental-settlement.ts` 完整理顺事务内判定与事务外冲正/补算/重建、`reserveExtraAttempt` 拆分双桶不重复释放、`trial_id` 清理与 `slow_mode`/`trial_id` 并发 1 槽位、`getPages()` 校验 `node`/`key_ref`、统一 `resolveEffectiveExecution`、`confirmKickoff` 分批独立子事务、备份 `backup_label` `$6` 清理与 WAL 插入后取 LSN/时间线放行、`verify.sh` 仅本地 socket trust 与空 WAL 处理、删除旧阻塞 upload 单元与补齐 IO 限速、小程序共用 `miniprogram/utils/freshness.js`、管理后台 `admin-frontend.test.mjs` 替换为真实 DOM 翻页行为测试（44 项测试全过）。
+
+---
+
+### 14.2 剩余待修问题（2 项代码收尾 + 1 项真库验收）
+
+1. **[P0 · 编译阻断] `npm run typecheck` 存在 1 处 TypeScript 类型报错**
+   - **位置**：`src/shared/collector-contract.test.ts:77`
+   - **问题**：测试非法搜索类型传入 `type: "player"`，违反 `CollectorRequest` 中 `type: "team"` 字面量类型，导致 `tsc -p tsconfig.json --noEmit` 退出码 2（`TS2322: Type '"player"' is not assignable to type '"team"'`）。
+   - **修复**：将该测试对象中 `type: "player"` 改为 `type: "player" as never`（或将输入对象标注为 `unknown`），确保 `npm run typecheck`、`npm run build`、`npm test` 全部零错误通过。
+
+2. **[P1 · 远程模式隐患] `runCValidation` 取密钥未兼容远程模式 `key_refs`（且未走额度预留）**
+   - **位置**：`src/ops/main.ts:1310-1335`（`startOpsDaemon` 中的 `runCValidation`）
+   - **问题**：第 1318 行写为 `keyRef: source.api_keys[0]?.key_id ?? null`，在 A 端远程模式（`FOOTBALL_COLLECTOR_MODE=remote`）下 `source.api_keys` 可能为空或仅配置了 `source.key_refs`，会导致传入 `key_ref: null` 被海外采集端拒绝；同时该调用直接走 `remote.collect(...)` 未经 `ProviderBudget` 预留记账。
+   - **修复**：改为 `keyRef: source.key_refs?.[0] ?? source.api_keys[0]?.key_id ?? null`，并接入 `provider.budget`（或由 `provider.registry` 走一次 `maxCalls=1` 预留与结算）确保 24 小时 C 验证真实计入额度账本。
+
+3. **[验收收口 · §12.4/§13.4] 补齐真库 PG 集成测试与备份脚本实跑验证，并提交 worktree 改动**
+   - **要求**：在测试环境（含真实 PostgreSQL）运行并归档：
+     - 迁移重复执行、`claimCommands`/`drill` 长租约、7B 取消 + `Skipped` 明细 + 已结算 0/3/12 分冲正与 3 次重放、`CollectorLedger` 并发与第 2 页改派（T04、T05、T06、T10、T16、T21）；
+     - 备份 `wal`/`base`/`upload-base`/`upload-wal`/`cleanup`/`verify` 全链路实跑与 RPO ≤ 15 分钟实测（T11、T12）；
+     - 修复上述 #1、#2 并跑通 `npm run typecheck && npm run build && npm test` 后，在 worktree 中完成 `git commit`。
