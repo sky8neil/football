@@ -20,10 +20,7 @@ record_status_error() {
   psqlq -c "UPDATE \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" SET last_error=jsonb_build_object('message', '${msg}'), updated_at=now()" >/dev/null 2>&1 || true
 }
 usage_pct() { df --output=pcent "$1" | tail -1 | tr -dc '0-9'; }
-next_seg() { node -e 'const v=BigInt("0x"+process.argv[1]); process.stdout.write((v+1n).toString(16).toUpperCase().padStart(24,"0"))' "$1"; }
-
-psqlq -c "CREATE TABLE IF NOT EXISTS \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" (id bigserial PRIMARY KEY, committed_at timestamptz NOT NULL, lsn text NOT NULL)" >/dev/null
-
+next_seg() { node "$(dirname "$0")/wal-segment.mjs" "$1"; }
 pg_receivewal -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER}" -D "${WAL_DIR}" --status-interval=10 &
 RECV_PID=$!
 cleanup() { kill "${RECV_PID}" 2>/dev/null || true; wait "${RECV_PID}" 2>/dev/null || true; }
@@ -65,12 +62,14 @@ while kill -0 "${RECV_PID}" 2>/dev/null; do
   LSN=$(psqlq -c "SELECT pg_current_wal_lsn()" 2>/dev/null || true)
   if [ -n "${LSN}" ]; then
     NOW_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    # 先写真实恢复标记行并取插入后的 LSN，再切段、发布关闭段，最后写本地标记文件。
+    INSERTED_LSN=$(psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" (committed_at, lsn) VALUES ('${NOW_UTC}'::timestamptz, '${LSN}') RETURNING lsn" | head -1)
+    [ -n "${INSERTED_LSN}" ] || INSERTED_LSN="${LSN}"
     psqlq -c "SELECT pg_switch_wal()" >/dev/null 2>&1 || true
-    psqlq -c "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" (committed_at, lsn) VALUES ('${NOW_UTC}'::timestamptz, '${LSN}')" >/dev/null
-    printf '{"committed_at":"%s","lsn":"%s"}\n' "${NOW_UTC}" "${LSN}" > "${MARKER_DIR}/.${NOW_UTC}.tmp"
+    publish_closed_segments || exit $?
+    printf '{"committed_at":"%s","lsn":"%s"}\n' "${NOW_UTC}" "${INSERTED_LSN}" > "${MARKER_DIR}/.${NOW_UTC}.tmp"
     mv "${MARKER_DIR}/.${NOW_UTC}.tmp" "${MARKER_DIR}/${NOW_UTC}.json"
   fi
   sleep 180 &
   wait $! || true
-  publish_closed_segments || exit $?
 done

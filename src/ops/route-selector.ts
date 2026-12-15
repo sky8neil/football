@@ -95,7 +95,7 @@ export class LocalRouteSelector {
     }
   }
 
-  async selectNode(provider?: string): Promise<CollectorNode> {
+  async selectNode(provider?: string, job?: string): Promise<CollectorNode> {
     const now = this.now();
     const route = await this.store.getRoute();
     const config = await this.config();
@@ -120,8 +120,9 @@ export class LocalRouteSelector {
         if (item.node !== node) return false;
         if (scope !== provider && scope !== `source:${provider}` && !scope.startsWith(`key:${provider}#`)) return false;
         if (item.state === "healthy") return false;
+        if (item.state === "cooldown") return item.blocked_until === null || now < item.blocked_until;
         if (item.blocked_until !== null && now < item.blocked_until) return true;
-        return item.state === "disabled" || item.state === "isolated" || item.state === "config_mismatch" || item.state === "cooldown";
+        return item.state === "disabled" || item.state === "isolated" || item.state === "config_mismatch";
       });
     };
 
@@ -145,7 +146,14 @@ export class LocalRouteSelector {
           capability_ok: !sourceBlocked(node),
         };
       });
-      const selection = selectRouteNode({ route, nodes, now });
+      const trialNodes = nodes.filter((node) => node.health.state === "isolated" && node.health.trial_id !== null);
+      const selection = selectRouteNode({
+        route,
+        nodes,
+        now,
+        allow_trial: trialNodes.length > 0,
+        ...(job === undefined ? {} : { job: job as "live" | "verify" | "fixtures" | "teams" | "champion" | "search" }),
+      });
       if (selection.node !== null) return selection.node;
       throw new ProviderBudgetDeferredError("collector_unavailable", new Date(now.getTime() + 15_000));
     }
@@ -182,7 +190,13 @@ export class LocalRouteSelector {
         capability_ok: !sourceBlocked(node),
       };
     });
-    const selection = selectRouteNode({ route, nodes, now });
+    const selection = selectRouteNode({
+      route,
+      nodes,
+      now,
+      allow_trial: nodes.some((node) => node.health.state === "isolated" && node.health.trial_id !== null),
+      ...(job === undefined ? {} : { job: job as "live" | "verify" | "fixtures" | "teams" | "champion" | "search" }),
+    });
     if (selection.node !== null) return selection.node;
     throw new ProviderBudgetDeferredError("collector_unavailable", new Date(now.getTime() + 15_000));
   }

@@ -27,7 +27,7 @@ import { RebuildUserStatsService } from "../application/stats-rebuild-service.js
 import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
 import { PeriodType } from "../domain/enums.js";
 import { CollectorLedger } from "../provider/collector-ledger.js";
-import { evaluateBusinessTimeouts } from "./route.js";
+import { evaluateBusinessTimeouts, claimRecoveryTrial, selectCValidationTask } from "./route.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { collectClockOffset, evaluateClockOffset } from "./clock.js";
@@ -359,6 +359,8 @@ export class OpsDaemon {
       }
     }
     await this.evaluateBusinessTimeouts(now);
+    await this.evaluateRecoveryTrials(now);
+    await this.evaluateCValidation(now);
     await this.checkCollectorTls(now);
     await this.runAgeScan(now);
   }
@@ -415,81 +417,84 @@ export class OpsDaemon {
               success = body.ready === true && body.node === node && body.protocol === 1;
               if (!success) errorSummary = { reason: "readyz_mismatch" };
               if (success) {
-                const bindings = await this.store.getKeyBindings();
-                const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
-                if (expected.size > 0) {
-                  const statusController = new AbortController();
-                  const statusTimer = setTimeout(() => statusController.abort(), this.config.probe_timeout_s * 1000);
-                  if (typeof statusTimer.unref === "function") statusTimer.unref();
-                  let statusResponse: Response;
-                  try {
-                    statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
-                      method: "GET",
-                      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-                      signal: statusController.signal,
-                      redirect: "error",
-                    });
-                  } finally {
-                    clearTimeout(statusTimer);
-                  }
-                  if (!statusResponse.ok) {
+                const statusController = new AbortController();
+                const statusTimer = setTimeout(() => statusController.abort(), this.config.probe_timeout_s * 1000);
+                if (typeof statusTimer.unref === "function") statusTimer.unref();
+                let statusResponse: Response | null = null;
+                try {
+                  statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
+                    method: "GET",
+                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                    signal: statusController.signal,
+                    redirect: "error",
+                  });
+                } catch {
+                  statusResponse = null;
+                } finally {
+                  clearTimeout(statusTimer);
+                }
+                if (statusResponse === null) {
+                  success = false;
+                  errorSummary = { reason: "status_unavailable" };
+                } else if (!statusResponse.ok) {
+                  success = false;
+                  errorSummary = { reason: "status_unavailable", status: statusResponse.status };
+                } else {
+                  const status = await statusResponse.json() as {
+                    keys?: Array<{ key_ref?: string; fingerprint?: string }>;
+                    league_mapping_digest?: string;
+                    parser_version?: string;
+                  };
+                  const expectedDigest = this.getExpectedMappingDigest();
+                  if (expectedDigest !== null && status.league_mapping_digest !== undefined && status.league_mapping_digest !== expectedDigest) {
                     success = false;
-                    errorSummary = { reason: "status_unavailable", status: statusResponse.status };
-                  } else {
-                    const status = await statusResponse.json() as {
-                      keys?: Array<{ key_ref?: string; fingerprint?: string }>;
-                      league_mapping_digest?: string;
-                      parser_version?: string;
-                    };
-                    const expectedDigest = this.getExpectedMappingDigest();
-                    if (expectedDigest !== null && status.league_mapping_digest !== undefined && status.league_mapping_digest !== expectedDigest) {
-                      success = false;
-                      errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
+                    errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
+                  }
+                  if (status.parser_version !== undefined && status.parser_version !== COLLECTOR_PARSER_VERSION) {
+                    success = false;
+                    errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
+                  }
+                  const bindings = await this.store.getKeyBindings();
+                  const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
+                  const reported = new Map<string, string>();
+                  for (const key of status.keys ?? []) {
+                    if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
+                      reported.set(key.key_ref, key.fingerprint);
                     }
-                    if (status.parser_version !== undefined && status.parser_version !== COLLECTOR_PARSER_VERSION) {
-                      success = false;
-                      errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
-                    }
-                    const reported = new Map<string, string>();
-                    for (const key of status.keys ?? []) {
-                      if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
-                        reported.set(key.key_ref, key.fingerprint);
-                      }
-                    }
-                    for (const [keyRef, expectedFp] of expected) {
-                      const actualFp = reported.get(keyRef);
-                      const matched = actualFp !== undefined && actualFp === expectedFp;
-                      await this.store.upsertHealth({
+                  }
+                  for (const [keyRef, expectedFp] of expected) {
+                    const actualFp = reported.get(keyRef);
+                    const matched = actualFp !== undefined && actualFp === expectedFp;
+                    await this.store.upsertHealth({
+                      node,
+                      scope: `key:${keyRef}`,
+                      health: {
                         node,
-                        scope: `key:${keyRef}`,
-                        health: {
-                          node,
-                          state: matched ? "healthy" : "config_mismatch",
-                          failure_count: matched ? 0 : 1,
-                          healthy_since: matched ? now : null,
-                          blocked_until: null,
-                          trial_id: null,
-                          last_success: matched ? now : null,
-                          observed_at: now,
-                        },
-                        seq: await this.nextHealthSeq(node, `key:${keyRef}`),
-                        last_error: matched ? null : {
-                          reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
-                          key_ref: keyRef,
-                        },
+                        state: matched ? "healthy" : "config_mismatch",
+                        failure_count: matched ? 0 : 1,
+                        healthy_since: matched ? now : null,
+                        blocked_until: null,
+                        trial_id: null,
+                        last_success: matched ? now : null,
+                        observed_at: now,
+                      },
+                      seq: await this.nextHealthSeq(node, `key:${keyRef}`),
+                      last_error: matched ? null : {
+                        reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
+                        key_ref: keyRef,
+                      },
+                    });
+                    if (!matched) {
+                      await this.store.createEventWithDeliveries({
+                        kind: "node_isolated",
+                        target: `${node}:${keyRef}`,
+                        phase: "key_mismatch",
+                        severity: "error",
+                        summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
+                        channels: ["email", "telegram"],
+                        destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+                        now,
                       });
-                      if (!matched) {
-                        await this.store.createEventWithDeliveries({
-                          kind: "node_isolated",
-                          target: `${node}:${keyRef}`,
-                          phase: "key_mismatch",
-                          severity: "error",
-                          summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
-                          channels: ["email", "telegram"],
-                          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
-                          now,
-                        });
-                      }
                     }
                   }
                 }
@@ -541,6 +546,45 @@ export class OpsDaemon {
         await this.store.resolveEvent("node_isolated", node, { node, at: now.toISOString() }, now);
       }
     }));
+  }
+
+  private async evaluateRecoveryTrials(now: Date): Promise<void> {
+    const health = await this.store.getHealth();
+    for (const node of ["B", "C"] as const) {
+      const current = health.find((item) => item.node === node);
+      if (current === undefined || current.state !== "isolated" || current.trial_id !== null) continue;
+      const other = health.find((item) => item.node !== node);
+      const otherAvailable = other !== undefined && other.state === "healthy";
+      const trial = claimRecoveryTrial(current, newUuid(), otherAvailable, now);
+      if (!trial.granted) continue;
+      await this.store.upsertHealth({
+        node,
+        health: trial.health,
+        seq: await this.nextHealthSeq(node, "node"),
+        last_error: { reason: "recovery_trial_claimed" },
+      });
+    }
+  }
+
+  private async evaluateCValidation(now: Date): Promise<void> {
+    const cHealth = (await this.store.getHealth("C"))[0];
+    if (cHealth === undefined || cHealth.state !== "healthy") return;
+    const allHealth = await this.store.listHealthAll();
+    const lastValidated: Record<string, Date | null> = {};
+    for (const item of allHealth) {
+      const scope = (item as NodeHealth & { scope?: string }).scope ?? "";
+      if (item.node !== "C" || !scope.startsWith("source:")) continue;
+      lastValidated[scope.slice("source:".length)] = item.last_success ?? null;
+    }
+    const tasks = await this.store.listQueuedTasks(50);
+    const candidate = selectCValidationTask(
+      tasks.map((task) => ({ ...task, source: task.provider, due_at: task.due_at })),
+      lastValidated,
+      now,
+    );
+    if (candidate !== null) {
+      this.log({ event: "c_validation_task_selected", task_id: candidate.request_id, provider: candidate.provider, node: "C" });
+    }
   }
 
   private async evaluateBusinessTimeouts(now: Date): Promise<void> {
@@ -665,7 +709,7 @@ export class OpsDaemon {
             last_success: now,
             observed_at: now,
             slow_mode: true,
-            slow_trial_ok: false,
+            slow_trial_ok: true,
           },
           seq: await this.nextHealthSeq(node, "node"),
           last_error: { reason: "slow_probe_success" },

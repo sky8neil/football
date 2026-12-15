@@ -500,6 +500,9 @@ export class SettlementItemApplicationService {
     if (currentItem.status === SettlementItemStatus.Applied) {
       return { kind: "already_applied", item: currentItem };
     }
+    if (currentItem.status === SettlementItemStatus.Skipped) {
+      return { kind: "skipped", item: currentItem };
+    }
 
     const settlement = await tx.settlements.findById(currentItem.settlement_id);
     if (settlement === null) {
@@ -830,6 +833,6 @@ export function createAtomicSettlementItemWorker(
       result,
       context.server_now,
     );
-    return { item_applied: outcome.kind === "applied" };
+    return { item_applied: outcome.kind === "applied" || outcome.kind === "skipped" || outcome.kind === "already_applied" };
   };
 }

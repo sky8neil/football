@@ -85,7 +85,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     db,
     namespace: input.postgres.resource_namespace,
     log: logger,
-    selectNode: (provider?: string) => routeSelector.selectNode(provider),
+    selectNode: (provider?: string, job?: string) => routeSelector.selectNode(provider, job),
     ledger,
     configVersionProvider: async () => (await opsStore.getLatestConfig()).version,
   });

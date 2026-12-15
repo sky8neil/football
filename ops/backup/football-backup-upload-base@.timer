@@ -1,0 +1,8 @@
+[Unit]
+Description=Upload verified base backups when base_id changes
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Unit=football-backup-upload-base@%i.service
+[Install]
+WantedBy=timers.target

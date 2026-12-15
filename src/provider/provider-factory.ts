@@ -15,7 +15,7 @@ export interface ProviderFactoryInput {
   namespace: string;
   log?: (entry: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
-  selectNode?: () => Promise<CollectorNode> | CollectorNode;
+  selectNode?: (provider?: string, job?: string) => Promise<CollectorNode> | CollectorNode;
   ledger?: CollectorLedger;
   approvedKeyFingerprints?: Readonly<Record<string, string>>;
   configVersionProvider?: () => Promise<number> | number;

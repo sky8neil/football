@@ -251,6 +251,52 @@ async function lockEffectiveMatchForUpdate(
   throw internalError("比赛取代关系异常");
 }
 
+
+async function applyActualStartToMatch(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: NormalizedFixture,
+  serverNow: Date,
+): Promise<{ fields: Partial<Match>; pending: boolean }> {
+  if (fixture.actualStartEvidence == null) return { fields: {}, pending: false };
+  const actual = resolveActualStartFields(match, fixture.actualStartEvidence, serverNow, {
+    source: fixture.provider ?? "api_football",
+    event_id: fixture.providerMatchId,
+  });
+  if (actual.status === "none") return { fields: {}, pending: false };
+  if (actual.status === "pending") {
+    await persistAnomalyInTransaction(
+      tx,
+      match.match_id,
+      AnomalyType.ProviderDataInvalid,
+      { open: true, blocking: true },
+      { field: "actual_start", reason: actual.reason ?? "actual_start_pending", provider: fixture.provider ?? null },
+      serverNow,
+    );
+    return { fields: { eligibility_state: "pending" }, pending: true };
+  }
+  const fields: Partial<Match> = { ...actual.fields, eligibility_state: "clear" };
+  const actualStart = actual.fields.actual_kickoff_at;
+  const evidenceVersion = actual.fields.evidence_version;
+  if (actualStart !== undefined) {
+    const canonicalId = match.canonical_match_id ?? match.match_id;
+    const predictions = await tx.predictions.findByCanonicalMatch(canonicalId);
+    for (const prediction of predictions) {
+      if (prediction.eligibility === "cancelled_early_start") continue;
+      if (prediction.submitted_at.getTime() >= actualStart.getTime()) {
+        await tx.predictions.update({
+          ...prediction,
+          eligibility: "cancelled_early_start",
+          cancelled_at: serverNow,
+          ...(evidenceVersion === undefined ? {} : { evidence_version: evidenceVersion }),
+          updated_at: serverNow,
+        });
+      }
+    }
+  }
+  return { fields, pending: false };
+}
+
 type ManualStatusOutcome =
   | {
       kind: "unchanged";
@@ -474,19 +520,9 @@ export class ProviderStatusSyncService {
         ? pollChange.next_poll_at
         : (match.next_poll_at ?? null);
       const nextPollChanged = nextPollAt?.getTime() !== match.next_poll_at?.getTime();
-      let actualFields: Partial<Match> = {};
-      let actualPending = false;
-      if (fixture.actualStartEvidence != null) {
-        const actual = resolveActualStartFields(match, fixture.actualStartEvidence, serverNow, {
-          source: fixture.provider ?? "api_football",
-          event_id: fixture.providerMatchId,
-        });
-        if (actual.status === "confirmed") actualFields = actual.fields as Partial<Match>;
-        if (actual.status === "pending") {
-          actualFields = { eligibility_state: "pending" };
-          actualPending = true;
-        }
-      }
+      const actualResult = await applyActualStartToMatch(tx, match, fixture, serverNow);
+      const actualFields = actualResult.fields;
+      const actualPending = actualResult.pending;
       const changed =
         !sameStatus ||
         kickoffChanged ||
@@ -515,16 +551,7 @@ export class ProviderStatusSyncService {
         ...actualFields,
         updated_at: serverNow,
       });
-      if (actualPending) {
-        await persistAnomalyInTransaction(
-          tx,
-          match.match_id,
-          AnomalyType.ProviderDataInvalid,
-          { open: true, blocking: true },
-          { ...conflictDetails(fixture, match), field: "actual_start", reason: "actual_start_conflict" },
-          serverNow,
-        );
-      }
+      void actualPending;
       if (kickoffChanged) {
         await saveSnapshot(
           tx,
@@ -895,6 +922,8 @@ export class ProviderStatusSyncService {
         return manualOutcome;
       }
 
+      const liveActual = await applyActualStartToMatch(tx, match, fixture, serverNow);
+      const liveActualFields = liveActual.fields;
       const sameStatus = match.match_status === MatchStatus.Live;
 
       // 5dollar/BSD 会提前 10~13 分钟报 in_play：开球前 2 分钟之外严格拦截
@@ -1064,7 +1093,8 @@ export class ProviderStatusSyncService {
         nextExtraHomeScore !== (match.extra_home_score ?? null) ||
         nextExtraAwayScore !== (match.extra_away_score ?? null) ||
         nextPenaltyHomeScore !== (match.penalty_home_score ?? null) ||
-        nextPenaltyAwayScore !== (match.penalty_away_score ?? null);
+        nextPenaltyAwayScore !== (match.penalty_away_score ?? null) ||
+        Object.keys(liveActualFields).length > 0;
 
       if (!changed) {
         return {
@@ -1095,6 +1125,7 @@ export class ProviderStatusSyncService {
         extra_away_score: nextExtraAwayScore,
         penalty_home_score: nextPenaltyHomeScore,
         penalty_away_score: nextPenaltyAwayScore,
+        ...liveActualFields,
         updated_at: serverNow,
       });
       if (!sameStatus) {

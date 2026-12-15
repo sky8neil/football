@@ -32,7 +32,7 @@ let matchLoadSerial = 0;
 let opsPollTimer = null;
 let opsRequestSerial = 0;
 let opsLastStatus = null;
-const opsHistoryCursors = [];
+const opsHistoryCursors = [null];
 let opsHistoryNextCursor = null;
 let opsHistoryKind = "command";
 const BATCH_ANOMALY_MAX = 25;
@@ -1849,9 +1849,9 @@ function bindEvents() {
       if (opsHistoryNextCursor) void loadOpsHistory(opsHistoryKind, opsHistoryNextCursor);
     });
     el("ops-history-prev-btn").addEventListener("click", () => {
+      if (opsHistoryCursors.length <= 1) return;
       opsHistoryCursors.pop();
-      const prev = opsHistoryCursors.length > 0 ? opsHistoryCursors[opsHistoryCursors.length - 1] : null;
-      if (opsHistoryCursors.length > 0) opsHistoryCursors.pop();
+      const prev = opsHistoryCursors[opsHistoryCursors.length - 1];
       void loadOpsHistory(opsHistoryKind, prev, false);
     });
   }
@@ -1911,7 +1911,7 @@ async function loadOpsStatus() {
       row.textContent = `${node.node} · ${node.role} · 健康：${node.health} · 心跳：${formatReviewCreatedAt(node.heartbeat_at)} · 构建：${node.build ?? "—"}`;
       nodesGrid.appendChild(row);
     }
-    await loadOpsHistory(opsHistoryKind, null, false);
+    if (opsHistoryCursors.length <= 1) await loadOpsHistory(opsHistoryKind, null, false);
     el("ops-notify-json").textContent = JSON.stringify({ events: status.events, deliveries: status.deliveries }, null, 2);
     el("ops-backup-grid").textContent = JSON.stringify(status.backups, null, 2);
     el("ops-config-json").textContent = JSON.stringify({ config: status.config, keys: status.keys }, null, 2);
@@ -1923,8 +1923,15 @@ async function loadOpsStatus() {
 }
 
 async function loadOpsHistory(kind, cursor, pushCursor = true) {
-  if (cursor === null) {
+  if (cursor === null && pushCursor === false) {
+    if (opsHistoryCursors.length > 1) {
+      opsHistoryCursors.splice(1);
+    } else if (opsHistoryCursors.length === 0) {
+      opsHistoryCursors.push(null);
+    }
+  } else if (cursor === null) {
     opsHistoryCursors.length = 0;
+    opsHistoryCursors.push(null);
     opsHistoryNextCursor = null;
   } else if (pushCursor) {
     opsHistoryCursors.push(cursor);
@@ -1932,7 +1939,7 @@ async function loadOpsHistory(kind, cursor, pushCursor = true) {
   const data = await api.getOpsHistory({ kind, limit: 20, ...(cursor ? { cursor } : {}) });
   el("ops-history-json").textContent = JSON.stringify(data, null, 2);
   opsHistoryNextCursor = data.next_cursor || null;
-  el("ops-history-prev-btn").disabled = opsHistoryCursors.length === 0;
+  el("ops-history-prev-btn").disabled = opsHistoryCursors.length <= 1;
   el("ops-history-next-btn").disabled = !opsHistoryNextCursor;
   if (kind === "command") el("ops-commands-json").textContent = JSON.stringify(data, null, 2);
 }

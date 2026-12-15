@@ -873,6 +873,31 @@ export class ProviderRegistry {
       },
       ...(entry.source.remote === true
         ? {
+            reserveExtraAttempt: async () => {
+              if (this.budget === undefined) return false;
+              const sourceId = entry.source.source_id;
+              const pool = this.pools.get(sourceId);
+              if (pool === undefined) return false;
+              const candidates = await pool.candidates(serverNow);
+              const keyId = candidates[0];
+              if (keyId === undefined) return false;
+              const decision = await this.budget.acquireRemote(
+                sourceId,
+                jobType,
+                serverNow,
+                keyId,
+                trackLeagueUsage ? entry.league.league_id : undefined,
+                1,
+              );
+              if (!decision.allowed) return false;
+              if (reservation !== undefined) {
+                reservation.reserved += decision.reserved;
+                reservation.buckets.push(...decision.buckets);
+              } else {
+                reservation = { reserved: decision.reserved, buckets: [...decision.buckets] };
+              }
+              return true;
+            },
             onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
               const current = reservation;
               reservation = undefined;

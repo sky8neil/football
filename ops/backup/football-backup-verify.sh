@@ -15,6 +15,9 @@ esac
 [ "${ENABLED}" = "true" ] || exit 0
 : "${REPO:?}" "${PW_FILE:?}"
 export RESTIC_PASSWORD_FILE="${PW_FILE}"
+mkdir -p "${FOOTBALL_BACKUP_ROOT}/.locks"
+exec 8>"${FOOTBALL_BACKUP_ROOT}/.locks/backup-chain.lock"
+flock -s -n 8 || { echo "backup chain lock busy"; exit 1; }
 RESTORE="${FOOTBALL_RESTORE_DIR}/${TARGET}-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "${RESTORE}/base" "${RESTORE}/wal" "${RESTORE}/manifest"
 cleanup_restore() {
@@ -36,6 +39,7 @@ MARKER_TIME=$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.c
 RESTORE_DATA="${RESTORE}/data"
 cp -a "${BASE_DIR}" "${RESTORE_DATA}"
 chmod 700 "${RESTORE_DATA}"
+printf 'local all all trust\nhost all all 127.0.0.1/32 trust\n' > "${RESTORE_DATA}/pg_hba.conf"
 cat >> "${RESTORE_DATA}/postgresql.auto.conf" <<CONF
 restore_command = 'cp "${WAL_RESTORE}/%f" "%p"'
 recovery_target_time = '${RECOVERY_TARGET}'
@@ -47,7 +51,19 @@ CONF
 touch "${RESTORE_DATA}/recovery.signal"
 pg_ctl -D "${RESTORE_DATA}" -o "-p ${PGPORT_RESTORE} -k ${RESTORE}" -w start >/dev/null
 trap 'pg_ctl -D "${RESTORE_DATA}" -m fast stop >/dev/null 2>&1 || true; cleanup_restore' EXIT
-PSQL=(psql -h "${RESTORE}" -p "${PGPORT_RESTORE}" -d football -v ON_ERROR_STOP=1 -Atq)
+PGUSER_RESTORE="${PGUSER:-football_backup}"
+PSQL=(psql -h "${RESTORE}" -p "${PGPORT_RESTORE}" -U "${PGUSER_RESTORE}" -d football -v ON_ERROR_STOP=1 -Atq)
+# 等待隔离实例完成 recovery 并可写。
+READY=0
+for _ in $(seq 1 60); do
+  if [ "$("${PSQL[@]}" -c "SELECT pg_is_in_recovery()" 2>/dev/null || echo t)" = "f" ]; then READY=1; break; fi
+  sleep 1
+done
+[ "${READY}" = "1" ] || { echo "restore instance did not finish recovery" >&2; exit 1; }
+MANIFEST_WAL_SHA=$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.wal_sha256||"")' "${MANIFEST}")
+RESTORED_WAL_SHA=$(cd "${WAL_RESTORE}" && sha256sum $(LC_ALL=C ls -1 | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort) 2>/dev/null | sha256sum | awk '{print $1}')
+[ "${MANIFEST_WAL_SHA}" = "${RESTORED_WAL_SHA}" ] || { echo "wal checksum mismatch" >&2; exit 1; }
+[ -n "${MARKER_TIME}" ] || { echo "recovery marker empty" >&2; exit 1; }
 PRED_DUP=$("${PSQL[@]}" -c "SELECT COUNT(*) FROM (SELECT document->>'prediction_id' id, COUNT(*) c FROM \"${FOOTBALL_DATABASE_SCHEMA}\".\"${FOOTBALL_RESOURCE_NAMESPACE}_predictions\" GROUP BY 1 HAVING COUNT(*)>1) t")
 [ "${PRED_DUP}" = "0" ] || { echo "prediction uniqueness check failed" >&2; exit 1; }
 SETTLED=$("${PSQL[@]}" -c "SELECT COUNT(*) FROM \"${FOOTBALL_DATABASE_SCHEMA}\".\"${FOOTBALL_RESOURCE_NAMESPACE}_settlement_items\" WHERE document->>'status'='applied'")
@@ -58,9 +74,10 @@ USER_POINTS=$("${PSQL[@]}" -c "SELECT COUNT(*) FROM \"${FOOTBALL_DATABASE_SCHEMA
 LAST_LSN=$("${PSQL[@]}" -c "SELECT lsn FROM \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_wal_marker\" ORDER BY id DESC LIMIT 1")
 [ -n "${LAST_LSN}" ] || { echo "last recovery marker missing" >&2; exit 1; }
 RPO_S=$(( $(date -u +%s) - $(date -u -d "${RECOVERY_TARGET}" +%s) ))
-[ "${RPO_S}" -le 900 ] || echo "WARN RPO ${RPO_S}s > 900s" >&2
+[ "${RPO_S}" -le 900 ] || { echo "RPO ${RPO_S}s > 900s" >&2; exit 1; }
+BASE_ID_VERIFY=$(node -e 'const j=require(process.argv[1]);process.stdout.write(j.base_id||"")' "${MANIFEST}")
 psql "${FOOTBALL_DATABASE_URL}" -v ON_ERROR_STOP=1 -c \
-  "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" (target, enabled, verified_at, last_error, updated_at)
-   VALUES ('${TARGET}', true, now(), NULL, now())
-   ON CONFLICT (target) DO UPDATE SET verified_at=now(), last_error=NULL, updated_at=now()" >/dev/null
+  "INSERT INTO \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" (target, enabled, base_id, verified_at, last_error, updated_at)
+   VALUES ('${TARGET}', true, '${BASE_ID_VERIFY}', now(), NULL, now())
+   ON CONFLICT (target) DO UPDATE SET base_id=EXCLUDED.base_id, verified_at=now(), last_error=NULL, updated_at=now()" >/dev/null
 echo "verify target=${TARGET} ok settled=${SETTLED} users=${USER_POINTS} rpo_s=${RPO_S} marker=${MARKER_TIME}"

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { resolveActualStartFields } from "../domain/actual-start.js";
 import { ProviderBudget } from "../provider/budget.js";
-import { RemoteCollectorClient, RemoteAdapter } from "../provider/remote-client.js";
+import { RemoteCollectorClient, RemoteAdapter, buildCollectorRequest } from "../provider/remote-client.js";
 import { parseTimedatectl } from "../ops/clock.js";
 import { evaluateBusinessTimeouts, claimRecoveryTrial, selectCValidationTask } from "../ops/route.js";
 import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
@@ -140,5 +140,82 @@ describe("复审 11.2/11.3/11.4 回归", () => {
     expect(verify).not.toContain("|| echo 0");
     const logrotate = await readFile("ops/collector/football.logrotate", "utf8");
     expect(logrotate).toContain("/var/log/football/collector.log");
+  });
+});
+
+import { createAtomicSettlementItemWorker } from "../application/settlement-item-application-service.js";
+import { nextWalSegment } from "../../ops/backup/wal-segment.mjs";
+
+describe("三审功能回归", () => {
+  it("Skipped 明细 worker 返回已处理且不被编排层覆盖", async () => {
+    const worker = createAtomicSettlementItemWorker({
+      applyInTransaction: async () => ({ kind: "skipped", item: { status: "skipped" } }),
+    } as never);
+    const outcome = await worker({} as never, {} as never, { tx: {} as never, server_now: NOW });
+    expect(outcome?.item_applied).toBe(true);
+    const first = await readFile("src/application/first-settlement-service.ts", "utf8");
+    expect(first).toContain("SettlementItemStatus.Skipped");
+  });
+
+  it("WAL 段名进位处理 0xFF 与时间线递增", () => {
+    expect(nextWalSegment("0000000100000000000000FF")).toBe("000000010000000100000000");
+    expect(nextWalSegment("000000010000000000000001")).toBe("000000010000000000000002");
+    expect(nextWalSegment("00000001FFFFFFFF000000FF")).toBe("000000020000000000000000");
+  });
+
+  it("第 2 页 COLLECTOR_BUSY 改派使用新 request_id 且不冲突", async () => {
+    const requestIds = new Set<string>();
+    const ledger = {
+      queryHash: () => "h",
+      batchIdFor: () => "00000000-0000-4000-8000-000000000099",
+      getPages: async () => [],
+      recordPage: async () => undefined,
+      recordFinish: async () => undefined,
+      deletePages: async () => undefined,
+      recordStart: vi.fn(async (req: CollectorRequest) => {
+        if (requestIds.has(req.request_id)) throw new Error("duplicate key on collector_task_pkey");
+        requestIds.add(req.request_id);
+        return { request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000099", start_page: 1, ordinal: 1, attempt_id: req.attempt_id };
+      }),
+    };
+    let calls = 0;
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body)) as CollectorRequest;
+      calls += 1;
+      if (url.includes("collector-b") && calls === 1) {
+        return new Response(JSON.stringify({
+          protocol: 1, request_id: req.request_id, attempt_id: req.attempt_id, node: req.node, provider: req.provider,
+          ok: true, execution: "started", calls: 1, observed_at: NOW.toISOString(), elapsed_ms: 1, upstream_ms: 1,
+          complete: false, data: [1], error: null, next_cursor: "opaque", rate_limit: null, cache_status: "fresh",
+        }), { status: 206 });
+      }
+      if (url.includes("collector-b")) {
+        return new Response(JSON.stringify({
+          protocol: 1, request_id: req.request_id, attempt_id: req.attempt_id, node: req.node, provider: req.provider,
+          ok: false, execution: "none", calls: 0, observed_at: NOW.toISOString(), elapsed_ms: 1, upstream_ms: 0,
+          complete: false, data: null, error: { code: "COLLECTOR_BUSY", stage: "queue", upstream_status: null, retry_after_ms: null },
+          next_cursor: null, rate_limit: null, cache_status: null,
+        }), { status: 429 });
+      }
+      return new Response(JSON.stringify({
+        protocol: 1, request_id: req.request_id, attempt_id: req.attempt_id, node: req.node, provider: req.provider,
+        ok: true, execution: "complete", calls: 1, observed_at: NOW.toISOString(), elapsed_ms: 1, upstream_ms: 1,
+        complete: true, data: [2], error: null, next_cursor: null, rate_limit: null, cache_status: "fresh",
+      }), { status: 200 });
+    });
+    const client = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "b" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "c" },
+      ],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      ledger: ledger as never,
+      now: () => NOW,
+    });
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-16" } });
+    const result = await client.collect("B", "/internal/v1/fixtures", req, 25_000);
+    expect(result.complete).toBe(true);
+    expect(result.data).toEqual([2]);
+    expect(requestIds.size).toBeGreaterThanOrEqual(2);
   });
 });

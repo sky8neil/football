@@ -85,7 +85,6 @@ function isUsable(node: NodeCandidate, now: Date, allowTrial: boolean): boolean 
   if (node.cooldown_until && now < node.cooldown_until) return false;
   if (node.health.blocked_until && now < node.health.blocked_until) return false;
   if (node.health.slow_mode === true) {
-    // 慢速模式节点仅允许实时/完赛只读任务试用，并发由调用方限制为 1。
     if (node.health.slow_trial_ok !== true) return false;
   }
   if (node.health.state === "healthy") return true;
@@ -120,7 +119,7 @@ export function selectRouteNode(input: RouteSelectionInput): RouteSelectionResul
     }
   }
 
-  const healthy = candidates.filter((node) => node.health.state !== "isolated");
+  const healthy = candidates.filter((node) => node.health.state !== "isolated" || node.health.trial_id !== null);
   const pool = healthy.length > 0 ? healthy : allowTrial ? candidates : [];
   if (pool.length === 0) {
     return { node: null, reason: "no_available_node", trial: false, ignored_drill: drillExpired };

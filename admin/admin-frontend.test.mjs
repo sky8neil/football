@@ -2074,6 +2074,21 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
 });
 
 describe("采集与运维后台前端", () => {
+  it("管理 API 客户端透传运维历史 kind/cursor 与命令提交体", async () => {
+    const calls = [];
+    const client = createAdminApiClient({
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init });
+        return new Response(JSON.stringify({ data: { items: [], next_cursor: null } }), { status: 200 });
+      },
+    });
+    await client.getOpsHistory({ kind: "delivery", cursor: "2026-12-15T00:00:00.000Z", limit: 20 });
+    expect(calls[0].url).toContain("/admin/ops/history?kind=delivery&cursor=2026-12-15T00%3A00%3A00.000Z&limit=20");
+    await client.submitOpsCommand({ command_id: "00000000-0000-4000-8000-000000000001", expected_version: 1, action: "probe", params: { node: "all" }, reason: "检查", confirmed: true });
+    expect(calls[1].init.method).toBe("POST");
+    expect(JSON.parse(calls[1].init.body).action).toBe("probe");
+  });
+
   it("生成 UUID v4 兜底并包含采集与运维分区与历史分页控件", () => {
     const id = generateCommandId();
     expect(isValidUuid(id)).toBe(true);

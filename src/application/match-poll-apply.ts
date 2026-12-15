@@ -279,7 +279,10 @@ export async function applyMatchPollSchedule(
   }
 
   if (observed?.actual_start_evidence != null) {
-    const actual = resolveActualStartFields(match, observed.actual_start_evidence, now);
+    const actual = resolveActualStartFields(match, observed.actual_start_evidence, now, {
+      source: observed.provider ?? observed.actual_start_evidence.source,
+      event_id: observed.provider_match_id ?? observed.actual_start_evidence.event_id,
+    });
     if (actual.status === "confirmed") {
       Object.assign(fields, actual.fields);
     } else if (actual.status === "pending") {

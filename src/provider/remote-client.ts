@@ -70,7 +70,7 @@ function validateBaseUrl(raw: string): string {
 export class RemoteCollectorClient {
   private readonly nodes: Map<CollectorNode, RemoteNodeEndpoint>;
   private readonly fetchImpl: typeof fetch;
-  private readonly selectNode: (provider?: string) => Promise<CollectorNode> | CollectorNode;
+  private readonly selectNode: (provider?: string, job?: string) => Promise<CollectorNode> | CollectorNode;
   private readonly now: () => Date;
   private readonly defaultBudgetMs: number;
   private readonly ledger: CollectorLedger | undefined;
@@ -97,7 +97,7 @@ export class RemoteCollectorClient {
     env: Record<string, string | undefined>,
     options: {
       fetchImpl?: typeof fetch;
-      selectNode?: (provider?: string) => Promise<CollectorNode> | CollectorNode;
+      selectNode?: (provider?: string, job?: string) => Promise<CollectorNode> | CollectorNode;
       now?: () => Date;
       ledger?: CollectorLedger;
       configVersionProvider?: () => Promise<number> | number;
@@ -128,8 +128,8 @@ export class RemoteCollectorClient {
     return this.nodes.has(node);
   }
 
-  async resolveNode(provider?: string): Promise<CollectorNode> {
-    return this.selectNode(provider);
+  async resolveNode(provider?: string, job?: string): Promise<CollectorNode> {
+    return this.selectNode(provider, job);
   }
 
   async post(options: RemotePostOptions): Promise<RemotePostResult> {
@@ -176,7 +176,7 @@ export class RemoteCollectorClient {
     }
   }
 
-  async collect(node: CollectorNode, path: string, request: CollectorRequest, timeoutMs?: number): Promise<CollectorResponse> {
+  async collect(node: CollectorNode, path: string, request: CollectorRequest, timeoutMs?: number, callOptions?: { reserveExtraAttempt?: () => Promise<boolean> }): Promise<CollectorResponse> {
     const isWiki = request.provider === "wikidata";
     const totalBudget = Math.min(request.budget_ms, isWiki ? 45_000 : 25_000);
     const attemptWindow = isWiki ? 40_000 : 12_000;
@@ -210,6 +210,46 @@ export class RemoteCollectorClient {
         reserved: Math.max(0, reserved - (totalCalls ?? 0)),
       });
     };
+    if (this.ledger !== undefined && request.cursor === null) {
+      const batchId = this.ledger.batchIdFor(request, scheduledAt);
+      const pages = await this.ledger.getPages(batchId);
+      if (pages.length > 0) {
+        const nowMs = this.now().getTime();
+        const valid = pages.every((page, index) => page.page_no === index + 1 && page.expires_at.getTime() > nowMs);
+        if (!valid) {
+          await this.ledger.deletePages(batchId);
+        } else {
+          const last = pages[pages.length - 1]!;
+          const rows = pages.flatMap((page) => Array.isArray(page.verified_rows) ? page.verified_rows : []);
+          if (last.next_cursor === null) {
+            return {
+              protocol: 1,
+              request_id: request.request_id,
+              attempt_id: request.attempt_id,
+              node: currentNode,
+              provider: request.provider,
+              ok: true,
+              execution: "complete",
+              calls: 0,
+              observed_at: new Date(nowMs).toISOString(),
+              elapsed_ms: nowMs - startedMs,
+              upstream_ms: nowMs - startedMs,
+              complete: true,
+              data: rows,
+              error: null,
+              next_cursor: null,
+              rate_limit: null,
+              cache_status: null,
+            };
+          }
+          accumulated = rows;
+          cursor = last.next_cursor;
+          pageNo = last.page_no + 1;
+          ledgerBatchId = batchId;
+          segmentRequest = { ...segmentRequest, request_id: newUuid(), attempt_id: newUuid(), cursor };
+        }
+      }
+    }
     await startLedgerSegment();
 
     const attachMeta = (error: unknown, execution: "none" | "started" | "complete" | "unknown", calls: number | null): never => {
@@ -276,12 +316,14 @@ export class RemoteCollectorClient {
             // 证明未发出：同预留内改派，无需新预算。
           } else if (canSwitch && !notSent) {
             canSwitch = canReassignUnknown("unknown", segmentRequest.job, remainingAfter, attemptWindow)
-              && this.reserveExtraAttempt !== undefined
-              && await this.reserveExtraAttempt();
+              && (callOptions?.reserveExtraAttempt !== undefined || this.reserveExtraAttempt !== undefined)
+              && await (callOptions?.reserveExtraAttempt ?? this.reserveExtraAttempt)!();
           }
           if (canSwitch) {
+            await finishLedger(execution, false, false, null);
             const nextNode = nodeOrder.find((item) => item !== currentNode) ?? currentNode;
-            if (cursor !== null) {
+            const resetPaging = cursor !== null;
+            if (resetPaging) {
               if (ledgerBatchId !== null && this.ledger !== undefined) await this.ledger.deletePages(ledgerBatchId);
               cursor = null;
               accumulated = null;
@@ -289,14 +331,23 @@ export class RemoteCollectorClient {
             }
             currentNode = nextNode;
             dispatchCount += 1;
-            segmentRequest = { ...segmentRequest, attempt_id: newUuid(), request_id: cursor === null && pageNo === 1 ? newUuid() : segmentRequest.request_id, node: currentNode, cursor };
-            if (this.ledger !== undefined) await this.ledger.recordStart(segmentRequest, {
-              scheduled_at: scheduledAt,
-              start_page: pageNo,
-              config_version: configVersion,
-              deadline: new Date(deadlineMs),
-              reserved: Math.max(0, reserved - (totalCalls ?? 0)),
-            }).then((handle) => { ledgerHandle = handle; }).catch(() => undefined);
+            segmentRequest = {
+              ...segmentRequest,
+              attempt_id: newUuid(),
+              request_id: resetPaging ? newUuid() : segmentRequest.request_id,
+              node: currentNode,
+              cursor,
+            };
+            if (this.ledger !== undefined) {
+              ledgerHandle = await this.ledger.recordStart(segmentRequest, {
+                scheduled_at: scheduledAt,
+                start_page: pageNo,
+                config_version: configVersion,
+                deadline: new Date(deadlineMs),
+                reserved: Math.max(0, reserved - (totalCalls ?? 0)),
+              });
+              segmentRequest = { ...segmentRequest, request_id: ledgerHandle.request_id };
+            }
             continue;
           }
           await finishLedger(execution, false, false, null);
@@ -390,7 +441,13 @@ export class RemoteCollectorClient {
           }
           currentNode = nextNode;
           dispatchCount += 1;
-          segmentRequest = { ...segmentRequest, attempt_id: newUuid(), node: currentNode, cursor };
+          segmentRequest = {
+            ...segmentRequest,
+            attempt_id: newUuid(),
+            request_id: cursor === null && pageNo === 1 ? newUuid() : segmentRequest.request_id,
+            node: currentNode,
+            cursor,
+          };
           await finishLedger(execution, false, false, null);
           if (this.ledger !== undefined) {
             ledgerHandle = await this.ledger.recordStart(segmentRequest, {
@@ -400,43 +457,48 @@ export class RemoteCollectorClient {
               deadline: new Date(deadlineMs),
               reserved: Math.max(0, reserved - (totalCalls ?? 0)),
             });
+            segmentRequest = { ...segmentRequest, request_id: ledgerHandle.request_id };
           }
           continue;
         }
       }
       const segmentCallsForError = totalCalls;
+      const effectiveExecution: "none" | "started" | "complete" | "unknown" =
+        execution === "none" && (totalCalls === null || totalCalls > 0)
+          ? (totalCalls === null ? "unknown" : "started")
+          : execution;
       if (detail?.code === "P_RATE_LIMIT") {
         const error = new ProviderQuotaExceededError(
           detail.retry_after_ms === null ? null : new Date(this.now().getTime() + detail.retry_after_ms),
         );
-        await finishLedger(execution, false, false, null);
-        attachMeta(error, execution, segmentCallsForError);
+        await finishLedger(effectiveExecution, false, false, null);
+        attachMeta(error, effectiveExecution, segmentCallsForError);
       }
       if (detail?.code === "P_TIMEOUT" || detail?.code === "COLLECTOR_TIMEOUT") {
         const error = new ProviderHttpError(504, "collector upstream timeout");
-        await finishLedger(execution, false, false, null);
-        attachMeta(error, execution, segmentCallsForError);
+        await finishLedger(effectiveExecution, false, false, null);
+        attachMeta(error, effectiveExecution, segmentCallsForError);
       }
       if (detail?.code === "P_SERVER_ERROR") {
         const error = new ProviderHttpError(502, "collector upstream server error");
-        await finishLedger(execution, false, false, null);
-        attachMeta(error, execution, segmentCallsForError);
+        await finishLedger(effectiveExecution, false, false, null);
+        attachMeta(error, effectiveExecution, segmentCallsForError);
       }
       if (detail?.code === "P_UNAUTHORIZED") {
         const error = new ProviderHttpError(401, "collector upstream unauthorized");
-        await finishLedger(execution, false, false, null);
-        attachMeta(error, execution, segmentCallsForError);
+        await finishLedger(effectiveExecution, false, false, null);
+        attachMeta(error, effectiveExecution, segmentCallsForError);
       }
       if (detail?.code === "P_INVALID_DATA" || detail?.code === "COLLECTOR_PARSE_ERROR") {
         const error = new ProviderDataError(`collector upstream data error: ${detail.code}`);
-        await finishLedger(execution, false, false, null);
-        attachMeta(error, execution, segmentCallsForError);
+        await finishLedger(effectiveExecution, false, false, null);
+        attachMeta(error, effectiveExecution, segmentCallsForError);
       }
       const error = detail?.code === "COLLECTOR_BUSY"
         ? new ProviderDataError("collector busy")
         : new ProviderHttpError(currentResult.status === 200 ? 502 : currentResult.status, `collector rejected: ${detail?.code ?? "N_INVALID_ENVELOPE"}`);
-      await finishLedger(execution, false, false, null);
-      attachMeta(error, execution, segmentCallsForError);
+      await finishLedger(effectiveExecution, false, false, null);
+      attachMeta(error, effectiveExecution, segmentCallsForError);
     }
     await finishLedger("unknown", false, false, accumulated);
     throw new ProviderHttpError(504, "collector segment limit exceeded");
@@ -534,7 +596,7 @@ export class RemoteAdapter implements ProviderAdapter {
       ? Math.max(1, selected.reserved)
       : 10;
     try {
-      const node = await this.client.resolveNode(this.source.source_id);
+      const node = await this.client.resolveNode(this.source.source_id, job);
       const request = buildCollectorRequest({
         node,
         provider: this.source.source_id,
@@ -549,7 +611,9 @@ export class RemoteAdapter implements ProviderAdapter {
         : job === "teams" ? "/internal/v1/teams"
         : job === "champion" ? "/internal/v1/champion"
         : "/internal/v1/search");
-      const response = await this.client.collect(node, path, request, timeoutMs);
+      const response = await this.client.collect(node, path, request, timeoutMs, {
+        ...(options?.reserveExtraAttempt ? { reserveExtraAttempt: options.reserveExtraAttempt } : {}),
+      });
       await options?.onRemoteResult?.(response.calls, response.execution);
       return response;
     } catch (error) {
@@ -621,7 +685,7 @@ export async function fetchWikidataChampionViaCollector(
   client: RemoteCollectorClient,
   input: { league_id: string; season_id: string; node?: CollectorNode; timeoutMs?: number },
 ): Promise<WikidataChampionResult> {
-  const node = input.node ?? await client.resolveNode();
+  const node = input.node ?? await client.resolveNode("wikidata", "champion");
   const request = buildCollectorRequest({
     node,
     provider: "wikidata",
@@ -642,7 +706,7 @@ export async function searchTeamViaCollector(
   client: RemoteCollectorClient,
   input: { node?: CollectorNode; league: ProviderAdapterLeague; name: string; timeoutMs?: number },
 ): Promise<readonly ApiFootballTeam[]> {
-  const node = input.node ?? await client.resolveNode();
+  const node = input.node ?? await client.resolveNode("bsd", "search");
   const request = buildCollectorRequest({
     node,
     provider: "bsd",

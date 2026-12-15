@@ -372,8 +372,10 @@ Page({
   },
 
   onShow() {
-    if (this._freshnessTimer) clearInterval(this._freshnessTimer);
-    if (this.data && this.data.items && this.data.items.length > 0) this.startFreshnessTimer();
+    if (this.data && this.data.items && this.data.items.length > 0) {
+      this.refreshFreshness();
+      this.startFreshnessTimer();
+    }
     if (this.initialized) {
       const nickname = truncateNickname(resolveNickname());
       this.setData({ nickname, avatarText: Array.from(nickname)[0] || "球" });
@@ -647,6 +649,7 @@ Page({
         hasMore,
       }),
     });
+    this.startFreshnessTimer();
     if (replace && items.length === 0) return this.loadEmptyStateFollowup(this.requestSerial, loginGeneration);
   },
 

@@ -105,6 +105,7 @@ function toPollObservation(
     primary_failure: null,
     fallback_source: fallbackSource,
     actual_start_evidence: fixture.actualStartEvidence ?? null,
+    provider_match_id: fixture.providerMatchId,
     raw,
   };
 }

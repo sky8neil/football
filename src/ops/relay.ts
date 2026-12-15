@@ -145,6 +145,7 @@ export class RelayMonitor {
   private lastClockCheck = 0;
   private clockBadRounds = 0;
   private lastClockOffsetMs: number | null = null;
+  private lastClockAlertLevel: string | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -222,12 +223,17 @@ export class RelayMonitor {
           this.clockBadRounds = Math.abs(result.offset_ms) > 1000 ? this.clockBadRounds + 1 : 0;
           const evaluation = evaluateClockOffset(result.offset_ms, this.clockBadRounds);
           if (evaluation.alert) {
-            await this.deliver(renderNotifyText("clock_offset", {
-              node: this.options.node,
-              offset_ms: this.lastClockOffsetMs,
-              level: evaluation.level,
-              at: now.toISOString(),
-            }));
+            if (this.lastClockAlertLevel !== evaluation.level) {
+              this.lastClockAlertLevel = evaluation.level;
+              await this.deliver(renderNotifyText("clock_offset", {
+                node: this.options.node,
+                offset_ms: this.lastClockOffsetMs,
+                level: evaluation.level,
+                at: now.toISOString(),
+              }));
+            }
+          } else {
+            this.lastClockAlertLevel = null;
           }
         }
       } catch { /* ignore */ }

@@ -769,6 +769,19 @@ export class OpsStore {
     });
   }
 
+  async listQueuedTasks(limit = 50): Promise<Array<{ request_id: string; provider: string; due_at: Date }>> {
+    const result = await this.query(
+      `SELECT request_id, provider, scheduled_at FROM ${this.table("collector_task")}
+       WHERE state IN ('queued','deferred') ORDER BY scheduled_at ASC LIMIT $1`,
+      [limit],
+    );
+    return result.rows.map((row) => ({
+      request_id: String(row.request_id),
+      provider: String(row.provider),
+      due_at: asDate(row.scheduled_at),
+    }));
+  }
+
   async listRecentAttemptOutcomes(since: Date): Promise<Array<{ node: CollectorNode; provider: string; finished_at: Date; result_class: string }>> {
     const result = await this.query(
       `SELECT a.node, t.provider, a.finished_at, a.result_class
@@ -815,16 +828,32 @@ export class OpsStore {
   }
 
   async setEligibilityState(matchId: string, state: "clear" | "pending" | "applying", evidenceVersion?: number): Promise<void> {
-    await this.query(
-      `UPDATE ${this.collectionTable("matches")}
-       SET document = document || jsonb_build_object(
-         'eligibility_state', $2::text,
-         'evidence_version', COALESCE($3::int, (document->>'evidence_version')::int),
-         'updated_at', now()
-       )
-       WHERE document->>'match_id' = $1`,
-      [matchId, state, evidenceVersion ?? null],
-    );
+    await this.withTransaction(async (tx) => {
+      const initial = await tx.query(
+        `SELECT document->>'canonical_match_id' AS canonical FROM ${tx.collectionTable("matches")} WHERE document->>'match_id' = $1`,
+        [matchId],
+      );
+      const canonical = initial.rows[0]?.canonical ? String(initial.rows[0].canonical) : matchId;
+      const locked = await tx.query(
+        `SELECT _id FROM ${tx.collectionTable("matches")}
+         WHERE document->>'match_id' = $1
+            OR COALESCE(document->>'canonical_match_id', document->>'match_id') = $2
+         ORDER BY _id FOR UPDATE`,
+        [matchId, canonical],
+      );
+      for (const row of locked.rows) {
+        await tx.query(
+          `UPDATE ${tx.collectionTable("matches")}
+           SET document = document || jsonb_build_object(
+             'eligibility_state', $2::text,
+             'evidence_version', COALESCE($3::int, (document->>'evidence_version')::int),
+             'updated_at', now()
+           )
+           WHERE _id = $1`,
+          [row._id, state, evidenceVersion ?? null],
+        );
+      }
+    });
   }
 
   async getCommand(commandId: string): Promise<OpsCommandRow | null> {

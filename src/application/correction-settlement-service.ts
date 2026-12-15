@@ -356,7 +356,7 @@ export class CorrectionSettlementService {
         let maxAppliedAtMs: number | null = null;
 
         for (const item of items) {
-          if (item.status === SettlementItemStatus.Applied) {
+          if (item.status === SettlementItemStatus.Applied || item.status === SettlementItemStatus.Skipped) {
             maxAppliedAtMs = maxAppliedTimestampMs(maxAppliedAtMs, item.applied_at);
             skippedAppliedCount += 1;
             continue;
@@ -370,7 +370,9 @@ export class CorrectionSettlementService {
                 tx: itemTx,
                 server_now: serverNow,
               });
-              if (workResult?.item_applied !== true) {
+              if (workResult?.item_applied !== true && workResult !== undefined && workResult !== null) {
+                // worker 已处理但未标记 applied（例如 skipped）时不再覆盖为 Applied。
+              } else if (workResult === undefined || workResult === null) {
                 await itemTx.settlementItems.update({
                   ...item,
                   status: SettlementItemStatus.Applied,

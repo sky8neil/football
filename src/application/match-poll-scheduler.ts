@@ -65,6 +65,7 @@ export interface MatchPollObservation {
   primary_failure?: MatchPrimarySourceFailure | null;
   fallback_source?: boolean | null;
   actual_start_evidence?: import("../provider/types.js").ActualStartEvidence | null;
+  provider_match_id?: string | null;
   raw?: unknown;
 }
 

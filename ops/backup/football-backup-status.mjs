@@ -13,6 +13,7 @@ export async function updateBackupStatus(env = process.env, now = new Date(), in
   try {
     for (const [target, key] of [["cn", "BACKUP_CN_ENABLED"], ["overseas", "BACKUP_C_ENABLED"]]) {
       const enabled = env[key] === "true";
+      if (input !== null && !(target in data)) continue;
       const row = data[target] ?? {};
       await client.query(
         `INSERT INTO "${schema}"."backup_status"
@@ -24,7 +25,7 @@ export async function updateBackupStatus(env = process.env, now = new Date(), in
            wal_end_lsn=COALESCE(EXCLUDED.wal_end_lsn, backup_status.wal_end_lsn),
            recoverable_at=COALESCE(EXCLUDED.recoverable_at, backup_status.recoverable_at),
            verified_at=COALESCE(EXCLUDED.verified_at, backup_status.verified_at),
-           last_error=EXCLUDED.last_error, bytes=COALESCE(EXCLUDED.bytes, backup_status.bytes), updated_at=EXCLUDED.updated_at`,
+           last_error=COALESCE(EXCLUDED.last_error, backup_status.last_error), bytes=COALESCE(EXCLUDED.bytes, backup_status.bytes), updated_at=EXCLUDED.updated_at`,
         [
           target, enabled,
           row.base_id ?? null, row.timeline ?? null, row.wal_end_lsn ?? null,

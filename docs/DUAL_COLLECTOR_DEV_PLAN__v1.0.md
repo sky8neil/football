@@ -676,3 +676,106 @@ probe_interval、probe_timeout、probe_failures 只作用于 A 的正向探测�
 - **仍缺失（17/21）**：T01、T02、T04、T05、T06、T07、T08、T09、T11、T12、T13、T14、T16、T18、T19、T20、T21。
 - **仅浅层单测片段（4/21）**：T03、T10、T15、T17。
 - **要求**：修复上述 P0/P1 后，必须补齐真实 PG 集成测试（覆盖迁移、`claimCommands`/`drill` 租约、7B 已结算 0/3/12 分冲正与 3 次重放、任务/尝试/分页并发）、模拟时钟故障注入测试（覆盖 T01～T03、T07～T09、T14～T20）、`caddy validate` 与备份离线恢复实测（T11/T12），以及 `admin/admin-frontend.test.mjs`。
+
+## 12. 三审问题与修复清单（提交 `0f5ddd1` 对照第 11 节）
+
+> 复审日期：2026-12-15 · 针对 `feat/dual-collector` 分支提交 `0f5ddd1`（基于 `670f2e6`）逐项核对第 11 节修复结果与新引入回退。
+
+### 12.1 已确认修复通过（无需返工）
+
+- Caddy 语法与互斥 `handle { route { respond ...; reverse_proxy ... } }` IP 白名单（#1）、`football-watchdog.service` 沙箱与 `StateDirectory` 去重及缺失 `ops` 行检测（#2）、`RemoteAdapter` 25s 总预算（#5）、`drill` 10 分钟长租约与幂等重领（#8）、C 建连失败回退 B（#15）、Worker 双定时器清理（#20）、`nextHealthSeq` 单调递增（#21）、5s 维护周期（#22）、缺失事件置 `exhausted`（#23）、TLS 恢复关闭事件（#24）、`closeRiskWindows` 过滤 `clear`（#25）、`football-backup.slice` 重命名、`ops/collector/football.logrotate` 与 `football-failure@.service` `systemctl show` 均已准确修复。
+
+---
+
+### 12.2 P0 阻断性问题（6 项，必须优先修复）
+
+1. **[新引入回退 · #4] `SettlementItemStatus.Skipped` 被编排层覆盖回 `Applied`，已取消预测照常计分**
+   - **位置**：`src/application/settlement-item-application-service.ts:466,500,833`（`createAtomicSettlementItemWorker`）、`src/application/first-settlement-service.ts:408,422-432`、`src/application/correction-settlement-service.ts:359,373-383`、`src/application/retry-settlement-service.ts:260,274-284,439-447`
+   - **问题**：`createAtomicSettlementItemWorker` 返回 `{ item_applied: outcome.kind === "applied" }`，当 `outcome.kind === "skipped"` 时返回 `false`，三个编排服务随后进入 `if (workResult?.item_applied !== true)` 分支，直接把明细行改写回 `status: SettlementItemStatus.Applied`（保留原非零 `score_delta`/`valid_prediction_delta`）。同时 `apply()`/`applyInTransaction()` 与三个编排循环未将 `Skipped` 视作终态，`retry-settlement-service.ts:439-447` 进度统计也遗漏 `Skipped`。
+   - **修复**：`createAtomicSettlementItemWorker` 返回 `{ item_applied: outcome.kind === "applied" || outcome.kind === "skipped" || outcome.kind === "already_applied" }`；`apply()`、`applyInTransaction()` 及三个编排循环将 `SettlementItemStatus.Skipped` 与 `Applied` 同等视作已终结，并在重试进度中计入 `Skipped`。
+
+2. **[未修完 · #3] 自动 `actual_start` 直接写 `clear` 跳过 7B 取消，且未接入 `applyLiveFixture`**
+   - **位置**：`src/domain/actual-start.ts:137`、`src/application/match-poll-apply.ts:281-288`、`src/application/provider-status-sync.ts:479-527,868`
+   - **问题**：`resolveActualStartFields` 无条件返回 `eligibility_state: "clear"`，既不写 `kickoff_evidence` 也不触发 7B 取消/冲正，导致提前开赛后的违规预测被正常结算；`match-poll-apply.ts:282` 仍未传 `expected`（映射校验失效）；`provider-status-sync.ts` 只接在 `applyScheduledFixture`，遗漏真正收到 `first_half_started_at` 的 `applyLiveFixture`；冲突 `pending` 仍未发 `ops_event` 告警。
+   - **修复**：`match-poll-apply.ts` 传入期望 `{ source, event_id }`；在 `applyLiveFixture` 同样接入 `actual_start` 校验；`confirmed` 时检查是否存在 `submitted_at >= actual_kickoff_at` 的预测，存在则触发完整 7B 流程（`kickoff_evidence` → 取消/冲正 → 重建 → `clear`），无受影响预测才直接写 `clear`；`pending` 冲突写 `ops_event` + 投递告警。
+
+3. **[新引入 · #6] 分页 ≥2 页遇 `COLLECTOR_BUSY` 改派触发 PG 主键冲突（`collector_task_pkey`）**
+   - **位置**：`src/provider/remote-client.ts:385-403`、`src/provider/collector-ledger.ts:73-83`
+   - **问题**：第 2 页改派重置 `pageNo = 1, cursor = null` 时复用了第 2 页的 `segmentRequest.request_id`，`recordStart()` 的 `INSERT INTO collector_task ... ON CONFLICT (job,provider,query_hash,scheduled_at,batch_id,start_page)` 不覆盖主键 `request_id`，直接抛 `23505 duplicate key on collector_task_pkey`。
+   - **修复**：改派重置回 `pageNo = 1` 时生成新 `request_id: newUuid()`，并在 `recordStart()` 返回后同步 `segmentRequest.request_id = ledgerHandle.request_id`。
+
+4. **[未修完 · #7] `football-backup-wal.sh` 的 `next_seg` 仍未处理 `0xFF -> 0x00` 进位（每 4 GiB 必误报断链）**
+   - **位置**：`ops/backup/football-backup-wal.sh:23,47-51`
+   - **问题**：`BigInt("0x"+process.argv[1]) + 1n` 将 24 位十六进制段名当普通整数加 1，会在 `...000000FF` 算出 `...00000100` 而非 PostgreSQL 的 `...0000000100000000`，且未处理时间线前进。
+   - **修复**：拆分 `tl = seg.slice(0,8)`、`log = parseInt(seg.slice(8,16),16)`、`segno = parseInt(seg.slice(16,24),16)`，`segno === 0xFF` 时进位 `log += 1; segno = 0`，时间线递增时不判为断链。
+
+5. **[新引入 · #19] `football-backup-cleanup.sh` 本地旧基线删除为死代码，远端 `restic forget` 永不删基线/清单**
+   - **位置**：`ops/backup/football-backup-cleanup.sh:14-36`
+   - **问题**：`backup_status` 最多 2 行（`cn`/`overseas`），`VERIFIED` 最多含 2 个 `base_id`，循环仅在目录命中 `VERIFIED` 且 `KEEP > 2` 时才 `rm -rf`，导致 `rm -rf` 永远不可达；`restic forget` 未传 `--group-by host,tags`，因 `base/${BASE_ID}` 与 `manifest-<ts>.json` 路径唯一，每份快照自成一组永不淘汰。
+   - **修复**：存在已验证基线时，保留 `VERIFIED` 集合 + `latest_base_id` + 最新 2 个目录，删除其余旧基线目录；`restic forget` 显式加 `--group-by host,tags`。
+
+6. **[未修完 · #7] `football-backup-verify.sh` 启动即失败**
+   - **位置**：`ops/backup/football-backup-verify.sh:7,48-50`、`ops/backup/backup.env.example`
+   - **问题**：`verify.sh:7` 强要求 `FOOTBALL_RESOURCE_NAMESPACE` 但 `backup.env.example` 未声明；以 `User=neilxu` 执行 `psql -h "${RESTORE}" -d football` 缺 `-U` 且未配置临时 `pg_hba.conf`，亦未等待 `SELECT pg_is_in_recovery()` 变为 `f`，启动即失败。
+   - **修复**：`backup.env.example` 补 `FOOTBALL_RESOURCE_NAMESPACE`；在 `${RESTORE_DATA}/pg_hba.conf` 写入仅限私有 socket 的 `local all all trust`，传 `-U "${PGUSER:-football_backup}"`，轮询 `pg_is_in_recovery() = f` 后再执行校验 SQL。
+
+---
+
+### 12.3 P1 主要问题（10 项）
+
+7. **[回归 + 未接线 · #13] 4.3 状态机 60s 暂停变永久封锁、辅助函数未接入且 `slow_mode` 不可用**
+   - **位置**：`src/ops/route-selector.ts:118-126,148`、`src/ops/route.ts:87-90,296-326`、`src/ops/main.ts:546-608,664-668`
+   - **问题**：`route-selector.ts:125` 无条件拦截 `item.state === "cooldown"`，但 `blocked_until` 到期后无人重置状态，导致 60s 业务超时暂停变永久封锁；`claimRecoveryTrial` 与 `selectCValidationTask` 零运行时调用；`slow_mode` 被 `isUsable()` 恒拒、未传 `job`、无并发 1 限制。
+   - **修复**：`state === "cooldown"` 仅在 `blocked_until === null || now < blocked_until` 时阻断；将 `claimRecoveryTrial`（配 `allow_trial: true` 与 `trial_id` 闭环）与 `selectCValidationTask` 接入运行链路；`selectNode` 透传 `job` 并为 `slow_mode` 实装 `live`/`verify` 并发 1 试用。
+
+8. **[回归 · #14] `setEligibilityState` 遗留关联从比赛在 `applying`，分批仍在单事务内**
+   - **位置**：`src/ops/store.ts:817-830,1021-1168`
+   - **问题**：`confirmKickoff` 已把所有 canonical 关联比赛置为 `applying`，但 `setEligibilityState:825` 仍只更新单个 `match_id`，导致关联从比赛永久卡在 `applying`；100 条分批仍在单个大事务内；未结算取消后纠错恢复 `valid` 的预测在已结算比赛中未被补算。
+   - **修复**：`setEligibilityState` 按同一排序 `FOR UPDATE` canonical 查询同步更新全部关联比赛；拆分为头部事务（`applying` + `kickoff_evidence`）+ 独立 100 条子事务；纠错恢复已结算比赛的未入账预测时触发补算后再重建。
+
+9. **[未修完 · #6] 传输层异常改派漏 `finishLedger` 吞错，且 `getPages()` 无调用方**
+   - **位置**：`src/provider/remote-client.ts:282-301`、`src/provider/collector-ledger.ts:160-175`
+   - **问题**：传输层异常改派前未对尝试 1 调 `finishLedger`，且 `.catch(() => undefined)` 吞掉 `COLLECTOR_ATTEMPT_LIMIT`；`CollectorLedger.getPages()` 仍无调用方，206 暂存页无法断点续查。
+   - **修复**：改派前先 `await finishLedger(execution, false, false, null)`；遇到尝试上限立即中止改派不吞错；在 `collect()` 入口接入 `getPages(batchId)` 完成暂存页校验与续查。
+
+10. **[新引入 · #9] 多段 206 后段 `execution="none"` 全额释放预留额度**
+    - **位置**：`src/provider/remote-client.ts:407-439`、`src/provider/registry.ts:880-886`
+    - **问题**：第 1 段已消耗 `k > 0` 后第 2 段返回 `none`，`collect()` 仍传 `execution="none"`，`onRemoteResult` 优先按 `none` 全额释放 `reserved`，漏扣 `k` 次。
+    - **修复**：当 `execution === "none"` 且 `totalCalls === null || totalCalls > 0` 时，上报 `effectiveExecution = totalCalls === null ? "unknown" : "started"`。
+
+11. **[未修完 · #10/#11] `reserveExtraAttempt` 生产未注入；`recordFinish` 缺 `applied` 保护**
+    - **位置**：`src/provider/provider-factory.ts:52-59`、`src/runtime/vps-runtime.ts:83-91`、`src/provider/collector-ledger.ts:249-254`
+    - **修复**：由 `ProviderRegistry`/`RemoteAdapter` 注入基于 `ProviderBudget.acquireRemote` 的 `reserveExtraAttempt` 并在 `onRemoteResult` 一并结算；`recordFinish()` 的 `UPDATE collector_task` 增加 `AND state <> 'applied'`。
+
+12. **[新引入 · #18] 管理后台历史“上一页”连 pop 两次困在第 2 页，15 秒轮询重置回第 1 页**
+    - **位置**：`admin/app.js:1851-1856,1914,1925-1938`、`admin/admin-frontend.test.mjs:2076-2088`
+    - **修复**：移除上一页处理器中多余的第二次 `opsHistoryCursors.pop()`；15 秒 `loadOpsStatus()` 仅在 `opsHistoryCursors.length === 0`（第 1 页）时刷新历史；在 `admin-frontend.test.mjs` 补齐翻页与 API 客户端行为测试。
+
+13. **[未修完 · #7] 备份 WAL 标记写在 `pg_switch_wal()` 之后，且 `wal_receive` 永不清理**
+    - **位置**：`ops/backup/football-backup-wal.sh:38-41,65-72`、`ops/backup/football-backup-cleanup.sh:29`
+    - **修复**：先 `INSERT INTO backup_wal_marker` 并取插入后 LSN → 再 `pg_switch_wal()` → 再 `publish_closed_segments` → 最后写 `${MARKER_DIR}/${NOW_UTC}.json`；`cleanup.sh` 同步清理 `wal_receive`（排除 `.partial`）与 `wal_published` 中早于最旧保留基线 `START WAL LOCATION` 的旧段。
+
+14. **[未修完 · #7] `upload.sh` 的 `wait "${BASE_PID}" || true` 仍阻塞 1 分钟 WAL 定时器并吞错**
+    - **位置**：`ops/backup/football-backup-upload.sh:26-47,60,72-74,85`
+    - **修复**：拆为独立基线上传与 WAL 上传 unit/timer（互不阻塞且失败写 `last_error`）；时间线改读基线目录 `pg_controldata` 或 `SELECT timeline_id FROM pg_control_checkpoint()`；修复 `wal_sha256` 空目录与 `LC_ALL=C sort`；`backup_status` 改 `INSERT ... ON CONFLICT DO UPDATE` 且合计 base + WAL 字节数。
+
+15. **[未修完 · #19] 备份缺统一链锁、落库告警与 `verify.sh` 摘要/RPO 强校验**
+    - **位置**：`ops/backup/football-backup-base.sh:9-20`、`football-backup-cleanup.sh:7`、`football-backup-verify.sh:32-35,61-65`
+    - **修复**：校验 `FOOTBALL_DATABASE_SCHEMA`；80%/90%/MemAvailable 告警写入 `backup_status`；`base`/`verify`/`cleanup` 共用 `${FOOTBALL_BACKUP_ROOT}/.locks/backup-chain.lock`（base/verify 共享锁、cleanup 排他锁）；`verify.sh` 校验 `wal_sha256`、对空标记或 `RPO_S > 900` 判失败并回写清单 `base_id`。
+
+16. **[P2 残留项汇总]**
+    - `src/shared/collector-contract.ts:247`（#26）：改 `q.type !== "team"` 为非空字符串检查，放行 `service.ts:591` 返回 422 `UNSUPPORTED_CAPABILITY`。
+    - `src/ops/main.ts:420-452`（#17）：将 `/internal/v1/status` 拉取与 `league_mapping_digest`/`parser_version` 校验移出 `if (expected.size > 0)`。
+    - `src/provider/remote-client.ts:624,645` & `src/provider/provider-factory.ts:18`（#12）：Wikidata/search 调用 `resolveNode("wikidata")`/`resolveNode("bsd")`，更新 `selectNode` 类型签名。
+    - `src/ops/relay.ts:212-233`（#16）：为 `RelayMonitor` 的 `clock_offset` 告警增加状态变化/冷却去重，避免每 60 秒刷屏。
+    - `miniprogram/pages/matches/matches.js:341-377`（#28）：`loadMatches()` 写完 `items` 后启动 `startFreshnessTimer()`，`onShow()` 立即调 `refreshFreshness()`，两个页面改为 `require("../../utils/freshness.js")`。
+    - `ops/backup/football-backup-base.sh:30-36`、`football-backup-wal.sh:20,25`、`football-backup-status.mjs`：修正 `PG_VERSION` 读取并将 `backup-config.txt` 写到 `${TMP_DIR}` 外避免破坏 `pg_verifybackup`；将 `backup_wal_marker` 建表移入 `postgres-schema.ts`；修复 `football-backup-status.mjs` 单目标更新不清空另一目标 `last_error` 并由备份脚本统一调用。
+
+---
+
+### 12.4 验收测试要求（§11.5 延续）
+
+`dual-collector-second-review.test.ts` 中半数用例仍为静态文本 `toContain` 检查，未能测出上述 `Skipped` 覆盖、主键冲突与备份脚本 Bug。本轮修复完成后，**禁止再以 `readFile + toContain` 替代功能验收**，必须补齐并实际运行：
+1. **真实 PG 集成测试**：迁移幂等、`claimCommands`/`drill` 长租约、7B 取消 + `Skipped` 明细 + 已结算 0/3/12 分冲正与 3 次重放、`CollectorLedger` 并发与第 2 页改派（T04、T05、T06、T10、T16、T21）。
+2. **模拟时钟与故障注入测试**：1/5/10/30/180/300s 延迟边界、慢速模式/90s 假死/恢复试用/24h C 验证、206 续查与多段失败额度对账、ops 失联 15s 缓存失效（T01～T03、T07～T09、T14～T15、T17～T20）。
+3. **运维实跑验证**：`caddy validate`、备份 `wal`/`upload`/`cleanup`/`verify` 在测试 PG 实跑（T11/T12）、`admin/admin-frontend.test.mjs` 翻页行为测试。

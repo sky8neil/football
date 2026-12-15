@@ -249,7 +249,7 @@ export class CollectorLedger {
     await this.query(
       `UPDATE ${this.table("collector_task")}
        SET state = $2, result_digest = COALESCE($3, result_digest), updated_at = now()
-       WHERE request_id = $1`,
+       WHERE request_id = $1 AND state <> 'applied'`,
       [input.handle.request_id, state, input.resultDigest ?? null],
     );
     if (state === "applied") await this.deletePages(input.handle.batch_id);
