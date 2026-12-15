@@ -68,6 +68,7 @@ export interface RouteSelectionInput {
   nodes: readonly NodeCandidate[];
   now: Date;
   allow_trial?: boolean;
+  job?: "live" | "verify" | "fixtures" | "teams" | "champion" | "search";
 }
 
 export interface RouteSelectionResult {
@@ -83,6 +84,10 @@ function isUsable(node: NodeCandidate, now: Date, allowTrial: boolean): boolean 
   }
   if (node.cooldown_until && now < node.cooldown_until) return false;
   if (node.health.blocked_until && now < node.health.blocked_until) return false;
+  if (node.health.slow_mode === true) {
+    // 慢速模式节点仅允许实时/完赛只读任务试用，并发由调用方限制为 1。
+    if (node.health.slow_trial_ok !== true) return false;
+  }
   if (node.health.state === "healthy") return true;
   if (node.health.state === "suspect") return false;
   if (node.health.state === "isolated" && allowTrial) return true;
@@ -96,7 +101,12 @@ export function selectRouteNode(input: RouteSelectionInput): RouteSelectionResul
     && now < new Date(input.route.drill_state.until);
   const drillExpired = input.route.drill_state !== null && !drillActive;
   const allowTrial = input.allow_trial === true;
-  const candidates = input.nodes.filter((node) => isUsable(node, now, allowTrial));
+  const candidates = input.nodes.filter((node) => {
+    if (node.health.slow_mode === true && input.job !== undefined && input.job !== "live" && input.job !== "verify") {
+      return false;
+    }
+    return isUsable(node, now, allowTrial);
+  });
 
   if (drillActive && input.route.drill_state !== null) {
     const drillTarget = input.route.drill_state.drill_epoch > 0
@@ -195,6 +205,13 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
       blocked_until: shouldRecover ? null : health.blocked_until,
     };
   }
+  if (health.slow_mode === true && health.state === "healthy") {
+    return {
+      ...health,
+      failure_count: health.failure_count,
+      observed_at: now,
+    };
+  }
   const failureCount = health.failure_count + 1;
   const state: NodeHealthState = failureCount >= config.probe_failures ? "isolated" : "suspect";
   return {
@@ -229,4 +246,81 @@ export function canReassignUnknown(execution: "none" | "started" | "complete" | 
   if (execution === "none") return true;
   if (execution === "unknown") return job === "live" || job === "verify";
   return false;
+}
+
+
+export interface BusinessTimeoutEvent {
+  node: CollectorNode;
+  source: string;
+  at: Date;
+  timeout: boolean;
+}
+
+export interface BusinessTimeoutDecision {
+  pauseSource: Array<{ node: CollectorNode; source: string; until: Date }>;
+  isolateNode: Array<{ node: CollectorNode; until: Date }>;
+}
+
+/** 90 秒窗口内同节点同源两次业务超时暂停该源 60 秒；两个不同源达到条件隔离整机。 */
+export function evaluateBusinessTimeouts(events: readonly BusinessTimeoutEvent[], now: Date): BusinessTimeoutDecision {
+  const windowStart = now.getTime() - 90_000;
+  const pauseSource: BusinessTimeoutDecision["pauseSource"] = [];
+  const isolateNode: BusinessTimeoutDecision["isolateNode"] = [];
+  const byNodeSource = new Map<string, BusinessTimeoutEvent[]>();
+  for (const event of events) {
+    if (!event.timeout) continue;
+    if (event.at.getTime() < windowStart || event.at.getTime() > now.getTime()) continue;
+    const key = `${event.node}|${event.source}`;
+    const list = byNodeSource.get(key) ?? [];
+    list.push(event);
+    byNodeSource.set(key, list);
+  }
+  const pausedSourcesByNode = new Map<CollectorNode, Set<string>>();
+  for (const [key, list] of byNodeSource) {
+    if (list.length >= 2) {
+      const [nodeRaw, source] = key.split("|") as [CollectorNode, string];
+      const until = new Date(now.getTime() + 60_000);
+      pauseSource.push({ node: nodeRaw, source, until });
+      const set = pausedSourcesByNode.get(nodeRaw) ?? new Set<string>();
+      set.add(source);
+      pausedSourcesByNode.set(nodeRaw, set);
+    }
+  }
+  for (const [node, sources] of pausedSourcesByNode) {
+    if (sources.size >= 2) isolateNode.push({ node, until: new Date(now.getTime() + 60_000) });
+  }
+  return { pauseSource, isolateNode };
+}
+
+/** 隔离恢复必须先领取 trial_id 做真实任务试用；无双节点可用时允许一次紧急试用。 */
+export function claimRecoveryTrial(health: NodeHealth, trialId: string, otherNodeAvailable: boolean, now: Date): { granted: boolean; health: NodeHealth } {
+  if (health.state !== "isolated" && health.state !== "unknown") return { granted: false, health };
+  if (health.blocked_until !== null && now < health.blocked_until) return { granted: false, health };
+  if (!otherNodeAvailable) {
+    return {
+      granted: true,
+      health: { ...health, trial_id: trialId, slow_trial_ok: false, blocked_until: null, observed_at: now },
+    };
+  }
+  if (health.consecutive_successes !== undefined && health.consecutive_successes < 5) return { granted: false, health };
+  return {
+    granted: true,
+    health: { ...health, trial_id: trialId, blocked_until: null, observed_at: now },
+  };
+}
+
+/** 每来源距上次验证满 24 小时，选一个普通到期任务给 C 验证，不复制任务。 */
+export function selectCValidationTask<T extends { source: string; due_at: Date }>(
+  tasks: readonly T[],
+  lastValidatedAt: Readonly<Record<string, Date | null | undefined>>,
+  now: Date,
+): T | null {
+  const due = tasks.filter((task) => task.due_at.getTime() <= now.getTime());
+  for (const task of due) {
+    const last = lastValidatedAt[task.source];
+    if (last === null || last === undefined || now.getTime() - last.getTime() >= 86_400_000) {
+      return task;
+    }
+  }
+  return null;
 }

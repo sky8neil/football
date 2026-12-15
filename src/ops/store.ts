@@ -266,6 +266,31 @@ export class OpsStore {
     };
   }
 
+  async listHealthAll(node?: CollectorNode): Promise<NodeHealth[]> {
+    const result = await this.query(
+      `SELECT node, scope, state, seq, observed_at, healthy_since, failure_count, consecutive_successes, blocked_until, trial_id, last_success, last_error, slow_mode, slow_trial_ok
+       FROM ${this.table("ops_health")}
+       ${node === undefined ? "" : "WHERE node = $1"}
+       ORDER BY node, scope`,
+      node === undefined ? [] : [node],
+    );
+    return result.rows.map((row) => ({
+      node: row.node === "C" ? "C" : "B",
+      scope: String(row.scope),
+      state: String(row.state) as NodeHealthState,
+      failure_count: Number(row.failure_count ?? 0),
+      consecutive_successes: Number(row.consecutive_successes ?? 0),
+      healthy_since: asDateOrNull(row.healthy_since),
+      blocked_until: asDateOrNull(row.blocked_until),
+      trial_id: row.trial_id === null || row.trial_id === undefined ? null : String(row.trial_id),
+      last_success: asDateOrNull(row.last_success),
+      observed_at: asDateOrNull(row.observed_at),
+      last_error: row.last_error === null || row.last_error === undefined ? null : parseJson<Record<string, unknown>>(row.last_error, {}),
+      slow_mode: row.slow_mode === true,
+      slow_trial_ok: row.slow_trial_ok === true,
+    }));
+  }
+
   async getHealth(node?: CollectorNode): Promise<NodeHealth[]> {
     const result = await this.query(
       `SELECT node, scope, state, seq, observed_at, healthy_since, failure_count, consecutive_successes, blocked_until, trial_id, last_success, last_error, slow_mode, slow_trial_ok
@@ -559,6 +584,14 @@ export class OpsStore {
     };
   }
 
+  async extendCommandLease(commandId: string, owner: string, until: Date): Promise<void> {
+    await this.query(
+      `UPDATE ${this.table("ops_command")} SET lease_until = $3
+       WHERE command_id = $1 AND lease_owner = $2 AND status = 'running'`,
+      [commandId, owner, until],
+    );
+  }
+
   async finishCommand(commandId: string, status: "succeeded" | "failed" | "rolled_back", after?: Record<string, unknown>): Promise<void> {
     await this.query(
       `UPDATE ${this.table("ops_command")}
@@ -734,6 +767,22 @@ export class OpsStore {
       await tx.createDeliveries(event, input.channels, input.destinations, now);
       return event;
     });
+  }
+
+  async listRecentAttemptOutcomes(since: Date): Promise<Array<{ node: CollectorNode; provider: string; finished_at: Date; result_class: string }>> {
+    const result = await this.query(
+      `SELECT a.node, t.provider, a.finished_at, a.result_class
+       FROM ${this.table("collector_attempt")} a
+       JOIN ${this.table("collector_task")} t ON t.request_id = a.request_id
+       WHERE a.finished_at >= $1 AND a.finished_at IS NOT NULL`,
+      [since],
+    );
+    return result.rows.map((row) => ({
+      node: row.node === "C" ? "C" : "B",
+      provider: String(row.provider),
+      finished_at: asDate(row.finished_at),
+      result_class: String(row.result_class ?? ""),
+    }));
   }
 
   async getDaily(reportDate: string): Promise<Record<string, unknown> | null> {
@@ -972,39 +1021,43 @@ export class OpsStore {
     period_key?: string | null;
   }> {
     return this.withTransaction(async (tx) => {
-      const matchRows = await tx.query(
-        `SELECT _id, document FROM ${tx.collectionTable("matches")} WHERE document->>'match_id' = $1 FOR UPDATE`,
+      const initialRows = await tx.query(
+        `SELECT _id, document FROM ${tx.collectionTable("matches")} WHERE document->>'match_id' = $1`,
         [input.match_id],
       );
-      const matchRow = matchRows.rows[0];
+      if (initialRows.rows[0] === undefined) return { ok: false, error: "MATCH_NOT_FOUND" };
+      const initialDoc = parseJson<Record<string, unknown>>(initialRows.rows[0].document, {});
+      const canonicalId = String(initialDoc.canonical_match_id ?? initialDoc.match_id ?? input.match_id);
+      // 统一按 ID 排序锁 canonical 及关联比赛，避免与其他同步/结算并发死锁。
+      const related = await tx.query(
+        `SELECT _id, document FROM ${tx.collectionTable("matches")}
+         WHERE document->>'match_id' = $1
+            OR COALESCE(document->>'canonical_match_id', document->>'match_id') = $2
+         ORDER BY _id FOR UPDATE`,
+        [input.match_id, canonicalId],
+      );
+      const matchRow = related.rows.find((row) => parseJson<Record<string, unknown>>(row.document, {}).match_id === input.match_id) ?? related.rows[0];
       if (matchRow === undefined) return { ok: false, error: "MATCH_NOT_FOUND" };
       const doc = parseJson<Record<string, unknown>>(matchRow.document, {});
       const currentVersion = Number(doc.evidence_version ?? 0);
       if (currentVersion !== input.expected_version) return { ok: false, error: "EVIDENCE_VERSION_CONFLICT" };
       if (input.actual_start_at.getTime() > input.now.getTime()) return { ok: false, error: "FUTURE_KICKOFF" };
       const nextVersion = currentVersion + 1;
-      const canonicalId = String(doc.canonical_match_id ?? doc.match_id ?? input.match_id);
-      // 按 ID 排序锁 canonical 及关联比赛，避免与其他同步/结算并发死锁。
-      const related = await tx.query(
-        `SELECT _id FROM ${tx.collectionTable("matches")}
-         WHERE document->>'match_id' = $1
-            OR COALESCE(document->>'canonical_match_id', document->>'match_id') = $2
-         ORDER BY _id FOR UPDATE`,
-        [input.match_id, canonicalId],
-      );
-      void related;
-      const nextDoc = {
-        ...doc,
-        actual_kickoff_at: input.actual_start_at.toISOString(),
-        evidence_version: nextVersion,
-        eligibility_state: "applying",
-        prediction_closed_at: doc.prediction_closed_at ?? input.now.toISOString(),
-        updated_at: input.now.toISOString(),
-      };
-      await tx.query(
-        `UPDATE ${tx.collectionTable("matches")} SET document = $2::jsonb WHERE _id = $1`,
-        [matchRow._id, JSON.stringify(nextDoc)],
-      );
+      for (const row of related.rows) {
+        const relatedDoc = parseJson<Record<string, unknown>>(row.document, {});
+        const nextDoc = {
+          ...relatedDoc,
+          actual_kickoff_at: input.actual_start_at.toISOString(),
+          evidence_version: nextVersion,
+          eligibility_state: "applying",
+          prediction_closed_at: relatedDoc.prediction_closed_at ?? input.now.toISOString(),
+          updated_at: input.now.toISOString(),
+        };
+        await tx.query(
+          `UPDATE ${tx.collectionTable("matches")} SET document = $2::jsonb WHERE _id = $1`,
+          [row._id, JSON.stringify(nextDoc)],
+        );
+      }
       await tx.query(
         `INSERT INTO ${tx.table("kickoff_evidence")}
            (match_id, version, actual_start_at, timezone, source, evidence_ref, reason, operator, created_at)
@@ -1066,11 +1119,12 @@ export class OpsStore {
             `UPDATE ${tx.collectionTable("predictions")} SET document = $2::jsonb WHERE _id = $1`,
             [row._id, JSON.stringify(nextPred)],
           );
-          await tx.query(
+          const adjustmentInserted = await tx.query(
             `INSERT INTO ${tx.table("prediction_adjustment")}
                (prediction_id, evidence_version, before_eligibility, after_eligibility, applied_result_version, old_score, hit_delta, valid_delta, points_delta, operator, reason, created_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-             ON CONFLICT (prediction_id, evidence_version) DO NOTHING`,
+             ON CONFLICT (prediction_id, evidence_version) DO NOTHING
+             RETURNING 1`,
             [
               String(pred.prediction_id), nextVersion,
               String(pred.eligibility ?? "valid"), nextEligibility,
@@ -1078,6 +1132,7 @@ export class OpsStore {
               oldScore, hitDelta, validDelta, pointsDelta, input.operator, input.reason, input.now,
             ],
           );
+          if (adjustmentInserted.rows.length === 0) continue;
           const userId = String(pred.user_id);
           affectedUsers.add(userId);
           if (applied) {
@@ -1156,6 +1211,7 @@ export class OpsStore {
            WHERE m.document->>'match_id' = pr.match_id::text
              AND m.document->>'last_valid_observed_at' IS NOT NULL
              AND (m.document->>'last_valid_observed_at')::timestamptz >= pr.opened_at
+             AND COALESCE(m.document->>'eligibility_state', 'clear') = 'clear' 
          )
        RETURNING match_id, window_id, original_deadline_at`,
       [now],

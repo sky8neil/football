@@ -32,6 +32,9 @@ let matchLoadSerial = 0;
 let opsPollTimer = null;
 let opsRequestSerial = 0;
 let opsLastStatus = null;
+const opsHistoryCursors = [];
+let opsHistoryNextCursor = null;
+let opsHistoryKind = "command";
 const BATCH_ANOMALY_MAX = 25;
 let batchAnomalyItems = [];
 let batchAnomalyPrechecked = false;
@@ -1838,12 +1841,25 @@ function bindEvents() {
     el("ops-probe-all-btn").addEventListener("click", () => void quickOpsCommand("probe", { node: "all" }));
     el("ops-set-mode-auto-btn").addEventListener("click", () => void quickOpsCommand("set_mode", { mode: "auto" }));
     el("ops-drill-btn").addEventListener("click", () => void quickOpsCommand("drill", { target: "C" }));
+    el("ops-history-kind").addEventListener("change", () => {
+      opsHistoryKind = el("ops-history-kind").value;
+      void loadOpsHistory(opsHistoryKind, null, false);
+    });
+    el("ops-history-next-btn").addEventListener("click", () => {
+      if (opsHistoryNextCursor) void loadOpsHistory(opsHistoryKind, opsHistoryNextCursor);
+    });
+    el("ops-history-prev-btn").addEventListener("click", () => {
+      opsHistoryCursors.pop();
+      const prev = opsHistoryCursors.length > 0 ? opsHistoryCursors[opsHistoryCursors.length - 1] : null;
+      if (opsHistoryCursors.length > 0) opsHistoryCursors.pop();
+      void loadOpsHistory(opsHistoryKind, prev, false);
+    });
   }
 }
 
 async function quickOpsCommand(action, params) {
   if (!opsLastStatus) return;
-  if (!window.confirm(`确认执行 ${action}？`)) return;
+  if (!window.confirm(`确认执行 ${action}？\n参数：${JSON.stringify(params)}\n影响范围：${action === "drill" ? "切换采集主节点到 C，持续 10 分钟" : action === "set_mode" ? "调整主备选路偏好" : "触发受控运维探测"}。操作者与时间由后端记录。`)) return;
   const commandId = generateCommandId();
   try {
     const result = await api.submitOpsCommand({
@@ -1881,10 +1897,7 @@ async function loadOpsStatus() {
   const serial = ++opsRequestSerial;
   const errorBox = el("ops-error");
   try {
-    const [status, commands] = await Promise.all([
-      api.getOpsStatus(),
-      api.getOpsHistory({ kind: "command", limit: 20 }),
-    ]);
+    const status = await api.getOpsStatus();
     if (serial !== opsRequestSerial) return;
     opsLastStatus = status;
     setVisible(errorBox, false);
@@ -1898,7 +1911,7 @@ async function loadOpsStatus() {
       row.textContent = `${node.node} · ${node.role} · 健康：${node.health} · 心跳：${formatReviewCreatedAt(node.heartbeat_at)} · 构建：${node.build ?? "—"}`;
       nodesGrid.appendChild(row);
     }
-    el("ops-commands-json").textContent = JSON.stringify(commands, null, 2);
+    await loadOpsHistory(opsHistoryKind, null, false);
     el("ops-notify-json").textContent = JSON.stringify({ events: status.events, deliveries: status.deliveries }, null, 2);
     el("ops-backup-grid").textContent = JSON.stringify(status.backups, null, 2);
     el("ops-config-json").textContent = JSON.stringify({ config: status.config, keys: status.keys }, null, 2);
@@ -1907,6 +1920,21 @@ async function loadOpsStatus() {
     errorBox.textContent = `加载失败（保留上次数据）：${formatApiError(err)}`;
     setVisible(errorBox, true);
   }
+}
+
+async function loadOpsHistory(kind, cursor, pushCursor = true) {
+  if (cursor === null) {
+    opsHistoryCursors.length = 0;
+    opsHistoryNextCursor = null;
+  } else if (pushCursor) {
+    opsHistoryCursors.push(cursor);
+  }
+  const data = await api.getOpsHistory({ kind, limit: 20, ...(cursor ? { cursor } : {}) });
+  el("ops-history-json").textContent = JSON.stringify(data, null, 2);
+  opsHistoryNextCursor = data.next_cursor || null;
+  el("ops-history-prev-btn").disabled = opsHistoryCursors.length === 0;
+  el("ops-history-next-btn").disabled = !opsHistoryNextCursor;
+  if (kind === "command") el("ops-commands-json").textContent = JSON.stringify(data, null, 2);
 }
 
 async function submitOpsCommand(event) {

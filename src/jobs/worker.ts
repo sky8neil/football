@@ -449,7 +449,6 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   };
   if (handle?.heartbeatProcess !== undefined) {
     sendHeartbeat();
-    heartbeatTimer = setTimer(sendHeartbeat, 15_000);
   }
   timer = setTimer(onTimer, minuteDelay(now().getTime()));
   log({ event: "jobs_worker_started", mode: "realtime" });

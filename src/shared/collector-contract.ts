@@ -236,7 +236,7 @@ export function validateCollectorRequest(input: unknown): CollectorValidation<Co
     if (q.event_id !== undefined && typeof q.event_id !== "string") push("query.event_id", "must be string");
     if (q.league_id !== undefined && typeof q.league_id !== "string") push("query.league_id", "must be string");
     if (q.season_id !== undefined && typeof q.season_id !== "string") push("query.season_id", "must be string");
-    if (q.type !== undefined && q.type !== "team") push("query.type", "only team search supported");
+    if (q.type !== undefined && (typeof q.type !== "string" || q.type.trim().length === 0)) push("query.type", "must be non-empty string");
     if (q.name !== undefined && typeof q.name !== "string") push("query.name", "must be string");
   }
   const job = input.job;

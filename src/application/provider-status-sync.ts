@@ -29,6 +29,7 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { computeNextPollAt, isExtraOrPenaltyLivePhase } from "./match-poll-scheduler.js";
 import { assertValidServerNow } from "./period-finalize.js";
+import { resolveActualStartFields } from "../domain/actual-start.js";
 
 function shouldClearLiveState(match: Match): boolean {
   return (match.live_home_score ?? null) !== null ||
@@ -473,13 +474,27 @@ export class ProviderStatusSyncService {
         ? pollChange.next_poll_at
         : (match.next_poll_at ?? null);
       const nextPollChanged = nextPollAt?.getTime() !== match.next_poll_at?.getTime();
+      let actualFields: Partial<Match> = {};
+      let actualPending = false;
+      if (fixture.actualStartEvidence != null) {
+        const actual = resolveActualStartFields(match, fixture.actualStartEvidence, serverNow, {
+          source: fixture.provider ?? "api_football",
+          event_id: fixture.providerMatchId,
+        });
+        if (actual.status === "confirmed") actualFields = actual.fields as Partial<Match>;
+        if (actual.status === "pending") {
+          actualFields = { eligibility_state: "pending" };
+          actualPending = true;
+        }
+      }
       const changed =
         !sameStatus ||
         kickoffChanged ||
         confirmedChanged ||
         deadlineChanged ||
         closedAtChanged ||
-        nextPollChanged;
+        nextPollChanged ||
+        Object.keys(actualFields).length > 0;
 
       if (!changed) {
         return {
@@ -497,8 +512,19 @@ export class ProviderStatusSyncService {
         prediction_deadline_at: nextDeadline,
         prediction_closed_at: nextClosedAt,
         next_poll_at: nextPollAt,
+        ...actualFields,
         updated_at: serverNow,
       });
+      if (actualPending) {
+        await persistAnomalyInTransaction(
+          tx,
+          match.match_id,
+          AnomalyType.ProviderDataInvalid,
+          { open: true, blocking: true },
+          { ...conflictDetails(fixture, match), field: "actual_start", reason: "actual_start_conflict" },
+          serverNow,
+        );
+      }
       if (kickoffChanged) {
         await saveSnapshot(
           tx,

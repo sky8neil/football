@@ -442,7 +442,8 @@ export async function rebuildSettlementWeekRanks(
 
 export type SettlementItemApplicationOutcome =
   | { kind: "applied"; item: SettlementItem }
-  | { kind: "already_applied"; item: SettlementItem };
+  | { kind: "already_applied"; item: SettlementItem }
+  | { kind: "skipped"; item: SettlementItem };
 
 export class SettlementItemApplicationService {
   constructor(private readonly repo: AppRepository) {}
@@ -528,7 +529,17 @@ export class SettlementItemApplicationService {
     }
     assertMatchEligibleForSettlement(match, prediction);
     if (prediction.eligibility === "cancelled_early_start") {
-      throw invalidLedger(`已取消资格预测不得进入结算应用（prediction_id=${prediction.prediction_id}）`);
+      const skippedItem: SettlementItem = {
+        ...currentItem,
+        status: SettlementItemStatus.Skipped,
+        applied_at: currentItem.applied_at ?? serverNow,
+        attempt_count: currentItem.attempt_count + 1,
+        last_error_code: "CANCELLED_EARLY_START",
+        last_error_message: "prediction cancelled due to early kickoff",
+        updated_at: serverNow,
+      };
+      await tx.settlementItems.update(skippedItem);
+      return { kind: "skipped", item: skippedItem };
     }
     if (
       prediction.scoring_rule_version !== settlement.rule_version ||

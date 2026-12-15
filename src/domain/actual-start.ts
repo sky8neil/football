@@ -113,11 +113,12 @@ export function resolveActualStartFields(
   match: { actual_kickoff_at?: Date | null; evidence_version?: number },
   evidence: ActualStartEvidence | null | undefined,
   now: Date,
+  expected?: { source: string; event_id: string },
 ): ActualStartApplyResult {
   if (evidence === null || evidence === undefined) return { status: "none", fields: {} };
   const validated = validateActualStartEvidence(evidence, {
-    source: evidence.source,
-    event_id: evidence.event_id,
+    source: expected?.source ?? evidence.source,
+    event_id: expected?.event_id ?? evidence.event_id,
     observed_at: now,
   });
   if (!validated.ok) {
@@ -136,7 +137,7 @@ export function resolveActualStartFields(
     fields: {
       actual_kickoff_at: nextStart,
       evidence_version: (match.evidence_version ?? 0) + 1,
-      eligibility_state: "applying",
+      eligibility_state: "clear",
     },
   };
 }

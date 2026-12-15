@@ -10,32 +10,35 @@ collector.example.com {
 		>X-Frame-Options DENY
 	}
 
-	# /healthz 仅本机回环可用，外部返回 404。
+	@healthz path /healthz
 	@healthz_denied {
 		path /healthz
 		not remote_ip 127.0.0.1 ::1
 	}
-	respond @healthz_denied 404
-	@healthz path /healthz
-	handle @healthz {
-		reverse_proxy 127.0.0.1:8790
-	}
-
-	# 仅 A 的固定出口 IP 可访问内部接口。
 	@denied {
 		path /readyz /internal/v1/*
 		not remote_ip A_EGRESS_IP
 	}
-	respond @denied 403
-
 	@notify path /internal/v1/notify
-	handle @notify {
-		reverse_proxy 127.0.0.1:8791
-	}
-
 	@internal path /readyz /internal/v1/*
+
+	handle @healthz {
+		route {
+			respond @healthz_denied 404
+			reverse_proxy 127.0.0.1:8790
+		}
+	}
+	handle @notify {
+		route {
+			respond @denied 403
+			reverse_proxy 127.0.0.1:8791
+		}
+	}
 	handle @internal {
-		reverse_proxy 127.0.0.1:8790
+		route {
+			respond @denied 403
+			reverse_proxy 127.0.0.1:8790
+		}
 	}
 
 	respond 404

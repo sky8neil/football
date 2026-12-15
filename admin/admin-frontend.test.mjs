@@ -4,6 +4,7 @@ import { createAdminApiClient } from "./api.js";
 import {
   createCursorPager,
   formatApiError,
+  generateCommandId,
   isValidUuid,
   validateLogoUrl,
   validateReason,
@@ -2069,5 +2070,20 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
     } finally {
       app.cleanup();
     }
+  });
+});
+
+describe("采集与运维后台前端", () => {
+  it("生成 UUID v4 兜底并包含采集与运维分区与历史分页控件", () => {
+    const id = generateCommandId();
+    expect(isValidUuid(id)).toBe(true);
+    const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    for (const id of ["tab-ops", "ops-history-kind", "ops-history-next-btn", "ops-history-prev-btn", "ops-history-json", "ops-command-form"]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(app).toContain("loadOpsHistory");
+    expect(app).toContain("已停止轮询");
+    expect(app).not.toContain("crypto.randomUUID() ||");
   });
 });

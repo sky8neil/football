@@ -21,7 +21,7 @@ async function sendFallbackEmail(env, stale) {
   const from = env.FOOTBALL_MAIL_FROM;
   const to = env.FOOTBALL_ALERT_RECIPIENT;
   if (!host || !from || !to) return false;
-  const stateFile = env.WATCHDOG_STATE_FILE || "/tmp/football-watchdog-alert.json";
+  const stateFile = env.WATCHDOG_STATE_FILE || "/var/lib/football-watchdog/alert.json";
   const nowMs = Date.now();
   try {
     const prev = JSON.parse(await readFile(stateFile, "utf8"));
@@ -43,7 +43,8 @@ async function sendFallbackEmail(env, stale) {
     await mkdir(dirname(stateFile), { recursive: true });
     await writeFile(stateFile, JSON.stringify({ sent_at: nowMs }), { mode: 0o600 });
     return true;
-  } catch {
+  } catch (error) {
+    console.error(JSON.stringify({ event: "ops_watchdog_smtp_error", message: error instanceof Error ? error.message : String(error) }));
     return false;
   }
 }
@@ -60,6 +61,9 @@ export async function main(env = process.env, now = new Date()) {
       `SELECT node, role, heartbeat_at FROM "${schema.replaceAll('"', '""')}"."ops_process" ORDER BY heartbeat_at DESC`,
     );
     const stale = findStaleProcesses(result.rows, now.getTime());
+    if (!result.rows.some((row) => row.role === "ops")) {
+      stale.push({ node: "A", role: "ops", heartbeat_at: null, reason: "ops_row_missing" });
+    }
     const fallbackEmailSent = stale.some((row) => row.role === "ops") ? await sendFallbackEmail(env, stale) : false;
     console.log(JSON.stringify({ event: "ops_watchdog", checked: result.rows.length, stale: stale.length, stale_processes: stale, fallback_email_sent: fallbackEmailSent }));
     if (stale.length > 0) process.exitCode = 1;

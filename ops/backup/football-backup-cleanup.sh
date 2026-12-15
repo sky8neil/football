@@ -3,16 +3,35 @@ set -euo pipefail
 : "${FOOTBALL_BACKUP_ROOT:?FOOTBALL_BACKUP_ROOT required}"
 : "${FOOTBALL_DATABASE_URL:?FOOTBALL_DATABASE_URL required}"
 : "${FOOTBALL_DATABASE_SCHEMA:?FOOTBALL_DATABASE_SCHEMA required}"
+mkdir -p "${FOOTBALL_BACKUP_ROOT}/.locks"
+exec 9>"${FOOTBALL_BACKUP_ROOT}/.locks/backup-cleanup.lock"
+flock -n 9 || exit 0
+psqlq() { psql "${FOOTBALL_DATABASE_URL}" -v ON_ERROR_STOP=1 -Atq "$@"; }
 usage_pct() { df --output=pcent "$1" | tail -1 | tr -dc '0-9'; }
 USAGE=$(usage_pct "${FOOTBALL_BACKUP_ROOT}")
-[ "${USAGE}" -ge 80 ] && echo "WARN backup volume ${USAGE}% >=80%"
-[ "${USAGE}" -ge 90 ] && echo "WARN backup volume ${USAGE}% >=90%; skip new base backups, clean expired chains first"
-# 清理前确认最新链可恢复：存在最近 verified_at 且 base 目录存在；禁止删除唯一合格链。
-LATEST=$(ls -1dt "${FOOTBALL_BACKUP_ROOT}"/base/* 2>/dev/null | head -1 || true)
-if [ -n "${LATEST}" ]; then
-  count=$(ls -1dt "${FOOTBALL_BACKUP_ROOT}"/base/* 2>/dev/null | wc -l)
-  if [ "${count}" -gt 2 ]; then
-    ls -1dt "${FOOTBALL_BACKUP_ROOT}"/base/* | tail -n +3 | xargs -r rm -rf
-  fi
+[ "${USAGE}" -ge 80 ] && echo "WARN backup volume ${USAGE}% >=80%" >&2
+# 只保留最新两个已在 backup_status.verified_at 标记验证通过的基线；禁止删除唯一合格链。
+VERIFIED=$(psqlq -c "SELECT string_agg(base_id, ',') FROM \"${FOOTBALL_DATABASE_SCHEMA}\".\"backup_status\" WHERE verified_at IS NOT NULL AND base_id IS NOT NULL" || true)
+if [ -n "${VERIFIED}" ]; then
+  KEEP=0
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    id="$(basename "$dir")"
+    if [[ ",${VERIFIED}," == *",${id},"* ]]; then
+      KEEP=$((KEEP + 1))
+      [ "${KEEP}" -le 2 ] && continue
+      # 仅删除超过最新两个且已有更晚验证基线的旧链
+      rm -rf "$dir"
+    fi
+  done < <(ls -1dt "${FOOTBALL_BACKUP_ROOT}"/base/* 2>/dev/null || true)
 fi
-# 清理已过期远端完整链由上传脚本 restic forget --keep-daily 7 完成。
+# 清理 7 天前已关闭 WAL 段与标记（保留最新连续链起点之后的数据）。
+find "${FOOTBALL_BACKUP_ROOT}/wal_published" -type f -name '[0-9A-F]*' -mtime +7 -delete 2>/dev/null || true
+find "${FOOTBALL_BACKUP_ROOT}/markers" -type f -name '*.json' -mtime +7 -delete 2>/dev/null || true
+find "${FOOTBALL_BACKUP_ROOT}/manifests" -type f -name '*.json' -mtime +7 -delete 2>/dev/null || true
+# 远端 7 天完整链清理移至 05:30，避免每分钟 restic prune 锁库/OOM。
+for target in cn overseas; do
+  if [ "${target}" = cn ]; then enabled="${BACKUP_CN_ENABLED:-false}"; repo="${BACKUP_CN_RESTIC_REPO:-}"; pw="${BACKUP_CN_RESTIC_PASSWORD_FILE:-}"; else enabled="${BACKUP_C_ENABLED:-false}"; repo="${BACKUP_C_RESTIC_REPO:-}"; pw="${BACKUP_C_RESTIC_PASSWORD_FILE:-}"; fi
+  [ "${enabled}" = "true" ] && [ -n "${repo}" ] && [ -n "${pw}" ] || continue
+  RESTIC_PASSWORD_FILE="${pw}" restic -r "${repo}" forget --keep-daily 7 --tag "${target}-base" --tag "${target}-wal" --tag "${target}-manifest" --prune >/dev/null 2>&1 || true
+done

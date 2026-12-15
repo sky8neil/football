@@ -18,6 +18,7 @@ export interface ProviderFactoryInput {
   selectNode?: () => Promise<CollectorNode> | CollectorNode;
   ledger?: CollectorLedger;
   approvedKeyFingerprints?: Readonly<Record<string, string>>;
+  configVersionProvider?: () => Promise<number> | number;
 }
 
 export interface ProviderFactoryResult {
@@ -53,6 +54,7 @@ export function createProviderFactory(input: ProviderFactoryInput): ProviderFact
         ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
         ...(input.selectNode ? { selectNode: input.selectNode } : {}),
         ...(input.ledger ? { ledger: input.ledger } : {}),
+        ...(input.configVersionProvider ? { configVersionProvider: input.configVersionProvider } : {}),
       })
     : null;
   const providerRegistry = new ProviderRegistry({

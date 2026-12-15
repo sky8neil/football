@@ -42,6 +42,8 @@ export interface RemoteCollectorClientOptions {
   now?: () => Date;
   defaultBudgetMs?: number;
   ledger?: CollectorLedger;
+  configVersionProvider?: () => Promise<number> | number;
+  reserveExtraAttempt?: () => Promise<boolean> | boolean;
 }
 
 export interface RemotePostOptions {
@@ -68,10 +70,12 @@ function validateBaseUrl(raw: string): string {
 export class RemoteCollectorClient {
   private readonly nodes: Map<CollectorNode, RemoteNodeEndpoint>;
   private readonly fetchImpl: typeof fetch;
-  private readonly selectNode: () => Promise<CollectorNode> | CollectorNode;
+  private readonly selectNode: (provider?: string) => Promise<CollectorNode> | CollectorNode;
   private readonly now: () => Date;
   private readonly defaultBudgetMs: number;
   private readonly ledger: CollectorLedger | undefined;
+  private readonly configVersionProvider: (() => Promise<number> | number) | undefined;
+  private readonly reserveExtraAttempt: (() => Promise<boolean> | boolean) | undefined;
 
   constructor(options: RemoteCollectorClientOptions) {
     this.nodes = new Map();
@@ -85,11 +89,20 @@ export class RemoteCollectorClient {
     this.now = options.now ?? (() => new Date());
     this.defaultBudgetMs = options.defaultBudgetMs ?? 25_000;
     this.ledger = options.ledger;
+    this.configVersionProvider = options.configVersionProvider;
+    this.reserveExtraAttempt = options.reserveExtraAttempt;
   }
 
   static fromEnv(
     env: Record<string, string | undefined>,
-    options: { fetchImpl?: typeof fetch; selectNode?: () => Promise<CollectorNode> | CollectorNode; now?: () => Date; ledger?: CollectorLedger } = {},
+    options: {
+      fetchImpl?: typeof fetch;
+      selectNode?: (provider?: string) => Promise<CollectorNode> | CollectorNode;
+      now?: () => Date;
+      ledger?: CollectorLedger;
+      configVersionProvider?: () => Promise<number> | number;
+      reserveExtraAttempt?: () => Promise<boolean> | boolean;
+    } = {},
   ): RemoteCollectorClient {
     const nodes: RemoteNodeEndpoint[] = [];
     const bUrl = env.COLLECTOR_B_URL?.trim();
@@ -106,6 +119,8 @@ export class RemoteCollectorClient {
       ...(options.selectNode ? { selectNode: options.selectNode } : {}),
       ...(options.now ? { now: options.now } : {}),
       ...(options.ledger ? { ledger: options.ledger } : {}),
+      ...(options.configVersionProvider ? { configVersionProvider: options.configVersionProvider } : {}),
+      ...(options.reserveExtraAttempt ? { reserveExtraAttempt: options.reserveExtraAttempt } : {}),
     });
   }
 
@@ -113,8 +128,8 @@ export class RemoteCollectorClient {
     return this.nodes.has(node);
   }
 
-  async resolveNode(): Promise<CollectorNode> {
-    return this.selectNode();
+  async resolveNode(provider?: string): Promise<CollectorNode> {
+    return this.selectNode(provider);
   }
 
   async post(options: RemotePostOptions): Promise<RemotePostResult> {
@@ -169,63 +184,79 @@ export class RemoteCollectorClient {
     const deadlineMs = startedMs + totalBudget;
     const nodeOrder: CollectorNode[] = [node];
     for (const candidate of this.nodes.keys()) if (candidate !== node) nodeOrder.push(candidate);
+    const reserved = Math.max(1, request.max_calls || 10);
+    let configVersion = 0;
+    try { configVersion = await this.configVersionProvider?.() ?? 0; } catch { configVersion = 0; }
 
     let currentNode = node;
     let dispatchCount = 1;
-    let segmentRequest: CollectorRequest = { ...request, node: currentNode };
-    let pageNo = 1;
+    let segmentRequest: CollectorRequest = { ...request, node: currentNode, max_calls: reserved };
+    let pageNo = request.cursor === null ? 1 : 2;
     let cursor: string | null = request.cursor;
     let accumulated: unknown[] | null = null;
-    let totalCalls = 0;
+    let totalCalls: number | null = 0;
     let ledgerHandle: CollectorTaskHandle | null = null;
     let ledgerBatchId: string | null = null;
+    const scheduledAt = new Date(Math.floor(startedMs / 60_000) * 60_000);
 
-    if (this.ledger !== undefined) {
-      const queryHash = this.ledger.queryHash(segmentRequest);
-      ledgerBatchId = this.ledger.batchIdFor(segmentRequest, new Date(startedMs));
-      void queryHash;
+    const startLedgerSegment = async (): Promise<void> => {
+      if (this.ledger === undefined) return;
+      ledgerBatchId = this.ledger.batchIdFor(segmentRequest, scheduledAt);
       ledgerHandle = await this.ledger.recordStart(segmentRequest, {
-        scheduled_at: new Date(Math.floor(startedMs / 60_000) * 60_000),
-        start_page: request.cursor === null ? 1 : 2,
-        config_version: 0,
+        scheduled_at: scheduledAt,
+        start_page: pageNo,
+        config_version: configVersion,
         deadline: new Date(deadlineMs),
-        reserved: 0,
+        reserved: Math.max(0, reserved - (totalCalls ?? 0)),
       });
-      pageNo = ledgerHandle.start_page;
-    }
+    };
+    await startLedgerSegment();
 
     const attachMeta = (error: unknown, execution: "none" | "started" | "complete" | "unknown", calls: number | null): never => {
       const target = error instanceof Error ? error : new Error(String(error));
       Object.assign(target, { collectorExecution: execution, collectorCalls: calls });
       throw target;
     };
-
-    const finishLedger = async (calls: number | null, execution: "none" | "started" | "complete" | "unknown", ok: boolean, complete: boolean, data: unknown) => {
+    const finishLedger = async (execution: "none" | "started" | "complete" | "unknown", ok: boolean, complete: boolean, data: unknown) => {
       if (this.ledger === undefined || ledgerHandle === null) return;
       const digest = createHash("sha256").update(JSON.stringify(data ?? null)).digest("hex");
       await this.ledger.recordFinish({
         handle: ledgerHandle,
-        calls,
+        calls: totalCalls,
         execution,
         ok,
         complete,
         resultDigest: digest,
       });
     };
+    const addCalls = (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
+      if (execution === "none") return;
+      if (calls === null || calls === undefined) {
+        totalCalls = null;
+        return;
+      }
+      if (totalCalls !== null) totalCalls += calls;
+    };
 
     for (let segmentIndex = 0; segmentIndex < 50; segmentIndex += 1) {
-      let remainingMs = deadlineMs - this.now().getTime();
-      if (remainingMs <= 0) {
-        await finishLedger(totalCalls > 0 ? totalCalls : null, totalCalls > 0 ? "unknown" : "none", false, false, null);
-        attachMeta(new ProviderHttpError(504, "collector task timeout"), totalCalls > 0 ? "unknown" : "none", totalCalls > 0 ? totalCalls : 0);
+      const remainingBefore = deadlineMs - this.now().getTime();
+      if (remainingBefore <= 0) {
+        await finishLedger(totalCalls !== null && totalCalls > 0 ? "unknown" : "none", false, false, null);
+        attachMeta(new ProviderHttpError(504, "collector task timeout"), totalCalls !== null && totalCalls > 0 ? "unknown" : "none", totalCalls);
       }
       let result: RemotePostResult | null = null;
       let transportError: unknown = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        remainingMs = deadlineMs - this.now().getTime();
+        const remainingMs = deadlineMs - this.now().getTime();
         if (remainingMs <= 0) break;
         const attemptTimeout = Math.min(attemptWindow, remainingMs);
-        segmentRequest = { ...segmentRequest, node: currentNode, budget_ms: attemptTimeout, max_calls: segmentRequest.max_calls };
+        const remainingCalls = totalCalls === null ? 1 : Math.max(0, reserved - totalCalls);
+        if (remainingCalls <= 0) {
+          await finishLedger(totalCalls !== null && totalCalls > 0 ? "unknown" : "none", false, false, accumulated);
+          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), "unknown", totalCalls);
+        }
+        const envelopeBudgetMs = Math.min(request.budget_ms, Math.max(1, deadlineMs - this.now().getTime()));
+        segmentRequest = { ...segmentRequest, node: currentNode, budget_ms: envelopeBudgetMs, max_calls: remainingCalls };
         try {
           result = await this.post({
             node: currentNode,
@@ -237,36 +268,56 @@ export class RemoteCollectorClient {
           break;
         } catch (error) {
           transportError = error;
+          const remainingAfter = deadlineMs - this.now().getTime();
           const notSent = error instanceof ProviderErrorFromTransport && !error.unknownSent;
           const execution: "none" | "unknown" = notSent ? "none" : "unknown";
-          const canSwitch = nodeOrder.length > 1 && dispatchCount < 2
-            && (notSent || canReassignUnknown("unknown", segmentRequest.job, remainingMs, attemptWindow));
+          let canSwitch = nodeOrder.length > 1 && dispatchCount < 2 && remainingAfter >= attemptWindow;
+          if (canSwitch && notSent) {
+            // 证明未发出：同预留内改派，无需新预算。
+          } else if (canSwitch && !notSent) {
+            canSwitch = canReassignUnknown("unknown", segmentRequest.job, remainingAfter, attemptWindow)
+              && this.reserveExtraAttempt !== undefined
+              && await this.reserveExtraAttempt();
+          }
           if (canSwitch) {
-            currentNode = nodeOrder.find((item) => item !== currentNode) ?? currentNode;
+            const nextNode = nodeOrder.find((item) => item !== currentNode) ?? currentNode;
+            if (cursor !== null) {
+              if (ledgerBatchId !== null && this.ledger !== undefined) await this.ledger.deletePages(ledgerBatchId);
+              cursor = null;
+              accumulated = null;
+              pageNo = 1;
+            }
+            currentNode = nextNode;
             dispatchCount += 1;
-            segmentRequest = { ...segmentRequest, attempt_id: newUuid(), node: currentNode };
+            segmentRequest = { ...segmentRequest, attempt_id: newUuid(), request_id: cursor === null && pageNo === 1 ? newUuid() : segmentRequest.request_id, node: currentNode, cursor };
+            if (this.ledger !== undefined) await this.ledger.recordStart(segmentRequest, {
+              scheduled_at: scheduledAt,
+              start_page: pageNo,
+              config_version: configVersion,
+              deadline: new Date(deadlineMs),
+              reserved: Math.max(0, reserved - (totalCalls ?? 0)),
+            }).then((handle) => { ledgerHandle = handle; }).catch(() => undefined);
             continue;
           }
-          await finishLedger(null, execution, false, false, null);
+          await finishLedger(execution, false, false, null);
           if (error instanceof ProviderErrorFromTransport) {
-            attachMeta(new ProviderHttpError(notSent ? 503 : 504, `collector transport ${notSent ? "unavailable" : "unknown"}`), execution, null);
+            attachMeta(new ProviderHttpError(notSent ? 503 : 504, `collector transport ${notSent ? "unavailable" : "unknown"}`), execution, totalCalls);
           }
-          attachMeta(error, execution, null);
+          attachMeta(error, execution, totalCalls);
         }
       }
       if (result === null) {
-        await finishLedger(null, transportError === null ? "none" : "unknown", false, false, null);
-        attachMeta(new ProviderHttpError(504, "collector timeout"), "unknown", null);
+        await finishLedger(transportError === null ? "none" : "unknown", false, false, null);
+        attachMeta(new ProviderHttpError(504, "collector timeout"), "unknown", totalCalls);
       }
       const currentResult = result as RemotePostResult;
       const response = currentResult.response;
       if (response === null) {
-        await finishLedger(null, "unknown", false, false, null);
-        attachMeta(new ProviderDataError("collector invalid envelope"), "unknown", null);
+        await finishLedger("unknown", false, false, null);
+        attachMeta(new ProviderDataError("collector invalid envelope"), "unknown", totalCalls);
       }
       const validResponse = response as CollectorResponse;
-      const segmentCalls = validResponse.calls ?? segmentRequest.max_calls;
-      totalCalls += segmentCalls;
+      addCalls(validResponse.calls, validResponse.execution);
 
       if (currentResult.status === 206 && isPartialCollectorResult(validResponse, {
         request_id: segmentRequest.request_id,
@@ -288,6 +339,13 @@ export class RemoteCollectorClient {
             digest,
           });
         }
+        await finishLedger("started", true, false, rows);
+        if (totalCalls !== null && totalCalls >= reserved) {
+          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), "started", totalCalls);
+        }
+        if (this.now().getTime() >= deadlineMs) {
+          attachMeta(new ProviderHttpError(504, "collector partial task timeout"), "started", totalCalls);
+        }
         pageNo += 1;
         cursor = validResponse.next_cursor;
         segmentRequest = {
@@ -295,11 +353,9 @@ export class RemoteCollectorClient {
           request_id: newUuid(),
           attempt_id: newUuid(),
           cursor,
+          max_calls: Math.max(1, reserved - (totalCalls ?? 0)),
         };
-        if (this.now().getTime() >= deadlineMs) {
-          await finishLedger(totalCalls, "started", false, false, accumulated);
-          attachMeta(new ProviderHttpError(504, "collector partial task timeout"), "started", totalCalls);
-        }
+        await startLedgerSegment();
         continue;
       }
 
@@ -315,53 +371,74 @@ export class RemoteCollectorClient {
             ? [...accumulated, ...validResponse.data]
             : accumulated;
         const combined = { ...validResponse, data: finalData, calls: totalCalls } as CollectorResponse;
-        await finishLedger(totalCalls, "complete", true, true, finalData);
+        await finishLedger("complete", true, true, finalData);
         return combined;
       }
 
       const detail = validResponse.error;
       const execution = validResponse.execution;
       if (execution === "none" && (detail?.code === "COLLECTOR_BUSY" || detail?.code === "COLLECTOR_NOT_READY")
-        && nodeOrder.length > 1 && dispatchCount < 2 && remainingMs >= attemptWindow) {
-        currentNode = nodeOrder.find((item) => item !== currentNode) ?? currentNode;
-        dispatchCount += 1;
-        segmentRequest = { ...segmentRequest, attempt_id: newUuid(), node: currentNode };
-        continue;
+        && nodeOrder.length > 1 && dispatchCount < 2) {
+        const remainingAfter = deadlineMs - this.now().getTime();
+        if (remainingAfter >= attemptWindow) {
+          const nextNode = nodeOrder.find((item) => item !== currentNode) ?? currentNode;
+          if (cursor !== null) {
+            if (ledgerBatchId !== null && this.ledger !== undefined) await this.ledger.deletePages(ledgerBatchId);
+            cursor = null;
+            accumulated = null;
+            pageNo = 1;
+          }
+          currentNode = nextNode;
+          dispatchCount += 1;
+          segmentRequest = { ...segmentRequest, attempt_id: newUuid(), node: currentNode, cursor };
+          await finishLedger(execution, false, false, null);
+          if (this.ledger !== undefined) {
+            ledgerHandle = await this.ledger.recordStart(segmentRequest, {
+              scheduled_at: scheduledAt,
+              start_page: pageNo,
+              config_version: configVersion,
+              deadline: new Date(deadlineMs),
+              reserved: Math.max(0, reserved - (totalCalls ?? 0)),
+            });
+          }
+          continue;
+        }
       }
+      const segmentCallsForError = totalCalls;
       if (detail?.code === "P_RATE_LIMIT") {
         const error = new ProviderQuotaExceededError(
           detail.retry_after_ms === null ? null : new Date(this.now().getTime() + detail.retry_after_ms),
         );
-        await finishLedger(validResponse.calls, execution, false, false, null);
-        attachMeta(error, execution, validResponse.calls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(error, execution, segmentCallsForError);
       }
       if (detail?.code === "P_TIMEOUT" || detail?.code === "COLLECTOR_TIMEOUT") {
         const error = new ProviderHttpError(504, "collector upstream timeout");
-        await finishLedger(validResponse.calls, execution, false, false, null);
-        attachMeta(error, execution, validResponse.calls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(error, execution, segmentCallsForError);
       }
       if (detail?.code === "P_SERVER_ERROR") {
         const error = new ProviderHttpError(502, "collector upstream server error");
-        await finishLedger(validResponse.calls, execution, false, false, null);
-        attachMeta(error, execution, validResponse.calls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(error, execution, segmentCallsForError);
       }
       if (detail?.code === "P_UNAUTHORIZED") {
         const error = new ProviderHttpError(401, "collector upstream unauthorized");
-        await finishLedger(validResponse.calls, execution, false, false, null);
-        attachMeta(error, execution, validResponse.calls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(error, execution, segmentCallsForError);
       }
       if (detail?.code === "P_INVALID_DATA" || detail?.code === "COLLECTOR_PARSE_ERROR") {
         const error = new ProviderDataError(`collector upstream data error: ${detail.code}`);
-        await finishLedger(validResponse.calls, execution, false, false, null);
-        attachMeta(error, execution, validResponse.calls);
+        await finishLedger(execution, false, false, null);
+        attachMeta(error, execution, segmentCallsForError);
       }
       const error = detail?.code === "COLLECTOR_BUSY"
         ? new ProviderDataError("collector busy")
         : new ProviderHttpError(currentResult.status === 200 ? 502 : currentResult.status, `collector rejected: ${detail?.code ?? "N_INVALID_ENVELOPE"}`);
-      await finishLedger(validResponse.calls, execution, false, false, null);
-      attachMeta(error, execution, validResponse.calls);
+      await finishLedger(execution, false, false, null);
+      attachMeta(error, execution, segmentCallsForError);
     }
-    await finishLedger(totalCalls > 0 ? totalCalls : null, "unknown", false, false, accumulated);
+    await finishLedger("unknown", false, false, accumulated);
     throw new ProviderHttpError(504, "collector segment limit exceeded");
   }
 }
@@ -447,10 +524,17 @@ export class RemoteAdapter implements ProviderAdapter {
     timeoutMs: number,
     pathOverride?: string,
   ): Promise<CollectorResponse> {
-    const selectedKey = await options?.beforeRequest?.();
-    const keyRef = typeof selectedKey === "string" && selectedKey.length > 0 ? selectedKey : this.keyRef();
+    const selected = await options?.beforeRequest?.();
+    const keyRef = typeof selected === "string" && selected.length > 0
+      ? selected
+      : selected !== null && typeof selected === "object" && "keyId" in selected && typeof selected.keyId === "string"
+        ? selected.keyId
+        : this.keyRef();
+    const reserved = selected !== null && typeof selected === "object" && "reserved" in selected && typeof selected.reserved === "number"
+      ? Math.max(1, selected.reserved)
+      : 10;
     try {
-      const node = await this.client.resolveNode();
+      const node = await this.client.resolveNode(this.source.source_id);
       const request = buildCollectorRequest({
         node,
         provider: this.source.source_id,
@@ -458,7 +542,7 @@ export class RemoteAdapter implements ProviderAdapter {
         job,
         query,
         budgetMs: timeoutMs,
-        maxCalls: job === "teams" ? 3 : 10,
+        maxCalls: reserved,
       });
       const path = pathOverride ?? (job === "live" ? "/internal/v1/live"
         : job === "verify" || job === "fixtures" ? "/internal/v1/fixtures"
@@ -495,7 +579,7 @@ export class RemoteAdapter implements ProviderAdapter {
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
     const job = jobForAdapterCall(options?.jobType ?? SyncJobType.FutureSchedule);
-    const response = await this.send(job, this.leagueQuery(league, "season"), options, 12_000);
+    const response = await this.send(job, this.leagueQuery(league, "season"), options, 25_000);
     if (!Array.isArray(response.data)) throw new ProviderDataError("collector fixtures data must be array");
     return response.data as ApiFootballFixture[];
   }
@@ -507,13 +591,13 @@ export class RemoteAdapter implements ProviderAdapter {
     options?: ProviderAdapterCallOptions,
   ): Promise<readonly ApiFootballFixture[]> {
     const job = jobForAdapterCall(options?.jobType ?? SyncJobType.FutureSchedule);
-    const response = await this.send(job, this.leagueQuery(league, "range", dateFrom, dateTo), options, 12_000);
+    const response = await this.send(job, this.leagueQuery(league, "range", dateFrom, dateTo), options, 25_000);
     if (!Array.isArray(response.data)) throw new ProviderDataError("collector fixtures data must be array");
     return response.data as ApiFootballFixture[];
   }
 
   async fetchTeams(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballTeam[]> {
-    const response = await this.send("teams", this.leagueQuery(league, "season"), options, 12_000);
+    const response = await this.send("teams", this.leagueQuery(league, "season"), options, 25_000);
     if (!Array.isArray(response.data)) throw new ProviderDataError("collector teams data must be array");
     return response.data as ApiFootballTeam[];
   }
@@ -523,7 +607,7 @@ export class RemoteAdapter implements ProviderAdapter {
     league: ProviderAdapterLeague,
     options?: ProviderAdapterCallOptions,
   ): Promise<ApiFootballFixture | null> {
-    const response = await this.send("verify", { league: { league_id: league.league_id, source_league_ref: league.source_league_ref, season_ref: league.season_ref }, event_id: eventId }, options, 12_000, "/internal/v1/match");
+    const response = await this.send("verify", { league: { league_id: league.league_id, source_league_ref: league.source_league_ref, season_ref: league.season_ref }, event_id: eventId }, options, 25_000, "/internal/v1/match");
     if (response.data === null) return null;
     if (typeof response.data !== "object" || Array.isArray(response.data)) {
       throw new ProviderDataError("collector match data must be object or null");

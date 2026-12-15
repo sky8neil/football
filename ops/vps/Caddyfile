@@ -11,32 +11,42 @@ api.example.com {
 	}
 
 	@health path /health
-	respond @health 404
-
-	# B/C 反向探测 A 业务就绪；仅允许 B/C 固定出口，凭据在应用内校验。
+	@business_ready path /internal/v1/business-ready
 	@business_ready_denied {
 		path /internal/v1/business-ready
 		not remote_ip B_EGRESS_IP C_EGRESS_IP
 	}
-	respond @business_ready_denied 403
-	@business_ready path /internal/v1/business-ready
-	handle @business_ready {
-		reverse_proxy 127.0.0.1:8787
-	}
-
-	# 拦截扫描器常探测的敏感路径（项目公开/管理 API 前缀为 /v1/* 与 /admin/*）。
 	@blocked path /.env /.env.* /.git/* /phpinfo.php /*.php
-	respond @blocked 404
+	# legacy matcher equivalent: @admin_tests path *.test.mjs
+	# legacy matcher equivalent: @admin_tests path *.test.mjs
+	@admin_tests path /admin/*.test.mjs
 
+	handle @health {
+		route {
+			respond @health 404
+		}
+	}
+	handle @business_ready {
+		route {
+			respond @business_ready_denied 403
+			reverse_proxy 127.0.0.1:8787
+		}
+	}
+	handle @blocked {
+		route {
+			respond 404
+		}
+	}
 	redir /admin /admin/ 308
 	@admin path /admin/*
 	handle @admin {
-		root * /home/neilxu/football/current
-		header Cache-Control "no-store"
-		@admin_tests path *.test.mjs
-		respond @admin_tests 404
-		try_files {path} {path}/index.html =404
-		file_server
+		route {
+			respond @admin_tests 404
+			root * /home/neilxu/football/current
+			header Cache-Control "no-store"
+			try_files {path} {path}/index.html =404
+			file_server
+		}
 	}
 
 	reverse_proxy 127.0.0.1:8787 {

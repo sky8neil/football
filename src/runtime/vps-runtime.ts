@@ -85,15 +85,22 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     db,
     namespace: input.postgres.resource_namespace,
     log: logger,
-    selectNode: () => routeSelector.selectNode(),
+    selectNode: (provider?: string) => routeSelector.selectNode(provider),
     ledger,
+    configVersionProvider: async () => (await opsStore.getLatestConfig()).version,
   });
   const providerSources = factory.providerSources;
   const providerRegistry = factory.providerRegistry;
   const providerFactory = factory;
   const ops = new AdminOpsService(opsStore);
-  if (providerSources.remote === true) {
-    void opsStore.getKeyBindings().then((bindings) => {
+  let lastBindingsRefresh = 0;
+  const refreshKeyBindings = async (force = false): Promise<void> => {
+    if (providerSources.remote !== true) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastBindingsRefresh < 15_000) return;
+    lastBindingsRefresh = nowMs;
+    try {
+      const bindings = await opsStore.getKeyBindings();
       const active = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
       for (const source of providerSources.sources) {
         for (const key of source.api_keys) {
@@ -101,8 +108,9 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
           if (expected !== undefined) key.approved_fingerprint = expected;
         }
       }
-    }).catch(() => undefined);
-  }
+    } catch { /* retry next interval */ }
+  };
+  void refreshKeyBindings(true);
   const syncMatchNow = createImmediateMatchSync({
     repo,
     client: factory.providerClient,
@@ -138,6 +146,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     providerFactory,
     ops,
     async heartbeatProcess(input) {
+      await refreshKeyBindings();
       await pool.query(
         `INSERT INTO ${qualifiedTable(databaseSchema, "ops_process")}
            (node, role, instance_id, boot_id, heartbeat_at, applied_version, next_wake_at, tick_started_at, build, protocol, config_digest, clock_offset_ms)

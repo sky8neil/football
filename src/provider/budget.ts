@@ -490,17 +490,23 @@ export class ProviderBudget {
       const used = await this.store.read(hourBucket(sourceId, now));
       checks.push({ available: Math.floor(source.hourly_cap * share) - used, reason: "hour_limit", retry_at: nextHourStart(now) });
     }
-    if (dailyLimit > 0) {
+    if (dailyLimit > 0 || (pool && source.daily_cap > 0)) {
       const used = await this.store.read(dayBucket(source, now));
-      checks.push({ available: dailyLimit - used, reason: "day_limit", retry_at: nextDayStart(source, now) });
+      const totalLimit = pool ? source.daily_cap : dailyLimit;
+      checks.push({ available: totalLimit - used, reason: "day_limit", retry_at: nextDayStart(source, now) });
       if (pool) {
         const poolUsed = await this.store.read({ ...dayBucket(source, now), pool });
-        checks.push({ available: source.daily_cap - poolUsed, reason: "day_limit", retry_at: nextDayStart(source, now) });
+        checks.push({ available: dailyLimit - poolUsed, reason: "day_limit", retry_at: nextDayStart(source, now) });
       }
     }
     if (source.monthly_cap !== null) {
       const used = await this.store.read(monthBucket(sourceId, now));
-      checks.push({ available: Math.floor(source.monthly_cap * share) - used, reason: "month_limit", retry_at: nextMonthStart(now) });
+      const totalLimit = pool ? source.monthly_cap : Math.floor(source.monthly_cap * share);
+      checks.push({ available: totalLimit - used, reason: "month_limit", retry_at: nextMonthStart(now) });
+      if (pool) {
+        const poolUsed = await this.store.read({ ...monthBucket(sourceId, now), pool });
+        checks.push({ available: openFootPoolLimit(source.monthly_cap, pool) - poolUsed, reason: "month_limit", retry_at: nextMonthStart(now) });
+      }
     }
     let minAvailable = maxUnits;
     let blockedCheck: { reason: string; retry_at: Date } | null = null;

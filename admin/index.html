@@ -791,6 +791,20 @@
             <label><span>影响确认</span><input id="ops-command-confirm" type="checkbox"> 我已确认影响范围并二次确认</label>
             <button type="submit" class="btn btn-danger">提交受控命令</button>
           </form>
+          <div class="toolbar">
+            <label class="inline-field">
+              <span>历史类型</span>
+              <select id="ops-history-kind">
+                <option value="command">命令 command</option>
+                <option value="config">配置 config</option>
+                <option value="event">事件 event</option>
+                <option value="delivery">投递 delivery</option>
+              </select>
+            </label>
+            <button id="ops-history-prev-btn" type="button" class="btn btn-secondary" disabled>上一页</button>
+            <button id="ops-history-next-btn" type="button" class="btn btn-secondary" disabled>下一页</button>
+          </div>
+          <pre id="ops-history-json" class="result-box"></pre>
           <pre id="ops-config-json" class="result-box"></pre>
         </div>
       </section>

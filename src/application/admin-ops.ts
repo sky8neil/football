@@ -271,7 +271,7 @@ export class AdminOpsService {
 
   async getCommand(commandId: string): Promise<Record<string, unknown>> {
     const row = await this.store.getCommand(commandId);
-    if (row === null) throw notFoundError("命令不存在");
+    if (row === null) throw notFoundError("OPS_COMMAND");
     return {
       command_id: row.command_id,
       action: row.action,

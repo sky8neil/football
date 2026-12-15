@@ -29,7 +29,7 @@ function computeFreshnessClient(input) {
       freshness: "no_observation",
       age_s: null,
       show_delayed_notice: elapsed >= t2,
-      freshness_text: elapsed >= t3 ? "数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分",
+      freshness_text: elapsed >= t3 ? "暂未获取比分 · 数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分",
     });
   }
   const age = Math.max(0, Math.floor((nowMs - observed) / 1000));

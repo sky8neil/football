@@ -15,7 +15,7 @@ function localComputeFreshness(input) {
   if (!input.in_progress || input.archived === true) return { freshness: "not_applicable", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
   if (!Number.isFinite(observed)) {
     const elapsed = Math.max(0, Math.floor((nowMs - (Number.isFinite(since) ? since : nowMs)) / 1000));
-    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "暂未获取比分 · 数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
   }
   const age = Math.max(0, Math.floor((nowMs - observed) / 1000));
   if (age < t1) return { freshness: "fresh", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
@@ -367,6 +367,10 @@ Page({
       clearInterval(this._freshnessTimer);
       this._freshnessTimer = null;
     }
+  },
+
+  onHide() {
+    this.clearFreshnessTimer();
   },
 
   onShow() {

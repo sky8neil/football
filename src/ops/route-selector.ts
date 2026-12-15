@@ -15,7 +15,10 @@ interface ProbeCacheEntry {
  */
 export class LocalRouteSelector {
   private readonly cache = new Map<string, ProbeCacheEntry>();
-  private readonly inflight = new Map<string, Promise<boolean>>();
+  private readonly inflight = new Map<string, { generation: number; promise: Promise<boolean> }>();
+  private generation = 0;
+  private lastOpsAlive = false;
+  private lastRouteKey = "";
   private readonly now: () => Date;
   private readonly fetchImpl: typeof fetch;
   private lastConfig: { at: number; value: OpsConfig } | null = null;
@@ -53,10 +56,11 @@ export class LocalRouteSelector {
   private async probeWithCache(node: CollectorNode, routeEpoch: number, configVersion: number, config: OpsConfig): Promise<boolean> {
     const nowMs = this.now().getTime();
     const key = `${node}|${routeEpoch}|${configVersion}`;
+    const generation = this.generation;
     const cached = this.cache.get(key);
     if (cached !== undefined && cached.expiresAt > nowMs) return cached.ok;
     const pending = this.inflight.get(key);
-    if (pending !== undefined) return pending;
+    if (pending !== undefined && pending.generation === generation) return pending.promise;
     const promise = (async () => {
       const { baseUrl, token } = this.endpoint(node);
       if (!baseUrl || !token) return false;
@@ -79,25 +83,47 @@ export class LocalRouteSelector {
         clearTimeout(timer);
       }
     })();
-    this.inflight.set(key, promise);
+    this.inflight.set(key, { generation, promise });
     try {
       const ok = await promise;
-      this.cache.set(key, { expiresAt: this.now().getTime() + 15_000, ok });
+      if (generation === this.generation) {
+        this.cache.set(key, { expiresAt: this.now().getTime() + 15_000, ok });
+      }
       return ok;
     } finally {
-      this.inflight.delete(key);
+      if (this.inflight.get(key)?.promise === promise) this.inflight.delete(key);
     }
   }
 
-  async selectNode(): Promise<CollectorNode> {
+  async selectNode(provider?: string): Promise<CollectorNode> {
     const now = this.now();
     const route = await this.store.getRoute();
     const config = await this.config();
-    const healthRows = await this.store.getHealth();
+    const allHealth = await this.store.listHealthAll();
+    const healthRows = allHealth.filter((item) => (item as NodeHealth & { scope?: string }).scope === undefined || (item as NodeHealth & { scope?: string }).scope === "node");
     const processes = await this.store.listProcesses();
     const ops = processes.find((item) => item.node === "A" && item.role === "ops");
     const opsAlive = ops !== undefined && now.getTime() - ops.heartbeat_at.getTime() < 45_000;
     const routeLeaseAlive = route.lease_until !== null && route.lease_until.getTime() > now.getTime();
+    const routeKey = `${route.epoch}|${route.config_version}`;
+    if (opsAlive !== this.lastOpsAlive || routeKey !== this.lastRouteKey) {
+      this.cache.clear();
+      this.inflight.clear();
+      this.generation += 1;
+      this.lastOpsAlive = opsAlive;
+      this.lastRouteKey = routeKey;
+    }
+    const sourceBlocked = (node: "B" | "C"): boolean => {
+      if (provider === undefined) return false;
+      return allHealth.some((item) => {
+        const scope = (item as NodeHealth & { scope?: string }).scope ?? "";
+        if (item.node !== node) return false;
+        if (scope !== provider && scope !== `source:${provider}` && !scope.startsWith(`key:${provider}#`)) return false;
+        if (item.state === "healthy") return false;
+        if (item.blocked_until !== null && now < item.blocked_until) return true;
+        return item.state === "disabled" || item.state === "isolated" || item.state === "config_mismatch" || item.state === "cooldown";
+      });
+    };
 
     if (opsAlive && routeLeaseAlive) {
       const nodes: NodeCandidate[] = (["B", "C"] as const).map((node) => {
@@ -116,6 +142,7 @@ export class LocalRouteSelector {
           health,
           disabled: health.state === "disabled" && (health.blocked_until === null || now < health.blocked_until),
           config_ok: health.state !== "config_mismatch",
+          capability_ok: !sourceBlocked(node),
         };
       });
       const selection = selectRouteNode({ route, nodes, now });
@@ -152,6 +179,7 @@ export class LocalRouteSelector {
         health,
         disabled: stored?.state === "disabled" && (stored.blocked_until === null || now < stored.blocked_until),
         config_ok: stored?.state !== "config_mismatch",
+        capability_ok: !sourceBlocked(node),
       };
     });
     const selection = selectRouteNode({ route, nodes, now });

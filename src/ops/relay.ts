@@ -4,6 +4,10 @@ import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sendEmailViaSmtp, type EmailSender } from "./email.js";
 import { renderNotifyText, validateNotifyEnvelope, type NotifyEnvelope } from "./notify.js";
+import { checkTlsCertificate, urlHostPort } from "./tls-check.js";
+import { collectClockOffset, evaluateClockOffset } from "./clock.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 
 export interface RelayState {
@@ -137,6 +141,10 @@ export class RelayMonitor {
   private state: RelayState;
   private timer: NodeJS.Timeout | null = null;
   private probeBusy = false;
+  private readonly tlsCheckedAt = new Map<string, number>();
+  private lastClockCheck = 0;
+  private clockBadRounds = 0;
+  private lastClockOffsetMs: number | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -180,8 +188,55 @@ export class RelayMonitor {
     }
   }
 
+  private async monitorInfra(now: Date): Promise<void> {
+    if (process.env.RELAY_TLS_CHECK === "true") {
+      const target = urlHostPort(this.options.aReadyUrl);
+      if (target !== null) {
+        const last = this.tlsCheckedAt.get(target.host) ?? 0;
+        if (now.getTime() - last >= 86_400_000) {
+          this.tlsCheckedAt.set(target.host, now.getTime());
+          try {
+            const cert = await checkTlsCertificate(target.host, target.port, 3000, now);
+            if (cert.severity !== null) {
+              await this.deliver(renderNotifyText("tls_expiry", {
+                target: target.host,
+                cert_serial: cert.serial,
+                days_left: cert.days_left,
+                at: now.toISOString(),
+              }));
+            }
+          } catch { /* ignore transient tls probe */ }
+        }
+      }
+    }
+    if (process.env.RELAY_CLOCK_CHECK === "true" && now.getTime() - this.lastClockCheck >= 60_000) {
+      this.lastClockCheck = now.getTime();
+      try {
+        const exec = promisify(execFile);
+        const result = await collectClockOffset(async (cmd, args) => {
+          const output = await exec(cmd, args, { timeout: 2000 });
+          return String(output.stdout ?? "");
+        });
+        if (result.offset_ms !== null) {
+          this.lastClockOffsetMs = result.offset_ms;
+          this.clockBadRounds = Math.abs(result.offset_ms) > 1000 ? this.clockBadRounds + 1 : 0;
+          const evaluation = evaluateClockOffset(result.offset_ms, this.clockBadRounds);
+          if (evaluation.alert) {
+            await this.deliver(renderNotifyText("clock_offset", {
+              node: this.options.node,
+              offset_ms: this.lastClockOffsetMs,
+              level: evaluation.level,
+              at: now.toISOString(),
+            }));
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
   private async probeOnceInner(): Promise<{ ok: boolean; failures: number; shouldReport: boolean; recovered: boolean }> {
     const now = this.now();
+    void this.monitorInfra(now);
     let ok = false;
     try {
       const controller = new AbortController();

@@ -26,7 +26,8 @@ import {
   type CollectorResponse,
 } from "../shared/collector-contract.js";
 import type { CollectorConfig } from "./config.js";
-import { collectorKeyFingerprints } from "./config.js";
+import { collectorKeyFingerprints, collectorLeagueMappingDigest, COLLECTOR_PARSER_VERSION } from "./config.js";
+import { normalizeFixture } from "../provider/fixture-mapper.js";
 import {
   CollectorCallGate,
   CollectorCallLimitError,
@@ -100,6 +101,8 @@ export interface CollectorStatusSnapshot {
   providers: ProviderStatusEntry[];
   keys: Array<{ key_ref: string; provider: string; fingerprint: string }>;
   config_digest: string;
+  league_mapping_digest: string;
+  parser_version: string;
 }
 
 function statusForError(code: CollectorErrorCode): number {
@@ -281,6 +284,8 @@ export class CollectorService {
       providers: [...this.providerStatus.values()],
       keys: collectorKeyFingerprints(this.config),
       config_digest: this.configDigest,
+      league_mapping_digest: collectorLeagueMappingDigest(this.config.providerSources),
+      parser_version: COLLECTOR_PARSER_VERSION,
     };
   }
 
@@ -304,15 +309,28 @@ export class CollectorService {
     };
   }
 
-  /** 本地模拟解析，不调用任何上游。 */
+  /** 本地模拟解析：对无网合成 fixture 执行真实归一化解析，不调用任何上游。 */
   localParseSimulation(): boolean {
     try {
+      const source = this.config.providerSources.sources[0];
+      const league = source?.leagues[0];
+      if (source === undefined || league === undefined) return false;
+      const now = this.now();
+      const kickoff = new Date(now.getTime() + 3_600_000).toISOString();
       const sample = {
-        fixture: { id: "sim-1", date: "2026-01-01T00:00:00.000Z", timestamp: 1767225600, status: { short: "NS" } },
-        league: { id: "1", season: "2026" },
+        provider: source.provider,
+        fixture: {
+          id: "sim-1",
+          date: kickoff,
+          timestamp: Math.floor(Date.parse(kickoff) / 1000),
+          status: { short: "NS" },
+        },
+        league: { id: league.source_league_ref, season: league.season_ref, round: "1" },
         teams: { home: { id: "h", name: "Home" }, away: { id: "a", name: "Away" } },
+        score: { fulltime: { home: null, away: null }, halftime: { home: null, away: null } },
       };
-      return typeof sample.fixture.id === "string" && this.adapters.size > 0;
+      const result = normalizeFixture(sample, this.config.providerSources.league_refs, now, league.season_ref);
+      return !result.entityFailed && result.fixture.providerMatchId === "sim-1";
     } catch {
       return false;
     }

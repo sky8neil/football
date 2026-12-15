@@ -859,15 +859,18 @@ export class ProviderRegistry {
       jobType,
       serverNow,
       ...(disableTransientRetry ? { disableTransientRetry: true } : {}),
-      beforeRequest: async () => this.prepareRequest(
-        entry.source.source_id,
-        jobType,
-        serverNow,
-        [],
-        trackLeagueUsage ? entry.league.league_id : undefined,
-        (value) => { reservation = value; },
-        remoteMaxUnits,
-      ),
+      beforeRequest: async () => {
+        const keyId = await this.prepareRequest(
+          entry.source.source_id,
+          jobType,
+          serverNow,
+          [],
+          trackLeagueUsage ? entry.league.league_id : undefined,
+          (value) => { reservation = value; },
+          remoteMaxUnits,
+        );
+        return { keyId, reserved: reservation?.reserved ?? remoteMaxUnits };
+      },
       ...(entry.source.remote === true
         ? {
             onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {

@@ -50,72 +50,128 @@ export class CollectorLedger {
     return deterministicUuid(`${request.job}|${request.provider}|${this.queryHash(request)}|${minute}`);
   }
 
+  private async inTransaction<T>(fn: (query: PostgresQueryFn) => Promise<T>): Promise<T> {
+    if (this.query.withSession === undefined) return fn(this.query);
+    return this.query.withSession(async (sessionQuery) => {
+      await sessionQuery("BEGIN");
+      try {
+        const result = await fn(sessionQuery);
+        await sessionQuery("COMMIT");
+        return result;
+      } catch (error) {
+        await sessionQuery("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
   async recordStart(request: CollectorRequest, input: CollectorLedgerStartInput): Promise<CollectorTaskHandle> {
     const queryHash = this.queryHash(request);
     const batchId = this.batchIdFor(request, input.scheduled_at);
-    const inserted = await this.query(
-      `INSERT INTO ${this.table("collector_task")}
-         (request_id, job, provider, query_hash, scheduled_at, batch_id, start_page, config_version, deadline, active_attempt, state)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'dispatched')
-       ON CONFLICT (job, provider, query_hash, scheduled_at, batch_id, start_page) DO UPDATE
-         SET deadline = EXCLUDED.deadline,
-             config_version = EXCLUDED.config_version,
-             active_attempt = EXCLUDED.active_attempt,
-             state = CASE WHEN ${this.table("collector_task")}.state = 'applied' THEN ${this.table("collector_task")}.state ELSE 'dispatched' END,
-             updated_at = now()
-       RETURNING request_id, batch_id, start_page`,
-      [
-        request.request_id, request.job, request.provider, queryHash, input.scheduled_at,
-        batchId, input.start_page, input.config_version, input.deadline, request.attempt_id,
-      ],
-    );
-    const task = inserted.rows[0]!;
-    const effectiveRequestId = String(task.request_id);
-    const attempts = await this.query(
-      `SELECT ordinal, attempt_id FROM ${this.table("collector_attempt")}
-       WHERE request_id = $1 ORDER BY ordinal DESC LIMIT 1`,
-      [effectiveRequestId],
-    );
-    const previousOrdinal = attempts.rows[0] === undefined ? 0 : Number(attempts.rows[0].ordinal);
-    const ordinal = Math.min(2, previousOrdinal + 1);
-    const existingSameAttempt = await this.query(
-      `SELECT ordinal FROM ${this.table("collector_attempt")} WHERE attempt_id = $1`,
-      [request.attempt_id],
-    );
-    if (existingSameAttempt.rows.length === 0) {
-      await this.query(
-        `INSERT INTO ${this.table("collector_attempt")}
+    const table = this.table.bind(this);
+    return this.inTransaction(async (q) => {
+      const inserted = await q(
+        `INSERT INTO ${table("collector_task")}
+           (request_id, job, provider, query_hash, scheduled_at, batch_id, start_page, config_version, deadline, active_attempt, state)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'dispatched')
+         ON CONFLICT (job, provider, query_hash, scheduled_at, batch_id, start_page) DO NOTHING
+         RETURNING request_id, batch_id, start_page`,
+        [
+          request.request_id, request.job, request.provider, queryHash, input.scheduled_at,
+          batchId, input.start_page, input.config_version, input.deadline, request.attempt_id,
+        ],
+      );
+      let task = inserted.rows[0];
+      if (task === undefined) {
+        const selected = await q(
+          `SELECT request_id, batch_id, start_page, state FROM ${table("collector_task")}
+           WHERE job = $1 AND provider = $2 AND query_hash = $3 AND scheduled_at = $4 AND batch_id = $5 AND start_page = $6
+           FOR UPDATE`,
+          [request.job, request.provider, queryHash, input.scheduled_at, batchId, input.start_page],
+        );
+        task = selected.rows[0];
+        if (task === undefined) throw new Error("collector task lock failed");
+        if (String(task.state) === "applied") {
+          return {
+            request_id: String(task.request_id),
+            batch_id: String(task.batch_id),
+            start_page: Number(task.start_page),
+            ordinal: 1,
+            attempt_id: request.attempt_id,
+          };
+        }
+      }
+      const effectiveRequestId = String(task.request_id);
+      const sameAttempt = await q(
+        `SELECT ordinal FROM ${table("collector_attempt")} WHERE attempt_id = $1`,
+        [request.attempt_id],
+      );
+      if (sameAttempt.rows[0] !== undefined) {
+        const ordinal = Number(sameAttempt.rows[0].ordinal);
+        await q(
+          `UPDATE ${table("collector_task")}
+           SET deadline = $2, config_version = $3, active_attempt = $4, state = 'dispatched', updated_at = now()
+           WHERE request_id = $1 AND state <> 'applied'`,
+          [effectiveRequestId, input.deadline, input.config_version, request.attempt_id],
+        );
+        return {
+          request_id: effectiveRequestId,
+          batch_id: String(task.batch_id),
+          start_page: Number(task.start_page),
+          ordinal,
+          attempt_id: request.attempt_id,
+        };
+      }
+      const attempts = await q(
+        `SELECT ordinal FROM ${table("collector_attempt")} WHERE request_id = $1 ORDER BY ordinal DESC LIMIT 1`,
+        [effectiveRequestId],
+      );
+      const previousOrdinal = attempts.rows[0] === undefined ? 0 : Number(attempts.rows[0].ordinal);
+      if (previousOrdinal >= 2) {
+        throw new Error("COLLECTOR_ATTEMPT_LIMIT: logical task already dispatched twice");
+      }
+      const ordinal = previousOrdinal + 1;
+      await q(
+        `INSERT INTO ${table("collector_attempt")}
            (request_id, ordinal, attempt_id, node, key_ref, quota_window, reserved, known_used, result_class, started_at)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NULL, NULL, $8)
-         ON CONFLICT (request_id, ordinal) DO UPDATE SET
-           attempt_id = EXCLUDED.attempt_id,
-           node = EXCLUDED.node,
-           key_ref = EXCLUDED.key_ref,
-           reserved = EXCLUDED.reserved,
-           started_at = EXCLUDED.started_at,
-           finished_at = NULL,
-           known_used = NULL,
-           result_class = NULL`,
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NULL, NULL, $8)`,
         [
           effectiveRequestId, ordinal, request.attempt_id, request.node, request.key_ref,
           JSON.stringify({ source: request.provider, key_ref: request.key_ref, budget_ms: request.budget_ms, max_calls: request.max_calls }),
           input.reserved, input.scheduled_at,
         ],
       );
-    }
-    await this.query(
-      `UPDATE ${this.table("collector_task")}
-       SET active_attempt = $2, state = 'dispatched', updated_at = now()
-       WHERE request_id = $1`,
-      [effectiveRequestId, request.attempt_id],
+      await q(
+        `UPDATE ${table("collector_task")}
+         SET active_attempt = $2, state = 'dispatched', config_version = $3, deadline = $4, updated_at = now()
+         WHERE request_id = $1 AND state <> 'applied'`,
+        [effectiveRequestId, request.attempt_id, input.config_version, input.deadline],
+      );
+      return {
+        request_id: effectiveRequestId,
+        batch_id: String(task.batch_id),
+        start_page: Number(task.start_page),
+        ordinal,
+        attempt_id: request.attempt_id,
+      };
+    });
+  }
+
+  async getPages(batchId: string): Promise<Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null }>> {
+    const result = await this.query(
+      `SELECT page_no, request_id, next_cursor, verified_rows, digest, expires_at, cursor_scope
+       FROM ${this.table("collector_page")} WHERE batch_id = $1 ORDER BY page_no ASC`,
+      [batchId],
     );
-    return {
-      request_id: effectiveRequestId,
-      batch_id: String(task.batch_id),
-      start_page: Number(task.start_page),
-      ordinal,
-      attempt_id: request.attempt_id,
-    };
+    return result.rows.map((row) => ({
+      page_no: Number(row.page_no),
+      request_id: String(row.request_id),
+      next_cursor: row.next_cursor === null ? null : String(row.next_cursor),
+      verified_rows: row.verified_rows,
+      digest: String(row.digest),
+      expires_at: new Date(String(row.expires_at)),
+      cursor_scope: row.cursor_scope === null ? null : String(row.cursor_scope),
+    }));
   }
 
   async recordPage(input: {

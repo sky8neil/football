@@ -556,7 +556,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
       new_exact_hit: { type: "bool", required: true },
       valid_prediction_delta: { type: "int", required: true, enum: [0, 1] },
       source_result_version: { type: "int", required: true, min: 1 },
-      status: { type: "string", required: true, enum: ["pending", "applied", "failed"] },
+      status: { type: "string", required: true, enum: ["pending", "applied", "failed", "skipped"] },
       applied_at: { type: "date", nullable: true },
       attempt_count: { type: "int", required: true, min: 0, default: 0 },
       last_error_code: { type: "string", nullable: true },

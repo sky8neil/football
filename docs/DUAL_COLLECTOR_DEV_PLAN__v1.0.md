@@ -522,3 +522,157 @@ probe_interval、probe_timeout、probe_failures 只作用于 A 的正向探测�
 2. **第二批（采集主链路与额度闭环，修 P0 #7～#10、P1 #19～#22、#28、P2 #31～#32）**：修 `5d` 远程崩溃、单份 registry、接入动态选路+ops 失联兜底+任务/尝试/分页账本、修 `ProviderBudget` 预留/释放与 `key_ref` 透传、补齐 Collector 契约/并发合并/超时与慢速/假死/试用状态机。
 3. **第三批（7B 冲正与前端/运维完备，修 P0 #12～#15、P1 #23～#27、#29、P2 #33～#36）**：补齐 7B 已结算冲正+重建+结算阻断+自动证据接入、更新小程序与分享卡、修 SMTP/通知投递/日报真实统计/TLS 证书/NTP 监控/新鲜度扫描/Admin 前端与测试。
 4. **第四批（备份真实现与 T01～T21 验收，修 P0 #18、P1 #30、P2 #37、10.4）**：按第 8 节重写异步 WAL+3 分钟标记+双流上传+离线 PG 恢复校验+05:30 清理脚本与统一 256M slice，补齐 T01～T21 自动化测试并在真实 PG 环境全量验收。
+
+## 11. 复审问题与修复清单（提交 `670f2e6` 对照第 10 节）
+
+> 复审日期：2026-12-15 · 针对 `feat/dual-collector` 分支提交 `670f2e6`（基于 `41d5faf`）逐项核对第 10 节 37 项修复，并排查新引入缺陷。
+
+### 11.1 已确认修复通过（无需返工）
+
+以下条目在 `670f2e6` 中已准确修复：
+- **P0**：#1（PG 部分索引 `where` 语法）、#2（`ops_event` 部分唯一索引）、#4（`ops_health.consecutive_successes`）、#5（`ops_delivery.delivery_id` UUID）、#7（`registry.ts` `instanceof FiveDollarAdapter`）、#10（`key_ref` 透传）、#11（`collector/config.ts` 秒转毫秒）、#16（`STATUS_BY_CODE` 409/503）。
+- **P1**：#19（单份 `providerFactory` 与 `src/runtime/provider-factory.ts`）、#23（`email.ts` STARTTLS/超时/CRLF）、#25（日报事务与真实前日统计）、#30 中凭据隔离部分（`collector.env.example` 移除 Telegram/SMTP、A/B/C 分离 `RELAY_*_TOKEN`）。
+- **P2**：#31（`canReassignUnknown` 毫秒比较）、#32（`normalizeReset` 相对秒）、#33（`share-card.ts` 取消态）、#34（`ix_ops_delivery_due` 部分索引与 `drill_state` CHECK）、#36（启动先拿租约与日报窗口）。
+
+---
+
+### 11.2 P0 阻断性问题（新引入或未修完，必须优先修复）
+
+1. **[新引入 · #17] `Caddyfile` 仍有非法语法，且 `handle` 早于 `respond` 执行导致 IP 白名单被完全绕过**
+   - **位置**：`ops/vps/Caddyfile:17-40`、`ops/collector/Caddyfile:14-41`
+   - **问题**：
+     - Caddy v2 默认指令顺序中 `handle` 优先于 `respond`。`ops/vps/Caddyfile` 的 `handle @business_ready` 会抢在 `respond @business_ready_denied 403` 之前放行，直接绕过 `B_EGRESS_IP C_EGRESS_IP` 白名单；`ops/collector/Caddyfile` 的 `handle @healthz`/`@notify`/`@internal` 同理绕过 `A_EGRESS_IP` 白名单并继续公网暴露 `/healthz`。
+     - `ops/vps/Caddyfile:36` 仍在 `handle @admin` 块内声明 `@admin_tests path *.test.mjs`，违反 Caddy v2 语法，`caddy validate` 失败。
+   - **修复**：所有拒绝规则必须同样包在互斥的 `handle` 块内且置于放行 `handle` 之前（如 `handle @business_ready_denied { respond 403 }`、`handle @denied { respond 403 }`、`handle @healthz_denied { respond 404 }`），并将 `@admin_tests path /admin/*.test.mjs` 移至站点块顶层。修复后执行 `caddy validate` 实测通过。
+
+2. **[新引入 · #29/#37] `football-watchdog.service` 启动必败且每 15 秒重复发告警邮件**
+   - **位置**：`ops/vps/football-watchdog.service:9-16`、`scripts/ops-watchdog.mjs:24`
+   - **问题**：
+     - `ProtectHome=true` 禁止访问 `/home`，但 `WorkingDirectory`、`EnvironmentFile`、`ExecStart` 均在 `/home/neilxu/football/` 下，每 15 秒触发直接启动失败。
+     - `PrivateTmp=true` 使每次 oneshot 获得全新空 `/tmp`，清空 `WATCHDOG_STATE_FILE=/tmp/football-watchdog-alert.json`，导致 1 小时去重失效，ops 失联时每 15 秒狂发邮件。
+   - **修复**：改为 `ProtectHome=read-only`（或移除，与 `football-ops.service` 一致），增加 `StateDirectory=football-watchdog`，设置 `Environment=WATCHDOG_STATE_FILE=/var/lib/football-watchdog/alert.json`。
+
+3. **[新引入 · #14] 自动 `actual_start` 会把所有带真实开球时间的 BSD 比赛永久卡死无法结算**
+   - **位置**：`src/domain/actual-start.ts:118-141`（`resolveActualStartFields`）、`src/application/match-poll-apply.ts:281-288`、`src/application/provider-status-sync.ts`
+   - **问题**：
+     - 首次确认 `actual_start` 时，`resolveActualStartFields` 返回 `{ actual_kickoff_at, evidence_version: +1, eligibility_state: "applying" }`，但 `applyMatchPollSchedule` 直接落库后**既未写 `kickoff_evidence`，也未触发 7B 取消/冲正，也未把 `eligibility_state` 清回 `"clear"`**。由于结算入口阻断 `"applying"`，所有带 `first_half_started_at` 的 BSD 比赛将被永久锁死无法结算。
+     - `resolveActualStartFields:118-122` 把 `evidence.source`/`evidence.event_id` 原样当 `expected` 传给 `validateActualStartEvidence`，映射校验形同虚设。
+     - `pending` 冲突仅改字段未发 `ops_event` 告警；`provider-status-sync.ts` 仍未接入。
+   - **修复**：传入比赛映射的期望来源与外部 `event_id`；`confirmed` 时仅在存在提前开赛/潜在受影响预测时调用完整 7B 流程（原子完成 `kickoff_evidence` → 取消/冲正 → 重建 → `clear`），无受影响预测时直接落 `actual_kickoff_at` + `eligibility_state: "clear"`，绝不留下无人认领的 `"applying"`；`pending` 时写 `ops_event` 并投递告警；同步接入 `provider-status-sync.ts`。
+
+4. **[未修完 · #13] 已创建的待处理旧 `settlement_items` 遇取消预测仍抛 `INVALID_LEDGER` 卡死结算**
+   - **位置**：`src/application/settlement-item-application-service.ts:529-532`、`src/domain/enums.ts:172-178`
+   - **问题**：遇到 `prediction.eligibility === "cancelled_early_start"` 直接 `throw invalidLedger(...)`，导致 7B 取消前已生成的 `pending` 结算明细无法跳过，整场结算卡死（违反 5.2(3)）。
+   - **修复**：新增 `skipped` 明细状态（或在明细应用阶段对已取消预测记零差量跳过并计入进度），不得抛错阻断整场结算。
+
+5. **[新引入 · #21] `RemoteAdapter` 把 `12_000` 当作总预算传入，导致跨节点改派成为死代码**
+   - **位置**：`src/provider/remote-client.ts:166-167, 460, 468, 498, 510, 516, 526`
+   - **问题**：`RemoteAdapter` 四个方法均传 `12_000` 作为 `budget_ms` 和 `timeoutMs`，导致 `collect()` 内 `totalBudget = Math.min(12_000, 25_000) = 12_000`，与 `attemptWindow = 12_000` 相等；尝试 1 只要耗时 ≥1ms，剩余时间即 `< 12_000`，跨节点改派永远无法触发。
+   - **修复**：`RemoteAdapter.send()` 传入任务总预算（普通 `25_000` 或父级剩余 deadline，Wikidata `45_000`），由 `collect()` 内部将单次尝试限制为 `attemptWindow`（`12_000` / `40_000`）。
+
+6. **[新引入 · #8] `RemoteCollectorClient.collect()` 改派与分页续查破坏任务/尝试账本且跨机复用游标**
+   - **位置**：`src/provider/remote-client.ts:183-195, 216-329`、`src/provider/collector-ledger.ts:121-151`
+   - **问题**：
+     - `ledger.recordStart()` 写死 `config_version: 0, reserved: 0`，且改派节点 C 或 206 续页产生新 `attempt_id`/`request_id` 时从未再次调用 `recordStart()`，`finishLedger()` 仍按尝试 1 的 `attempt_id` 更新，覆盖了节点 B 的失败记录。
+     - `collect()` 在同一次调用内最多循环 50 段 206 续页而不另行预留预算（一次预留最多打 50×max_calls 次上游）；续页改派到另一节点时未检查 `cursor_scope` 直接带原游标请求；`CollectorLedger` 没有读取 `collector_page` 的方法，超时暂存页永远无法续查。
+   - **修复**：传入真实 `config_version` 与 `reserved`；每次改派写新的 `ordinal=2` 尝试记录，每段续页写新 `collector_task`/`collector_attempt`；206 暂存后返回续查态由下轮新预算续查（或每段重新预留）；跨节点前校验 `cursor_scope`，不兼容或过期则清空暂存并从第 1 页重取；补齐 `CollectorLedger` 读取/校验/发布暂存页方法。
+
+7. **[未修完 · #18/#30] 备份脚本仍无法实际运行且 slice 文件名错误**
+   - **位置**：`ops/backup/football-backup-slice`、`football-backup-wal.sh`、`football-backup-upload.sh`、`football-backup-verify.sh`
+   - **问题**：
+     - `ops/backup/football-backup-slice` 缺少 `.slice` 后缀（应为 `football-backup.slice`），5 个备份 unit 引用的 `Slice=football-backup.slice` 不受 256M 约束。
+     - `football-backup-wal.sh`：连续性校验 `ls -1` 混入 `.history`/`.backup` 文件导致十六进制运算在 `set -e` 下直接退出，且未处理 WAL 段 `0xFF -> 0x00` 进位（每 4 GiB 必误报断链）；未向 PG 写入真实恢复标记行（仅 `SELECT pg_current_wal_lsn()` 写本地文件）；95% 磁盘检查只在启动执行一次不在循环内检查；断链未写 `backup_status.last_error`。
+     - `football-backup-upload.sh`：每分钟全量 `rm -rf` + `cp -a` + `sha256sum` + `restic backup` 整个基线并和 WAL 共用同一锁（严重违反 8.2(3) 基线不阻塞 WAL）；`TIMELINE=1` 写死；远端校验只查历史 snapshot tag 不验本次摘要；`bytes=0` 写死；每分钟执行 `restic forget --prune` 易锁库与 OOM；`/var/lock` 对 `User=neilxu` 可能无写权。
+     - `football-backup-verify.sh`：只恢复 `--tag "${TARGET}-base"`，**完全未恢复 WAL 和清单**，`WAL_RESTORE` 为空、`restore_command` 失效、缺少 `recovery_target_time`；SQL 校验用 `2>/dev/null || echo 0` 掩盖查询失败；未验最后恢复标记、结算/积分抽样、RPO 且未清理临时恢复目录。
+   - **修复**：重命名为 `ops/backup/football-backup.slice`；WAL 严格按 `^[0-9A-F]{24}$` 解析时间线/进位、在 PG 写真实恢复标记行、循环内检 95% 盘满并落库报错；上传拆分为基线流（仅 `BASE_ID` 变化触发）与 WAL 流（独立锁放在 `${FOOTBALL_BACKUP_ROOT}/.locks/`）、读取真实 `pg_controldata` 时间线与字节数、验证当次 snapshot/摘要、将 `restic forget --prune` 移至 05:30 清理任务；离线验证恢复清单+基线+WAL 并按标记配置 `restore_command` + `recovery_target_time`，移除 `|| echo 0`，校验全部指标并在 `trap` 清理目录。
+
+---
+
+### 11.3 P1 主要缺陷与半修复项
+
+8. **[新引入 · #3] 10 分钟 `drill` 命令在第 60 秒被租约回收并误判失败**
+   - **位置**：`src/ops/store.ts:528-545`（`claimCommands`）、`src/ops/main.ts:723-755`（`case "drill"`）
+   - **问题**：`claimCommands` 给 `running` 命令设 60 秒租约，但 `drill` 需保持 `running` 10 分钟；第 60 秒被重新领取后命中 `route.drill_state !== null` 被直接标为 `failed (DRILL_ALREADY_ACTIVE)`。
+   - **修复**：启动 `drill` 时将 `ops_command.lease_until` 延至 `drill.until + 60s`，且 `case "drill"` 遇到 `route.drill_state?.command_id === command.command_id` 时幂等跳过。
+
+9. **[新引入 · #9] `ProviderBudget.remoteReservationPlan` 写反 OpenFoot 总量/池上限，且 `RemoteAdapter` 忽略预留额度并错算 `totalCalls`**
+   - **位置**：`src/provider/budget.ts:493-504`、`src/provider/remote-client.ts:268-269, 335-362, 461`、`src/provider/registry.ts:862-870`
+   - **问题**：
+     - `remoteReservationPlan` 将 `of` 总日用量与池上限比较、池用量与总上限比较（与 `acquireRemote` 相反），且月度校验遗漏池桶。
+     - `RemoteAdapter.send()` 写死 `maxCalls: job === "teams" ? 3 : 10`，无视实际预留的 `units`（如 `1` 或窗口余量），允许采集端超额调用。
+     - `collect()` 在检查 `execution === "none"` 前就把 `calls ?? max_calls` 累加到 `totalCalls`，导致 429 未执行被虚增 10 次；错误分支又丢弃前序 206 段已耗次数。
+   - **修复**：`remoteReservationPlan` 与 `acquireRemote` 保持一致；`beforeRequest` 返回 `{ keyId, reserved }` 并传 `maxCalls: reserved`；`execution === "none"` 计 0、未知保持 `null`，错误返回汇总全部已完成段调用数。
+
+10. **[新引入 · #21] `collect()` 改派复用过期 `remainingMs`，且 `unknown` 改派未校验/预留新增预算**
+    - **位置**：`src/provider/remote-client.ts:225-248, 324-329`
+    - **问题**：`remainingMs` 在 `await this.post(...)` 之前计算、之后复用，12 秒超时后仍按超时前余量放行改派；`notSent` 未校验 `remainingMs >= attemptWindow`；`unknown` 改派未校验与追加预留额度。
+    - **修复**：在 `catch` 与响应检查处重新计算 `deadlineMs - this.now().getTime()`；所有改派校验 `remainingMs >= attemptWindow`；`unknown` 改派前先追加预留新预算。
+
+11. **[新引入 · #8] `CollectorLedger.recordStart()` 非事务、并发覆盖且可把 `applied` 改回 `dispatched`**
+    - **位置**：`src/provider/collector-ledger.ts:53-119`
+    - **问题**：4 条独立 SQL 无事务与 `FOR UPDATE` 锁且与 `ProviderBudget.acquireRemote` 分离；并发可写同 `ordinal` 并通过 `DO UPDATE` 互相覆盖，第 3 次派发被 clamp 成 `2` 覆盖原尝试；第 108 行无条件 `SET state = 'dispatched'` 可回退 `applied`。
+    - **修复**：与额度预留合并入同一 PG 事务，行锁任务后校验 `ordinal < 2`（超限拒绝而非覆盖），`UPDATE` 加 `AND state <> 'applied'`。
+
+12. **[新引入 · #8] `LocalRouteSelector` 恢复时不清空缓存且忽略来源级健康状态**
+    - **位置**：`src/ops/route-selector.ts:84-86, 92-124`
+    - **问题**：`ops` 恢复后未调用 `this.cache.clear()`，迟到在途探测仍写入缓存；`selectNode()` 未接收 `provider` 参数、只查 `scope='node'`，忽略来源级隔离/停用/`config_mismatch`。
+    - **修复**：检测到 ops 恢复或 `(epoch, config_version)` 变化时立即清缓存并丢弃旧版本在途结果；`selectNode(provider)` 同时校验 `scope='node'` 与 `scope=provider`。
+
+13. **[未修完 · #22] 4.3 节状态机仍缺少 90 秒业务假死、真实任务恢复试用、24 小时 C 验证，且慢速模式被常规探测打断**
+    - **位置**：`src/ops/main.ts:465-559`、`src/ops/route.ts:165-208`、`src/ops/route-selector.ts:92-160`
+    - **问题**：90 秒单源 2 次/双源假死隔离与 24 小时 C 验证仍未实现；`isolated -> healthy` 未经过 `trial_id` 真实任务试用且无调用方传 `allow_trial: true`；`maybeRunSlowProbe` 写入的 `slow_mode` 无并发 1 限制，且下一轮 3 秒常规探测超时会立刻把慢速节点打回 `suspect`。
+    - **修复**：补全 90 秒业务假死窗口统计、`trial_id` 试用与双节点不可用紧急试用、每源 24 小时 C 轮换验证，并在 `applyProbeOutcome` 与选路器中正确保护 `slow_mode` 节点及并发 1 限制。
+
+14. **[未修完 · #12/#13] `confirmKickoff` 锁序、关联比赛同步、分批事务与重建不完整**
+    - **位置**：`src/ops/store.ts:768-779, 975-1124`、`src/ops/main.ts:1083-1091`
+    - **问题**：先锁单个 `match_id` 再按 ID 排序锁 canonical 关联行破坏防死锁顺序，且只更新单个 `match_id` 未同步关联比赛；100 条循环放在单个大事务内无法断点续跑，`prediction_adjustment` `ON CONFLICT DO NOTHING` 未检查 `RETURNING` 即扣用户聚合；`rebuildAfterKickoff` 未刷新 `career`/`strength`/`season` 榜单快照；未结算即取消后经证据纠错恢复 `valid` 的预测在已结算比赛中未被补算。
+    - **修复**：统一按排序锁全量 canonical 关联行并同步更新（含 `setEligibilityState`）；拆分为独立 100 条子事务并以 `INSERT ... RETURNING 1` 控制聚合扣减；重建补齐各榜快照及恢复预测补算。
+
+15. **[未修完 · #24] `deliverTelegram` 在 C 建连失败时不回退 B**
+    - **位置**：`src/ops/main.ts:975-1012`
+    - **问题**：`catch (error) { throw error; }` 直接中断 `["C", "B"]` 循环，C 不可达（`ECONNREFUSED`/`ENOTFOUND`/握手失败）时不尝试 B。
+    - **修复**：区分建连前网络错误（`continue` 改派 B）与发包后超时/中止（`throw`，不改派）。
+
+16. **[新引入 · #26] 时钟偏移 `timedatectl` 解析错位、告警晚一轮、心跳置 NULL 且 Relay 未接入 TLS/时钟监控**
+    - **位置**：`src/ops/clock.ts:26-41`、`src/ops/main.ts:111-155`、`src/ops/relay.ts`
+    - **问题**：执行 `timedatectl show`（输出 `NTPSynchronized=yes`）却匹配 `System clock synchronized: yes`，回退恒返回 `null`；`evaluateClockOffset` 在 `clockBadRounds++` 之前调用导致第 3 轮才报 >1s；未做时钟采集的 3/4 心跳把 `ops_process.clock_offset_ms` 覆盖回 `NULL`；`relay.ts` 完全未接入反向 TLS 证书与 B/C 时钟偏移检查。
+    - **修复**：兼容 `NTPSynchronized=yes`；先自增再判定并缓存 `lastClockOffsetMs`；在 `RelayMonitor` 接入对 A 的 TLS 证书过期检查与每分钟时钟偏移上报。
+
+17. **[未修完 · #28] `CollectorService.localParseSimulation()` 与 `status()` 映射摘要未修，且 A 端不消费 `key:*` 不匹配状态**
+    - **位置**：`src/collector/service.ts:224, 261-285, 308-319`、`src/ops/main.ts:393-447`
+    - **问题**：`localParseSimulation()` 仍是硬编码常量判断；`status()` 未返回联赛映射摘要与解析版本；`probeNodes` 未校验映射摘要/解析版本，写入 `scope="key:*"` 的 `config_mismatch` 既无人读取也未告警。
+    - **修复**：实现无网适配器干跑解析并在 `status()` 补 `league_mapping_digest` 与 `parser_version`；A 端校验映射摘要/版本并在 `key:*` 不匹配时阻断对应密钥派发与发告警。
+
+18. **[未修完 · #29] `notFoundError("命令不存在")` 错码及管理后台测试/历史分页仍缺**
+    - **位置**：`src/application/admin-ops.ts:274`、`admin/app.js:1844-1942`、`admin/admin-frontend.test.mjs`
+    - **问题**：`getCommand` 仍抛 `notFoundError("命令不存在")`；`admin/admin-frontend.test.mjs` 仍零改动；`admin/app.js` 仍未接入 `config`/`event`/`delivery` 历史切换与 `cursor` 分页，快速操作缺少影响范围提示。
+    - **修复**：改为 `notFoundError("OPS_COMMAND")`；补齐 `admin-frontend.test.mjs` 测试及 `admin/app.js` 历史分页与确认文案。
+
+19. **[未修完 · #30] 备份基线清理/磁盘护栏、`ops/collector/` 日志轮转缺失**
+    - **位置**：`ops/backup/football-backup-base.sh:9-29`、`football-backup-cleanup.sh`、`ops/collector/`
+    - **问题**：`football-backup-base.sh:29` 仍直接 `rm -rf` 删旧基线且缺少与 verify/cleanup 的共享锁和脱敏配置清单；`football-backup-cleanup.sh` 未真正查询 `backup_status.verified_at` 与依赖清单且永不清理旧 WAL/markers；`ops/collector/` 仍缺 `football.logrotate`。
+    - **修复**：删除 `base.sh:29` 的直接清理，改由 05:30 `cleanup.sh` 查询 `verified_at` 与清单后清理旧基线+WAL+远端 7 天快照；补齐共享锁、80%/90%/MemAvailable 落库告警及 `ops/collector/football.logrotate`。
+
+---
+
+### 11.4 P2 细节问题
+
+20. **`src/jobs/worker.ts:451-452`**（#6 新引入）：`sendHeartbeat()` 已在 `.finally()` 自调度，第 452 行多余调用 `heartbeatTimer = setTimer(sendHeartbeat, 15_000)` 造成双定时器链泄漏，删除第 452 行即可。
+21. **`src/ops/main.ts:438, 472, 553, 671`**（#35 未修完）：四处 `upsertHealth` 仍传 `Date.now()` 而非 DB 单调 `seq`（`getHealthSeq` 未使用），时钟回拨重启后会被 `>` 静默丢弃。
+22. **`src/ops/main.ts:224, 248`**（#22 细节）：`runMaintenance` 固定 15 秒周期，无法准确生效 `<15s` 或 `20s` 的 `probe_interval_s`。
+23. **`src/ops/main.ts:895-904`**（#24 细节）：`getEvent()` 为空时写 `status: "failed"` 且不推进 `next_at`，会每秒死循环领取，应置 `exhausted`。
+24. **`src/ops/main.ts:157-194`**（#26 细节）：证书换新恢复后（`cert.severity === null`）未调用 `resolveEvent("tls_expiry", ...)`。
+25. **`src/ops/store.ts:1149-1168`**（#27 细节）：`closeRiskWindows` 应增加 `AND COALESCE(m.document->>'eligibility_state', 'clear') = 'clear'`，避免 7B 未完成就关闭风险窗。
+26. **`src/shared/collector-contract.ts:246-247`**（#20 细节）：`q.type !== "team"` 提前返 400 阻断了 `service.ts:573` 的 422 `UNSUPPORTED_CAPABILITY`，改为只校验非空字符串。
+27. **`src/runtime/vps-runtime.ts:95-105`**（#28 细节）：`ops_key_binding` 仅启动时异步拉取一次，应随 15 秒配置同步刷新以支持热轮换。
+28. **`miniprogram/`**（#15 细节）：`matches.js` 缺定时推进与 `onShow` 校时、`match-detail.js` 缺 `onHide()` 清理定时器、`miniprogram/utils/freshness.js` 未被引用且 `no_observation` 达 `t3` 丢失“暂未获取比分”前缀。
+29. **`ops/backup/football-backup-status.mjs`、`scripts/ops-watchdog.mjs`、`ops/*/football-failure@.service`**（#30/#37 细节）：扩展 `football-backup-status.mjs` 写入全字段供脚本调用；`ops-watchdog.mjs` 将缺失 `role='ops'` 行视作失联并记录 SMTP 错误；`football-failure@.service` 改用 `${MONITOR_SERVICE_RESULT}`/`systemctl show`（`OnFailure=` 单元不注入 `${SERVICE_RESULT}`）。
+
+---
+
+### 11.5 验收测试覆盖现状（对照 9.2 节 T01～T21）
+
+`670f2e6` 仅新增了 `src/acceptance/dual-collector-review-fixes.test.ts`（10 个轻量单测，其中测试 #10 仅做文本 `toContain` 匹配，未能发现上述 Caddy 语法/白名单绕过与备份脚本缺陷）。**真实 PG 集成测试、故障注入/模拟时钟端到端测试、`admin/admin-frontend.test.mjs`、`ops-watchdog.mjs` 仍为空白**：
+- **仍缺失（17/21）**：T01、T02、T04、T05、T06、T07、T08、T09、T11、T12、T13、T14、T16、T18、T19、T20、T21。
+- **仅浅层单测片段（4/21）**：T03、T10、T15、T17。
+- **要求**：修复上述 P0/P1 后，必须补齐真实 PG 集成测试（覆盖迁移、`claimCommands`/`drill` 租约、7B 已结算 0/3/12 分冲正与 3 次重放、任务/尝试/分页并发）、模拟时钟故障注入测试（覆盖 T01～T03、T07～T09、T14～T20）、`caddy validate` 与备份离线恢复实测（T11/T12），以及 `admin/admin-frontend.test.mjs`。

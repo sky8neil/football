@@ -1,7 +1,23 @@
-import { loadProviderSources, type ProviderSourcesConfig } from "../provider/sources.js";
+import { loadProviderSources } from "../provider/sources.js";
 import { keyFingerprint } from "../provider/key-pool.js";
 import { COLLECTOR_PROTOCOL_VERSION, type CollectorNode } from "../shared/collector-contract.js";
 import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
+import { createHash } from "node:crypto";
+import type { ProviderSourcesConfig } from "../provider/sources.js";
+
+export const COLLECTOR_PARSER_VERSION = "fixture-mapper-v1";
+
+export function collectorLeagueMappingDigest(sources: ProviderSourcesConfig): string {
+  const payload = sources.sources.map((source) => ({
+    source_id: source.source_id,
+    leagues: source.leagues.map((league) => ({
+      league_id: league.league_id,
+      source_league_ref: league.source_league_ref,
+      season_ref: league.season_ref,
+    })),
+  }));
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
+}
 
 export interface CollectorConfig {
   node: CollectorNode;

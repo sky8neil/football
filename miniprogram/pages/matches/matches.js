@@ -15,7 +15,7 @@ function localComputeFreshness(input) {
   if (!input.in_progress || input.archived === true) return { freshness: "not_applicable", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
   if (!Number.isFinite(observed)) {
     const elapsed = Math.max(0, Math.floor((nowMs - (Number.isFinite(since) ? since : nowMs)) / 1000));
-    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "暂未获取比分 · 数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
   }
   const age = Math.max(0, Math.floor((nowMs - observed) / 1000));
   if (age < t1) return { freshness: "fresh", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
@@ -338,7 +338,42 @@ Page({
     return Promise.resolve();
   },
 
+  refreshFreshness() {
+    const items = (this.data.items || []).map((item) => {
+      if (!item || !item._freshnessSource) return item;
+      const source = item._freshnessSource;
+      const offset = Number.isFinite(item._serverOffset) ? item._serverOffset : 0;
+      const f = localComputeFreshness({
+        in_progress: source.match_status === "live" || source.live_phase === "halftime",
+        archived: source.match_status === "finished",
+        last_valid_observed_at: source.last_valid_observed_at,
+        server_now: source.server_now,
+        freshness_thresholds_s: source.freshness_thresholds_s,
+        freshness_since: source.freshness_since,
+        now_ms: Date.now() + offset,
+      });
+      return Object.assign({}, item, { freshness: f.freshness, freshnessText: f.freshness_text || "" });
+    });
+    if (items.length > 0) this.setData({ items });
+  },
+
+  startFreshnessTimer() {
+    if (this._freshnessTimer) clearInterval(this._freshnessTimer);
+    this._freshnessTimer = setInterval(() => {
+      if (typeof this.refreshFreshness === "function") this.refreshFreshness();
+    }, 15000);
+  },
+
+  clearFreshnessTimer() {
+    if (this._freshnessTimer) {
+      clearInterval(this._freshnessTimer);
+      this._freshnessTimer = null;
+    }
+  },
+
   onShow() {
+    if (this._freshnessTimer) clearInterval(this._freshnessTimer);
+    if (this.data && this.data.items && this.data.items.length > 0) this.startFreshnessTimer();
     if (this.initialized) {
       const nickname = truncateNickname(resolveNickname());
       this.setData({ nickname, avatarText: Array.from(nickname)[0] || "球" });
@@ -351,10 +386,12 @@ Page({
   },
 
   onHide() {
+    this.clearFreshnessTimer();
     this.clearTimers();
   },
 
   onUnload() {
+    this.clearFreshnessTimer();
     this.clearTimers();
     if (typeof this.unsubscribeAuthRestored === "function") {
       this.unsubscribeAuthRestored();
@@ -694,6 +731,15 @@ Page({
       scoreText: displayScore ? `${displayScore.home} : ${displayScore.away}` : "VS",
       freshness: freshness.freshness,
       freshnessText: freshness.freshness_text || "",
+      _freshnessSource: {
+        match_status: item.match_status,
+        live_phase: item.live_phase,
+        last_valid_observed_at: item.last_valid_observed_at,
+        server_now: item.server_now,
+        freshness_thresholds_s: item.freshness_thresholds_s,
+        freshness_since: item.freshness_since,
+      },
+      _serverOffset: serverOffset,
       scoreLine,
       bugClass: item.match_status === "live" || item.match_status === "finished" ? "dark" : "",
       derivedResult: draft.home > draft.away ? "主胜" : draft.home < draft.away ? "客胜" : "平局",

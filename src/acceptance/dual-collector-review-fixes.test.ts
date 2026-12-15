@@ -148,7 +148,7 @@ describe("code review P0/P1/P2 回归", () => {
     expect(result.calls).toBe(2);
     expect(result.data).toEqual([1, 2]);
     expect(ledger.recordPage).toHaveBeenCalledTimes(1);
-    expect(ledger.recordFinish).toHaveBeenCalledTimes(1);
+    expect(ledger.recordFinish).toHaveBeenCalledTimes(2);
     const firstReq = JSON.parse(String((fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0]?.[1]?.body)) as CollectorRequest;
     const secondReq = JSON.parse(String((fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[1]?.[1]?.body)) as CollectorRequest;
     expect(secondReq.request_id).not.toBe(firstReq.request_id);
@@ -201,7 +201,7 @@ describe("code review P0/P1/P2 回归", () => {
     const verify = await readFile("ops/backup/football-backup-verify.sh", "utf8");
     expect(verify).toContain("PGPORT_RESTORE:=55432");
     expect(verify).toContain("verified_at");
-    const slice = await readFile("ops/backup/football-backup-slice", "utf8");
+    const slice = await readFile("ops/backup/football-backup.slice", "utf8");
     expect(slice).toContain("MemoryMax=256M");
   });
 });

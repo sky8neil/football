@@ -24,7 +24,7 @@ export function parseChronycTracking(output: string): number | null {
 }
 
 export function parseTimedatectl(output: string): number | null {
-  const synced = /System clock synchronized:\s*yes/i.test(output);
+  const synced = /System clock synchronized:\s*yes/i.test(output) || /^NTPSynchronized=yes$/mi.test(output);
   if (!synced) return null;
   return 0;
 }

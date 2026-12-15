@@ -173,6 +173,7 @@ export const SettlementItemStatus = {
   Pending: "pending",
   Applied: "applied",
   Failed: "failed",
+  Skipped: "skipped",
 } as const;
 export type SettlementItemStatus =
   (typeof SettlementItemStatus)[keyof typeof SettlementItemStatus];
