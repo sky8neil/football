@@ -75,10 +75,13 @@ function parseFixtures(value: unknown): unknown[] {
   throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=sp field=data");
 }
 
+const SP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
 export class SportApiAdapter implements ProviderAdapter {
   readonly sourceId = "sp" as const;
   readonly provider = "sportapi" as const;
-  private readonly cache = new Map<string, { etag: string | null; rows: unknown[] }>();
+  private readonly cache = new Map<string, { etag: string | null; rows: unknown[]; bytes: number }>();
+  private cacheBytes = 0;
 
   constructor(private readonly http: ProviderHttpClient) {}
 
@@ -106,11 +109,26 @@ export class SportApiAdapter implements ProviderAdapter {
         },
       );
       if (response.status === 304) {
-        output.push(...(cached?.rows ?? []).map((row) => mapFixture(row, league)).filter((row): row is ApiFootballFixture => row !== null));
+        if (cached === undefined) {
+          throw new ProviderDataError("CACHE_MISS");
+        }
+        output.push(...cached.rows.map((row) => mapFixture(row, league)).filter((row): row is ApiFootballFixture => row !== null));
         continue;
       }
       const rows = parseFixtures(response.data);
-      this.cache.set(date, { etag: response.headers.get("etag"), rows });
+      const bytes = Buffer.byteLength(JSON.stringify(rows), "utf8");
+      if (bytes <= SP_CACHE_MAX_BYTES) {
+        if (cached !== undefined) this.cacheBytes -= cached.bytes;
+        while (this.cacheBytes + bytes > SP_CACHE_MAX_BYTES && this.cache.size > 0) {
+          const oldest = this.cache.keys().next();
+          if (oldest.done) break;
+          const entry = this.cache.get(oldest.value);
+          this.cache.delete(oldest.value);
+          this.cacheBytes -= entry?.bytes ?? 0;
+        }
+        this.cache.set(date, { etag: response.headers.get("etag"), rows, bytes });
+        this.cacheBytes += bytes;
+      }
       const fixtures = rows
         .map((row) => mapFixture(row, league))
         .filter((row): row is ApiFootballFixture => row !== null);

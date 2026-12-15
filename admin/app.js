@@ -9,6 +9,7 @@ import {
   formatApiError,
   formatIsoDate,
   formatJsonCompact,
+  generateCommandId,
   isValidUuid,
   readStoredToken,
   validateLogoUrl,
@@ -1843,7 +1844,7 @@ function bindEvents() {
 async function quickOpsCommand(action, params) {
   if (!opsLastStatus) return;
   if (!window.confirm(`确认执行 ${action}？`)) return;
-  const commandId = (crypto.randomUUID && crypto.randomUUID()) || "00000000-0000-4000-8000-000000000000";
+  const commandId = generateCommandId();
   try {
     const result = await api.submitOpsCommand({
       command_id: commandId,
@@ -1921,7 +1922,7 @@ async function submitOpsCommand(event) {
   } catch {
     return showToast("params 必须是合法 JSON", "error");
   }
-  const commandId = (crypto.randomUUID && crypto.randomUUID()) || "00000000-0000-4000-8000-000000000000";
+  const commandId = generateCommandId();
   try {
     const result = await api.submitOpsCommand({
       command_id: commandId,
@@ -1941,7 +1942,10 @@ async function submitOpsCommand(event) {
 }
 
 async function pollOpsCommand(commandId, attempts) {
-  if (attempts >= 30) return;
+  if (attempts >= 30) {
+    showToast("命令仍在执行，已停止轮询；可稍后在历史记录查看结果", "error");
+    return;
+  }
   try {
     const result = await api.getOpsCommand(commandId);
     if (result.status === "pending" || result.status === "running") {

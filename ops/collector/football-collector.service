@@ -11,7 +11,6 @@ Type=simple
 User=football
 WorkingDirectory=/opt/football/current
 EnvironmentFile=/etc/football/collector.env
-Environment=FOOTBALL_PG_APPLICATION_NAME=football-collector
 ExecStart=/usr/bin/node /opt/football/current/dist/collector/http.js
 Restart=on-failure
 RestartSec=5s

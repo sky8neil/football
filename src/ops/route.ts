@@ -86,7 +86,6 @@ function isUsable(node: NodeCandidate, now: Date, allowTrial: boolean): boolean 
   if (node.health.state === "healthy") return true;
   if (node.health.state === "suspect") return false;
   if (node.health.state === "isolated" && allowTrial) return true;
-  if (node.health.state === "unknown") return true;
   return false;
 }
 
@@ -164,8 +163,16 @@ export interface ProbeOutcomeInput {
 
 /** 正向探测结果状态机：一次失败 suspect，连续 probe_failures 次 isolated。 */
 export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
-  const { health, success, now, config } = input;
-  if (health.state === "disabled" || health.state === "config_mismatch") {
+  const { success, now, config } = input;
+  let health = input.health;
+  if (health.state === "disabled") {
+    if (health.blocked_until !== null && now >= health.blocked_until) {
+      health = { ...health, state: "unknown", blocked_until: null };
+    } else {
+      return { ...health, observed_at: now };
+    }
+  }
+  if (health.state === "config_mismatch") {
     return { ...health, observed_at: now };
   }
   if (success) {
@@ -218,7 +225,7 @@ export function canDispatchAttempt(ordinal: number): boolean {
 }
 
 export function canReassignUnknown(execution: "none" | "started" | "complete" | "unknown", job: string, remainingMs: number, attemptTimeoutMs: number): boolean {
-  if (remainingMs < attemptTimeoutMs * 1000) return false;
+  if (remainingMs < attemptTimeoutMs) return false;
   if (execution === "none") return true;
   if (execution === "unknown") return job === "live" || job === "verify";
   return false;

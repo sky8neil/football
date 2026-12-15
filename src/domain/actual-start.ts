@@ -97,3 +97,46 @@ export function reconcileActualStartEvidence(
 export function shouldCancelPredictionForEarlyStart(submittedAt: Date, actualStartAt: Date): boolean {
   return submittedAt.getTime() >= actualStartAt.getTime();
 }
+
+export interface ActualStartApplyResult {
+  status: "none" | "confirmed" | "pending";
+  fields: {
+    actual_kickoff_at?: Date;
+    evidence_version?: number;
+    eligibility_state?: "clear" | "pending" | "applying";
+  };
+  reason?: string;
+}
+
+/** 将规范化 fixture 的实际开球证据应用到 match 字段；冲突/未登记置 pending 等待复核。 */
+export function resolveActualStartFields(
+  match: { actual_kickoff_at?: Date | null; evidence_version?: number },
+  evidence: ActualStartEvidence | null | undefined,
+  now: Date,
+): ActualStartApplyResult {
+  if (evidence === null || evidence === undefined) return { status: "none", fields: {} };
+  const validated = validateActualStartEvidence(evidence, {
+    source: evidence.source,
+    event_id: evidence.event_id,
+    observed_at: now,
+  });
+  if (!validated.ok) {
+    return { status: "pending", fields: { eligibility_state: "pending" }, reason: validated.error };
+  }
+  const nextStart = new Date(validated.value.utc);
+  if (match.actual_kickoff_at != null) {
+    const existing = new Date(match.actual_kickoff_at);
+    if (Math.floor(existing.getTime() / 1000) !== Math.floor(nextStart.getTime() / 1000)) {
+      return { status: "pending", fields: { eligibility_state: "pending" }, reason: "actual_start_conflict" };
+    }
+    return { status: "confirmed", fields: {} };
+  }
+  return {
+    status: "confirmed",
+    fields: {
+      actual_kickoff_at: nextStart,
+      evidence_version: (match.evidence_version ?? 0) + 1,
+      eligibility_state: "applying",
+    },
+  };
+}

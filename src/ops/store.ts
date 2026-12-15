@@ -41,8 +41,9 @@ export interface OpsDeliveryRow {
   event_id: string;
   phase_seq: number;
   channel: "email" | "telegram";
+  delivery_id: string;
   destination_ref: string;
-  status: "pending" | "leased" | "sent" | "failed" | "accepted";
+  status: "pending" | "leased" | "sent" | "failed" | "accepted" | "exhausted";
   lease_owner: string | null;
   lease_until: Date | null;
   next_at: Date;
@@ -267,7 +268,7 @@ export class OpsStore {
 
   async getHealth(node?: CollectorNode): Promise<NodeHealth[]> {
     const result = await this.query(
-      `SELECT node, scope, state, seq, observed_at, healthy_since, failure_count, blocked_until, trial_id, last_success, last_error
+      `SELECT node, scope, state, seq, observed_at, healthy_since, failure_count, consecutive_successes, blocked_until, trial_id, last_success, last_error, slow_mode, slow_trial_ok
        FROM ${this.table("ops_health")}
        WHERE scope = 'node' ${node === undefined ? "" : "AND node = $1"}
        ORDER BY node`,
@@ -277,12 +278,15 @@ export class OpsStore {
       node: row.node === "C" ? "C" : "B",
       state: String(row.state) as NodeHealthState,
       failure_count: Number(row.failure_count ?? 0),
+      consecutive_successes: Number(row.consecutive_successes ?? 0),
       healthy_since: asDateOrNull(row.healthy_since),
       blocked_until: asDateOrNull(row.blocked_until),
       trial_id: row.trial_id === null || row.trial_id === undefined ? null : String(row.trial_id),
       last_success: asDateOrNull(row.last_success),
       observed_at: asDateOrNull(row.observed_at),
       last_error: row.last_error === null || row.last_error === undefined ? null : parseJson<Record<string, unknown>>(row.last_error, {}),
+      slow_mode: row.slow_mode === true,
+      slow_trial_ok: row.slow_trial_ok === true,
     }));
   }
 
@@ -296,19 +300,22 @@ export class OpsStore {
     const scope = input.scope ?? "node";
     const result = await this.query(
       `INSERT INTO ${this.table("ops_health")}
-         (node, scope, state, seq, observed_at, healthy_since, failure_count, blocked_until, trial_id, last_success, last_error)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+         (node, scope, state, seq, observed_at, healthy_since, failure_count, consecutive_successes, blocked_until, trial_id, last_success, last_error, slow_mode, slow_trial_ok)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
        ON CONFLICT (node, scope) DO UPDATE SET
          state = EXCLUDED.state,
          seq = EXCLUDED.seq,
          observed_at = EXCLUDED.observed_at,
          healthy_since = EXCLUDED.healthy_since,
          failure_count = EXCLUDED.failure_count,
+         consecutive_successes = EXCLUDED.consecutive_successes,
          blocked_until = EXCLUDED.blocked_until,
          trial_id = EXCLUDED.trial_id,
          last_success = EXCLUDED.last_success,
-         last_error = EXCLUDED.last_error
-       WHERE EXCLUDED.seq >= ${this.table("ops_health")}.seq
+         last_error = EXCLUDED.last_error,
+         slow_mode = EXCLUDED.slow_mode,
+         slow_trial_ok = EXCLUDED.slow_trial_ok
+       WHERE EXCLUDED.seq > ${this.table("ops_health")}.seq
        RETURNING seq`,
       [
         input.node,
@@ -318,10 +325,13 @@ export class OpsStore {
         input.health.observed_at ?? new Date(),
         input.health.healthy_since,
         input.health.failure_count,
+        input.health.consecutive_successes ?? 0,
         input.health.blocked_until,
         input.health.trial_id,
         input.health.last_success,
         input.last_error === undefined || input.last_error === null ? null : JSON.stringify(input.last_error),
+        input.health.slow_mode === true,
+        input.health.slow_trial_ok === true,
       ],
     );
     return result.rows.length > 0;
@@ -468,13 +478,14 @@ export class OpsStore {
        SET status = 'leased', lease_owner = $1, lease_until = $4
        FROM due
        WHERE d.event_id = due.event_id AND d.phase_seq = due.phase_seq AND d.channel = due.channel
-       RETURNING d.event_id, d.phase_seq, d.channel, d.destination_ref, d.status, d.lease_owner, d.lease_until, d.next_at, d.tries, d.accepted_at, d.redacted_error`,
+       RETURNING d.event_id, d.phase_seq, d.channel, d.delivery_id, d.destination_ref, d.status, d.lease_owner, d.lease_until, d.next_at, d.tries, d.accepted_at, d.redacted_error`,
       [owner, now, limit, new Date(now.getTime() + 30_000)],
     );
     return result.rows.map((row) => ({
       event_id: String(row.event_id),
       phase_seq: Number(row.phase_seq),
       channel: row.channel === "email" ? "email" : "telegram",
+      delivery_id: String(row.delivery_id),
       destination_ref: String(row.destination_ref),
       status: String(row.status) as OpsDeliveryRow["status"],
       lease_owner: row.lease_owner === null ? null : String(row.lease_owner),
@@ -491,7 +502,7 @@ export class OpsStore {
     phase_seq: number;
     channel: string;
     owner: string;
-    status: "sent" | "accepted" | "failed" | "pending";
+    status: "sent" | "accepted" | "failed" | "pending" | "exhausted";
     next_at?: Date;
     error?: Record<string, unknown> | null;
   }): Promise<void> {
@@ -514,20 +525,21 @@ export class OpsStore {
     );
   }
 
-  async claimCommands(now: Date, limit = 10): Promise<OpsCommandRow[]> {
+  async claimCommands(now: Date, limit = 10, owner = "ops"): Promise<OpsCommandRow[]> {
     const result = await this.query(
       `WITH due AS (
          SELECT command_id FROM ${this.table("ops_command")}
          WHERE status = 'pending'
+            OR (status = 'running' AND (lease_until IS NULL OR lease_until < $1))
          ORDER BY created_at ASC
          LIMIT $2
          FOR UPDATE SKIP LOCKED
        )
        UPDATE ${this.table("ops_command")} c
-       SET status = 'running'
+       SET status = 'running', lease_owner = $3, lease_until = $4
        FROM due WHERE c.command_id = due.command_id
        RETURNING c.command_id, c.actor, c.payload_hash, c.action, c.reason, c.before, c.after, c.status, c.created_at, c.finished_at`,
-      [now, limit],
+      [now, limit, owner, new Date(now.getTime() + 60_000)],
     );
     return result.rows.map((row) => this.mapCommand(row));
   }
@@ -550,7 +562,7 @@ export class OpsStore {
   async finishCommand(commandId: string, status: "succeeded" | "failed" | "rolled_back", after?: Record<string, unknown>): Promise<void> {
     await this.query(
       `UPDATE ${this.table("ops_command")}
-       SET status = $2, finished_at = now(), after = COALESCE($3::jsonb, after)
+       SET status = $2, finished_at = now(), after = COALESCE($3::jsonb, after), lease_owner = NULL, lease_until = NULL
        WHERE command_id = $1`,
       [commandId, status, after === undefined ? null : JSON.stringify(after)],
     );
@@ -649,24 +661,121 @@ export class OpsStore {
     reason: string;
     before: Record<string, unknown> | null;
   }): Promise<{ conflict: boolean; row: OpsCommandRow }> {
+    const inserted = await this.query(
+      `INSERT INTO ${this.table("ops_command")}
+         (command_id, actor, payload_hash, action, reason, before, status)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending')
+       ON CONFLICT (command_id) DO NOTHING
+       RETURNING command_id, actor, payload_hash, action, reason, before, after, status, created_at, finished_at`,
+      [input.command_id, input.actor, input.payload_hash, input.action, input.reason, input.before === null ? null : JSON.stringify(input.before)],
+    );
+    if (inserted.rows[0] !== undefined) return { conflict: false, row: this.mapCommand(inserted.rows[0]) };
     const existing = await this.query(
       `SELECT command_id, actor, payload_hash, action, reason, before, after, status, created_at, finished_at
        FROM ${this.table("ops_command")} WHERE command_id = $1`,
       [input.command_id],
     );
     const prev = existing.rows[0];
-    if (prev !== undefined) {
-      const same = String(prev.actor) === input.actor && String(prev.payload_hash) === input.payload_hash;
-      return { conflict: !same, row: this.mapCommand(prev) };
-    }
-    const inserted = await this.query(
+    if (prev === undefined) throw new Error("command insert conflict but row missing");
+    const same = String(prev.actor) === input.actor && String(prev.payload_hash) === input.payload_hash;
+    return { conflict: !same, row: this.mapCommand(prev) };
+  }
+
+  async insertFailedCommand(input: {
+    command_id: string;
+    actor: string;
+    payload_hash: string;
+    action: string;
+    reason: string;
+    before: Record<string, unknown> | null;
+    error: Record<string, unknown>;
+  }): Promise<void> {
+    await this.query(
       `INSERT INTO ${this.table("ops_command")}
-         (command_id, actor, payload_hash, action, reason, before, status)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending')
-       RETURNING command_id, actor, payload_hash, action, reason, before, after, status, created_at, finished_at`,
-      [input.command_id, input.actor, input.payload_hash, input.action, input.reason, input.before === null ? null : JSON.stringify(input.before)],
+         (command_id, actor, payload_hash, action, reason, before, after, status, finished_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, 'failed', now())
+       ON CONFLICT (command_id) DO NOTHING`,
+      [input.command_id, input.actor, input.payload_hash, input.action, input.reason,
+        input.before === null ? null : JSON.stringify(input.before), JSON.stringify(input.error)],
     );
-    return { conflict: false, row: this.mapCommand(inserted.rows[0]!) };
+  }
+
+  async hasRecentTestDelivery(actor: string, since: Date): Promise<boolean> {
+    const result = await this.query(
+      `SELECT 1 FROM ${this.table("ops_command")}
+       WHERE action = 'test_delivery' AND actor = $1 AND created_at >= $2 LIMIT 1`,
+      [actor, since],
+    );
+    return result.rows.length > 0;
+  }
+
+  async getEvent(eventId: string): Promise<OpsEventRow | null> {
+    const result = await this.query(
+      `SELECT event_id, kind, target, phase, phase_seq, severity, opened_at, resolved_at, summary
+       FROM ${this.table("ops_event")} WHERE event_id = $1`,
+      [eventId],
+    );
+    return result.rows[0] === undefined ? null : this.mapEvent(result.rows[0]);
+  }
+
+  async createEventWithDeliveries(input: {
+    kind: string;
+    target: string;
+    phase: string;
+    severity: "info" | "warning" | "error" | "critical";
+    summary: Record<string, unknown>;
+    channels: readonly ("email" | "telegram")[];
+    destinations: Partial<Record<"email" | "telegram", string>>;
+    now?: Date;
+  }): Promise<OpsEventRow> {
+    const now = input.now ?? new Date();
+    return this.withTransaction(async (tx) => {
+      const event = await tx.openEvent({ ...input, now });
+      await tx.createDeliveries(event, input.channels, input.destinations, now);
+      return event;
+    });
+  }
+
+  async getDaily(reportDate: string): Promise<Record<string, unknown> | null> {
+    const result = await this.query(
+      `SELECT report_date, event_id, snapshot, created_at FROM ${this.table("ops_daily")} WHERE report_date = $1::date`,
+      [reportDate],
+    );
+    const row = result.rows[0];
+    if (row === undefined) return null;
+    return {
+      report_date: String(row.report_date),
+      event_id: String(row.event_id),
+      snapshot: parseJson<Record<string, unknown>>(row.snapshot, {}),
+      created_at: asDate(row.created_at),
+    };
+  }
+
+  async dailyTaskStats(start: Date, end: Date): Promise<{ total: number; successful: number; success_rate: number | null }> {
+    const result = await this.query(
+      `SELECT COUNT(*) FILTER (WHERE state IN ('applied','failed','expired'))::int AS total,
+              COUNT(*) FILTER (WHERE state = 'applied')::int AS successful
+       FROM ${this.table("collector_task")}
+       WHERE updated_at >= $1 AND updated_at < $2`,
+      [start, end],
+    );
+    const row = result.rows[0] ?? {};
+    const total = Number(row.total ?? 0);
+    const successful = Number(row.successful ?? 0);
+    return { total, successful, success_rate: total === 0 ? null : successful / total };
+  }
+
+  async setEligibilityState(matchId: string, state: "clear" | "pending" | "applying", evidenceVersion?: number): Promise<void> {
+    await this.query(
+      `UPDATE ${this.collectionTable("matches")}
+       SET document = document || jsonb_build_object(
+         'eligibility_state', $2::text,
+         'evidence_version', COALESCE($3::int, (document->>'evidence_version')::int),
+         'updated_at', now()
+       )
+       WHERE document->>'match_id' = $1`,
+      [matchId, state, evidenceVersion ?? null],
+    );
   }
 
   async getCommand(commandId: string): Promise<OpsCommandRow | null> {
@@ -736,8 +845,9 @@ export class OpsStore {
       const result = await this.query(
         `SELECT event_id, phase_seq, channel, status, tries, next_at, accepted_at, redacted_error
          FROM ${this.table("ops_delivery")}
+         ${cursor ? "WHERE next_at < $2" : ""}
          ORDER BY next_at DESC LIMIT $1`,
-        [limit],
+        cursor ? [limit, new Date(cursor)] : [limit],
       );
       return result.rows.map((row) => ({
         id: `${String(row.event_id)}:${Number(row.phase_seq)}:${String(row.channel)}`,
@@ -776,7 +886,7 @@ export class OpsStore {
 
   async listDeliveries(limit = 50): Promise<OpsDeliveryRow[]> {
     const result = await this.query(
-      `SELECT event_id, phase_seq, channel, destination_ref, status, lease_owner, lease_until, next_at, tries, accepted_at, redacted_error
+      `SELECT event_id, phase_seq, channel, delivery_id, destination_ref, status, lease_owner, lease_until, next_at, tries, accepted_at, redacted_error
        FROM ${this.table("ops_delivery")} ORDER BY next_at DESC LIMIT $1`,
       [limit],
     );
@@ -784,6 +894,7 @@ export class OpsStore {
       event_id: String(row.event_id),
       phase_seq: Number(row.phase_seq),
       channel: row.channel === "email" ? "email" : "telegram",
+      delivery_id: String(row.delivery_id),
       destination_ref: String(row.destination_ref),
       status: String(row.status) as OpsDeliveryRow["status"],
       lease_owner: row.lease_owner === null ? null : String(row.lease_owner),
@@ -851,7 +962,15 @@ export class OpsStore {
     operator: string;
     expected_version: number;
     now: Date;
-  }): Promise<{ ok: boolean; error?: string; evidence_version?: number; cancelled_count?: number }> {
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    evidence_version?: number;
+    cancelled_count?: number;
+    restored_count?: number;
+    affected_user_ids?: string[];
+    period_key?: string | null;
+  }> {
     return this.withTransaction(async (tx) => {
       const matchRows = await tx.query(
         `SELECT _id, document FROM ${tx.collectionTable("matches")} WHERE document->>'match_id' = $1 FOR UPDATE`,
@@ -864,11 +983,22 @@ export class OpsStore {
       if (currentVersion !== input.expected_version) return { ok: false, error: "EVIDENCE_VERSION_CONFLICT" };
       if (input.actual_start_at.getTime() > input.now.getTime()) return { ok: false, error: "FUTURE_KICKOFF" };
       const nextVersion = currentVersion + 1;
+      const canonicalId = String(doc.canonical_match_id ?? doc.match_id ?? input.match_id);
+      // 按 ID 排序锁 canonical 及关联比赛，避免与其他同步/结算并发死锁。
+      const related = await tx.query(
+        `SELECT _id FROM ${tx.collectionTable("matches")}
+         WHERE document->>'match_id' = $1
+            OR COALESCE(document->>'canonical_match_id', document->>'match_id') = $2
+         ORDER BY _id FOR UPDATE`,
+        [input.match_id, canonicalId],
+      );
+      void related;
       const nextDoc = {
         ...doc,
         actual_kickoff_at: input.actual_start_at.toISOString(),
         evidence_version: nextVersion,
-        eligibility_state: "clear",
+        eligibility_state: "applying",
+        prediction_closed_at: doc.prediction_closed_at ?? input.now.toISOString(),
         updated_at: input.now.toISOString(),
       };
       await tx.query(
@@ -883,40 +1013,114 @@ export class OpsStore {
       );
       const preds = await tx.query(
         `SELECT _id, document FROM ${tx.collectionTable("predictions")}
-         WHERE COALESCE(document->>'canonical_match_id', document->>'match_id') = $1 FOR UPDATE`,
-        [String(doc.canonical_match_id ?? input.match_id)],
+         WHERE COALESCE(document->>'canonical_match_id', document->>'match_id') = $1
+         ORDER BY document->>'prediction_id'
+         FOR UPDATE`,
+        [canonicalId],
       );
       let cancelled = 0;
-      for (const row of preds.rows) {
-        const pred = parseJson<Record<string, unknown>>(row.document, {});
-        const submittedAt = new Date(String(pred.submitted_at ?? ""));
-        if (!(submittedAt.getTime() >= input.actual_start_at.getTime())) continue;
-        if (pred.eligibility === "cancelled_early_start") continue;
-        const nextPred = {
-          ...pred,
-          eligibility: "cancelled_early_start",
-          cancelled_at: input.now.toISOString(),
-          evidence_version: nextVersion,
-          updated_at: input.now.toISOString(),
-        };
-        await tx.query(
-          `UPDATE ${tx.collectionTable("predictions")} SET document = $2::jsonb WHERE _id = $1`,
-          [row._id, JSON.stringify(nextPred)],
-        );
-        await tx.query(
-          `INSERT INTO ${tx.table("prediction_adjustment")}
-             (prediction_id, evidence_version, before_eligibility, after_eligibility, applied_result_version, old_score, hit_delta, valid_delta, points_delta, operator, reason, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,0,0,0,$7,$8,$9)
-           ON CONFLICT (prediction_id, evidence_version) DO NOTHING`,
-          [
-            String(pred.prediction_id), nextVersion, String(pred.eligibility ?? "valid"), "cancelled_early_start",
-            pred.applied_result_version === undefined ? null : Number(pred.applied_result_version),
-            Number(pred.match_score ?? 0), input.operator, input.reason, input.now,
-          ],
-        );
-        cancelled += 1;
+      let restored = 0;
+      const affectedUsers = new Set<string>();
+      for (let offset = 0; offset < preds.rows.length; offset += 100) {
+        const batch = preds.rows.slice(offset, offset + 100);
+        for (const row of batch) {
+          const pred = parseJson<Record<string, unknown>>(row.document, {});
+          const submittedAt = new Date(String(pred.submitted_at ?? ""));
+          const shouldCancel = submittedAt.getTime() >= input.actual_start_at.getTime();
+          const alreadyCancelled = pred.eligibility === "cancelled_early_start";
+          const applied = Number(pred.applied_result_version ?? 0) > 0;
+          const oldScore = applied ? Number(pred.match_score ?? 0) : 0;
+          const wdlHit = applied && pred.wdl_hit === true;
+          const exactHit = applied && pred.exact_hit === true;
+          let nextEligibility: "valid" | "cancelled_early_start";
+          let hitDelta = 0;
+          let validDelta = 0;
+          let pointsDelta = 0;
+          if (shouldCancel && !alreadyCancelled) {
+            nextEligibility = "cancelled_early_start";
+            if (applied) {
+              hitDelta = -(Number(wdlHit) + Number(exactHit));
+              validDelta = -1;
+              pointsDelta = -oldScore;
+            }
+            cancelled += 1;
+          } else if (!shouldCancel && alreadyCancelled) {
+            nextEligibility = "valid";
+            if (applied) {
+              hitDelta = Number(wdlHit) + Number(exactHit);
+              validDelta = 1;
+              pointsDelta = oldScore;
+            }
+            restored += 1;
+          } else {
+            continue;
+          }
+          const nextPred = {
+            ...pred,
+            eligibility: nextEligibility,
+            cancelled_at: nextEligibility === "cancelled_early_start" ? input.now.toISOString() : null,
+            evidence_version: nextVersion,
+            updated_at: input.now.toISOString(),
+          };
+          await tx.query(
+            `UPDATE ${tx.collectionTable("predictions")} SET document = $2::jsonb WHERE _id = $1`,
+            [row._id, JSON.stringify(nextPred)],
+          );
+          await tx.query(
+            `INSERT INTO ${tx.table("prediction_adjustment")}
+               (prediction_id, evidence_version, before_eligibility, after_eligibility, applied_result_version, old_score, hit_delta, valid_delta, points_delta, operator, reason, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             ON CONFLICT (prediction_id, evidence_version) DO NOTHING`,
+            [
+              String(pred.prediction_id), nextVersion,
+              String(pred.eligibility ?? "valid"), nextEligibility,
+              pred.applied_result_version === undefined ? null : Number(pred.applied_result_version),
+              oldScore, hitDelta, validDelta, pointsDelta, input.operator, input.reason, input.now,
+            ],
+          );
+          const userId = String(pred.user_id);
+          affectedUsers.add(userId);
+          if (applied) {
+            const userRows = await tx.query(
+              `SELECT _id, document FROM ${tx.collectionTable("users")} WHERE document->>'user_id' = $1 FOR UPDATE`,
+              [userId],
+            );
+            const userRow = userRows.rows[0];
+            if (userRow !== undefined) {
+              const userDoc = parseJson<Record<string, unknown>>(userRow.document, {});
+              const nextUser = {
+                ...userDoc,
+                career_points: Math.max(0, Number(userDoc.career_points ?? 0) + pointsDelta),
+                career_valid_predictions: Math.max(0, Number(userDoc.career_valid_predictions ?? 0) + validDelta),
+                career_wdl_hits: Math.max(0, Number(userDoc.career_wdl_hits ?? 0) + (wdlHit ? (nextEligibility === "cancelled_early_start" ? -1 : 1) : 0)),
+                career_exact_hits: Math.max(0, Number(userDoc.career_exact_hits ?? 0) + (exactHit ? (nextEligibility === "cancelled_early_start" ? -1 : 1) : 0)),
+                updated_at: input.now.toISOString(),
+              };
+              await tx.query(
+                `UPDATE ${tx.collectionTable("users")} SET document = $2::jsonb WHERE _id = $1`,
+                [userRow._id, JSON.stringify(nextUser)],
+              );
+            }
+          }
+        }
       }
-      return { ok: true, evidence_version: nextVersion, cancelled_count: cancelled };
+      const anchorRaw = doc.period_anchor_at ?? doc.kickoff_at ?? null;
+      let periodKey: string | null = null;
+      if (typeof anchorRaw === "string") {
+        const anchor = new Date(anchorRaw);
+        if (Number.isFinite(anchor.getTime())) {
+          const { calculatePeriodKey } = await import("../domain/time.js");
+          periodKey = calculatePeriodKey("week" as never, anchor);
+        }
+      }
+      return {
+        ok: true,
+        evidence_version: nextVersion,
+        cancelled_count: cancelled,
+        restored_count: restored,
+        affected_user_ids: [...affectedUsers],
+        period_key: periodKey,
+      };
     });
   }
 
@@ -944,8 +1148,15 @@ export class OpsStore {
 
   async closeRiskWindows(now: Date): Promise<Array<{ match_id: string; window_id: string; original_deadline_at: Date }>> {
     const result = await this.query(
-      `UPDATE ${this.table("prediction_risk")} SET closed_at = $1
-       WHERE closed_at IS NULL
+      `UPDATE ${this.table("prediction_risk")} pr SET closed_at = $1
+       WHERE pr.closed_at IS NULL
+         AND pr.original_deadline_at <= $1
+         AND EXISTS (
+           SELECT 1 FROM ${this.collectionTable("matches")} m
+           WHERE m.document->>'match_id' = pr.match_id::text
+             AND m.document->>'last_valid_observed_at' IS NOT NULL
+             AND (m.document->>'last_valid_observed_at')::timestamptz >= pr.opened_at
+         )
        RETURNING match_id, window_id, original_deadline_at`,
       [now],
     );

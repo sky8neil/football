@@ -438,7 +438,9 @@ export class ProviderBudget {
       }
     }
     if (leagueId) {
-      for (let i = 0; i < n; i += 1) await this.store.reserve(dayBucket(source, now, leagueId), Number.MAX_SAFE_INTEGER, now);
+      const leagueDay = dayBucket(source, now, leagueId);
+      for (let i = 0; i < n; i += 1) await this.store.reserve(leagueDay, Number.MAX_SAFE_INTEGER, now);
+      buckets.push(leagueDay);
     }
     const currentObservation = this.observedRemaining.get(stateKey);
     if (currentObservation && now.getTime() < currentObservation.reset_at) currentObservation.count -= n;
@@ -446,11 +448,78 @@ export class ProviderBudget {
   }
 
   async releaseRemote(buckets: readonly ProviderUsageBucket[], units: number): Promise<void> {
-    let remaining = Math.max(0, Math.floor(units));
+    const count = Math.max(0, Math.floor(units));
     for (const bucket of buckets) {
-      if (remaining <= 0) break;
-      await this.store.release(bucket);
-      remaining -= 1;
+      for (let i = 0; i < count; i += 1) await this.store.release(bucket);
     }
+  }
+
+  /** 计算远程任务当前可预留的 N 与拒绝原因（按窗口剩余额度取最小，上限 10）。 */
+  async remoteReservationPlan(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string,
+    leagueId: string | undefined,
+    maxUnits = 10,
+  ): Promise<{ units: number; reason?: string; retry_at?: Date }> {
+    const source = this.sources.get(sourceId);
+    if (source === undefined) return { units: 0, reason: "source_unconfigured" };
+    const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
+    if (key === undefined) return { units: 0, reason: "source_unconfigured" };
+    const stateKey = providerStateKey(sourceId, keyId);
+    const blocked = this.blockedUntil.get(stateKey);
+    if (blocked !== undefined && now.getTime() < blocked) return { units: 0, reason: "provider_cooldown", retry_at: new Date(blocked) };
+    const observation = this.observedRemaining.get(stateKey);
+    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count <= 0) {
+      return { units: 0, reason: "provider_quota", retry_at: new Date(observation.reset_at) };
+    }
+    const minute = minuteBucket(sourceId, now);
+    const keyMinute = sourceId === "fd" ? minuteBucket(sourceId, now, key.key_id) : minute;
+    const share = PRIORITY_SHARE[jobType];
+    const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
+    const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
+    const checks: Array<{ available: number; reason: string; retry_at: Date }> = [];
+    const minuteUsed = await this.store.read(minute);
+    checks.push({ available: source.max_per_minute - minuteUsed, reason: "minute_limit", retry_at: nextMinuteStart(now) });
+    if (keyMinute !== minute) {
+      const keyMinuteUsed = await this.store.read(keyMinute);
+      checks.push({ available: key.max_per_minute - keyMinuteUsed, reason: "minute_limit", retry_at: nextMinuteStart(now) });
+    }
+    if (source.hourly_cap !== null) {
+      const used = await this.store.read(hourBucket(sourceId, now));
+      checks.push({ available: Math.floor(source.hourly_cap * share) - used, reason: "hour_limit", retry_at: nextHourStart(now) });
+    }
+    if (dailyLimit > 0) {
+      const used = await this.store.read(dayBucket(source, now));
+      checks.push({ available: dailyLimit - used, reason: "day_limit", retry_at: nextDayStart(source, now) });
+      if (pool) {
+        const poolUsed = await this.store.read({ ...dayBucket(source, now), pool });
+        checks.push({ available: source.daily_cap - poolUsed, reason: "day_limit", retry_at: nextDayStart(source, now) });
+      }
+    }
+    if (source.monthly_cap !== null) {
+      const used = await this.store.read(monthBucket(sourceId, now));
+      checks.push({ available: Math.floor(source.monthly_cap * share) - used, reason: "month_limit", retry_at: nextMonthStart(now) });
+    }
+    let minAvailable = maxUnits;
+    let blockedCheck: { reason: string; retry_at: Date } | null = null;
+    for (const check of checks) {
+      if (check.available < minAvailable) {
+        minAvailable = check.available;
+        if (minAvailable <= 0) blockedCheck = check;
+      }
+    }
+    if (minAvailable <= 0) {
+      return {
+        units: 0,
+        reason: blockedCheck?.reason ?? "minute_limit",
+        ...(blockedCheck ? { retry_at: blockedCheck.retry_at } : {}),
+      };
+    }
+    const observationNow = this.observedRemaining.get(stateKey);
+    const observedRemaining = observationNow && now.getTime() < observationNow.reset_at ? observationNow.count : null;
+    const units = Math.max(1, Math.min(minAvailable, observedRemaining === null ? maxUnits : observedRemaining));
+    return { units };
   }
 }

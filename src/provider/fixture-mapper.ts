@@ -53,6 +53,7 @@ export interface NormalizedFixture {
   stoppageTime?: number | null;
   extraScore?: { home: number | null; away: number | null } | null;
   penaltyScore?: { home: number | null; away: number | null } | null;
+  actualStartEvidence?: import("./types.js").ActualStartEvidence | null;
 }
 
 export interface NormalizeFixtureResult {
@@ -484,6 +485,7 @@ export function normalizeFixture(
           : derivedDisplay.stoppage_time,
       extraScore: readScorePeriod(raw.score?.extratime),
       penaltyScore: readScorePeriod(raw.score?.penalty),
+      actualStartEvidence: raw.actual_start ?? null,
     },
     anomalies,
     entityFailed,

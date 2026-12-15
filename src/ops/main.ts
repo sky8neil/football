@@ -23,6 +23,14 @@ import { createPostgresPool, createPostgresAppRepository, createPostgresDocument
 import { createPostgresQueryFn } from "../infrastructure/postgres-document-db.js";
 import { createProviderFactory } from "../provider/provider-factory.js";
 import { createImmediateMatchSync } from "../application/manual-match-sync.js";
+import { RebuildUserStatsService } from "../application/stats-rebuild-service.js";
+import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
+import { PeriodType } from "../domain/enums.js";
+import { CollectorLedger } from "../provider/collector-ledger.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { collectClockOffset, evaluateClockOffset } from "./clock.js";
+import { checkTlsCertificate, urlHostPort } from "./tls-check.js";
 import { OPS_CONFIG_DEFAULTS as DEFAULTS } from "./config-defaults.js";
 
 export interface OpsDaemonOptions {
@@ -33,6 +41,7 @@ export interface OpsDaemonOptions {
   now?: () => Date;
   sendEmail?: EmailSender;
   recheckMatch?: (matchId: string) => Promise<void>;
+  rebuildAfterKickoff?: (input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>;
   instanceId?: string;
   bootId?: string;
   build?: string;
@@ -48,6 +57,7 @@ export class OpsDaemon {
   private readonly env: Record<string, string | undefined>;
   private readonly sendEmail: EmailSender | null;
   private readonly recheckMatch: ((matchId: string) => Promise<void>) | null;
+  private readonly rebuildAfterKickoff: ((input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>) | null;
   private readonly build: string;
   private config: OpsConfig = { ...OPS_CONFIG_DEFAULTS };
   private configVersion = 0;
@@ -55,6 +65,13 @@ export class OpsDaemon {
   private running = false;
   private busy = new Set<string>();
   private healthSeq = 0;
+  private lastProbeAt = 0;
+  private slowMode = false;
+  private lastSlowProbeAt = 0;
+  private regularTimedOut: Record<"B" | "C", boolean> = { B: false, C: false };
+  private lastClockCheck = 0;
+  private clockBadRounds = 0;
+  private readonly tlsCheckedAt = new Map<string, number>();
 
   constructor(options: OpsDaemonOptions) {
     this.store = options.store;
@@ -81,6 +98,7 @@ export class OpsDaemon {
       this.sendEmail = null;
     }
     this.recheckMatch = options.recheckMatch ?? null;
+    this.rebuildAfterKickoff = options.rebuildAfterKickoff ?? null;
   }
 
   async refreshConfig(): Promise<void> {
@@ -92,6 +110,34 @@ export class OpsDaemon {
 
   async heartbeat(): Promise<void> {
     const now = this.now();
+    let clockOffsetMs: number | null = null;
+    if (this.env.FOOTBALL_CLOCK_CHECK === "true" && now.getTime() - this.lastClockCheck >= 60_000) {
+      this.lastClockCheck = now.getTime();
+      try {
+        const exec = promisify(execFile);
+        const result = await collectClockOffset(async (cmd, args) => {
+          const output = await exec(cmd, args, { timeout: 2000 });
+          return String(output.stdout ?? "");
+        });
+        clockOffsetMs = result.offset_ms;
+        if (clockOffsetMs !== null) {
+          const evaluation = evaluateClockOffset(clockOffsetMs, this.clockBadRounds);
+          this.clockBadRounds = Math.abs(clockOffsetMs) > 1000 ? this.clockBadRounds + 1 : 0;
+          if (evaluation.alert) {
+            await this.store.createEventWithDeliveries({
+              kind: "clock_offset",
+              target: "A",
+              phase: evaluation.level,
+              severity: evaluation.level === "critical" ? "critical" : "warning",
+              summary: { node: "A", offset_ms: clockOffsetMs, level: evaluation.level, at: now.toISOString() },
+              channels: ["email", "telegram"],
+              destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+              now,
+            });
+          }
+        }
+      } catch { clockOffsetMs = null; }
+    }
     await this.store.upsertProcess({
       node: "A",
       role: "ops",
@@ -104,8 +150,47 @@ export class OpsDaemon {
       build: this.build,
       protocol: 1,
       config_digest: opsConfigDigest(this.config),
-      clock_offset_ms: 0,
+      clock_offset_ms: clockOffsetMs,
     });
+  }
+
+  private async checkCollectorTls(now: Date): Promise<void> {
+    if (this.env.FOOTBALL_TLS_CHECK !== "true") return;
+    for (const node of ["B", "C"] as const) {
+      const rawUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
+      if (!rawUrl) continue;
+      const target = urlHostPort(rawUrl);
+      if (target === null) continue;
+      const last = this.tlsCheckedAt.get(target.host) ?? 0;
+      if (now.getTime() - last < 86_400_000) continue;
+      this.tlsCheckedAt.set(target.host, now.getTime());
+      try {
+        const cert = await checkTlsCertificate(target.host, target.port, this.config.probe_timeout_s * 1000, now);
+        if (cert.severity !== null) {
+          await this.store.createEventWithDeliveries({
+            kind: "tls_expiry",
+            target: node,
+            phase: cert.severity,
+            severity: cert.severity === "critical" ? "critical" : "warning",
+            summary: { target: target.host, cert_serial: cert.serial, days_left: cert.days_left, at: now.toISOString() },
+            channels: ["email", "telegram"],
+            destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+            now,
+          });
+        }
+      } catch {
+        await this.store.createEventWithDeliveries({
+          kind: "node_isolated",
+          target: node,
+          phase: "tls_error",
+          severity: "error",
+          summary: { node, reason: "N_TLS_ERROR", at: now.toISOString() },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+          now,
+        });
+      }
+    }
   }
 
   private guard(key: string, fn: () => Promise<void>): void {
@@ -116,6 +201,15 @@ export class OpsDaemon {
     }).finally(() => {
       this.busy.delete(key);
     });
+  }
+
+  async prepare(): Promise<void> {
+    await this.refreshConfig();
+    await this.store.ensureRoute(this.configVersion);
+    const now = this.now();
+    await this.store.acquireRouteLease(this.instanceId, now, new Date(now.getTime() + 45_000));
+    await this.heartbeat();
+    await this.runDailyCheck();
   }
 
   start(): void {
@@ -151,7 +245,11 @@ export class OpsDaemon {
       this.log({ event: "ops_route_lease_busy", instance_id: leaseOwner });
       return;
     }
-    await this.probeNodes(now);
+    if (now.getTime() - this.lastProbeAt >= this.config.probe_interval_s * 1000) {
+      await this.probeNodes(now);
+      this.lastProbeAt = now.getTime();
+    }
+    await this.maybeRunSlowProbe(now);
     let refreshed = await this.store.getRoute();
     if (refreshed.config_version !== this.configVersion) {
       const updatedConfig = await this.store.updateRoute(
@@ -194,39 +292,35 @@ export class OpsDaemon {
       );
       if (updated !== null) {
         this.log({ event: "ops_route_switched", from: afterDrill.active_node, to: selection.node, reason: selection.reason, epoch: updated.epoch });
-        const event = await this.store.openEvent({
+        await this.store.createEventWithDeliveries({
           kind: "route_switched",
           target: selection.node,
           phase: "switched",
           severity: "warning",
           summary: { from: afterDrill.active_node, to: selection.node, reason: selection.reason, at: now.toISOString() },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(event, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       }
     }
     if (selection.node === null) {
-      const event = await this.store.openEvent({
+      await this.store.createEventWithDeliveries({
         kind: "both_unavailable",
         target: "collectors",
         phase: "unavailable",
         severity: "critical",
         summary: { reason: selection.reason, at: now.toISOString() },
+        channels: ["email", "telegram"],
+        destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
         now,
       });
-      await this.store.createDeliveries(event, ["email", "telegram"], {
-        email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-        telegram: "telegram",
-      }, now);
       const dueMatches = await this.store.findDueRiskMatches(now);
       const affected = dueMatches.filter((item) => item.prediction_deadline_at !== null && item.prediction_deadline_at.getTime() > now.getTime());
       for (const item of affected) {
         const opened = await this.store.upsertRiskWindow(item.match_id, item.prediction_deadline_at, now);
         if (!opened) continue;
-        const riskEvent = await this.store.openEvent({
+        await this.store.createEventWithDeliveries({
           kind: "prediction_risk",
           target: item.match_id,
           phase: "open",
@@ -238,30 +332,27 @@ export class OpsDaemon {
             action: "按原可信截止时间封盘，不自动重开",
             incident_id: item.match_id,
           },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(riskEvent, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       }
     } else {
       const closedRisks = await this.store.closeRiskWindows(now);
       if (closedRisks.length > 0) {
-        const recoverEvent = await this.store.openEvent({
+        await this.store.createEventWithDeliveries({
           kind: "risk_recovered",
           target: "prediction_risk",
           phase: "recovered",
           severity: "info",
           summary: { match_count: closedRisks.length, incident_id: closedRisks[0]!.window_id },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(recoverEvent, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       }
     }
+    await this.checkCollectorTls(now);
     await this.runAgeScan(now);
   }
 
@@ -303,37 +394,53 @@ export class OpsDaemon {
                 const bindings = await this.store.getKeyBindings();
                 const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
                 if (expected.size > 0) {
-                  const statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
-                    method: "GET",
-                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-                    redirect: "error",
-                  });
+                  const statusController = new AbortController();
+                  const statusTimer = setTimeout(() => statusController.abort(), this.config.probe_timeout_s * 1000);
+                  if (typeof statusTimer.unref === "function") statusTimer.unref();
+                  let statusResponse: Response;
+                  try {
+                    statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
+                      method: "GET",
+                      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                      signal: statusController.signal,
+                      redirect: "error",
+                    });
+                  } finally {
+                    clearTimeout(statusTimer);
+                  }
                   if (!statusResponse.ok) {
                     success = false;
                     errorSummary = { reason: "status_unavailable", status: statusResponse.status };
                   } else {
                     const status = await statusResponse.json() as { keys?: Array<{ key_ref?: string; fingerprint?: string }> };
+                    const reported = new Map<string, string>();
                     for (const key of status.keys ?? []) {
-                      if (typeof key.key_ref !== "string" || typeof key.fingerprint !== "string") continue;
-                      const expectedFp = expected.get(key.key_ref);
-                      if (expectedFp !== undefined && expectedFp !== key.fingerprint) {
-                        await this.store.upsertHealth({
-                          node,
-                          scope: `key:${key.key_ref}`,
-                          health: {
-                            node,
-                            state: "config_mismatch",
-                            failure_count: 0,
-                            healthy_since: null,
-                            blocked_until: null,
-                            trial_id: null,
-                            last_success: null,
-                            observed_at: now,
-                          },
-                          seq: Math.max(Date.now(), this.healthSeq + 1),
-                          last_error: { reason: "key_fingerprint_mismatch", key_ref: key.key_ref },
-                        });
+                      if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
+                        reported.set(key.key_ref, key.fingerprint);
                       }
+                    }
+                    for (const [keyRef, expectedFp] of expected) {
+                      const actualFp = reported.get(keyRef);
+                      const matched = actualFp !== undefined && actualFp === expectedFp;
+                      await this.store.upsertHealth({
+                        node,
+                        scope: `key:${keyRef}`,
+                        health: {
+                          node,
+                          state: matched ? "healthy" : "config_mismatch",
+                          failure_count: matched ? 0 : 1,
+                          healthy_since: matched ? now : null,
+                          blocked_until: null,
+                          trial_id: null,
+                          last_success: matched ? now : null,
+                          observed_at: now,
+                        },
+                        seq: Math.max(Date.now(), this.healthSeq + 1),
+                        last_error: matched ? null : {
+                          reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
+                          key_ref: keyRef,
+                        },
+                      });
                     }
                   }
                 }
@@ -345,17 +452,23 @@ export class OpsDaemon {
             clearTimeout(timer);
           }
         } catch (error) {
-          errorSummary = redactError(error);
+          const message = error instanceof Error ? error.message : String(error);
+          const aborted = error instanceof Error && (error.name === "AbortError" || /abort|timeout/i.test(message));
+          errorSummary = { ...redactError(error), ...(aborted ? { timeout: true, reason: "probe_timeout" } : {}) };
         }
       } else {
         errorSummary = { reason: "config_missing" };
       }
+      this.regularTimedOut[node] = !success && errorSummary !== null && (
+        String(errorSummary.reason ?? "").includes("timeout") || String(errorSummary.message ?? "").toLowerCase().includes("abort")
+      );
       const nextHealth = applyProbeOutcome({
-        health: existing,
+        health: { ...existing, slow_mode: success ? false : existing.slow_mode === true, slow_trial_ok: success ? false : existing.slow_trial_ok === true },
         success,
         now,
         config: this.config,
       });
+      if (success) this.slowMode = false;
       this.healthSeq = Math.max(this.healthSeq + 1, Date.now());
       await this.store.upsertHealth({
         node,
@@ -364,23 +477,85 @@ export class OpsDaemon {
         last_error: success ? null : errorSummary,
       });
       if (nextHealth.state === "isolated" && existing.state !== "isolated") {
-        const event = await this.store.openEvent({
+        await this.store.createEventWithDeliveries({
           kind: "node_isolated",
           target: node,
           phase: "isolated",
           severity: "error",
           summary: { node, reason: "probe_failures", at: now.toISOString() },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(event, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       }
       if (nextHealth.state === "healthy" && (existing.state === "isolated" || existing.state === "suspect")) {
         await this.store.resolveEvent("node_isolated", node, { node, at: now.toISOString() }, now);
       }
     }));
+  }
+
+  private async maybeRunSlowProbe(now: Date): Promise<void> {
+    const health = await this.store.getHealth();
+    const b = health.find((item) => item.node === "B");
+    const c = health.find((item) => item.node === "C");
+    const bothTimeout = this.regularTimedOut.B && this.regularTimedOut.C;
+    const noHealthy = (b === undefined || b.state !== "healthy") && (c === undefined || c.state !== "healthy");
+    if (!bothTimeout || !noHealthy) {
+      this.slowMode = false;
+      return;
+    }
+    if (now.getTime() - this.lastSlowProbeAt < 30_000) return;
+    this.lastSlowProbeAt = now.getTime();
+    this.slowMode = true;
+    for (const node of ["B", "C"] as const) {
+      if (!this.regularTimedOut[node]) continue;
+      const token = node === "B"
+        ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
+        : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
+      const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
+      if (!baseUrl || !token) continue;
+      let ok = false;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        if (typeof timer.unref === "function") timer.unref();
+        try {
+          const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const body = await response.json() as { ready?: boolean; node?: string };
+            ok = body.ready === true && body.node === node;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch { ok = false; }
+      if (ok) {
+        const current = (await this.store.getHealth(node))[0];
+        await this.store.upsertHealth({
+          node,
+          health: {
+            node,
+            state: "healthy",
+            failure_count: 0,
+            healthy_since: now,
+            consecutive_successes: 1,
+            blocked_until: null,
+            trial_id: `slow-${node}-${now.getTime()}`,
+            last_success: now,
+            observed_at: now,
+            slow_mode: true,
+            slow_trial_ok: false,
+          },
+          seq: Math.max(Date.now(), this.healthSeq + 1),
+          last_error: { reason: "slow_probe_success" },
+        });
+        break;
+      }
+    }
   }
 
   private async finishDrill(route: RouteState, commandId: string, reason: string): Promise<void> {
@@ -410,41 +585,50 @@ export class OpsDaemon {
   private async runAgeScan(now: Date): Promise<void> {
     const stale = await this.store.listStaleLiveMatches(now);
     for (const match of stale) {
-      if (match.last_valid_observed_at === null) continue;
-      const ageS = Math.max(0, Math.floor((now.getTime() - match.last_valid_observed_at.getTime()) / 1000));
+      const observedAt = match.last_valid_observed_at;
+      const ageS = observedAt !== null
+        ? Math.max(0, Math.floor((now.getTime() - observedAt.getTime()) / 1000))
+        : match.freshness_since !== null
+          ? Math.max(0, Math.floor((now.getTime() - match.freshness_since.getTime()) / 1000))
+          : 0;
+      if (observedAt !== null && ageS < this.config.freshness_t2_s) {
+        await this.store.resolveEvent("data_delayed", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
+        await this.store.resolveEvent("data_critical", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
+        continue;
+      }
+      if (observedAt === null && ageS < this.config.freshness_t2_s) {
+        continue;
+      }
       if (ageS >= this.config.freshness_t3_s) {
-        const event = await this.store.openEvent({
+        await this.store.resolveEvent("data_delayed", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
+        await this.store.createEventWithDeliveries({
           kind: "data_critical",
           target: match.match_id,
           phase: "critical",
           severity: "critical",
           summary: { age_s: ageS, threshold_s: this.config.freshness_t3_s, at: now.toISOString() },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(event, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       } else if (ageS >= this.config.freshness_t2_s) {
-        const event = await this.store.openEvent({
+        await this.store.createEventWithDeliveries({
           kind: "data_delayed",
           target: match.match_id,
           phase: "delayed",
           severity: "warning",
           summary: { age_s: ageS, threshold_s: this.config.freshness_t2_s, at: now.toISOString() },
+          channels: ["email", "telegram"],
+          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
           now,
         });
-        await this.store.createDeliveries(event, ["email", "telegram"], {
-          email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
-          telegram: "telegram",
-        }, now);
       }
     }
   }
 
   async runCommandOnce(): Promise<void> {
     const now = this.now();
-    const commands = await this.store.claimCommands(now, 5);
+    const commands = await this.store.claimCommands(now, 5, this.instanceId);
     for (const command of commands) {
       try {
         await this.executeCommand(command, now);
@@ -502,30 +686,38 @@ export class OpsDaemon {
       }
       case "probe": {
         const target = actionParams.node;
-        if (target === "all") await this.probeNodes(now);
-        else {
-          const health = await this.store.getHealth(target as CollectorNode);
-          const node = target as CollectorNode;
+        const probeOne = async (node: CollectorNode): Promise<boolean> => {
           const token = node === "B"
             ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
             : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
           const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
-          let success = false;
-          if (baseUrl && token) {
+          if (!baseUrl || !token) return false;
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), this.config.probe_timeout_s * 1000);
+            if (typeof timer.unref === "function") timer.unref();
             try {
               const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
                 method: "GET",
                 headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
               });
-              success = response.ok;
-            } catch {
-              success = false;
+              return response.ok;
+            } finally {
+              clearTimeout(timer);
             }
+          } catch {
+            return false;
           }
-          await this.store.finishCommand(command.command_id, success ? "succeeded" : "failed", { node, ready: success, previous: health[0]?.state ?? "unknown" });
+        };
+        if (target === "all") {
+          const [b, c] = await Promise.all([probeOne("B"), probeOne("C")]);
+          await this.store.finishCommand(command.command_id, b || c ? "succeeded" : "failed", { B: b, C: c, readonly: true });
           return;
         }
-        await this.store.finishCommand(command.command_id, "succeeded", { node: target });
+        const node = target as CollectorNode;
+        const success = await probeOne(node);
+        await this.store.finishCommand(command.command_id, success ? "succeeded" : "failed", { node, ready: success, readonly: true });
         return;
       }
       case "drill": {
@@ -599,8 +791,9 @@ export class OpsDaemon {
         return;
       }
       case "confirm_kickoff": {
+        const matchId = String(actionParams.match_id);
         const result = await this.store.confirmKickoff({
-          match_id: String(actionParams.match_id),
+          match_id: matchId,
           actual_start_at: new Date(String(actionParams.actual_utc)),
           timezone: String(actionParams.timezone),
           source: String(actionParams.evidence_source),
@@ -610,7 +803,43 @@ export class OpsDaemon {
           expected_version: Number(actionParams.expected_evidence_version),
           now,
         });
-        await this.store.finishCommand(command.command_id, result.ok ? "succeeded" : "failed", result as unknown as Record<string, unknown>);
+        if (!result.ok) {
+          await this.store.finishCommand(command.command_id, "failed", result as unknown as Record<string, unknown>);
+          return;
+        }
+        try {
+          if (this.rebuildAfterKickoff !== null) {
+            await this.rebuildAfterKickoff({
+              match_id: matchId,
+              affected_user_ids: result.affected_user_ids ?? [],
+              period_key: result.period_key ?? null,
+            });
+          }
+          await this.store.setEligibilityState(matchId, "clear", result.evidence_version);
+        } catch (error) {
+          await this.store.finishCommand(command.command_id, "failed", { error: redactError(error), evidence_version: result.evidence_version });
+          return;
+        }
+        const event = await this.store.createEventWithDeliveries({
+          kind: "early_start_cancelled",
+          target: matchId,
+          phase: "cancelled",
+          severity: "warning",
+          summary: {
+            match_id: matchId,
+            cancelled_count: result.cancelled_count ?? 0,
+            actual_start_at: String(actionParams.actual_utc),
+            incident_id: matchId,
+          },
+          channels: ["email", "telegram"],
+          destinations: {
+            email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
+            telegram: "telegram",
+          },
+          now,
+        });
+        void event;
+        await this.store.finishCommand(command.command_id, "succeeded", result as unknown as Record<string, unknown>);
         return;
       }
       case "test_delivery": {
@@ -662,9 +891,8 @@ export class OpsDaemon {
   }
 
   private async deliverOne(delivery: OpsDeliveryRow, now: Date): Promise<void> {
-    const events = await this.store.listEvents(200);
-    const event = events.find((item) => item.event_id === delivery.event_id);
-    if (event === undefined) {
+    const event = await this.store.getEvent(delivery.event_id);
+    if (event === undefined || event === null) {
       await this.store.finishDelivery({
         event_id: delivery.event_id,
         phase_seq: delivery.phase_seq,
@@ -675,7 +903,10 @@ export class OpsDaemon {
       });
       return;
     }
-    const template = NOTIFY_TEMPLATES[event.kind] !== undefined ? event.kind : "recovery";
+    const recovered = event.resolved_at !== null;
+    const template = recovered
+      ? "recovery"
+      : NOTIFY_TEMPLATES[event.kind] !== undefined ? event.kind : "recovery";
     const templateDef = NOTIFY_TEMPLATES[template]!;
     const params: Record<string, unknown> = {};
     for (const field of templateDef.fields) {
@@ -704,7 +935,7 @@ export class OpsDaemon {
         });
       } else {
         await this.deliverTelegram({
-          delivery_id: `${delivery.event_id}:${delivery.phase_seq}`,
+          delivery_id: delivery.delivery_id,
           template,
           params,
           expires_at: new Date(now.getTime() + 5 * 60_000).toISOString(),
@@ -720,13 +951,22 @@ export class OpsDaemon {
     } catch (error) {
       const tries = delivery.tries + 1;
       const permanent = tries >= 4;
+      if (permanent && delivery.channel === "telegram" && this.sendEmail !== null) {
+        try {
+          await this.sendEmail({
+            to: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email",
+            subject: "Football Telegram 投递失败告警",
+            text: `event_id=${delivery.event_id} 渠道 telegram 重试 4 次失败，请检查 Bot 配置`,
+          });
+        } catch { /* 防递归，忽略 */ }
+      }
       await this.store.finishDelivery({
         event_id: delivery.event_id,
         phase_seq: delivery.phase_seq,
         channel: delivery.channel,
         owner: this.instanceId,
-        status: "failed",
-        next_at: new Date(now.getTime() + retryDelayMs(tries) + (permanent ? 86_400_000 : 0)),
+        status: permanent ? "exhausted" : "failed",
+        ...(permanent ? {} : { next_at: new Date(now.getTime() + retryDelayMs(tries)) }),
         error: redactError(error),
       });
     }
@@ -738,29 +978,35 @@ export class OpsDaemon {
     for (const node of order) {
       const baseUrl = node === "C" ? this.env.COLLECTOR_C_URL : this.env.COLLECTOR_B_URL;
       const token = node === "C"
-        ? (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "")
-        : (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "");
+        ? (this.env.RELAY_C_TOKEN ?? "")
+        : (this.env.RELAY_B_TOKEN ?? "");
       if (!baseUrl || !token) continue;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      if (typeof timer.unref === "function") timer.unref();
+      let response: Response;
       try {
-        const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/notify`, {
+        response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/notify`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify(envelope),
+          signal: controller.signal,
           redirect: "error",
         });
-        if (response.status === 200) return;
-        if ([400, 401, 403, 422, 429, 503].includes(response.status)) {
-          lastError = new Error(`relay ${node} rejected with ${response.status}`);
-          continue;
-        }
-        throw new Error(`relay ${node} unknown result ${response.status}`);
       } catch (error) {
         lastError = error;
-        const message = error instanceof Error ? error.message : String(error);
-        if (/unknown result|abort|timeout|ECONN|fetch failed/i.test(message)) {
-          throw error;
-        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
       }
+      if (response.status === 200) return;
+      let body: { execution?: string } | null = null;
+      try { body = await response.json() as { execution?: string }; } catch { body = null; }
+      if ([400, 401, 403, 422, 429, 503].includes(response.status) && body?.execution === "none") {
+        lastError = new Error(`relay ${node} rejected with ${response.status}`);
+        continue;
+      }
+      throw new Error(`relay ${node} unknown result ${response.status}`);
     }
     throw lastError;
   }
@@ -773,6 +1019,10 @@ export class OpsDaemon {
     if (hour < 9) return;
     const prev = new Date(beijing.getTime() - 86_400_000);
     const reportDate = prev.toISOString().slice(0, 10);
+    if (await this.store.getDaily(reportDate) !== null) return;
+    const dayStartBj = new Date(Date.UTC(prev.getUTCFullYear(), prev.getUTCMonth(), prev.getUTCDate()) - 8 * 3600_000);
+    const dayEndBj = new Date(dayStartBj.getTime() + 86_400_000);
+    const stats = await this.store.dailyTaskStats(dayStartBj, dayEndBj);
     const raw = await this.store.getStatusRaw();
     const snapshot = {
       generated_at: now.toISOString(),
@@ -780,22 +1030,26 @@ export class OpsDaemon {
       config_version: raw.config.version,
       events: raw.events.length,
       backups: raw.backups.map((item) => ({ target: item.target, recoverable_at: item.recoverable_at?.toISOString() ?? null })),
-      success_rate: null,
-      samples: 0,
-      note: "无样本",
+      success_rate: stats.success_rate,
+      samples: stats.total,
+      note: stats.total === 0 ? "无样本" : null,
     };
-    const event = await this.store.openEvent({
-      kind: "daily_report",
-      target: reportDate,
-      phase: "daily",
-      severity: "info",
-      summary: { report_date: reportDate, snapshot, delayed: hour !== 9 || minute !== 0 },
-      now,
+    const delayed = hour > 9 || minute >= 5;
+    await this.store.withTransaction(async (tx) => {
+      if (await tx.getDaily(reportDate) !== null) return;
+      const event = await tx.openEvent({
+        kind: "daily_report",
+        target: reportDate,
+        phase: "daily",
+        severity: "info",
+        summary: { report_date: reportDate, snapshot, delayed },
+        now,
+      });
+      const inserted = await tx.insertDaily(reportDate, event.event_id, snapshot);
+      if (inserted) {
+        await tx.createDeliveries(event, ["telegram"], { telegram: "telegram" }, now);
+      }
     });
-    const inserted = await this.store.insertDaily(reportDate, event.event_id, snapshot);
-    if (inserted) {
-      await this.store.createDeliveries(event, ["telegram"], { telegram: "telegram" }, now);
-    }
   }
 }
 
@@ -814,6 +1068,7 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   const pool = createPostgresPool(databaseUrl, { ...env, FOOTBALL_PG_POOL_MAX: env.FOOTBALL_PG_POOL_MAX ?? "3" });
   const query = createPostgresQueryFn(pool);
   const store = new OpsStore(query, schema, namespace);
+  const ledger = new CollectorLedger(query, schema);
   await store.ensureRoute();
   const postgres = { database_url: databaseUrl, database_schema: schema, resource_namespace: namespace };
   const db = createPostgresDocumentDbFromPool(pool, postgres);
@@ -825,11 +1080,24 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
     providerLeagueRefs: provider.providerSources.league_refs,
     log: (entry) => console.log(JSON.stringify(entry)),
   });
+  const statsRebuild = new RebuildUserStatsService(repo, null);
+  const rankingRebuild = new RebuildPeriodRankingsService(repo);
+  await ledger.reconcileExpiredAttempts(new Date());
   const daemon = new OpsDaemon({
     store,
     env,
     recheckMatch: async (matchId) => { await syncMatchNow(matchId, new Date()); },
+    rebuildAfterKickoff: async ({ affected_user_ids, period_key }) => {
+      const now = new Date();
+      for (const userId of affected_user_ids) {
+        await statsRebuild.rebuildUserStats(userId, now);
+      }
+      if (period_key !== null) {
+        await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now);
+      }
+    },
   });
+  await daemon.prepare();
   daemon.start();
   console.log(JSON.stringify({ event: "ops_started", instance_id: daemon.instanceId, build: daemon["build"] }));
   return {

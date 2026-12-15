@@ -10,6 +10,7 @@ import {
 } from "./match-poll-scheduler.js";
 import { advanceLiveState, derivePeriodStartedAt, isLiveKickoffAllowed, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
+import { resolveActualStartFields } from "../domain/actual-start.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
 const MANUAL_OBSERVATION_POLL_MS = 3 * 60_000;
@@ -233,11 +234,13 @@ async function applyManualControlObservation(
   }
 
   fields.manual_poll_unchanged_count = unchangedCount;
-  fields.last_request_at = now;
+  const mono = (previous: Date | null | undefined): Date =>
+    previous !== null && previous !== undefined && previous.getTime() > now.getTime() ? previous : now;
+  fields.last_request_at = mono(match.last_request_at);
   if (success) {
-    fields.last_success_at = now;
-    fields.last_valid_observed_at = now;
-    if (snapshot !== null) fields.last_data_changed_at = now;
+    fields.last_success_at = mono(match.last_success_at);
+    fields.last_valid_observed_at = mono(match.last_valid_observed_at);
+    if (snapshot !== null) fields.last_data_changed_at = mono(match.last_data_changed_at);
   }
   const kickoffForClamp = snapshot?.kickoff_at ?? previous?.kickoff_at ?? null;
   const nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
@@ -273,6 +276,15 @@ export async function applyMatchPollSchedule(
   }
   if ("finish_first_snapshot" in change) {
     fields.finish_first_snapshot = change.finish_first_snapshot;
+  }
+
+  if (observed?.actual_start_evidence != null) {
+    const actual = resolveActualStartFields(match, observed.actual_start_evidence, now);
+    if (actual.status === "confirmed") {
+      Object.assign(fields, actual.fields);
+    } else if (actual.status === "pending") {
+      fields.eligibility_state = "pending";
+    }
   }
 
   if (applyAutoKickoffSync(match, observed, now, fields)) {
@@ -351,17 +363,19 @@ export async function applyMatchPollSchedule(
     }
   }
 
-  fields.last_request_at = now;
+  const mono = (previous: Date | null | undefined): Date =>
+    previous !== null && previous !== undefined && previous.getTime() > now.getTime() ? previous : now;
+  fields.last_request_at = mono(match.last_request_at);
   if (observed !== null && observed.primary_failure == null) {
-    fields.last_success_at = now;
-    fields.last_valid_observed_at = now;
+    fields.last_success_at = mono(match.last_success_at);
+    fields.last_valid_observed_at = mono(match.last_valid_observed_at);
   }
   if (Object.keys(fields).length === 0) return change;
 
   const businessFieldsChanged = Object.keys(fields).some((key) =>
     !["last_request_at", "last_success_at", "last_valid_observed_at", "last_data_changed_at", "last_polled_at", "next_poll_at"].includes(key));
   if (observed !== null && observed.primary_failure == null && businessFieldsChanged) {
-    fields.last_data_changed_at = now;
+    fields.last_data_changed_at = mono(match.last_data_changed_at);
   }
   await persistMatchFields(repo, match.match_id, match, fields, now);
   return change;

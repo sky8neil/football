@@ -496,3 +496,8 @@ th {
   border-left-color: var(--warn-text);
   background: var(--warn-bg);
 }
+
+.ops-section { margin-top: 12px; }
+.subnav { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.subnav .btn.active { border-color: var(--accent, #2563eb); font-weight: 600; }
+#ops-overview-json, #ops-commands-json, #ops-notify-json, #ops-config-json { max-height: 360px; overflow: auto; }

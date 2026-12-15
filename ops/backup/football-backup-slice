@@ -1,0 +1,7 @@
+[Unit]
+Description=Football backup resource slice (total 256M)
+
+[Slice]
+MemoryMax=256M
+CPUQuota=50%
+IOWeight=10

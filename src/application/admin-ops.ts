@@ -170,18 +170,47 @@ export class AdminOpsService {
   }
 
   async submitCommand(rawBody: unknown, actor: string): Promise<{ command_id: string; status: string; replay: boolean }> {
-    const command = this.validateCommandBody(rawBody);
+    const auditReject = async (error: unknown, parsed: Partial<OpsCommandRequest> | null): Promise<never> => {
+      if (parsed !== null && typeof parsed.command_id === "string" && /^[0-9a-f-]{36}$/i.test(parsed.command_id)
+        && typeof parsed.action === "string" && typeof parsed.reason === "string") {
+        try {
+          const payloadHash = createHash("sha256").update(JSON.stringify(rawBody)).digest("hex");
+          await this.store.insertFailedCommand({
+            command_id: parsed.command_id,
+            actor,
+            payload_hash: payloadHash,
+            action: parsed.action,
+            reason: parsed.reason,
+            before: null,
+            error: { code: error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "REJECTED" },
+          });
+        } catch { /* audit best effort */ }
+      }
+      throw error;
+    };
+    let command: OpsCommandRequest;
+    try {
+      command = this.validateCommandBody(rawBody);
+    } catch (error) {
+      const raw = typeof rawBody === "object" && rawBody !== null ? rawBody as Record<string, unknown> : {};
+      return auditReject(error, {
+        command_id: typeof raw.command_id === "string" ? raw.command_id : undefined,
+        action: typeof raw.action === "string" ? raw.action as OpsAction : undefined,
+        reason: typeof raw.reason === "string" ? raw.reason : undefined,
+      } as Partial<OpsCommandRequest>);
+    }
     const latest = await this.store.getLatestConfig();
     if (command.expected_version !== latest.version) {
-      throw conflictError("CONFIG_VERSION_CONFLICT", "当前配置版本不符");
+      return auditReject(conflictError("CONFIG_VERSION_CONFLICT", "当前配置版本不符"), command);
     }
     const now = this.now();
     if (command.action === "test_delivery") {
       const last = this.testDeliveryAt.get(actor) ?? 0;
-      if (now.getTime() - last < 60_000) {
-        const error = conflictError("RATE_LIMITED", "每管理员每分钟仅可测试一次");
-        (error as { status?: number }).status = 429;
-        throw error;
+      const recentInDb = typeof this.store.hasRecentTestDelivery === "function"
+        ? await this.store.hasRecentTestDelivery(actor, new Date(now.getTime() - 60_000))
+        : false;
+      if (now.getTime() - last < 60_000 || recentInDb) {
+        return auditReject(conflictError("RATE_LIMITED", "每管理员每分钟仅可测试一次"), command);
       }
     }
     if (command.action === "set_node" && command.params.enabled === false) {
@@ -189,25 +218,26 @@ export class AdminOpsService {
       const health = await this.store.getHealth();
       const other = target === "B" ? "C" : "B";
       const otherHealth = health.find((item) => item.node === other);
-      if (otherHealth === undefined || otherHealth.state === "disabled" || otherHealth.state === "isolated") {
-        throw validationError("最后一个可用节点禁止手工停用");
+      if (otherHealth === undefined || otherHealth.state !== "healthy"
+        || (otherHealth.blocked_until !== null && now < otherHealth.blocked_until)) {
+        return auditReject(validationError("最后一个可用节点禁止手工停用"), command);
       }
     }
     if (command.action === "drill") {
       const route = await this.store.getRoute();
       if (route.drill_state !== null && now < new Date(route.drill_state.until)) {
-        throw conflictError("DRILL_ALREADY_ACTIVE", "已有演练进行中");
+        return auditReject(conflictError("DRILL_ALREADY_ACTIVE", "已有演练进行中"), command);
       }
     }
     if (command.action === "rollback_config") {
       const version = command.params.version as number;
       const row = await this.store.getConfigVersion(version);
-      if (row === null) throw validationError("指定配置版本不存在");
+      if (row === null) return auditReject(validationError("指定配置版本不存在"), command);
     }
     if (command.action === "patch_config") {
       const patch = command.params.config as Record<string, unknown>;
       const result = validateOpsConfigPatch(patch, latest.body);
-      if (!result.ok) throw validationError(result.errors.join("; "));
+      if (!result.ok) return auditReject(validationError(result.errors.join("; ")), command);
     }
     const payload = {
       action: command.action,
@@ -268,6 +298,15 @@ export class AdminOpsService {
       ? String(last.created_at ?? last.opened_at ?? last.next_at ?? "")
       : null;
     return { items, next_cursor: next && next.length > 0 ? next : null };
+  }
+
+  async getFreshnessThresholds(): Promise<{ t1: number; t2: number; t3: number }> {
+    const latest = await this.store.getLatestConfig();
+    return {
+      t1: latest.body.freshness_t1_s,
+      t2: latest.body.freshness_t2_s,
+      t3: latest.body.freshness_t3_s,
+    };
   }
 
   async getStatus(): Promise<Record<string, unknown>> {

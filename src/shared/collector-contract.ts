@@ -194,7 +194,7 @@ export function validateCollectorRequest(input: unknown): CollectorValidation<Co
     "cursor", "budget_ms", "max_calls", "job", "query",
   ]);
   for (const key of Object.keys(input)) if (!allowed.has(key)) push(key, "unknown field");
-  if (input.protocol !== COLLECTOR_PROTOCOL_VERSION) push("protocol", "unsupported protocol");
+  if (typeof input.protocol !== "number" || !Number.isInteger(input.protocol)) push("protocol", "must be integer");
   if (!isUuidV4(input.request_id)) push("request_id", "must be UUID v4");
   if (!isUuidV4(input.attempt_id)) push("attempt_id", "must be UUID v4");
   if (input.node !== "B" && input.node !== "C") push("node", "must be B or C");
@@ -251,7 +251,11 @@ export function validateCollectorRequest(input: unknown): CollectorValidation<Co
     if (!isRecord(q.league) || typeof q.event_id !== "string") push("query", "match requires league and event_id");
   } else if (job === "fixtures" || job === "live" || job === "verify") {
     if (!isRecord(q.league)) push("query.league", "required");
-    if (q.mode !== "season" && q.mode !== "range") push("query.mode", "must be season or range");
+    if (q.event_id !== undefined) {
+      if (typeof q.event_id !== "string" || q.event_id.length === 0) push("query.event_id", "must be non-empty string");
+    } else if (q.mode !== "season" && q.mode !== "range") {
+      push("query.mode", "must be season or range");
+    }
   }
   return issues.length === 0
     ? { ok: true, value: input as unknown as CollectorRequest }
@@ -284,7 +288,7 @@ export function validateCollectorResponse(input: unknown): CollectorValidation<C
   const issues: CollectorValidationIssue[] = [];
   if (!isRecord(input)) return { ok: false, issues: [{ path: "$", message: "response must be an object" }] };
   const push = (path: string, message: string) => issues.push({ path, message });
-  if (input.protocol !== COLLECTOR_PROTOCOL_VERSION) push("protocol", "unsupported protocol");
+  if (typeof input.protocol !== "number" || !Number.isInteger(input.protocol)) push("protocol", "must be integer");
   if (!isUuidV4(input.request_id)) push("request_id", "must be UUID v4");
   if (!isUuidV4(input.attempt_id)) push("attempt_id", "must be UUID v4");
   if (input.node !== "B" && input.node !== "C") push("node", "must be B or C");

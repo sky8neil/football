@@ -78,7 +78,7 @@ export function computeFreshness(input: FreshnessInput): FreshnessResult {
       freshness: "no_observation",
       age_s: null,
       show_delayed_notice: elapsed >= thresholds.t2,
-      upgrade_admin_alert: false,
+      upgrade_admin_alert: elapsed >= thresholds.t3,
     };
   }
   const age = Math.max(0, Math.floor((now.getTime() - observed.getTime()) / 1000));

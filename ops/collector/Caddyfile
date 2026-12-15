@@ -1,5 +1,4 @@
 # B/C collector Caddyfile. Replace collector.example.com and A_EGRESS_IP.
-# Only A's fixed egress IP may reach internal collector/notify endpoints.
 collector.example.com {
 	request_body {
 		max_size 64KB
@@ -11,25 +10,31 @@ collector.example.com {
 		>X-Frame-Options DENY
 	}
 
-	@from_a remote_ip A_EGRESS_IP
+	# /healthz 仅本机回环可用，外部返回 404。
+	@healthz_denied {
+		path /healthz
+		not remote_ip 127.0.0.1 ::1
+	}
+	respond @healthz_denied 404
 	@healthz path /healthz
 	handle @healthz {
 		reverse_proxy 127.0.0.1:8790
 	}
 
+	# 仅 A 的固定出口 IP 可访问内部接口。
+	@denied {
+		path /readyz /internal/v1/*
+		not remote_ip A_EGRESS_IP
+	}
+	respond @denied 403
+
 	@notify path /internal/v1/notify
 	handle @notify {
-		@denied not @from_a
-		respond @denied 403
 		reverse_proxy 127.0.0.1:8791
 	}
 
-	@internal {
-		path /readyz /internal/v1/*
-	}
+	@internal path /readyz /internal/v1/*
 	handle @internal {
-		@denied not @from_a
-		respond @denied 403
 		reverse_proxy 127.0.0.1:8790
 	}
 

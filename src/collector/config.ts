@@ -17,16 +17,6 @@ export interface CollectorConfig {
   maxConcurrent: number;
   maxRequestBytes: number;
   maxResponseBytes: number;
-  telegramBotToken: string | null;
-  telegramChatId: string | null;
-  email: {
-    host: string | null;
-    port: number;
-    from: string | null;
-    to: string | null;
-    user: string | null;
-    pass: string | null;
-  };
 }
 
 function required(value: string | undefined, message: string): string {
@@ -63,18 +53,20 @@ export function loadCollectorConfig(env: Record<string, string | undefined>): Co
       }
     }
   }
-  const upstreamTimeoutMs = positiveInt(
+  const upstreamTimeoutS = positiveInt(
     env.COLLECTOR_UPSTREAM_TIMEOUT_S ?? env.FOOTBALL_COLLECTOR_UPSTREAM_TIMEOUT_S,
-    OPS_CONFIG_DEFAULTS.upstream_timeout_s * 1000,
-    1000,
-    10_000,
+    OPS_CONFIG_DEFAULTS.upstream_timeout_s,
+    3,
+    10,
   );
-  const connectTimeoutMs = positiveInt(
+  const connectTimeoutS = positiveInt(
     env.COLLECTOR_CONNECT_TIMEOUT_S,
-    OPS_CONFIG_DEFAULTS.connect_timeout_s * 1000,
-    1000,
-    5000,
+    OPS_CONFIG_DEFAULTS.connect_timeout_s,
+    1,
+    5,
   );
+  const upstreamTimeoutMs = upstreamTimeoutS * 1000;
+  const connectTimeoutMs = connectTimeoutS * 1000;
   return {
     node: nodeRaw,
     host: env.COLLECTOR_HOST?.trim() || "127.0.0.1",
@@ -89,16 +81,6 @@ export function loadCollectorConfig(env: Record<string, string | undefined>): Co
     maxConcurrent: positiveInt(env.COLLECTOR_MAX_CONCURRENT, OPS_CONFIG_DEFAULTS.concurrency, 1, 3),
     maxRequestBytes: 64 * 1024,
     maxResponseBytes: 8 * 1024 * 1024,
-    telegramBotToken: env.TELEGRAM_BOT_TOKEN?.trim() || null,
-    telegramChatId: env.TELEGRAM_CHAT_ID?.trim() || null,
-    email: {
-      host: env.COLLECTOR_SMTP_HOST?.trim() || env.FOOTBALL_SMTP_HOST?.trim() || null,
-      port: positiveInt(env.COLLECTOR_SMTP_PORT ?? env.FOOTBALL_SMTP_PORT, 587, 1, 65535),
-      from: env.COLLECTOR_MAIL_FROM?.trim() || env.FOOTBALL_MAIL_FROM?.trim() || null,
-      to: env.COLLECTOR_MAIL_TO?.trim() || env.FOOTBALL_ALERT_RECIPIENT?.trim() || null,
-      user: env.COLLECTOR_SMTP_USER?.trim() || env.FOOTBALL_SMTP_USER?.trim() || null,
-      pass: env.COLLECTOR_SMTP_PASS?.trim() || env.FOOTBALL_SMTP_PASS?.trim() || null,
-    },
   };
 }
 

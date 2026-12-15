@@ -444,6 +444,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       protocol: 1,
     }).catch(() => undefined).finally(() => {
       heartbeatActive = false;
+      if (!stopping) heartbeatTimer = setTimer(sendHeartbeat, 15_000);
     });
   };
   if (handle?.heartbeatProcess !== undefined) {

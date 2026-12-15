@@ -6,6 +6,8 @@ import { ProviderBudget } from "./budget.js";
 import { ProviderRegistry, type ProviderRegistryClient } from "./registry.js";
 import { loadProviderSources, type ProviderSourcesConfig } from "./sources.js";
 import { RemoteCollectorClient } from "./remote-client.js";
+import type { CollectorLedger } from "./collector-ledger.js";
+import type { CollectorNode } from "../shared/collector-contract.js";
 
 export interface ProviderFactoryInput {
   env: Record<string, string | undefined>;
@@ -13,6 +15,9 @@ export interface ProviderFactoryInput {
   namespace: string;
   log?: (entry: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
+  selectNode?: () => Promise<CollectorNode> | CollectorNode;
+  ledger?: CollectorLedger;
+  approvedKeyFingerprints?: Readonly<Record<string, string>>;
 }
 
 export interface ProviderFactoryResult {
@@ -30,6 +35,14 @@ export interface ProviderFactoryResult {
 export function createProviderFactory(input: ProviderFactoryInput): ProviderFactoryResult {
   const logger = input.log ?? ((entry: Record<string, unknown>) => console.log(JSON.stringify(entry)));
   const providerSources = loadProviderSources(input.env);
+  if (providerSources.remote === true && input.approvedKeyFingerprints !== undefined) {
+    for (const source of providerSources.sources) {
+      for (const key of source.api_keys) {
+        const approved = input.approvedKeyFingerprints[key.key_id];
+        if (approved !== undefined) key.approved_fingerprint = approved;
+      }
+    }
+  }
   const providerBudget = new ProviderBudget(
     providerSources.sources,
     new CloudBaseProviderUsageStore(input.db, input.namespace),
@@ -38,6 +51,8 @@ export function createProviderFactory(input: ProviderFactoryInput): ProviderFact
   const remoteClient = providerSources.remote === true
     ? RemoteCollectorClient.fromEnv(input.env, {
         ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        ...(input.selectNode ? { selectNode: input.selectNode } : {}),
+        ...(input.ledger ? { ledger: input.ledger } : {}),
       })
     : null;
   const providerRegistry = new ProviderRegistry({

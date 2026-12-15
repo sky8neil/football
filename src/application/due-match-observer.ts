@@ -104,6 +104,7 @@ function toPollObservation(
     penalty_away_score: fixture.penaltyScore?.away ?? null,
     primary_failure: null,
     fallback_source: fallbackSource,
+    actual_start_evidence: fixture.actualStartEvidence ?? null,
     raw,
   };
 }

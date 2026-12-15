@@ -39,6 +39,7 @@ import {
 import { assertValidServerNow } from "./period-finalize.js";
 import { rebuildSettlementWeekRanks } from "./settlement-item-application-service.js";
 import { prepareSettlementItems } from "./settlement-item-preparation.js";
+import { assertMatchEligibleForSettlement } from "./settlement-eligibility.js";
 
 export interface SettlementItemWorkerContext {
   tx: UnitOfWork;
@@ -133,6 +134,9 @@ export async function transitionMatchSettlementStatus(
   const match = await tx.matches.findById(matchId);
   if (match === null) {
     throw notFoundError("MATCH");
+  }
+  if (to === SettlementStatus.Settling || to === SettlementStatus.Correcting) {
+    assertMatchEligibleForSettlement(match);
   }
   if (match.settlement_status === to) {
     return;

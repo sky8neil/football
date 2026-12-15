@@ -185,6 +185,7 @@ export function createJobsTickHandle(
       matchCursorSecret: config.match_cursor_secret,
       authSessions: vps.sessions,
       log,
+      providerFactory: vps.providerFactory,
     }),
     counter: counted.counter,
     heartbeatProcess: (input) => vps.heartbeatProcess(input),

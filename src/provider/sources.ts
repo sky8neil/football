@@ -33,6 +33,8 @@ export interface ProviderSourceKey {
   api_key: string;
   env_name: string;
   max_per_minute: number;
+  /** 远程模式：来自 ops_key_binding 核准指纹，不对空 api_key 计算。 */
+  approved_fingerprint?: string | null;
 }
 
 export interface ProviderSourceLeague {

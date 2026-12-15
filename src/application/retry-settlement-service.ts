@@ -41,6 +41,7 @@ import {
 import { assertValidServerNow } from "./period-finalize.js";
 import { rebuildSettlementWeekRanks } from "./settlement-item-application-service.js";
 import { prepareSettlementItems } from "./settlement-item-preparation.js";
+import { assertMatchEligibleForSettlement } from "./settlement-eligibility.js";
 
 /** 单个 settlement item 的领域应用动作（可注入；默认空实现）。 */
 export type RetrySettlementItemWorker = SettlementItemWorker;
@@ -175,6 +176,7 @@ export class RetrySettlementService {
           if (match === null) {
             throw notFoundError("MATCH");
           }
+          assertMatchEligibleForSettlement(match);
           if (
             (await tx.anomalies?.findOpenBlockingByMatch(settlement.match_id))
               ?.length

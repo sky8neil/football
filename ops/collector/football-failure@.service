@@ -3,4 +3,4 @@ Description=Record unit failure for %i
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/logger -t football-failure "host=%H unit=%i stage=failed"
+ExecStart=/usr/bin/logger -t football-failure "host=%H unit=%i result=${SERVICE_RESULT} exit=${EXIT_CODE} status=${EXIT_STATUS}"

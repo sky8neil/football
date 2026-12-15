@@ -30,3 +30,31 @@
 ## 验收与演练
 
 最低验收矩阵 T01–T21 见 `docs/DUAL_COLLECTOR_DEV_PLAN__v1.0.md` §9.2；每批运行 `npm run typecheck`、`npm run build`、`npm test`，并记录跳过的隔离 PG 集成项（缺少 PG 环境不得记为通过）。
+
+
+## 实操命令清单
+
+```bash
+# A：校验迁移并应用（生产需 --allow-prod）
+node scripts/vps-db.mjs --validate --namespace football_prod --schema football_prod
+node scripts/vps-db.mjs --plan --namespace football_prod --schema football_prod
+node scripts/vps-db.mjs --apply --allow-prod --namespace football_prod --schema football_prod
+
+# A：安装并校验单元
+sudo systemctl daemon-reload
+systemd-analyze verify /etc/systemd/system/football-*.service /etc/systemd/system/football-*.timer
+sudo systemctl enable --now football-ops.service football-watchdog.timer
+sudo systemctl status football-api football-worker football-ops football-watchdog.timer --no-pager
+
+# B/C：Caddy 与采集/中继
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl restart caddy football-collector football-relay
+curl -sS -o /dev/null -w '%{http_code}\n' https://collector.example.com/healthz  # 外部应 404
+curl -sS -H "Authorization: Bearer $COLLECTOR_AUTH_TOKEN" https://collector.example.com/readyz
+
+# 备份：先本地基线再按目标启用，验证后看 backup_status
+sudo systemctl start football-backup-base.service
+sudo systemctl start football-backup-upload@cn.service football-backup-upload@overseas.service
+sudo systemctl start football-backup-verify.service
+psql "$FOOTBALL_DATABASE_URL" -c "SELECT target, enabled, base_id, recoverable_at, verified_at, last_error FROM football_prod.backup_status"
+```

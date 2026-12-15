@@ -1,9 +1,4 @@
-# Placeholder site fragment. Replace api.example.com before use.
-# Host-local Caddy must proxy to the API loopback listener in src/gateway/http.ts
-# (GATEWAY_LISTEN_HOST=127.0.0.1, GATEWAY_LISTEN_PORT=8787).
-# If Caddy runs in Docker, 127.0.0.1 inside the container is not the host;
-# use a reachable host/bridge address instead of copying this upstream.
-
+# Placeholder site fragment. Replace api.example.com, B_EGRESS_IP, C_EGRESS_IP before use.
 api.example.com {
 	request_body {
 		max_size 256KB
@@ -19,11 +14,13 @@ api.example.com {
 	respond @health 404
 
 	# B/C 反向探测 A 业务就绪；仅允许 B/C 固定出口，凭据在应用内校验。
+	@business_ready_denied {
+		path /internal/v1/business-ready
+		not remote_ip B_EGRESS_IP C_EGRESS_IP
+	}
+	respond @business_ready_denied 403
 	@business_ready path /internal/v1/business-ready
 	handle @business_ready {
-		@from_overseas remote_ip B_EGRESS_IP C_EGRESS_IP
-		@denied not @from_overseas
-		respond @denied 403
 		reverse_proxy 127.0.0.1:8787
 	}
 

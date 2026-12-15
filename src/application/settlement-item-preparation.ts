@@ -10,6 +10,7 @@ import type {
 } from "../domain/types.js";
 import type { UnitOfWork } from "../infrastructure/repositories.js";
 import { computeSettlementItemDelta } from "./settlement.js";
+import { assertMatchEligibleForSettlement } from "./settlement-eligibility.js";
 
 function invalidLedger(message: string): never {
   throw new DomainError("INVALID_LEDGER", message);
@@ -33,6 +34,7 @@ export async function prepareSettlementItems(
   }
 
   const match = await tx.matches.findById(settlement.match_id);
+  if (match !== null) assertMatchEligibleForSettlement(match);
   const canonicalId = match?.canonical_match_id ?? settlement.match_id;
   const predictions = await tx.predictions.findByCanonicalMatch(canonicalId);
   for (const prediction of predictions) {
@@ -40,6 +42,7 @@ export async function prepareSettlementItems(
       // 已取消资格：未入账预测直接排除，已入账贡献由 prediction_adjustment 账本冲回。
       continue;
     }
+    if (match !== null) assertMatchEligibleForSettlement(match, prediction);
     const existing = await tx.settlementItems.findBySettlementAndPrediction(
       settlement.settlement_id,
       prediction.prediction_id,

@@ -123,8 +123,9 @@ function presentItem(item) {
   const awayPresented = presentTeam(resolveHistoryTeam(item.away_team, item.away_team_id), leagueId);
   const leagueName = formatLeagueName(leagueId, item.competition_name, "比赛");
   const roundText = formatRound(item.round_id, item.league_id, item.stage, item.round_name);
-  const cancelled = item.match_status === "cancelled" || item.settlement_status === "voided";
-  const points = cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score} 分`;
+  const cancelledEarlyStart = item.eligibility === "cancelled_early_start";
+  const cancelled = item.match_status === "cancelled" || item.settlement_status === "voided" || cancelledEarlyStart;
+  const points = cancelledEarlyStart ? "已取消，提交时比赛已开赛" : cancelled ? "不计分" : item.match_score === null ? "待结算" : `+${item.match_score} 分`;
   const resultClass = cancelled || item.match_score === null
     ? "pending"
     : item.exact_hit === true
@@ -132,7 +133,7 @@ function presentItem(item) {
       : item.wdl_hit === true
         ? "hit"
         : "miss";
-  const resultText = cancelled
+  const resultText = cancelledEarlyStart ? "已取消，提交时比赛已开赛" : cancelled
     ? (item.match_status === "abandoned" ? "比赛腰斩 · 不计分" : "比赛取消 · 不计分")
     : item.exact_hit === true
       ? "精确命中"

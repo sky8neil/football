@@ -60,13 +60,17 @@ export class KeyPool {
   private fingerprintForKey(keyId: string): string | null {
     const key = this.keys.find((entry) => entry.key_id === keyId);
     if (key === undefined) return null;
-    if (this.source.remote && key.api_key.length === 0) return null;
+    if (this.source.remote && key.api_key.length === 0) {
+      return key.approved_fingerprint ?? null;
+    }
     return keyFingerprint(key.api_key);
   }
 
   private effectiveState(key: ProviderSourceKey, state: ProviderKeyState | undefined): ProviderKeyState | undefined {
     if (state === undefined) return undefined;
-    const currentFp = this.source.remote && key.api_key.length === 0 ? null : keyFingerprint(key.api_key);
+    const currentFp = this.source.remote && key.api_key.length === 0
+      ? (key.approved_fingerprint ?? null)
+      : keyFingerprint(key.api_key);
     if (currentFp !== null && state.key_fingerprint != null && state.key_fingerprint !== currentFp) {
       return undefined;
     }
@@ -127,7 +131,11 @@ export class KeyPool {
     const key = this.keys.find((entry) => entry.key_id === keyId);
     const rawPrevious = await this.store.get(keyId);
     const previous = key && rawPrevious ? this.effectiveState(key, rawPrevious) : rawPrevious ?? undefined;
-    const fp = key && !(this.source.remote && key.api_key.length === 0) ? keyFingerprint(key.api_key) : null;
+    const fp = key === undefined
+      ? null
+      : this.source.remote && key.api_key.length === 0
+        ? (key.approved_fingerprint ?? null)
+        : keyFingerprint(key.api_key);
     const fingerprintField = fp === null ? {} : { key_fingerprint: fp };
     const networkErrors = statusCode === 0 || statusCode >= 500 ? (previous?.network_errors ?? 0) + 1 : 0;
 

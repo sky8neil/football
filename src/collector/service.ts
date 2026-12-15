@@ -105,8 +105,8 @@ export interface CollectorStatusSnapshot {
 function statusForError(code: CollectorErrorCode): number {
   switch (code) {
     case "INVALID_REQUEST": return 400;
-    case "AUTH_REQUIRED":
-    case "ACCESS_DENIED": return 401;
+    case "AUTH_REQUIRED": return 401;
+    case "ACCESS_DENIED": return 403;
     case "PROTOCOL_CONFLICT":
     case "ATTEMPT_CONFLICT":
     case "CURSOR_INVALID": return 409;
@@ -206,6 +206,7 @@ export class CollectorService {
   private readonly sources = new Map<string, ProviderSource>();
   private readonly providerStatus = new Map<string, ProviderStatusEntry>();
   private readonly idempotency = new Map<string, IdempotencyEntry>();
+  private readonly pendingAttempts = new Map<string, { digest: string; promise: Promise<CollectorExecuteResult> }>();
   private readonly inflight = new Set<string>();
   private readonly oldestInflight = new Map<string, number>();
   private readonly now: () => Date;
@@ -445,6 +446,13 @@ export class CollectorService {
       }
       return { status: cached.response.ok && !cached.response.complete ? 206 : cached.response.ok ? 200 : statusForError(cached.response.error?.code ?? "P_SERVER_ERROR"), response: cached.response };
     }
+    const pending = this.pendingAttempts.get(request.attempt_id);
+    if (pending !== undefined) {
+      if (pending.digest !== digest) {
+        return this.errorResult(request, "ATTEMPT_CONFLICT", "idempotency", startedAt, { httpStatus: 409 });
+      }
+      return pending.promise;
+    }
     if (request.provider !== "wikidata") {
       const source = this.sources.get(request.provider);
       if (source === undefined) {
@@ -465,20 +473,34 @@ export class CollectorService {
 
     this.inflight.add(request.attempt_id);
     this.oldestInflight.set(request.attempt_id, startedAt);
-    const result = await this.execute(path, request, startedAt);
-    this.inflight.delete(request.attempt_id);
-    this.oldestInflight.delete(request.attempt_id);
-    if (result.response.ok) {
-      const bytes = Buffer.byteLength(JSON.stringify(result.response), "utf8");
-      this.idempotency.set(request.attempt_id, {
-        digest,
-        response: result.response,
-        expiresAt: nowMs + COLLECTOR_IDEMPOTENCY_TTL_MS,
-        bytes,
-      });
-      this.pruneIdempotency(nowMs);
-    }
-    return result;
+    const executionPromise = (async (): Promise<CollectorExecuteResult> => {
+      try {
+        const result = await this.execute(path, request, startedAt);
+        const bytes = Buffer.byteLength(JSON.stringify(result.response), "utf8");
+        this.idempotency.set(request.attempt_id, {
+          digest,
+          response: result.response,
+          expiresAt: nowMs + COLLECTOR_IDEMPOTENCY_TTL_MS,
+          bytes,
+        });
+        this.pruneIdempotency(nowMs);
+        return result;
+      } catch (error) {
+        const mapped = mapError(error, this.now());
+        return this.errorResult(request, mapped.code, mapped.stage, startedAt, {
+          upstreamStatus: mapped.upstreamStatus,
+          retryAfterMs: mapped.retryAfterMs,
+          httpStatus: mapped.httpStatus,
+          execution: "unknown",
+        });
+      } finally {
+        this.inflight.delete(request.attempt_id);
+        this.oldestInflight.delete(request.attempt_id);
+        this.pendingAttempts.delete(request.attempt_id);
+      }
+    })();
+    this.pendingAttempts.set(request.attempt_id, { digest, promise: executionPromise });
+    return executionPromise;
   }
 
   private async execute(path: string, request: CollectorRequest, startedAt: number): Promise<CollectorExecuteResult> {
@@ -495,14 +517,15 @@ export class CollectorService {
         if (request.job !== "champion") {
           return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
         }
-        const timeoutMs = Math.min(request.budget_ms, 40_000);
+        gate.beforeCall();
+        const timeoutMs = Math.min(request.budget_ms, gate.remainingMs(), 40_000);
+        if (timeoutMs <= 0) throw new CollectorCallLimitError("deadline");
         const champion: WikidataChampionResult = await fetchWikidataChampion({
           league_id: String(request.query.league_id),
           season_id: String(request.query.season_id),
           fetchImpl: this.fetchImpl,
           timeoutMs,
         });
-        gate.calls = 1;
         const observed = this.now();
         const response = this.baseResponse(request, {
           ok: true,

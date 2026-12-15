@@ -1,3 +1,27 @@
+
+function localServerClockOffset(serverNow, receivedAtMs) {
+  const server = Date.parse(serverNow || "");
+  return Number.isFinite(server) ? server - (Number.isFinite(receivedAtMs) ? receivedAtMs : Date.now()) : 0;
+}
+function localComputeFreshness(input) {
+  const thresholds = Array.isArray(input.freshness_thresholds_s) && input.freshness_thresholds_s.length === 3
+    ? input.freshness_thresholds_s.map(Number)
+    : [90, 180, 300];
+  const [t1, t2, t3] = thresholds;
+  const server = Date.parse(input.server_now || "");
+  const nowMs = Number.isFinite(input.now_ms) ? input.now_ms : (Number.isFinite(server) ? server : Date.now());
+  const observed = input.last_valid_observed_at ? Date.parse(input.last_valid_observed_at) : NaN;
+  const since = input.freshness_since ? Date.parse(input.freshness_since) : NaN;
+  if (!input.in_progress || input.archived === true) return { freshness: "not_applicable", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  if (!Number.isFinite(observed)) {
+    const elapsed = Math.max(0, Math.floor((nowMs - (Number.isFinite(since) ? since : nowMs)) / 1000));
+    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  }
+  const age = Math.max(0, Math.floor((nowMs - observed) / 1000));
+  if (age < t1) return { freshness: "fresh", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  if (age < t2) return { freshness: "stale", freshness_text: `最后更新于 ${age} 秒前`, freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  return { freshness: age < t3 ? "delayed" : "critical", freshness_text: "数据更新延迟", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+}
 const { getMatchDetail, getMatchCrowd } = require("../../services/matches.js");
 const { createUuidV4, submitPrediction } = require("../../services/predictions.js");
 const authService = require("../../services/auth.js");
@@ -301,6 +325,7 @@ Page({
 
   onUnload() {
     this.unloaded = true;
+    this.clearFreshnessTimer();
     if (typeof this.unsubscribeAuthRestored === "function") {
       this.unsubscribeAuthRestored();
       this.unsubscribeAuthRestored = null;
@@ -309,7 +334,46 @@ Page({
     this.crowdRequestSerial += 1;
   },
 
+  syncFreshnessClock() {
+    const match = this._freshnessMatch;
+    if (!match) return;
+    const offset = Number.isFinite(this._freshnessServerOffset) ? this._freshnessServerOffset : 0;
+    const freshness = localComputeFreshness({
+      in_progress: match.match_status === "live" || match.live_phase === "halftime",
+      archived: match.match_status === "finished",
+      last_valid_observed_at: match.last_valid_observed_at,
+      server_now: match.server_now,
+      freshness_thresholds_s: match.freshness_thresholds_s,
+      freshness_since: match.freshness_since,
+      now_ms: Date.now() + offset,
+    });
+    this.setData({
+      freshness: freshness.freshness,
+      freshnessText: freshness.freshness_text || "",
+    });
+  },
+
+  startFreshnessTimer() {
+    this.clearFreshnessTimer();
+    if (!this._freshnessMatch) return;
+    if (this._freshnessMatch.match_status !== "live") return;
+    this._freshnessTimer = setInterval(() => {
+      if (typeof this.syncFreshnessClock === "function") this.syncFreshnessClock();
+    }, 15000);
+  },
+
+  clearFreshnessTimer() {
+    if (this._freshnessTimer) {
+      clearInterval(this._freshnessTimer);
+      this._freshnessTimer = null;
+    }
+  },
+
   onShow() {
+    if (this._freshnessMatch) {
+      this.syncFreshnessClock();
+      this.startFreshnessTimer();
+    }
     if (!this.hasShown) {
       this.hasShown = true;
       return;
@@ -401,7 +465,19 @@ Page({
       this.ensureIntentKey();
     }
     const myPrediction = match.my_prediction || null;
-    const cancelled = match.match_status === "cancelled" || match.settlement_status === "voided";
+    const cancelledEarlyStart = Boolean(myPrediction && myPrediction.eligibility === "cancelled_early_start");
+    const cancelled = match.match_status === "cancelled" || match.settlement_status === "voided" || cancelledEarlyStart;
+    this._freshnessMatch = match;
+    this._freshnessServerOffset = localServerClockOffset(match.server_now, Date.now());
+    const freshness = localComputeFreshness({
+      in_progress: match.match_status === "live" || match.live_phase === "halftime",
+      archived: match.match_status === "finished",
+      last_valid_observed_at: match.last_valid_observed_at,
+      server_now: match.server_now,
+      freshness_thresholds_s: match.freshness_thresholds_s,
+      freshness_since: match.freshness_since,
+      now_ms: Date.now() + this._freshnessServerOffset,
+    });
     const unsettledText = match.match_status === "postponed"
       ? "比赛延期"
       : match.match_status === "abandoned"
@@ -496,7 +572,9 @@ Page({
         ? (cancelled ? "不计分" : myPrediction.match_score !== null ? `+${myPrediction.match_score}` : "待结算")
         : "待结算",
       predictionResultText: myPrediction
-        ? (cancelled
+        ? (cancelledEarlyStart
+          ? "已取消，提交时比赛已开赛"
+          : cancelled
           ? (match.match_status === "abandoned" ? "比赛腰斩 · 不计分" : "比赛取消 · 不计分")
           : myPrediction.exact_hit === true
             ? "精确命中"
@@ -528,6 +606,12 @@ Page({
       // 截止时间必须格式化后再上屏：云端返回的是 ISO 字符串，
       // 直接在 WXML 里插值会把 2026-11-06T19:50:00.000Z 原样显示给用户。
       deadlineText: formatKickoff(match.prediction_deadline_at),
+      freshness: freshness.freshness,
+      freshnessText: freshness.freshness_text || "",
+      freshnessThresholdsS: freshness.freshness_thresholds_s,
+      freshnessSince: freshness.freshness_since,
+      serverNow: match.server_now || "",
+      lastValidObservedAt: match.last_valid_observed_at || null,
       statusText,
       liveLabel,
       scoreLine: formatScoreLine(match),
@@ -535,6 +619,7 @@ Page({
       awayScore: nextAwayScore,
       derivedResultText: derivedResult(nextHomeScore, nextAwayScore),
     });
+    this.startFreshnessTimer();
     this.loadCrowd(match);
   },
 

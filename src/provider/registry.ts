@@ -239,7 +239,6 @@ export class ProviderRegistry {
   private readonly lastResponseMetadata = new Map<string, ProviderResponseMetadata>();
   private readonly keyResponseMetadata = new Map<string, ProviderResponseMetadata>();
   private readonly activeRequestContext = new Map<string, { key_id: string; now: number }>();
-  private readonly remoteReservations = new Map<string, { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] }>();
   private readonly lastSentAt = new Map<string, number>();
   private readonly requestTails = new Map<string, Promise<void>>();
   private readonly pools = new Map<ProviderSourceId, KeyPool>();
@@ -355,7 +354,7 @@ export class ProviderRegistry {
       season_ref: targetProviderSeasonRef(league, sourceId, seasonId),
     };
     const callOptions = {
-      ...this.callOptions(entry, jobType, serverNow),
+      ...this.callOptions(entry, jobType, serverNow, true, false, 1),
       ...(options?.disableTransientRetry === true ? { disableTransientRetry: true } : {}),
     };
     return this.withRequest(
@@ -388,7 +387,7 @@ export class ProviderRegistry {
       sourceId,
       jobType,
       serverNow,
-      () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, serverNow)),
+      () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, serverNow, true, false, 1)),
       leagueId,
     );
   }
@@ -631,7 +630,7 @@ export class ProviderRegistry {
     };
     try {
       let primaryFixtures: readonly ApiFootballFixture[];
-      if (jobType === SyncJobType.LiveMatch && selected.source.source_id === "5d") {
+      if (jobType === SyncJobType.LiveMatch && selected.source.source_id === "5d" && selected.adapter instanceof FiveDollarAdapter) {
         const cacheKey = `${jobType}:${now.getTime()}`;
         if (this.liveRequestCache?.key !== cacheKey) {
           if (!this.liveRequestDue(selected.source.source_id, now)) return [];
@@ -674,6 +673,7 @@ export class ProviderRegistry {
       } else if (
         jobType === SyncJobType.PostFinishVerify &&
         selected.source.source_id === "5d" &&
+        selected.adapter instanceof FiveDollarAdapter &&
         !season &&
         "dateFrom" in query &&
         query.dateFrom !== undefined &&
@@ -852,32 +852,36 @@ export class ProviderRegistry {
     serverNow: Date,
     trackLeagueUsage = true,
     disableTransientRetry = false,
+    remoteMaxUnits = 10,
   ) {
+    let reservation: { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] } | undefined;
     return {
       jobType,
       serverNow,
       ...(disableTransientRetry ? { disableTransientRetry: true } : {}),
-      beforeRequest: async () => {
-        await this.prepareRequest(
-          entry.source.source_id,
-          jobType,
-          serverNow,
-          [],
-          trackLeagueUsage ? entry.league.league_id : undefined,
-        );
-      },
+      beforeRequest: async () => this.prepareRequest(
+        entry.source.source_id,
+        jobType,
+        serverNow,
+        [],
+        trackLeagueUsage ? entry.league.league_id : undefined,
+        (value) => { reservation = value; },
+        remoteMaxUnits,
+      ),
       ...(entry.source.remote === true
         ? {
             onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
-              const reservation = this.remoteReservations.get(entry.source.source_id);
-              if (reservation === undefined) return;
-              this.remoteReservations.delete(entry.source.source_id);
+              const current = reservation;
+              reservation = undefined;
+              if (current === undefined) return;
               if (execution === "none") {
-                await this.budget?.releaseRemote(reservation.buckets, reservation.reserved);
+                await this.budget?.releaseRemote(current.buckets, current.reserved);
               } else if (execution === "complete" && calls !== null) {
-                await this.budget?.releaseRemote(reservation.buckets, Math.max(0, reservation.reserved - calls));
+                await this.budget?.releaseRemote(current.buckets, Math.max(0, current.reserved - calls));
+              } else if (execution === "started" && calls !== null) {
+                await this.budget?.releaseRemote(current.buckets, Math.max(0, current.reserved - calls));
               }
-              // started/unknown：结果未知暂扣 N，迟到对账由上层处理。
+              // 未知结果暂扣 N，等待对账。
             },
           }
         : {}),
@@ -901,6 +905,8 @@ export class ProviderRegistry {
     now: Date,
     excluded: readonly string[] = [],
     leagueId?: string,
+    onRemoteReservation?: (reservation: { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] }) => void,
+    remoteMaxUnits = 10,
   ): Promise<string> {
     const pool = this.pools.get(sourceId)!;
     const http = this.httpBySource.get(sourceId);
@@ -922,9 +928,15 @@ export class ProviderRegistry {
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
           return keyId;
         }
-        const decision = await this.budget.acquireRemote(sourceId, jobType, now, keyId, leagueId, 10);
+        const plan = await this.budget.remoteReservationPlan(sourceId, jobType, now, keyId, leagueId, remoteMaxUnits);
+        if (plan.units <= 0) {
+          lastReason = plan.reason ?? "provider_cooldown";
+          lastRetryAt = plan.retry_at;
+          continue;
+        }
+        const decision = await this.budget.acquireRemote(sourceId, jobType, now, keyId, leagueId, plan.units);
         if (decision.allowed) {
-          this.remoteReservations.set(sourceId, { reserved: decision.reserved, buckets: decision.buckets });
+          onRemoteReservation?.({ reserved: decision.reserved, buckets: decision.buckets });
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
           return keyId;
         }

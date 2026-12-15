@@ -55,6 +55,8 @@ export interface ShareCardMatchItem {
   match_score: MatchScoreValue | null;
   wdl_hit: boolean | null;
   exact_hit: boolean | null;
+  eligibility: "valid" | "cancelled_early_start";
+  cancelled_at: string | null;
 }
 
 export interface ShareCardData {
@@ -151,6 +153,7 @@ function isValidMatchScore(value: Prediction["match_score"]): value is MatchScor
 }
 
 function isCurrentSettledFact(prediction: Prediction, match: Match): boolean {
+  if (prediction.eligibility === "cancelled_early_start") return false;
   const predictionCanonical = prediction.canonical_match_id ?? prediction.match_id;
   const matchCanonical = match.canonical_match_id ?? match.match_id;
   return (
@@ -392,6 +395,7 @@ export class ShareCardQueryService {
       }
       if (
         !settled &&
+        prediction.eligibility !== "cancelled_early_start" &&
         match.match_status !== MatchStatus.Cancelled &&
         match.settlement_status !== SettlementStatus.Voided
       ) {
@@ -423,6 +427,8 @@ export class ShareCardQueryService {
       match_score: settled ? prediction.match_score : null,
       wdl_hit: settled ? prediction.wdl_hit : null,
       exact_hit: settled ? prediction.exact_hit : null,
+      eligibility: prediction.eligibility === "cancelled_early_start" ? "cancelled_early_start" : "valid",
+      cancelled_at: prediction.cancelled_at?.toISOString() ?? null,
     }));
 
     let roundPredictions = 0;

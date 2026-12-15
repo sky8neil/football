@@ -5,6 +5,7 @@ import type { CollectorConfig } from "./config.js";
 import { loadCollectorConfig } from "./config.js";
 import { CollectorService } from "./service.js";
 import { COLLECTOR_MAX_REQUEST_BYTES, COLLECTOR_PROTOCOL_VERSION } from "../shared/collector-contract.js";
+import { newUuid } from "../domain/ids.js";
 
 const PUBLIC_PATHS = new Set(["/healthz"]);
 
@@ -19,14 +20,49 @@ function writeJson(res: http.ServerResponse, status: number, body: unknown, extr
   res.end(payload);
 }
 
-function unauthorizedBody() {
+function authErrorBody(config: CollectorConfig, code: "AUTH_REQUIRED" | "ACCESS_DENIED") {
+  const now = new Date().toISOString();
   return {
     protocol: COLLECTOR_PROTOCOL_VERSION,
+    request_id: newUuid(),
+    attempt_id: newUuid(),
+    node: config.node,
+    provider: "fd",
     ok: false,
     execution: "none",
-    calls: null,
+    calls: 0,
+    observed_at: now,
+    elapsed_ms: 0,
+    upstream_ms: 0,
+    complete: false,
     data: null,
-    error: { code: "AUTH_REQUIRED", stage: "auth", upstream_status: null, retry_after_ms: null },
+    error: { code, stage: "auth", upstream_status: null, retry_after_ms: null },
+    next_cursor: null,
+    rate_limit: null,
+    cache_status: null,
+  };
+}
+
+function errorEnvelope(config: CollectorConfig, code: string, stage: string, status: number) {
+  const now = new Date().toISOString();
+  return {
+    protocol: COLLECTOR_PROTOCOL_VERSION,
+    request_id: newUuid(),
+    attempt_id: newUuid(),
+    node: config.node,
+    provider: "fd",
+    ok: false,
+    execution: "none",
+    calls: 0,
+    observed_at: now,
+    elapsed_ms: 0,
+    upstream_ms: 0,
+    complete: false,
+    data: null,
+    error: { code, stage, upstream_status: null, retry_after_ms: null },
+    next_cursor: null,
+    rate_limit: null,
+    cache_status: null,
   };
 }
 
@@ -107,8 +143,14 @@ export function createCollectorServer(
       res.end("ok");
       return;
     }
-    if (!PUBLIC_PATHS.has(pathname) && !tokenMatches(config.authToken, bearerToken(req))) {
-      return writeJson(res, 401, unauthorizedBody());
+    if (!PUBLIC_PATHS.has(pathname)) {
+      const rawAuth = req.headers.authorization;
+      if (typeof rawAuth !== "string" || rawAuth.trim().length === 0) {
+        return writeJson(res, 401, authErrorBody(config, "AUTH_REQUIRED"));
+      }
+      if (!tokenMatches(config.authToken, bearerToken(req))) {
+        return writeJson(res, 403, authErrorBody(config, "ACCESS_DENIED"));
+      }
     }
     if (pathname === "/readyz") {
       if (req.method !== "GET") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
@@ -134,37 +176,9 @@ export function createCollectorServer(
     const body = await readBody(req, Math.min(COLLECTOR_MAX_REQUEST_BYTES, config.maxRequestBytes));
     if (!body.ok) {
       if (body.reason === "limit") {
-        return writeJson(res, 413, {
-          protocol: COLLECTOR_PROTOCOL_VERSION,
-          ok: false,
-          execution: "none",
-          calls: 0,
-          observed_at: new Date().toISOString(),
-          elapsed_ms: 0,
-          upstream_ms: 0,
-          complete: false,
-          data: null,
-          error: { code: "PAYLOAD_LIMIT", stage: "request", upstream_status: null, retry_after_ms: null },
-          next_cursor: null,
-          rate_limit: null,
-          cache_status: null,
-        });
+        return writeJson(res, 413, errorEnvelope(config, "PAYLOAD_LIMIT", "request", 413));
       }
-      return writeJson(res, 400, {
-        protocol: COLLECTOR_PROTOCOL_VERSION,
-        ok: false,
-        execution: "none",
-        calls: 0,
-        observed_at: new Date().toISOString(),
-        elapsed_ms: 0,
-        upstream_ms: 0,
-        complete: false,
-        data: null,
-        error: { code: "INVALID_REQUEST", stage: "request", upstream_status: null, retry_after_ms: null },
-        next_cursor: null,
-        rate_limit: null,
-        cache_status: null,
-      });
+      return writeJson(res, 400, errorEnvelope(config, "INVALID_REQUEST", "request", 400));
     }
     const result = await service.handle(pathname, body.value);
     const payload = JSON.stringify(result.response);
@@ -174,6 +188,7 @@ export function createCollectorServer(
         ok: false,
         complete: false,
         data: null,
+        next_cursor: null,
         error: { code: "PAYLOAD_LIMIT", stage: "response", upstream_status: null, retry_after_ms: null },
       });
     }

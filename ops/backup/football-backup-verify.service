@@ -6,8 +6,8 @@ OnFailure=football-failure@%n.service
 Type=oneshot
 User=neilxu
 EnvironmentFile=/etc/football/backup.env
+Slice=football-backup.slice
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-MemoryMax=512M
-ExecStart=/bin/sh -c 'if [ "${BACKUP_CN_ENABLED:-false}" = true ]; then /opt/football/current/ops/backup/football-backup-verify.sh cn; fi; if [ "${BACKUP_C_ENABLED:-false}" = true ]; then /opt/football/current/ops/backup/football-backup-verify.sh overseas; fi'
+ExecStart=/bin/sh -c 'if [ "${BACKUP_CN_ENABLED:-false}" = true ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh cn; fi; if [ "${BACKUP_C_ENABLED:-false}" = true ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh overseas; fi'

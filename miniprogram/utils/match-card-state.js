@@ -47,6 +47,9 @@ function finishedScoreSub(match, submitted) {
 }
 
 function buildPredText(submitted, showPredict, pendingSync) {
+  if (submitted && submitted.eligibility === "cancelled_early_start") {
+    return "已取消，提交时比赛已开赛";
+  }
   if (hasPredScores(submitted)) {
     const pair = predPair(submitted);
     if (submitted.match_score != null) return `我的预测 ${pair} · 得分 +${submitted.match_score}`;

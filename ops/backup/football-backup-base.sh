@@ -5,6 +5,15 @@ set -euo pipefail
 : "${PGPORT:=5432}"
 : "${PGDATABASE:=football}"
 : "${PGUSER:=football_backup}"
+# 资源护栏：磁盘 90% 暂停新增大基线，内存 MemAvailable < 384 MiB 延后 5 分钟再检查（持续 30 分钟告警）。
+USAGE=$(df --output=pcent "${FOOTBALL_BACKUP_ROOT}" | tail -1 | tr -dc '0-9')
+[ "${USAGE}" -ge 90 ] && { echo "backup volume ${USAGE}% >=90%; skip new base" >&2; exit 0; }
+DELAYED=0
+while [ "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" -lt 384 ]; do
+  DELAYED=$((DELAYED + 1))
+  [ "${DELAYED}" -ge 6 ] && echo "ALERT MemAvailable <384MiB for >=30min" >&2
+  sleep 300
+done
 BASE_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 TMP_DIR="${FOOTBALL_BACKUP_ROOT}/tmp/base-${BASE_ID}"
 OUT_DIR="${FOOTBALL_BACKUP_ROOT}/base/${BASE_ID}"

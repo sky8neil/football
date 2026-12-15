@@ -1,0 +1,12 @@
+[Unit]
+Description=Football backup cleanup and capacity guard
+OnFailure=football-failure@%n.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=neilxu
+EnvironmentFile=/etc/football/backup.env
+Slice=football-backup.slice
+ExecStart=/home/neilxu/football/current/ops/backup/football-backup-cleanup.sh

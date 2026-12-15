@@ -1,3 +1,27 @@
+
+function localServerClockOffset(serverNow, receivedAtMs) {
+  const server = Date.parse(serverNow || "");
+  return Number.isFinite(server) ? server - (Number.isFinite(receivedAtMs) ? receivedAtMs : Date.now()) : 0;
+}
+function localComputeFreshness(input) {
+  const thresholds = Array.isArray(input.freshness_thresholds_s) && input.freshness_thresholds_s.length === 3
+    ? input.freshness_thresholds_s.map(Number)
+    : [90, 180, 300];
+  const [t1, t2, t3] = thresholds;
+  const server = Date.parse(input.server_now || "");
+  const nowMs = Number.isFinite(input.now_ms) ? input.now_ms : (Number.isFinite(server) ? server : Date.now());
+  const observed = input.last_valid_observed_at ? Date.parse(input.last_valid_observed_at) : NaN;
+  const since = input.freshness_since ? Date.parse(input.freshness_since) : NaN;
+  if (!input.in_progress || input.archived === true) return { freshness: "not_applicable", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  if (!Number.isFinite(observed)) {
+    const elapsed = Math.max(0, Math.floor((nowMs - (Number.isFinite(since) ? since : nowMs)) / 1000));
+    return { freshness: "no_observation", freshness_text: elapsed >= t3 ? "数据更新延迟" : elapsed >= t2 ? "暂未获取比分 · 数据更新延迟" : "暂未获取比分", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  }
+  const age = Math.max(0, Math.floor((nowMs - observed) / 1000));
+  if (age < t1) return { freshness: "fresh", freshness_text: "", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  if (age < t2) return { freshness: "stale", freshness_text: `最后更新于 ${age} 秒前`, freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+  return { freshness: age < t3 ? "delayed" : "critical", freshness_text: "数据更新延迟", freshness_thresholds_s: thresholds, freshness_since: Number.isFinite(since) ? new Date(since).toISOString() : null };
+}
 const { headerHeight, headerMetrics } = require("../../utils/ui-layout.js");
 const { getLeagueLogo } = require("../../utils/logo-registry.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
@@ -606,6 +630,16 @@ Page({
     }
     const submitted = resolveSubmitted(item, this.submittedMap[key], loginGeneration);
     const cardState = buildCardState(item, submitted);
+    const serverOffset = localServerClockOffset(item.server_now, Date.now());
+    const freshness = localComputeFreshness({
+      in_progress: item.match_status === "live" || item.live_phase === "halftime",
+      archived: item.match_status === "finished",
+      last_valid_observed_at: item.last_valid_observed_at,
+      server_now: item.server_now,
+      freshness_thresholds_s: item.freshness_thresholds_s,
+      freshness_since: item.freshness_since,
+      now_ms: Date.now() + serverOffset,
+    });
     if (
       formatLiveLabel &&
       (item.match_status === "live" ||
@@ -658,6 +692,8 @@ Page({
       timeText: item.display_time || (kick ? `${pad(kick.hour)}:${pad(kick.minute)}` : "--:--"),
       metaText: roundText ? `${leagueName} · ${roundText}` : leagueName,
       scoreText: displayScore ? `${displayScore.home} : ${displayScore.away}` : "VS",
+      freshness: freshness.freshness,
+      freshnessText: freshness.freshness_text || "",
       scoreLine,
       bugClass: item.match_status === "live" || item.match_status === "finished" ? "dark" : "",
       derivedResult: draft.home > draft.away ? "主胜" : draft.home < draft.away ? "客胜" : "平局",

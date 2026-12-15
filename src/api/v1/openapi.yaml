@@ -2636,6 +2636,12 @@ components:
           type: [boolean, 'null']
         exact_hit:
           type: [boolean, 'null']
+        eligibility:
+          type: string
+          enum: [valid, cancelled_early_start]
+        cancelled_at:
+          type: [string, 'null']
+          format: date-time
     ShareCardEnvelope:
       type: object
       required: [data, request_id]

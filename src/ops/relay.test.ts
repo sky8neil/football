@@ -8,7 +8,7 @@ describe("RelayMonitor", () => {
   it("C reports after 3 failures; recovery only after 3 successes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "relay-test-"));
     let fail = true;
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ ready: true }), { status: fail ? 503 : 200 })) as unknown as typeof fetch;
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ node: "A", ready: true }), { status: fail ? 503 : 200 })) as unknown as typeof fetch;
     const sendEmail = vi.fn(async () => undefined);
     const sendTelegram = vi.fn(async () => undefined);
     const now = new Date("2026-12-15T12:00:00.000Z");

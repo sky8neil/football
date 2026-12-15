@@ -24,6 +24,7 @@ import {
   rankForPosition,
 } from "../domain/ranking.js";
 import { calculatePeriodKey, levelSeasonOf, periodEndAt } from "../domain/time.js";
+import { assertMatchEligibleForSettlement } from "./settlement-eligibility.js";
 import {
   defaultLevelState,
   type Match,
@@ -524,6 +525,10 @@ export class SettlementItemApplicationService {
     const prediction = await tx.predictions.findById(currentItem.prediction_id);
     if (prediction === null) {
       throw notFoundError("PREDICTION");
+    }
+    assertMatchEligibleForSettlement(match, prediction);
+    if (prediction.eligibility === "cancelled_early_start") {
+      throw invalidLedger(`已取消资格预测不得进入结算应用（prediction_id=${prediction.prediction_id}）`);
     }
     if (
       prediction.scoring_rule_version !== settlement.rule_version ||

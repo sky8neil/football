@@ -1,4 +1,7 @@
 import { findSupportedLeagueById, seasonBounds } from "../domain/config.js";
+import { createHash } from "node:crypto";
+import { REGISTERED_ACTUAL_START_FIELDS } from "../domain/actual-start.js";
+import type { ActualStartEvidence } from "./types.js";
 import { ProviderDataError, ProviderHttpError } from "./http.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, ProviderHttpClient } from "./adapter.js";
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
@@ -45,6 +48,22 @@ function mapStatus(status: unknown): string {
 
 function eventIdentifier(value: unknown): string | number | undefined {
   return asIdentifier(value);
+}
+
+function actualStartFromEvent(event: Record<string, unknown>): ActualStartEvidence | null {
+  const registered = REGISTERED_ACTUAL_START_FIELDS.find((item) => item.source === "bsd" && item.field === "event.first_half_started_at");
+  if (registered === undefined) return null;
+  const extracted = registered.extract(event);
+  if (extracted === null) return null;
+  return {
+    utc: extracted.utc,
+    source: "bsd",
+    event_id: extracted.event_id,
+    field: registered.field,
+    precision: extracted.precision,
+    observed_at: new Date().toISOString(),
+    payload_digest: createHash("sha256").update(JSON.stringify(event)).digest("hex"),
+  };
 }
 
 function mapScorePeriod(value: unknown): ApiFootballScorePeriod {
@@ -202,6 +221,7 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
     live_phase: livePhase.live_phase,
     display_minute: livePhase.display_minute,
     stoppage_time: livePhase.stoppage_time,
+    actual_start: actualStartFromEvent(event),
   };
 }
 

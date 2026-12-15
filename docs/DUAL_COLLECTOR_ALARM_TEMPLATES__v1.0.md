@@ -18,5 +18,7 @@
 | daily_report | 北京时间 09:00 前一日日报 | Telegram（同一 Bot，不发邮件日报） | report_date、snapshot、delayed |
 | test_delivery | 管理员测试投递 | 指定渠道 | channel、at |
 | a_unreachable / a_recovered | B/C 反向探测 A | 邮件 + Telegram（观察端独立发送） | observer、consecutive_failures、first_failed_at/at |
+| tls_expiry | 对端证书剩余 ≤14 天预警 / ≤7 天升级 | 后台 + 邮件 + Telegram | target、cert_serial、days_left、at |
+| clock_offset | 时钟偏差 >1s 连续两轮 / >5s 升级 | 后台 + 邮件 + Telegram | node、offset_ms、level、at |
 
 投递节奏：首次立即；失败后 30s、120s、300s 重试；单渠道限时 8s，领取租约 30s；响应未知保留同一编号允许重复提示；接受不等于已读。严重故障持续每 15 分钟提醒一次；恢复后未发旧告警合并为故障摘要。批量封盘按北京时间分钟合并。

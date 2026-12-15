@@ -19,7 +19,7 @@ import { internalError, notFoundError, validationError } from "../domain/errors.
 import { getCupTierFilterConfig, isCupMatchEligibleByTier } from "../domain/cup-tier-policy.js";
 import { isValidUuid } from "../domain/ids.js";
 import { addMinutes } from "../domain/time.js";
-import { computeFreshness } from "../domain/freshness.js";
+import { computeFreshness, type FreshnessThresholds } from "../domain/freshness.js";
 import type { Match, Prediction, Team, User } from "../domain/types.js";
 import type { AppRepository, MatchRepository, TeamRepository } from "../infrastructure/repositories.js";
 
@@ -395,6 +395,7 @@ function toItem(
   user: User | null,
   prediction: Prediction | null,
   serverNow: Date,
+  thresholds?: Partial<FreshnessThresholds>,
 ): MatchListItem {
   assertMatch(match);
   const reason = predictRejectReason({ user, match, existingPrediction: prediction, serverNow });
@@ -408,6 +409,7 @@ function toItem(
     archived: match.match_status === MatchStatus.Finished && match.kickoff_at.getTime() < serverNow.getTime() - 48 * 3600_000,
     last_valid_observed_at: match.last_valid_observed_at ?? null,
     server_now: serverNow,
+    ...(thresholds === undefined ? {} : { thresholds }),
     freshness_since: match.last_request_at ?? null,
   });
   return {
@@ -510,8 +512,19 @@ export class MatchQueryService {
   constructor(
     private readonly repo: Pick<AppRepository, "matches" | "teams" | "users" | "predictions">,
     cursorSecret: string,
+    private readonly freshnessThresholdsProvider?: () => Promise<Partial<FreshnessThresholds> | null>,
   ) {
     this.cursorCodec = new MatchCursorCodec(cursorSecret);
+  }
+
+  private async loadFreshnessThresholds(): Promise<Partial<FreshnessThresholds> | undefined> {
+    if (this.freshnessThresholdsProvider === undefined) return undefined;
+    try {
+      const value = await this.freshnessThresholdsProvider();
+      return value ?? undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async list(input: MatchListQuery): Promise<MatchListResult> {
@@ -647,6 +660,7 @@ export class MatchQueryService {
         teamsById.set(teamId, team);
       }
     }
+    const thresholds = await this.loadFreshnessThresholds();
     const items: MatchListItem[] = [];
     for (const match of page) {
       const homeTeam = teamsById.get(match.home_team_id) ?? null;
@@ -654,7 +668,7 @@ export class MatchQueryService {
       const prediction = user === null
         ? null
         : predictionsByCanonical.get(match.canonical_match_id ?? match.match_id) ?? null;
-      items.push(toItem(match, homeTeam, awayTeam, user, prediction, input.server_now));
+      items.push(toItem(match, homeTeam, awayTeam, user, prediction, input.server_now, thresholds));
     }
 
     const hasMore = remaining.length > input.limit;
@@ -728,6 +742,7 @@ export class MatchQueryService {
             viewMatch.canonical_match_id ?? viewMatch.match_id,
           );
 
-    return toItem(viewMatch, homeTeam, awayTeam, user, prediction, serverNow);
+    const thresholds = await this.loadFreshnessThresholds();
+    return toItem(viewMatch, homeTeam, awayTeam, user, prediction, serverNow, thresholds);
   }
 }

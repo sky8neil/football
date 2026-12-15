@@ -22,7 +22,7 @@ import { createImmediateMatchSync } from "../application/manual-match-sync.js";
 import type { ImmediateMatchSync } from "../application/manual-match-control.js";
 import { fetchWikidataChampion, resolveChampionSelection } from "../provider/wikidata-champion-client.js";
 import { fetchWikidataChampionViaCollector } from "../provider/remote-client.js";
-import { createProviderFactory } from "../provider/provider-factory.js";
+import { createProviderFactory, type ProviderFactoryResult } from "../provider/provider-factory.js";
 import type { SettlementTimerOptions } from "../application/settlement-timer.js";
 import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { SyncJobType } from "../domain/enums.js";
@@ -44,6 +44,8 @@ export interface ApplicationRuntimeInput {
   matchCursorSecret: string;
   authSessions?: AuthSessionStore;
   log?: (entry: Record<string, unknown>) => void;
+  /** 可选：复用已构造的 provider 工厂产物，避免 tick 重复创建 registry。 */
+  providerFactory?: ProviderFactoryResult;
 }
 
 export interface ApplicationRuntime {
@@ -78,7 +80,7 @@ export interface ApplicationRuntime {
 
 export function createApplicationRuntime(input: ApplicationRuntimeInput): ApplicationRuntime {
   const logger = input.log ?? ((entry) => console.log(JSON.stringify(entry)));
-  const factory = createProviderFactory({
+  const factory = input.providerFactory ?? createProviderFactory({
     env: input.env,
     db: input.db,
     namespace: input.namespace,

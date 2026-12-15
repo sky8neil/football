@@ -51,10 +51,10 @@ describe("route selection", () => {
   });
 
   it("only live/verify unknown result can be reassigned with full window", () => {
-    expect(canReassignUnknown("none", "fixtures", 12_000, 12)).toBe(true);
-    expect(canReassignUnknown("none", "fixtures", 11_999, 12)).toBe(false);
-    expect(canReassignUnknown("unknown", "live", 12_000, 12)).toBe(true);
-    expect(canReassignUnknown("unknown", "verify", 12_000, 12)).toBe(true);
-    expect(canReassignUnknown("unknown", "fixtures", 12_000, 12)).toBe(false);
+    expect(canReassignUnknown("none", "fixtures", 12_000, 12_000)).toBe(true);
+    expect(canReassignUnknown("none", "fixtures", 11_999, 12_000)).toBe(false);
+    expect(canReassignUnknown("unknown", "live", 12_000, 12_000)).toBe(true);
+    expect(canReassignUnknown("unknown", "verify", 12_000, 12_000)).toBe(true);
+    expect(canReassignUnknown("unknown", "fixtures", 12_000, 12_000)).toBe(false);
   });
 });

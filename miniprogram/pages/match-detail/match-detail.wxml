@@ -58,6 +58,8 @@
         <text class="prefill-text">{{prefillBannerText}}</text>
       </view>
 
+      <view wx:if="{{freshnessText}}" class="freshness-hint">{{freshnessText}}</view>
+
       <!-- 我的预测结果卡 -->
       <view wx:if="{{myPrediction}}" class="glass-card strong prediction-result">
         <view class="section-title">

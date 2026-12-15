@@ -64,6 +64,7 @@ export interface MatchPollObservation {
   penalty_away_score?: number | null;
   primary_failure?: MatchPrimarySourceFailure | null;
   fallback_source?: boolean | null;
+  actual_start_evidence?: import("../provider/types.js").ActualStartEvidence | null;
   raw?: unknown;
 }
 

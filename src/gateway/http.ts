@@ -18,7 +18,7 @@ import {
 } from "../infrastructure/postgres-auth-sessions.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createGatewayRepositoryHandle } from "./repository-factory.js";
 import { handleGatewayRequest } from "./assemble.js";
 import {
@@ -390,7 +390,11 @@ export async function startGatewayServer(options: {
     );
   }
   const session = new SessionService(repo);
-  const matches = new MatchQueryService(repo, config.match_cursor_secret);
+  const matches = new MatchQueryService(
+    repo,
+    config.match_cursor_secret,
+    ops === undefined ? undefined : () => ops.getFreshnessThresholds(),
+  );
   const leagueStatus = new LeagueStatusService(repo);
   const rateLimiter = new InMemoryRateLimiter();
 
@@ -411,19 +415,24 @@ export async function startGatewayServer(options: {
             return;
           }
           const envNow = options.env ?? process.env;
-          const provided = typeof req.headers.authorization === "string"
-            ? req.headers.authorization.replace(/^Bearer\s+/i, "").trim()
-            : "";
+          const rawAuth = req.headers.authorization;
+          const match = typeof rawAuth === "string" ? /^Bearer\s+(\S+)$/i.exec(rawAuth.trim()) : null;
+          const provided = match?.[1] ?? "";
           const tokens = [
             envNow.FOOTBALL_BUSINESS_READY_TOKEN_B,
             envNow.FOOTBALL_BUSINESS_READY_TOKEN_C,
             envNow.FOOTBALL_BUSINESS_READY_TOKEN,
           ].map((value) => value?.trim()).filter((value): value is string => value !== undefined && value.length > 0);
-          if (!req.headers.authorization || provided.length === 0) {
+          if (match === null || provided.length === 0) {
             writeJson(res, 401, { code: "AUTH_REQUIRED" });
             return;
           }
-          if (!tokens.includes(provided)) {
+          const tokenOk = tokens.some((expected) => {
+            const a = Buffer.from(expected, "utf8");
+            const b = Buffer.from(provided, "utf8");
+            return a.length === b.length && timingSafeEqual(a, b);
+          });
+          if (!tokenOk) {
             writeJson(res, 403, { code: "ACCESS_DENIED" });
             return;
           }

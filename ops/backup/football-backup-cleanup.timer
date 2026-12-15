@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily backup cleanup at 05:30 Beijing
+[Timer]
+OnCalendar=*-*-* 05:30:00 Asia/Shanghai
+Persistent=true
+Unit=football-backup-cleanup.service
+[Install]
+WantedBy=timers.target

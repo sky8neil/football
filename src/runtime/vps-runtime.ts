@@ -17,7 +17,9 @@ import { createWechatCode2SessionHttp } from "../gateway/wechat-http.js";
 import type { WechatCode2SessionHttp } from "../gateway/wechat-login.js";
 import { ProviderRegistry } from "../provider/registry.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
-import { createProviderFactory } from "../provider/provider-factory.js";
+import { createProviderFactory, type ProviderFactoryResult } from "../provider/provider-factory.js";
+import { CollectorLedger } from "../provider/collector-ledger.js";
+import { LocalRouteSelector } from "../ops/route-selector.js";
 import { createImmediateMatchSync } from "../application/manual-match-sync.js";
 import { AdminOpsService } from "../application/admin-ops.js";
 import { OpsStore } from "../ops/store.js";
@@ -33,6 +35,7 @@ export interface VpsRuntime {
   services: { sync_match_now: ImmediateMatchSync };
   providerSources: ProviderSourcesConfig;
   providerRegistry: ProviderRegistry;
+  providerFactory: ProviderFactoryResult;
   ops: AdminOpsService;
   heartbeatProcess(input: {
     role: "api" | "worker" | "periodic";
@@ -73,17 +76,33 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
   const wechatHttp = input.wechatHttp ?? createWechatCode2SessionHttp();
   const env = input.env ?? process.env;
   const logger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
+  const databaseSchema = input.postgres.database_schema;
+  const opsStore = new OpsStore(query, databaseSchema, input.postgres.resource_namespace);
+  const routeSelector = new LocalRouteSelector(opsStore, env);
+  const ledger = new CollectorLedger(query, databaseSchema);
   const factory = createProviderFactory({
     env,
     db,
     namespace: input.postgres.resource_namespace,
     log: logger,
+    selectNode: () => routeSelector.selectNode(),
+    ledger,
   });
   const providerSources = factory.providerSources;
   const providerRegistry = factory.providerRegistry;
-  const databaseSchema = input.postgres.database_schema;
-  const opsStore = new OpsStore(query, databaseSchema, input.postgres.resource_namespace);
+  const providerFactory = factory;
   const ops = new AdminOpsService(opsStore);
+  if (providerSources.remote === true) {
+    void opsStore.getKeyBindings().then((bindings) => {
+      const active = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
+      for (const source of providerSources.sources) {
+        for (const key of source.api_keys) {
+          const expected = active.get(key.key_id);
+          if (expected !== undefined) key.approved_fingerprint = expected;
+        }
+      }
+    }).catch(() => undefined);
+  }
   const syncMatchNow = createImmediateMatchSync({
     repo,
     client: factory.providerClient,
@@ -116,6 +135,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     services: { sync_match_now: syncMatchNow },
     providerSources,
     providerRegistry,
+    providerFactory,
     ops,
     async heartbeatProcess(input) {
       await pool.query(
@@ -159,16 +179,28 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
         processes = [];
       }
       const latest = (role: string) => processes.find((row) => row.role === role)?.heartbeat_at ?? null;
-      const ready = pgOk;
+      const fresh = (value: unknown): boolean => {
+        if (value === null || value === undefined) return false;
+        const hb = value instanceof Date ? value : new Date(String(value));
+        return Number.isFinite(hb.getTime()) && now.getTime() - hb.getTime() < 45_000;
+      };
+      const workerHb = latest("worker");
+      const opsHb = latest("ops");
+      const apiHb = latest("api");
+      const workerFresh = fresh(workerHb);
+      const opsFresh = fresh(opsHb);
+      const apiFresh = apiHb === null ? true : fresh(apiHb);
+      const ready = pgOk && workerFresh && opsFresh && apiFresh;
+      const reason = !pgOk ? "A_DB_ERROR" : !workerFresh ? "A_WORKER_HEARTBEAT_STALE" : !opsFresh ? "A_OPS_HEARTBEAT_STALE" : !apiFresh ? "A_API_HEARTBEAT_STALE" : null;
       return {
         node: "A",
         ready,
-        reason: ready ? null : "A_DB_ERROR",
+        reason,
         server_now: now.toISOString(),
-        api: { heartbeat_at: latest("api"), health: ready },
+        api: { heartbeat_at: apiHb, health: pgOk && apiFresh },
         pg: { ok: pgOk },
-        worker: { heartbeat_at: latest("worker") },
-        ops: { heartbeat_at: latest("ops") },
+        worker: { heartbeat_at: workerHb, fresh: workerFresh },
+        ops: { heartbeat_at: opsHb, fresh: opsFresh },
       };
     },
     healthCheck() {

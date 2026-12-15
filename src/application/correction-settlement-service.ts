@@ -42,6 +42,7 @@ import {
   type SettlementRetryAuditWriter,
 } from "./retry-settlement-service.js";
 import { prepareSettlementItems } from "./settlement-item-preparation.js";
+import { assertMatchEligibleForSettlement } from "./settlement-eligibility.js";
 
 export const CorrectionSettlementCode = {
   MatchNotFinished: "MATCH_NOT_FINISHED",
@@ -202,6 +203,7 @@ export class CorrectionSettlementService {
     if (initial === null) {
       throw notFoundError("MATCH");
     }
+    assertMatchEligibleForSettlement(initial);
     assertMatchResultVersionInvariants(initial);
     const requestedVersion =
       targetResultVersion ?? initial.settled_result_version + 1;
@@ -249,6 +251,7 @@ export class CorrectionSettlementService {
           if (match === null) {
             throw notFoundError("MATCH");
           }
+          assertMatchEligibleForSettlement(match);
           if ((await tx.anomalies?.findOpenBlockingByMatch(matchId))?.length) {
             throw conflictError(
               "SETTLEMENT_NOT_READY",

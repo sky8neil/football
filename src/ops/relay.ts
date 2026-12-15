@@ -41,7 +41,7 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
   const aReadyUrl = env.A_READY_URL?.trim() || "https://api.example.com/internal/v1/business-ready";
   const aReadyToken = env.A_READY_TOKEN?.trim() || env.FOOTBALL_BUSINESS_READY_TOKEN?.trim() || "";
   if (!aReadyToken) throw new Error("A_READY_TOKEN is required");
-  const relayAuthToken = env.RELAY_AUTH_TOKEN?.trim() || env.COLLECTOR_AUTH_TOKEN?.trim() || env.FOOTBALL_COLLECTOR_AUTH_TOKEN?.trim() || "";
+  const relayAuthToken = env.RELAY_AUTH_TOKEN?.trim() || "";
   if (!relayAuthToken) throw new Error("RELAY_AUTH_TOKEN is required");
   const email = {
     host: env.COLLECTOR_SMTP_HOST?.trim() || env.FOOTBALL_SMTP_HOST?.trim() || null,
@@ -81,15 +81,23 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
 
 export function createTelegramSender(token: string, chatId: string, fetchImpl: typeof fetch = fetch): (text: string) => Promise<void> {
   return async (text: string) => {
-    const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
-      redirect: "error",
-    });
-    if (!response.ok) throw new Error(`telegram HTTP ${response.status}`);
-    const body = await response.json() as { ok?: boolean };
-    if (body.ok !== true) throw new Error("telegram rejected");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    if (typeof timer.unref === "function") timer.unref();
+    try {
+      const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+        signal: controller.signal,
+        redirect: "error",
+      });
+      if (!response.ok) throw new Error(`telegram HTTP ${response.status}`);
+      const body = await response.json() as { ok?: boolean };
+      if (body.ok !== true) throw new Error("telegram rejected");
+    } finally {
+      clearTimeout(timer);
+    }
   };
 }
 
@@ -128,6 +136,7 @@ export async function saveRelayState(stateFile: string, state: RelayState): Prom
 export class RelayMonitor {
   private state: RelayState;
   private timer: NodeJS.Timeout | null = null;
+  private probeBusy = false;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -162,6 +171,16 @@ export class RelayMonitor {
   }
 
   async probeOnce(): Promise<{ ok: boolean; failures: number; shouldReport: boolean; recovered: boolean }> {
+    if (this.probeBusy) return { ok: false, failures: this.state.consecutive_failures, shouldReport: false, recovered: false };
+    this.probeBusy = true;
+    try {
+      return await this.probeOnceInner();
+    } finally {
+      this.probeBusy = false;
+    }
+  }
+
+  private async probeOnceInner(): Promise<{ ok: boolean; failures: number; shouldReport: boolean; recovered: boolean }> {
     const now = this.now();
     let ok = false;
     try {
@@ -175,7 +194,10 @@ export class RelayMonitor {
           signal: controller.signal,
           redirect: "error",
         });
-        ok = response.ok;
+        if (response.ok) {
+          const body = await response.json() as { node?: string; ready?: boolean };
+          ok = body.ready === true && body.node === "A";
+        }
       } finally {
         clearTimeout(timer);
       }
@@ -190,6 +212,7 @@ export class RelayMonitor {
       if (this.state.stage === "alerting" && this.state.consecutive_successes >= 3) {
         this.state.stage = "recovered";
         await this.reportRecovery();
+        await saveRelayState(this.options.stateFile, this.state);
         return { ok, failures: 0, shouldReport: false, recovered: true };
       }
       if (this.state.stage === "idle" || this.state.stage === "monitoring") this.state.stage = "monitoring";
@@ -297,21 +320,27 @@ export function createRelayServer(monitor: RelayMonitor, authToken: string): htt
     void (async () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const auth = req.headers.authorization;
-      if (typeof auth !== "string" || !/^Bearer\s+/i.test(auth) || auth.replace(/^Bearer\s+/i, "").trim() !== authToken) {
+      if (typeof auth !== "string" || auth.trim().length === 0) {
         res.statusCode = 401;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
-        res.end(JSON.stringify({ ok: false, error: "AUTH_REQUIRED" }));
+        res.end(JSON.stringify({ ok: false, error: "AUTH_REQUIRED", execution: "none" }));
+        return;
+      }
+      if (!/^Bearer\s+(\S+)$/i.test(auth) || auth.replace(/^Bearer\s+/i, "").trim() !== authToken) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify({ ok: false, error: "ACCESS_DENIED", execution: "none" }));
         return;
       }
       if (url.pathname !== "/internal/v1/notify") {
         res.statusCode = 404;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
-        res.end(JSON.stringify({ ok: false, error: "NOT_FOUND" }));
+        res.end(JSON.stringify({ ok: false, error: "NOT_FOUND", execution: "none" }));
         return;
       }
       if (req.method !== "POST") {
         res.statusCode = 405;
-        res.end(JSON.stringify({ ok: false, error: "METHOD_NOT_ALLOWED" }));
+        res.end(JSON.stringify({ ok: false, error: "METHOD_NOT_ALLOWED", execution: "none" }));
         return;
       }
       const chunks: Buffer[] = [];

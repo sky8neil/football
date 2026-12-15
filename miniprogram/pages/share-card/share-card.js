@@ -94,7 +94,8 @@ function presentMatchItem(item, leagueId, options = {}) {
     !isPredictionClosed,
   );
   const canFollow = !isOwner && isOpenScheduled;
-  const cancelled = row.match_status === "cancelled" || row.settlement_status === "voided";
+  const cancelledEarlyStart = row.eligibility === "cancelled_early_start";
+  const cancelled = row.match_status === "cancelled" || row.settlement_status === "voided" || cancelledEarlyStart;
   const hasActualScore =
     row.regular_home_score !== null &&
     row.regular_home_score !== undefined &&
@@ -165,6 +166,11 @@ function presentMatchItem(item, leagueId, options = {}) {
     headChipText = "比赛腰斩";
     headChipClass = "chip-done";
     footChipText = "不计分";
+  } else if (cancelledEarlyStart) {
+    statusClass = "voided";
+    statusText = "已取消，提交时比赛已开赛";
+    footChipText = "已取消";
+    pointsText = "不计分";
   } else if (cancelled) {
     statusText = "比赛取消 · 不计分";
     statusClass = "voided";

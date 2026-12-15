@@ -78,13 +78,16 @@ function parseNonNegative(value: string | null | undefined): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-function normalizeReset(value: string | null | undefined): string | null {
+function normalizeReset(value: string | null | undefined, nowMs = Date.now()): string | null {
   if (value === null || value === undefined || value.trim() === "") return null;
   const raw = value.trim();
   if (/^\d+$/.test(raw)) {
-    const seconds = Number(raw);
-    if (!Number.isSafeInteger(seconds)) return null;
-    const ms = seconds > 10_000_000_000 ? seconds : seconds * 1000;
+    const numeric = Number(raw);
+    if (!Number.isSafeInteger(numeric)) return null;
+    if (numeric < 1_000_000_000) {
+      return new Date(nowMs + numeric * 1000).toISOString();
+    }
+    const ms = numeric > 10_000_000_000 ? numeric : numeric * 1000;
     return new Date(ms).toISOString();
   }
   const date = new Date(raw);
@@ -106,11 +109,32 @@ export interface CountingHttpClientOptions {
  */
 export class CountingProviderHttpClient implements ProviderHttpClient {
   private readonly inner: FetchProviderHttpClient;
+  private readonly baseFetch: typeof fetch;
+  private activeSignal: AbortSignal | undefined;
 
   constructor(options: CountingHttpClientOptions) {
     this.gate = options.gate;
     this.tracker = options.tracker;
     this.source = options.source;
+    this.baseFetch = options.fetchImpl ?? fetch;
+    const fetchImpl: typeof fetch = (input, init) => {
+      const outer = init?.signal;
+      const deadline = this.activeSignal;
+      let signal = outer ?? undefined;
+      if (deadline !== undefined) {
+        if (outer === undefined || outer === null) {
+          signal = deadline;
+        } else {
+          const controller = new AbortController();
+          const abort = () => controller.abort();
+          if (outer.aborted || deadline.aborted) controller.abort();
+          outer.addEventListener("abort", abort, { once: true });
+          deadline.addEventListener("abort", abort, { once: true });
+          signal = controller.signal;
+        }
+      }
+      return this.baseFetch(input, signal === undefined ? init : { ...init, signal });
+    };
     this.inner = new FetchProviderHttpClient({
       apiKey: options.apiKey,
       baseUrl: options.source.base_url,
@@ -118,7 +142,7 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
       authScheme: options.source.auth.scheme,
       timeoutMs: options.upstreamTimeoutMs,
       transientRetryMaxAttempts: 0,
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      fetchImpl,
       onResponse: (metadata) => this.tracker.observe(metadata),
     });
   }
@@ -140,6 +164,10 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
     const remaining = this.gate.remainingMs();
     if (remaining <= 0) throw new CollectorCallLimitError("deadline");
     this.gate.beforeCall();
+    const controller = new AbortController();
+    this.activeSignal = controller.signal;
+    const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
+    if (typeof timer.unref === "function") timer.unref();
     try {
       const response = await this.inner.getJsonResponse(path, query, headers ?? {}, { disableTransientRetry: true });
       this.gate.lastStatus = response.status;
@@ -152,6 +180,9 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
       const message = error instanceof Error ? error.message : String(error);
       if (/timeout|abort/i.test(message)) throw new CollectorCallLimitError("timeout");
       throw error;
+    } finally {
+      clearTimeout(timer);
+      this.activeSignal = undefined;
     }
   }
 }
