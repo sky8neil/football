@@ -102,7 +102,7 @@ describe("GET /v1/predictions/me/:prediction_id", () => {
       /  \/predictions\/me\/\{prediction_id\}:[\s\S]*?'429':[\s\S]*?RateLimited/,
     );
     expect(specification).toMatch(
-      /    PredictionDetailData:[\s\S]*?required: \[prediction_id,[\s\S]*?settlement_status[\s\S]*?exact_hit\]/,
+      /    PredictionDetailData:[\s\S]*?required: \[prediction_id,[\s\S]*?settlement_status[\s\S]*?exact_hit, eligibility, cancelled_at\]/,
     );
   });
 });

@@ -2171,4 +2171,386 @@ describe("采集与运维后台前端", () => {
       app.cleanup();
     }
   });
+  it("R4-24: 运维历史上一页失败保留游标/数据/按钮，重试只回到第二页；类别切换失败保留原类别", async () => {
+    const historyCalls = [];
+    let armPrevFailure = false;
+    let failKindOnce = true;
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(JSON.stringify({
+          data: {
+            access_token: "admin-bearer-token",
+            token_type: "Bearer",
+            admin: { admin_id: "a1", role: "admin", status: "active" },
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({
+          data: { enabled: false, max_team_tier: null, mode: "either", source: "env", env_keys: [], readonly: true },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/ops/status") {
+        return new Response(JSON.stringify({
+          data: {
+            server_now: "2026-12-15T00:00:00.000Z",
+            route: { active_node: "B", mode: "auto", epoch: 3 },
+            config: { version: 4 },
+            nodes: [],
+            events: [],
+            deliveries: [],
+            backups: [],
+            keys: [],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/history")) {
+        const params = new URL(url, "http://admin.local").searchParams;
+        const kind = params.get("kind");
+        const cursor = params.get("cursor");
+        historyCalls.push({ kind, cursor });
+        if (kind === "config" && failKindOnce) {
+          failKindOnce = false;
+          return new Response(JSON.stringify({ code: "HISTORY_BOOM", message: "配置历史失败" }), { status: 500 });
+        }
+        if (cursor === "c2" && armPrevFailure) {
+          armPrevFailure = false;
+          return new Response(JSON.stringify({ code: "HISTORY_BOOM", message: "上一页失败" }), { status: 500 });
+        }
+        const page = cursor === "c2"
+          ? { items: [{ id: "page-2" }], next_cursor: "c3" }
+          : cursor === "c3"
+            ? { items: [{ id: "page-3" }], next_cursor: null }
+            : { items: [{ id: "page-1" }], next_cursor: "c2" };
+        return new Response(JSON.stringify({ data: page }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      const opsTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "ops");
+      await opsTab.trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-1"), "history first page did not load");
+
+      await el("ops-history-next-btn").trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-2"), "history second page did not load");
+      await el("ops-history-next-btn").trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-3"), "history third page did not load");
+      expect(el("ops-history-next-btn").disabled).toBe(true);
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+
+      // 第三页返回上一页首次失败：数据、按钮与游标都保持第三页
+      armPrevFailure = true;
+      await el("ops-history-prev-btn").trigger("click");
+      await waitFor(() => el("global-toast").textContent.includes("上一页失败"), "prev failure toast missing");
+      expect(historyCalls.at(-1)).toEqual({ kind: "command", cursor: "c2" });
+      expect(el("ops-history-json").textContent).toContain("page-3");
+      expect(el("ops-history-json").textContent).not.toContain("page-2");
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+      expect(el("ops-history-next-btn").disabled).toBe(true);
+
+      // 重试只回到第二页
+      await el("ops-history-prev-btn").trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-2"), "history retry did not return to page-2");
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+      expect(el("ops-history-next-btn").disabled).toBe(false);
+
+      // 类别切换失败：保留原类别（command）、数据与按钮
+      el("ops-history-kind").value = "config";
+      await el("ops-history-kind").trigger("change");
+      await waitFor(() => el("global-toast").textContent.includes("配置历史失败"), "kind failure toast missing");
+      expect(el("ops-history-json").textContent).toContain("page-2");
+      expect(el("ops-history-kind").value).toBe("command");
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+      expect(el("ops-history-next-btn").disabled).toBe(false);
+
+      // 失败后仍可按原类别翻页
+      await el("ops-history-prev-btn").trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-1"), "original kind paging failed");
+      expect(historyCalls.at(-1)).toEqual({ kind: "command", cursor: null });
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("R4-24: 自动刷新不抢占手工翻页，也不重置已翻到的分页", async () => {
+    const historyCalls = [];
+    const nextPage = createDeferred();
+    let statusCalls = 0;
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(JSON.stringify({
+          data: {
+            access_token: "admin-bearer-token",
+            token_type: "Bearer",
+            admin: { admin_id: "a1", role: "admin", status: "active" },
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({
+          data: { enabled: false, max_team_tier: null, mode: "either", source: "env", env_keys: [], readonly: true },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/ops/status") {
+        statusCalls += 1;
+        return new Response(JSON.stringify({
+          data: {
+            server_now: "2026-12-15T00:00:00.000Z",
+            route: { active_node: "B", mode: "auto", epoch: statusCalls },
+            config: { version: statusCalls },
+            nodes: [],
+            events: [],
+            deliveries: [],
+            backups: [],
+            keys: [],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/history")) {
+        const params = new URL(url, "http://admin.local").searchParams;
+        const cursor = params.get("cursor");
+        historyCalls.push({ kind: params.get("kind"), cursor });
+        if (cursor === "c2") return nextPage.promise;
+        return new Response(JSON.stringify({ data: { items: [{ id: "page-1" }], next_cursor: "c2" } }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      const opsTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "ops");
+      await opsTab.trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-1"), "history first page did not load");
+      const callsAfterFirstPage = historyCalls.length;
+
+      // 手工翻页在途时自动刷新不能触发历史请求
+      await el("ops-history-next-btn").trigger("click");
+      expect(historyCalls.length).toBe(callsAfterFirstPage + 1);
+      await el("ops-refresh-btn").trigger("click");
+      await waitFor(() => el("ops-overview-route").textContent.includes("epoch 2"), "status refresh did not apply");
+      expect(historyCalls.length).toBe(callsAfterFirstPage + 1);
+
+      nextPage.resolve(new Response(JSON.stringify({ data: { items: [{ id: "page-2" }], next_cursor: null } }), { status: 200 }));
+      await waitFor(() => el("ops-history-json").textContent.includes("page-2"), "manual next page did not commit");
+      const callsAfterSecondPage = historyCalls.length;
+
+      // 已经手工翻页后，自动刷新不得把历史重置回第一页
+      await el("ops-refresh-btn").trigger("click");
+      await waitFor(() => el("ops-overview-route").textContent.includes("epoch 3"), "second status refresh did not apply");
+      expect(historyCalls.length).toBe(callsAfterSecondPage);
+      expect(el("ops-history-json").textContent).toContain("page-2");
+      expect(el("ops-history-prev-btn").disabled).toBe(false);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("R4-24: 退出登录后旧的状态与历史响应不再回填", async () => {
+    const lateStatus = createDeferred();
+    const lateHistory = createDeferred();
+    let statusCalls = 0;
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(JSON.stringify({
+          data: {
+            access_token: "admin-bearer-token",
+            token_type: "Bearer",
+            admin: { admin_id: "a1", role: "admin", status: "active" },
+          },
+        }), { status: 200 });
+      }
+      if (method === "POST" && url === "/v1/admin/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({
+          data: { enabled: false, max_team_tier: null, mode: "either", source: "env", env_keys: [], readonly: true },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/ops/status") {
+        statusCalls += 1;
+        if (statusCalls >= 2) return lateStatus.promise;
+        return new Response(JSON.stringify({
+          data: {
+            server_now: "2026-12-15T00:00:00.000Z",
+            route: { active_node: "B", mode: "auto", epoch: 1 },
+            config: { version: 1 },
+            nodes: [],
+            events: [],
+            deliveries: [],
+            backups: [],
+            keys: [],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/history")) {
+        const cursor = new URL(url, "http://admin.local").searchParams.get("cursor");
+        if (cursor === "c2") return lateHistory.promise;
+        return new Response(JSON.stringify({ data: { items: [{ id: "page-1" }], next_cursor: "c2" } }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    try {
+      const { el } = app;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      const opsTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "ops");
+      await opsTab.trigger("click");
+      await waitFor(() => el("ops-history-json").textContent.includes("page-1"), "history first page did not load");
+      expect(el("ops-overview-route").textContent).toContain("当前主节点：B");
+
+      // 手工翻页与状态刷新都在途时退出登录
+      await el("ops-history-next-btn").trigger("click");
+      await el("ops-refresh-btn").trigger("click");
+      await el("logout-btn").trigger("click");
+      await flushTasks();
+
+      lateHistory.resolve(new Response(JSON.stringify({ data: { items: [{ id: "page-2" }], next_cursor: null } }), { status: 200 }));
+      lateStatus.resolve(new Response(JSON.stringify({
+        data: {
+          server_now: "2026-12-15T00:00:00.000Z",
+          route: { active_node: "C", mode: "auto", epoch: 9 },
+          config: { version: 9 },
+          nodes: [],
+          events: [],
+          deliveries: [],
+          backups: [],
+          keys: [],
+        },
+      }), { status: 200 }));
+      await flushTasks();
+      await flushTasks();
+
+      expect(el("ops-history-json").textContent).toContain("page-1");
+      expect(el("ops-history-json").textContent).not.toContain("page-2");
+      expect(el("ops-overview-route").textContent).toContain("当前主节点：B");
+      expect(el("ops-overview-route").textContent).not.toContain("当前主节点：C");
+      expect(el("ops-history-next-btn").disabled).toBe(true);
+      expect(el("ops-history-prev-btn").disabled).toBe(true);
+      expect(el("login-view").classList.contains("hidden")).toBe(false);
+    } finally {
+      app.cleanup();
+    }
+  });
+
+  it("R4-24: quickOpsCommand 与 submitOpsCommand 在退出/切页后返回或报错不再弹 toast、刷新状态或启动轮询", async () => {
+    const commandDeferreds = [];
+    let statusCalls = 0;
+    let pollCommandCalls = 0;
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(JSON.stringify({
+          data: {
+            access_token: "admin-bearer-token",
+            token_type: "Bearer",
+            admin: { admin_id: "a1", role: "admin", status: "active" },
+          },
+        }), { status: 200 });
+      }
+      if (method === "POST" && url === "/v1/admin/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({
+          data: { enabled: false, max_team_tier: null, mode: "either", source: "env", env_keys: [], readonly: true },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/ops/status") {
+        statusCalls += 1;
+        return new Response(JSON.stringify({
+          data: {
+            server_now: "2026-12-15T00:00:00.000Z",
+            route: { active_node: "B", mode: "auto", epoch: 1 },
+            config: { version: 1 },
+            nodes: [],
+            events: [],
+            deliveries: [],
+            backups: [],
+            keys: [],
+          },
+        }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/history")) {
+        return new Response(JSON.stringify({ data: { items: [], next_cursor: null } }), { status: 200 });
+      }
+      if (method === "POST" && url === "/v1/admin/ops/commands") {
+        const d = createDeferred();
+        commandDeferreds.push(d);
+        return d.promise;
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/ops/commands/")) {
+        pollCommandCalls += 1;
+        return new Response(JSON.stringify({ data: { command_id: "c", status: "succeeded" } }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    try {
+      const { el } = app;
+      globalThis.window.confirm = () => true;
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      const opsTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "ops");
+      const anomaliesTab = globalThis.document.querySelectorAll(".nav-tab").find((btn) => btn.dataset.tab === "anomalies");
+      await opsTab.trigger("click");
+      await waitFor(() => el("ops-overview-route").textContent.includes("当前主节点：B"), "initial ops status did not load");
+
+      // 1) submitOpsCommand 在途期间切出运维 Tab -> 迟到 resolve 不弹 toast、不取消确认框、不调 loadOpsStatus、不启动轮询。
+      el("global-toast").textContent = "sentinel";
+      el("ops-command-confirm").checked = true;
+      el("ops-command-reason").value = "切页测试原因";
+      el("ops-command-action").value = "set_mode";
+      el("ops-command-params").value = "{\"mode\":\"auto\"}";
+      const submitPending = el("ops-command-form").trigger("submit");
+      await waitFor(() => commandDeferreds.length === 1, "submitOpsCommand request did not start");
+      const statusBeforeSwitch = statusCalls;
+      await anomaliesTab.trigger("click");
+      commandDeferreds[0].resolve(new Response(JSON.stringify({ data: { command_id: "00000000-0000-4000-8000-000000000101", status: "pending" } }), { status: 200 }));
+      await submitPending;
+      await flushTasks();
+      expect(el("global-toast").textContent).toBe("sentinel");
+      expect(el("ops-command-confirm").checked).toBe(true);
+      expect(statusCalls).toBe(statusBeforeSwitch);
+      expect(pollCommandCalls).toBe(0);
+
+      // 2) 切回运维 Tab，quickOpsCommand 在途期间退出登录 -> 迟到 reject 与迟到 resolve 都直接丢弃。
+      await opsTab.trigger("click");
+      await waitFor(() => statusCalls > statusBeforeSwitch && el("ops-overview-route").textContent.includes("当前主节点：B"), "ops status reload after return failed");
+      await flushTasks();
+      const statusBeforeLogout = statusCalls;
+      const quickPending = el("ops-probe-all-btn").trigger("click");
+      await waitFor(() => commandDeferreds.length === 2, "quickOpsCommand request did not start");
+      await el("logout-btn").trigger("click");
+      await flushTasks();
+      expect(el("global-toast").textContent).toBe("已退出管理员会话");
+      el("global-toast").textContent = "after-logout-sentinel";
+      commandDeferreds[1].reject(new Error("late network error"));
+      await quickPending;
+      await flushTasks();
+      expect(el("global-toast").textContent).toBe("after-logout-sentinel");
+      expect(statusCalls).toBe(statusBeforeLogout);
+      expect(pollCommandCalls).toBe(0);
+    } finally {
+      app.cleanup();
+    }
+  });
 });

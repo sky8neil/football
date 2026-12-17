@@ -41,6 +41,9 @@ export interface JobsTickHandle {
     config_digest?: string | null;
     clock_offset_ms?: number | null;
   }) => Promise<void>;
+  periodic_instance_id?: string;
+  periodic_boot_id?: string;
+  replayCollectedResults?: () => Promise<void>;
   close(): Promise<void>;
 }
 
@@ -162,15 +165,8 @@ export function createJobsTickHandle(
   }
   const postgres = config.postgres_repository;
   const vps = createVpsRuntime({ postgres, env });
-  void vps.heartbeatProcess({
-    role: "periodic",
-    instance_id: randomUUID(),
-    boot_id: randomUUID(),
-    heartbeat_at: new Date(),
-    tick_started_at: new Date(),
-    build: env.FOOTBALL_BUILD ?? null,
-    protocol: 1,
-  }).catch(() => undefined);
+  const periodicInstanceId = randomUUID();
+  const periodicBootId = randomUUID();
   const counted = createCountingDb(vps.db);
   const repo = new CloudBaseAppRepository(
     { resource_namespace: postgres.resource_namespace },
@@ -190,6 +186,9 @@ export function createJobsTickHandle(
     }),
     counter: counted.counter,
     heartbeatProcess: (input) => vps.heartbeatProcess(input),
+    replayCollectedResults: () => vps.replayCollectedResults(),
+    periodic_instance_id: periodicInstanceId,
+    periodic_boot_id: periodicBootId,
     close: () => vps.close(),
   };
 }
@@ -208,6 +207,24 @@ export async function executeJobsTick(
   options: JobsTickExecutionOptions,
 ): Promise<JobsTickResult> {
   const { mode, serverNow, log } = options;
+  if (options.dryRun !== true) {
+    await handle.replayCollectedResults?.().catch(() => undefined);
+  }
+  const periodicHeartbeat = mode === "periodic" && options.dryRun !== true
+    ? handle.heartbeatProcess
+    : undefined;
+  if (periodicHeartbeat !== undefined) {
+    await periodicHeartbeat({
+      role: "periodic",
+      instance_id: handle.periodic_instance_id ?? "periodic",
+      boot_id: handle.periodic_boot_id ?? "periodic",
+      heartbeat_at: serverNow,
+      tick_started_at: serverNow,
+      next_wake_at: new Date(serverNow.getTime() + 15 * 60_000),
+      build: process.env.FOOTBALL_BUILD ?? null,
+      protocol: 1,
+    }).catch(() => undefined);
+  }
   if (options.dryRun === true) {
     const planned = await planScheduledJobs({ runtime: handle.application, serverNow, mode });
     const todos = mode === "periodic"
@@ -230,116 +247,132 @@ export async function executeJobsTick(
     return { exitCode: 0, plan };
   }
 
-  handle.counter.begin();
-  const startedAt = Date.now();
-  let scheduled: Awaited<ReturnType<typeof runScheduledJobs>>;
-  let dbOps: ReturnType<JobsTickHandle["counter"]["end"]>;
   try {
-    scheduled = await runScheduledJobs({
-      runtime: handle.application,
-      serverNow,
-      mode,
-      ...(options.settlementCheck === undefined ? {} : { settlementCheck: options.settlementCheck }),
-    });
-  } finally {
-    dbOps = handle.counter.end();
-  }
-  const dueMatchPoll = scheduled.dueMatchPoll;
-  const duePollErrors = dueMatchPoll?.errors ?? [];
-  const recheckErrors = dueMatchPoll?.recheck.errors ?? [];
-  const secondConfirmErrors = dueMatchPoll?.second_confirm.errors ?? [];
-  const dueMatchErrorCount =
-    duePollErrors.length + recheckErrors.length + secondConfirmErrors.length;
-  const timerSummary = buildTimerSummary({
-    taskTypes: TIMER_TASK_TYPES,
-    provider: providerScheduleSummary(scheduled.providerData),
-    settlements: scheduled.settlements,
-    dbOps,
-    durationMs: Date.now() - startedAt,
-    errors: [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors],
-  });
-  const summary: Record<string, unknown> = {
-    ...timerSummary,
-    mode,
-    wired_periodic_tasks: WIRED_PERIODIC_TASKS,
-    unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
-    settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
-    fifteen_items_complete: true,
-  };
-  if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
-    summary.outcome = "failed";
-  }
-  if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0) {
-    log({ event: "timer_summary", ...summary });
-  }
-  if (dueMatchErrorCount > 0) {
-    log({
-      event: "jobs_tick_due_match_errors",
-      due_match_poll_errors: duePollErrors.map(errorDetail),
-      due_match_recheck_errors: recheckErrors.map(errorDetail),
-      due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
-    });
-  }
-  if (mode === "periodic" && handle.application.repo.anomalies !== undefined) {
+    handle.counter.begin();
+    const startedAt = Date.now();
+    let scheduled: Awaited<ReturnType<typeof runScheduledJobs>>;
+    let dbOps: ReturnType<JobsTickHandle["counter"]["end"]>;
     try {
-      const repo = handle.application.repo;
-      const anomalyRepo = repo.anomalies;
-      if (anomalyRepo === undefined) throw new Error("anomalies repository port 未配置");
-      const [todos, anomalyPage] = await Promise.all([
-        repo.matches.findSettlementTodos({ limit: 500 }),
-        anomalyRepo.findPage({
-          status: AnomalyStatus.Open,
-          blocking: true,
-          after: null,
-          limit: 100,
-        }),
-      ]);
-      const health = buildSettlementHealth({
-        now: serverNow,
-        waiting: todos,
-        openBlocking: anomalyPage?.items ?? [],
-        openBlockingTruncated: anomalyPage?.has_more ?? false,
-        waitingTruncated: todos.length >= 500,
+      scheduled = await runScheduledJobs({
+        runtime: handle.application,
+        serverNow,
+        mode,
+        ...(options.settlementCheck === undefined ? {} : { settlementCheck: options.settlementCheck }),
       });
-      log({ event: "settlement_health", ...health });
-      if (health.alert) {
-        log({ event: "settlement_health_alert", severity: "error", ...health });
-      }
-    } catch (error) {
+    } finally {
+      dbOps = handle.counter.end();
+    }
+    const dueMatchPoll = scheduled.dueMatchPoll;
+    const duePollErrors = dueMatchPoll?.errors ?? [];
+    const recheckErrors = dueMatchPoll?.recheck.errors ?? [];
+    const secondConfirmErrors = dueMatchPoll?.second_confirm.errors ?? [];
+    const dueMatchErrorCount =
+      duePollErrors.length + recheckErrors.length + secondConfirmErrors.length;
+    const timerSummary = buildTimerSummary({
+      taskTypes: TIMER_TASK_TYPES,
+      provider: providerScheduleSummary(scheduled.providerData),
+      settlements: scheduled.settlements,
+      dbOps,
+      durationMs: Date.now() - startedAt,
+      errors: [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors],
+    });
+    const summary: Record<string, unknown> = {
+      ...timerSummary,
+      mode,
+      wired_periodic_tasks: WIRED_PERIODIC_TASKS,
+      unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
+      settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
+      fifteen_items_complete: true,
+    };
+    if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
+      summary.outcome = "failed";
+    }
+    if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0) {
+      log({ event: "timer_summary", ...summary });
+    }
+    if (dueMatchErrorCount > 0) {
       log({
-        event: "settlement_health_error",
-        message: error instanceof Error ? error.message : String(error),
+        event: "jobs_tick_due_match_errors",
+        due_match_poll_errors: duePollErrors.map(errorDetail),
+        due_match_recheck_errors: recheckErrors.map(errorDetail),
+        due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
       });
     }
+    if (mode === "periodic" && handle.application.repo.anomalies !== undefined) {
+      try {
+        const repo = handle.application.repo;
+        const anomalyRepo = repo.anomalies;
+        if (anomalyRepo === undefined) throw new Error("anomalies repository port 未配置");
+        const [todos, anomalyPage] = await Promise.all([
+          repo.matches.findSettlementTodos({ limit: 500 }),
+          anomalyRepo.findPage({
+            status: AnomalyStatus.Open,
+            blocking: true,
+            after: null,
+            limit: 100,
+          }),
+        ]);
+        const health = buildSettlementHealth({
+          now: serverNow,
+          waiting: todos,
+          openBlocking: anomalyPage?.items ?? [],
+          openBlockingTruncated: anomalyPage?.has_more ?? false,
+          waitingTruncated: todos.length >= 500,
+        });
+        log({ event: "settlement_health", ...health });
+        if (health.alert) {
+          log({ event: "settlement_health_alert", severity: "error", ...health });
+        }
+      } catch (error) {
+        log({
+          event: "settlement_health_error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    const failed = scheduled.errors.length > 0
+      || settlementFailed(scheduled.settlements)
+      || timerSummary.outcome === "failed"
+      || timerSummary.outcome === "partial"
+      || dueMatchErrorCount > 0;
+    const worker: JobsTickWorkerMetadata = {
+      didWork: scheduled.didWork,
+      settlementChecked: scheduled.settlementCheck.checked,
+      settlementHadWork: scheduled.settlementCheck.hadWork,
+      ...(dueMatchPoll === undefined
+        ? {}
+        : {
+            dueMatchPoll: {
+              bucket: dueMatchPoll.bucket,
+              due: dueMatchPoll.due,
+              polled: dueMatchPoll.polled,
+              updated: dueMatchPoll.updated,
+              frozen: dueMatchPoll.frozen,
+              deferred: dueMatchPoll.deferred,
+              recheckChecked: dueMatchPoll.recheck.checked,
+              recheckErrors: recheckErrors.length,
+              secondConfirmChecked: dueMatchPoll.second_confirm.checked,
+              secondConfirmErrors: secondConfirmErrors.length,
+              errors: duePollErrors.length,
+            },
+          }),
+    };
+    return { exitCode: failed ? 1 : 0, summary, worker };
+  } finally {
+    if (periodicHeartbeat !== undefined) {
+      const finishNow = new Date();
+      await periodicHeartbeat({
+        role: "periodic",
+        instance_id: handle.periodic_instance_id ?? "periodic",
+        boot_id: handle.periodic_boot_id ?? "periodic",
+        heartbeat_at: finishNow,
+        tick_started_at: null,
+        next_wake_at: new Date(finishNow.getTime() + 15 * 60_000),
+        build: process.env.FOOTBALL_BUILD ?? null,
+        protocol: 1,
+      }).catch(() => undefined);
+    }
   }
-  const failed = scheduled.errors.length > 0
-    || settlementFailed(scheduled.settlements)
-    || timerSummary.outcome === "failed"
-    || timerSummary.outcome === "partial"
-    || dueMatchErrorCount > 0;
-  const worker: JobsTickWorkerMetadata = {
-    didWork: scheduled.didWork,
-    settlementChecked: scheduled.settlementCheck.checked,
-    settlementHadWork: scheduled.settlementCheck.hadWork,
-    ...(dueMatchPoll === undefined
-      ? {}
-      : {
-          dueMatchPoll: {
-            bucket: dueMatchPoll.bucket,
-            due: dueMatchPoll.due,
-            polled: dueMatchPoll.polled,
-            updated: dueMatchPoll.updated,
-            frozen: dueMatchPoll.frozen,
-            deferred: dueMatchPoll.deferred,
-            recheckChecked: dueMatchPoll.recheck.checked,
-            recheckErrors: recheckErrors.length,
-            secondConfirmChecked: dueMatchPoll.second_confirm.checked,
-            secondConfirmErrors: secondConfirmErrors.length,
-            errors: duePollErrors.length,
-          },
-        }),
-  };
-  return { exitCode: failed ? 1 : 0, summary, worker };
 }
 
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {

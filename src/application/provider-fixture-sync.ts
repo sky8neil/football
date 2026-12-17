@@ -31,6 +31,23 @@ import type { ActualStartOps } from "./actual-start-gate.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { AnomalyEvaluationService } from "./anomaly-evaluation.js";
+import {
+  activeCollectedRepository,
+  activeCollectorContext,
+  insideCollectedTransaction,
+  installedCollectedResultLedger,
+  readCollectorReceipt,
+  readCollectorReceiptFromList,
+  runCollectedGroup,
+  runCollectedItemTransaction,
+  type CollectorReceipt,
+} from "./collected-apply.js";
+import {
+  fixtureManifestTargetId,
+  type CollectorLedger,
+  type ConsumptionItemOutcome,
+  type ConsumptionManifestItem,
+} from "../provider/collector-ledger.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import { decideProviderResultAdoption, type ProviderResultObservation } from "./provider-result-adoption.js";
@@ -159,6 +176,57 @@ function isIgnoredOutcome(
   outcome: ProviderFixtureSyncOutcome,
 ): outcome is Extract<ProviderFixtureSyncOutcome, { kind: "unchanged"; ignored: true }> {
   return outcome.kind === "unchanged" && (outcome as { ignored?: boolean }).ignored === true;
+}
+
+function parseReceiptObservedAt(receipt: CollectorReceipt | undefined): Date | null {
+  if (typeof receipt?.observed_at !== "string" || receipt.observed_at.length === 0) return null;
+  const parsed = new Date(receipt.observed_at);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+}
+
+function resolveEffectiveReceiptNow(
+  receipt: CollectorReceipt,
+  serverNow: Date,
+  ...fallbacks: Array<Date | null | undefined>
+): Date {
+  if (receipt.cache_state !== "collected") return serverNow;
+  const fromReceipt = parseReceiptObservedAt(receipt);
+  if (fromReceipt !== null) return fromReceipt;
+  for (const candidate of fallbacks) {
+    if (candidate instanceof Date && Number.isFinite(candidate.getTime())) return candidate;
+  }
+  return serverNow;
+}
+
+function toConsumptionOutcome(
+  outcome: ProviderFixtureSyncOutcome,
+  fallbackCanonicalId: string | null,
+): ConsumptionItemOutcome {
+  if (outcome.kind === "skipped") {
+    return {
+      status: "skipped",
+      skipReason: outcome.reason,
+      canonicalMatchId: outcome.match_id ?? fallbackCanonicalId,
+    };
+  }
+  if (isIgnoredOutcome(outcome)) {
+    return {
+      status: "skipped",
+      skipReason: "ignored",
+      canonicalMatchId: outcome.match_id || fallbackCanonicalId,
+    };
+  }
+  if (outcome.kind === "failed" && outcome.match_id === null) {
+    return {
+      status: "skipped",
+      skipReason: "mapper_or_mapping_failed",
+      canonicalMatchId: fallbackCanonicalId,
+    };
+  }
+  return {
+    status: "applied",
+    canonicalMatchId: outcome.match_id ?? fallbackCanonicalId,
+  };
 }
 
 /** 该比赛是否存在用户预测；仓储缺失时保守返回 true（宁可放行也不静默冻结）。 */
@@ -386,16 +454,20 @@ export class ProviderFixtureSyncService {
   private readonly anomalyEvaluation: AnomalyEvaluationService;
 
   constructor(
-    private readonly repo: AppRepository,
+    private readonly rootRepo: AppRepository,
     anomalyEvaluation?: AnomalyEvaluationService,
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly freezePolicy: HistoricalFreezePolicy = resolveHistoricalFreezePolicy(),
     actualStartOps?: ActualStartOps,
   ) {
-    this.statusSync = new ProviderStatusSyncService(repo, actualStartOps);
-    this.resultSync = new ProviderResultSyncService(repo);
-    this.scheduleSync = new ProviderScheduleSyncService(repo, providerLeagueRefs);
-    this.anomalyEvaluation = anomalyEvaluation ?? new AnomalyEvaluationService(repo);
+    this.statusSync = new ProviderStatusSyncService(rootRepo, actualStartOps);
+    this.resultSync = new ProviderResultSyncService(rootRepo);
+    this.scheduleSync = new ProviderScheduleSyncService(rootRepo, providerLeagueRefs);
+    this.anomalyEvaluation = anomalyEvaluation ?? new AnomalyEvaluationService(rootRepo);
+  }
+
+  private get repo(): AppRepository {
+    return activeCollectedRepository(this.rootRepo);
   }
 
   /**
@@ -518,6 +590,390 @@ export class ProviderFixtureSyncService {
     return this.applyFixture(rawFixture, payload, serverNow, seasonId, { jobType });
   }
 
+  /**
+   * 同一采集回执的 fixture 先按 (request_id, attempt_id) 分组（支持非相邻 A-B-A 交错及跨批消费），
+   * 首个写事务前固定消费清单并按规范比赛 ID 去重排序；逐项在同一事务内校验回执、写业务并更新明细，
+   * 仅当清单完整且全部 applied/skipped 时才由账本把父结果与任务置为 applied 并清页。
+   */
+  async applyFixtureBatch(
+    items: readonly { fixture: ApiFootballFixture; payload: Record<string, unknown>; seasonId?: string }[],
+    serverNow: Date,
+    jobType: SyncJobType | undefined,
+    hooks: {
+      assertHeld: () => Promise<void>;
+      onOutcome: (
+        item: { fixture: ApiFootballFixture; payload: Record<string, unknown>; seasonId?: string },
+        outcome: ProviderFixtureSyncOutcome,
+      ) => void;
+      onError: (
+        item: { fixture: ApiFootballFixture; payload: Record<string, unknown>; seasonId?: string },
+        error: unknown,
+      ) => void;
+    },
+  ): Promise<void> {
+    type Item = { fixture: ApiFootballFixture; payload: Record<string, unknown>; seasonId?: string };
+    const ledger = installedCollectedResultLedger();
+    const hasFullLedger = ledger !== null
+      && typeof (ledger as Partial<CollectorLedger>).registerConsumptionManifest === "function"
+      && typeof (ledger as Partial<CollectorLedger>).applyCollectedItemsTransaction === "function"
+      && typeof (ledger as Partial<CollectorLedger>).completeEmptyCollectedResult === "function";
+
+    if (items.length === 0) {
+      const emptyReceipt = readCollectorReceiptFromList(items);
+      if (emptyReceipt !== undefined && emptyReceipt.cache_state !== "applied" && hasFullLedger && ledger !== null) {
+        await hooks.assertHeld();
+        await ledger.completeEmptyCollectedResult(
+          emptyReceipt.request_id,
+          emptyReceipt.attempt_id,
+          "fixture_sync",
+          serverNow,
+        );
+      }
+      return;
+    }
+
+    const applyOne = (item: Item, effectiveNow: Date = serverNow) => item.seasonId === undefined
+      ? this.applyFixture(item.fixture, item.payload, effectiveNow, undefined, jobType === undefined ? undefined : { jobType })
+      : this.applyFixture(item.fixture, item.payload, effectiveNow, item.seasonId, jobType === undefined ? undefined : { jobType });
+    const skipped = (): ProviderFixtureSyncOutcome => ({
+      kind: "unchanged",
+      match_id: "",
+      match_status: MatchStatus.Scheduled,
+      ignored: true,
+    });
+
+    const resolveItemTarget = async (item: Item, index: number): Promise<{
+      targetId: string;
+      canonicalMatchId: string | null;
+      matchBasis: Record<string, unknown>;
+    }> => {
+      const provider = String(item.fixture?.provider ?? Provider.ApiFootball);
+      const rawId = item.fixture?.fixture?.id;
+      const providerMatchId = rawId === undefined || rawId === null ? "" : String(rawId).trim();
+      const targetId = fixtureManifestTargetId(item.fixture) ?? `${provider}:missing:${index}`;
+      let canonicalMatchId: string | null = null;
+      if (providerMatchId.length > 0 && this.rootRepo.matchProviderMappings !== undefined) {
+        const mapping = await this.rootRepo.matchProviderMappings.findByProviderAndExternalId(provider as Provider, providerMatchId);
+        if (mapping !== null) {
+          const effective = await resolveEffectiveMatch(this.rootRepo, mapping.match_id);
+          canonicalMatchId = effective?.canonical_match_id ?? effective?.match_id ?? mapping.match_id;
+        }
+      }
+      return {
+        targetId,
+        canonicalMatchId,
+        matchBasis: {
+          provider,
+          provider_match_id: providerMatchId,
+          ...(jobType === undefined ? {} : { job_type: jobType }),
+          ...(item.seasonId === undefined ? {} : { season_id: item.seasonId }),
+        },
+      };
+    };
+
+    const receiptGroups = new Map<string, {
+      receipt: CollectorReceipt;
+      entries: Array<{ item: Item; targetId: string; canonicalMatchId: string | null; matchBasis: Record<string, unknown> }>;
+    }>();
+    const unreceipted: Item[] = [];
+
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
+      const receipt = readCollectorReceipt(item.fixture) ?? readCollectorReceipt(item.payload.fixture);
+      if (receipt === undefined || ledger === null) {
+        unreceipted.push(item);
+        continue;
+      }
+      const key = JSON.stringify([receipt.request_id, receipt.attempt_id, item.seasonId ?? null]);
+      let group = receiptGroups.get(key);
+      if (group === undefined) {
+        group = { receipt, entries: [] };
+        receiptGroups.set(key, group);
+      }
+      const target = await resolveItemTarget(item, index);
+      group.entries.push({ item, ...target });
+    }
+
+    for (const item of unreceipted) {
+      await hooks.assertHeld();
+      try {
+        hooks.onOutcome(item, await applyOne(item));
+      } catch (error) {
+        hooks.onError(item, error);
+      }
+    }
+
+    const sortedGroupEntries = [...receiptGroups.entries()].sort((left, right) => left[0].localeCompare(right[0]));
+    for (const [, group] of sortedGroupEntries) {
+      const receiptKey = `${group.receipt.request_id}|${group.receipt.attempt_id}`;
+      const batchSeasonId = group.entries[0]!.item.seasonId ?? null;
+      if (!hasFullLedger || ledger === null) {
+        if (group.receipt.cache_state === "applied") {
+          for (const entry of group.entries) hooks.onOutcome(entry.item, skipped());
+          continue;
+        }
+        await hooks.assertHeld();
+        try {
+          const effectiveNow = resolveEffectiveReceiptNow(group.receipt, serverNow);
+          const result = await runCollectedGroup(this.rootRepo, ledger!, group.receipt, serverNow, async () => {
+            const outcomes: ProviderFixtureSyncOutcome[] = [];
+            for (const entry of group.entries) outcomes.push(await applyOne(entry.item, effectiveNow));
+            return outcomes;
+          });
+          if (!("value" in result)) {
+            for (const entry of group.entries) hooks.onOutcome(entry.item, skipped());
+            continue;
+          }
+          group.entries.forEach((entry, index) => {
+            const outcome = result.value[index];
+            if (outcome !== undefined) hooks.onOutcome(entry.item, outcome);
+          });
+        } catch (error) {
+          for (const entry of group.entries) hooks.onError(entry.item, error);
+        }
+        continue;
+      }
+
+      // R5-05：区分查询结果复用与业务消费；先按 (原结果, consumer, job_type, season_id, target) 查已完成项。
+      const supportsGranularCache = typeof (ledger as Partial<CollectorLedger>).findCompletedConsumptionTargets === "function";
+      if (!supportsGranularCache && group.receipt.cache_state === "applied") {
+        for (const entry of group.entries) hooks.onOutcome(entry.item, skipped());
+        continue;
+      }
+
+      const completedTargetIds = new Set<string>();
+      if (supportsGranularCache) {
+        const done = await ledger.findCompletedConsumptionTargets({
+          requestId: group.receipt.request_id,
+          attemptId: group.receipt.attempt_id,
+          consumer: "fixture_sync",
+          jobType: jobType ?? null,
+          seasonId: batchSeasonId,
+          targets: group.entries.map((e) => ({ targetId: e.targetId, canonicalMatchId: e.canonicalMatchId })),
+        });
+        for (const tid of done) completedTargetIds.add(tid);
+      }
+
+      const uncoveredEntries: typeof group.entries = [];
+      for (const entry of group.entries) {
+        if (completedTargetIds.has(entry.targetId)) {
+          hooks.onOutcome(entry.item, skipped());
+        } else {
+          uncoveredEntries.push(entry);
+        }
+      }
+      if (uncoveredEntries.length === 0) {
+        continue;
+      }
+
+      const resultMeta = typeof (ledger as Partial<CollectorLedger>).getCollectedResultMeta === "function"
+        ? await ledger.getCollectedResultMeta(group.receipt.request_id, group.receipt.attempt_id)
+        : null;
+      const needsSeparateBatch =
+        group.receipt.cache_state === "applied"
+        || (resultMeta !== null && (
+          (group.receipt.cache_state === "collected" && (resultMeta.consumer !== "fixture_sync"
+            || resultMeta.jobType !== (jobType ?? null) || resultMeta.seasonId !== batchSeasonId))
+          || resultMeta.state === "applied"
+          || (resultMeta.consumer !== null && resultMeta.consumer !== "fixture_sync")
+        ));
+      if (needsSeparateBatch && typeof (ledger as Partial<CollectorLedger>).createCachedConsumptionBatch !== "function") {
+        for (const entry of uncoveredEntries) hooks.onOutcome(entry.item, skipped());
+        continue;
+      }
+
+      const manifestItems: ConsumptionManifestItem[] = uncoveredEntries.map((entry) => ({
+        target_id: entry.targetId,
+        canonical_match_id: entry.canonicalMatchId,
+        match_basis: entry.matchBasis,
+      }));
+      const acceptedTargetSet = new Set(uncoveredEntries.map((entry) => entry.targetId));
+      const dispatchCtx = activeCollectorContext();
+      const skippedForReceipt: Array<{
+        targetId: string;
+        canonicalMatchId?: string | null;
+        skipReason: string;
+        matchBasis?: Record<string, unknown>;
+      }> = [];
+      const seenSkippedIds = new Set<string>();
+      for (const skippedEntry of dispatchCtx?.skippedTargets ?? []) {
+        if (skippedEntry.receipt.cache_state === "applied" || needsSeparateBatch) continue;
+        if ((skippedEntry.seasonId ?? batchSeasonId) !== batchSeasonId) continue;
+        if (
+          skippedEntry.receipt.request_id !== group.receipt.request_id
+          || skippedEntry.receipt.attempt_id !== group.receipt.attempt_id
+        ) {
+          continue;
+        }
+        if (acceptedTargetSet.has(skippedEntry.targetId) || seenSkippedIds.has(skippedEntry.targetId)) continue;
+        seenSkippedIds.add(skippedEntry.targetId);
+        skippedForReceipt.push({
+          targetId: skippedEntry.targetId,
+          skipReason: skippedEntry.reason || "filtered_out_by_loader",
+          matchBasis: {
+            ...(skippedEntry.provider === undefined ? {} : { provider: skippedEntry.provider }),
+            ...(skippedEntry.providerMatchId === undefined ? {} : { provider_match_id: skippedEntry.providerMatchId }),
+            ...(skippedEntry.seasonId === undefined || skippedEntry.seasonId === null ? {} : { season_id: skippedEntry.seasonId }),
+          },
+        });
+      }
+
+      await hooks.assertHeld();
+      let activeRequestId = group.receipt.request_id;
+      let activeAttemptId = group.receipt.attempt_id;
+      let activeReceipt: CollectorReceipt = group.receipt;
+      let regStatus: "collected" | "applied" | "expired" | "discarded" | "rejected";
+      let regItemStatuses: ReadonlyMap<string, "pending" | "applied" | "skipped">;
+      let regObservedAt: Date | null;
+
+      if (needsSeparateBatch) {
+        const child = await ledger.createCachedConsumptionBatch({
+          sourceRequestId: group.receipt.request_id,
+          sourceAttemptId: group.receipt.attempt_id,
+          consumer: "fixture_sync",
+          jobType: jobType ?? null,
+          seasonId: batchSeasonId,
+          items: manifestItems,
+          ...(skippedForReceipt.length > 0 ? { skippedItems: skippedForReceipt } : {}),
+          syncContext: group.receipt.sync_context ?? dispatchCtx?.syncContext ?? null,
+          now: serverNow,
+        });
+        if (child.status !== "collected") {
+          for (const entry of uncoveredEntries) hooks.onOutcome(entry.item, skipped());
+          continue;
+        }
+        activeRequestId = child.requestId;
+        activeAttemptId = child.attemptId;
+        activeReceipt = {
+          request_id: child.requestId,
+          attempt_id: child.attemptId,
+          job: group.receipt.job,
+          ...(child.observedAt !== null
+            ? { observed_at: child.observedAt.toISOString() }
+            : group.receipt.observed_at !== undefined
+              ? { observed_at: group.receipt.observed_at }
+              : {}),
+          cache_state: "collected",
+        };
+        regStatus = "collected";
+        regItemStatuses = child.itemStatuses;
+        regObservedAt = child.observedAt;
+      } else {
+        const reg = await ledger.registerConsumptionManifest({
+          requestId: group.receipt.request_id,
+          attemptId: group.receipt.attempt_id,
+          consumer: "fixture_sync",
+          items: manifestItems,
+          ...(skippedForReceipt.length > 0 ? { skippedItems: skippedForReceipt } : {}),
+          complete: true,
+          jobType: jobType ?? null,
+          seasonId: batchSeasonId,
+          now: serverNow,
+        });
+        regStatus = reg.status;
+        regItemStatuses = reg.itemStatuses;
+        regObservedAt = reg.observedAt;
+      }
+
+      const activeKey = `${activeRequestId}|${activeAttemptId}`;
+      if (dispatchCtx?.flushedSkippedKeys !== undefined) {
+        for (const s of skippedForReceipt) {
+          dispatchCtx.flushedSkippedKeys.add(`${receiptKey}|${s.targetId}`);
+        }
+      }
+
+      const sortedEntries = [...uncoveredEntries].sort((left, right) =>
+        (left.canonicalMatchId ?? left.targetId).localeCompare(right.canonicalMatchId ?? right.targetId)
+        || left.targetId.localeCompare(right.targetId));
+
+      const seenTargets = new Set<string>();
+      let closedOnOnlineTimeout = false;
+      const closeOnlineTimeoutRecovery = async (): Promise<void> => {
+        if (closedOnOnlineTimeout) return;
+        closedOnOnlineTimeout = true;
+        if (typeof ledger.closeRecoveryTask === "function") {
+          await ledger.closeRecoveryTask({
+            sourceRequestId: group.receipt.request_id,
+            sourceAttemptId: group.receipt.attempt_id,
+            consumer: "fixture_sync",
+            reason: "online_deadline_expired",
+            status: "closed",
+            now: serverNow,
+          }).catch(() => undefined);
+          if (activeRequestId !== group.receipt.request_id || activeAttemptId !== group.receipt.attempt_id) {
+            await ledger.closeRecoveryTask({
+              sourceRequestId: activeRequestId,
+              sourceAttemptId: activeAttemptId,
+              consumer: "fixture_sync",
+              reason: "online_deadline_expired",
+              status: "closed",
+              now: serverNow,
+            }).catch(() => undefined);
+          }
+        }
+      };
+      if (regStatus === "expired") {
+        await closeOnlineTimeoutRecovery();
+      }
+      for (const entry of sortedEntries) {
+        if (regStatus !== "collected") {
+          hooks.onOutcome(entry.item, skipped());
+          continue;
+        }
+        const existingItemStatus = regItemStatuses.get(entry.targetId);
+        if (existingItemStatus === "applied" || existingItemStatus === "skipped" || seenTargets.has(entry.targetId)) {
+          hooks.onOutcome(entry.item, skipped());
+          continue;
+        }
+        seenTargets.add(entry.targetId);
+        await hooks.assertHeld();
+        try {
+          const txResult = await runCollectedItemTransaction(
+            this.rootRepo,
+            ledger,
+            [{
+              requestId: activeRequestId,
+              attemptId: activeAttemptId,
+              consumer: "fixture_sync",
+              targetId: entry.targetId,
+              canonicalMatchId: entry.canonicalMatchId,
+            }],
+            serverNow,
+            async (validated) => {
+              const validatedEntry = validated.get(activeKey);
+              const status = validatedEntry?.status ?? "rejected";
+              if (status !== "collected") {
+                return {
+                  value: skipped(),
+                  outcomes: new Map<string, ConsumptionItemOutcome>(),
+                };
+              }
+              const effectiveNow = resolveEffectiveReceiptNow(
+                activeReceipt,
+                serverNow,
+                validatedEntry?.observedAt,
+                regObservedAt,
+              );
+              const outcome = await applyOne(entry.item, effectiveNow);
+              return {
+                value: outcome,
+                outcomes: new Map<string, ConsumptionItemOutcome>([
+                  [activeKey, toConsumptionOutcome(outcome, entry.canonicalMatchId)],
+                ]),
+              };
+            },
+          );
+          if (txResult.statuses.get(activeKey) === "expired") {
+            await closeOnlineTimeoutRecovery();
+          }
+          hooks.onOutcome(entry.item, txResult.value ?? skipped());
+        } catch (error) {
+          hooks.onError(entry.item, error);
+        }
+      }
+    }
+  }
+
   async applyFixture(
     rawFixture: ApiFootballFixture,
     payload: Record<string, unknown>,
@@ -525,6 +981,176 @@ export class ProviderFixtureSyncService {
     seasonId?: string,
     options?: ApplyFixtureOptions,
   ): Promise<ProviderFixtureSyncOutcome> {
+    if (!insideCollectedTransaction()) {
+      const receipt = readCollectorReceipt(rawFixture) ?? readCollectorReceipt(payload.fixture);
+      const ledger = installedCollectedResultLedger();
+      if (receipt !== undefined && ledger !== null) {
+        if (
+          typeof (ledger as Partial<CollectorLedger>).registerConsumptionManifest === "function" &&
+          typeof (ledger as Partial<CollectorLedger>).applyCollectedItemsTransaction === "function"
+        ) {
+          const provider = String(rawFixture?.provider ?? Provider.ApiFootball);
+          const targetId = fixtureManifestTargetId(rawFixture) ?? `${provider}:missing`;
+          const rawId = rawFixture?.fixture?.id;
+          const providerMatchId = rawId === undefined || rawId === null ? "" : String(rawId).trim();
+          let canonicalMatchId: string | null = null;
+          if (providerMatchId.length > 0 && this.rootRepo.matchProviderMappings !== undefined) {
+            const mapping = await this.rootRepo.matchProviderMappings.findByProviderAndExternalId(provider as Provider, providerMatchId);
+            if (mapping !== null) {
+              const effective = await resolveEffectiveMatch(this.rootRepo, mapping.match_id);
+              canonicalMatchId = effective?.canonical_match_id ?? effective?.match_id ?? mapping.match_id;
+            }
+          }
+
+          const supportsGranularCache = typeof (ledger as Partial<CollectorLedger>).findCompletedConsumptionTargets === "function";
+          if (!supportsGranularCache && receipt.cache_state === "applied") {
+            return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+          }
+          if (supportsGranularCache) {
+            const completed = await ledger.findCompletedConsumptionTargets({
+              requestId: receipt.request_id,
+              attemptId: receipt.attempt_id,
+              consumer: "fixture_sync",
+              jobType: options?.jobType ?? null,
+              seasonId: seasonId ?? null,
+              targets: [{ targetId, canonicalMatchId }],
+            });
+            if (completed.has(targetId)) {
+              return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+            }
+          }
+
+          const resultMeta = typeof (ledger as Partial<CollectorLedger>).getCollectedResultMeta === "function"
+            ? await ledger.getCollectedResultMeta(receipt.request_id, receipt.attempt_id)
+            : null;
+          const needsSeparateBatch =
+            receipt.cache_state === "applied"
+            || (resultMeta !== null && (
+              (receipt.cache_state === "collected" && (resultMeta.consumer !== "fixture_sync"
+                || resultMeta.jobType !== (options?.jobType ?? null) || resultMeta.seasonId !== (seasonId ?? null)))
+              || resultMeta.state === "applied"
+              || (resultMeta.consumer !== null && resultMeta.consumer !== "fixture_sync")
+            ));
+          if (needsSeparateBatch && typeof (ledger as Partial<CollectorLedger>).createCachedConsumptionBatch !== "function") {
+            return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+          }
+
+          const itemSpec: ConsumptionManifestItem = {
+            target_id: targetId,
+            canonical_match_id: canonicalMatchId,
+            match_basis: {
+              provider,
+              provider_match_id: providerMatchId,
+              ...(options?.jobType === undefined ? {} : { job_type: options.jobType }),
+              ...(seasonId === undefined ? {} : { season_id: seasonId }),
+            },
+          };
+
+          let activeRequestId = receipt.request_id;
+          let activeAttemptId = receipt.attempt_id;
+          let activeReceipt: CollectorReceipt = receipt;
+          let regStatus: "collected" | "applied" | "expired" | "discarded" | "rejected";
+          let itemStatus: "pending" | "applied" | "skipped" | undefined;
+          let regObservedAt: Date | null;
+
+          if (needsSeparateBatch) {
+            const child = await ledger.createCachedConsumptionBatch({
+              sourceRequestId: receipt.request_id,
+              sourceAttemptId: receipt.attempt_id,
+              consumer: "fixture_sync",
+              jobType: options?.jobType ?? null,
+              seasonId: seasonId ?? null,
+              items: [itemSpec],
+              syncContext: receipt.sync_context ?? activeCollectorContext()?.syncContext ?? null,
+              now: serverNow,
+            });
+            if (child.status !== "collected") {
+              return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+            }
+            activeRequestId = child.requestId;
+            activeAttemptId = child.attemptId;
+            activeReceipt = {
+              request_id: child.requestId,
+              attempt_id: child.attemptId,
+              job: receipt.job,
+              ...(child.observedAt !== null
+                ? { observed_at: child.observedAt.toISOString() }
+                : receipt.observed_at !== undefined
+                  ? { observed_at: receipt.observed_at }
+                  : {}),
+              cache_state: "collected",
+            };
+            regStatus = "collected";
+            itemStatus = child.itemStatuses.get(targetId);
+            regObservedAt = child.observedAt;
+          } else {
+            const reg = await ledger.registerConsumptionManifest({
+              requestId: receipt.request_id,
+              attemptId: receipt.attempt_id,
+              consumer: "fixture_sync",
+              items: [itemSpec],
+              complete: true,
+              jobType: options?.jobType ?? null,
+              seasonId: seasonId ?? null,
+              now: serverNow,
+            });
+            regStatus = reg.status;
+            itemStatus = reg.itemStatuses.get(targetId);
+            regObservedAt = reg.observedAt;
+          }
+
+          if (regStatus !== "collected" || itemStatus === "applied" || itemStatus === "skipped") {
+            return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+          }
+          const receiptKey = `${activeRequestId}|${activeAttemptId}`;
+          const txResult = await runCollectedItemTransaction<ProviderFixtureSyncOutcome>(
+            this.rootRepo,
+            ledger,
+            [{
+              requestId: activeRequestId,
+              attemptId: activeAttemptId,
+              consumer: "fixture_sync",
+              targetId,
+              canonicalMatchId,
+            }],
+            serverNow,
+            async (validated) => {
+              const validatedEntry = validated.get(receiptKey);
+              if (validatedEntry?.status !== "collected") {
+                return {
+                  value: { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true },
+                  outcomes: new Map<string, ConsumptionItemOutcome>(),
+                };
+              }
+              const effectiveNow = resolveEffectiveReceiptNow(
+                activeReceipt,
+                serverNow,
+                validatedEntry?.observedAt,
+                regObservedAt,
+              );
+              const outcome = await this.applyFixture(rawFixture, payload, effectiveNow, seasonId, options);
+              return {
+                value: outcome,
+                outcomes: new Map<string, ConsumptionItemOutcome>([
+                  [receiptKey, toConsumptionOutcome(outcome, canonicalMatchId)],
+                ]),
+              };
+            },
+          );
+          return txResult.value ?? { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+        }
+        if (receipt.cache_state === "applied") {
+          return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+        }
+        const effectiveNow = resolveEffectiveReceiptNow(receipt, serverNow);
+        const gated = await runCollectedGroup(this.rootRepo, ledger, receipt, serverNow, () =>
+          this.applyFixture(rawFixture, payload, effectiveNow, seasonId, options));
+        if (!("value" in gated)) {
+          return { kind: "unchanged", match_id: "", match_status: MatchStatus.Scheduled, ignored: true };
+        }
+        return gated.value;
+      }
+    }
     assertValidServerNow(serverNow);
     const league = findSupportedLeagueByProviderId(String(rawFixture?.league?.id ?? ""), rawFixture?.provider ?? Provider.ApiFootball, this.providerLeagueRefs);
     const targetSeasonId = seasonId ?? (league === undefined ? undefined : activeLeagueSeason(league, serverNow).season_id);

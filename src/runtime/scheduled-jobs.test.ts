@@ -2729,6 +2729,17 @@ describe("runScheduledJobs BSD 完场冻结终态", () => {
           },
         },
       });
+      const originalWithTransaction = repo.withTransaction.bind(repo);
+      repo.withTransaction = (fn) => originalWithTransaction(async (tx) => {
+        const target = tx as unknown as { patchMatch: (id: string, fields: Partial<Match>) => Promise<void> };
+        const originalPatch = target.patchMatch.bind(target);
+        target.patchMatch = (id, fields) => repo.matches.patchFields!(id, fields);
+        try {
+          return await fn(tx);
+        } finally {
+          target.patchMatch = originalPatch;
+        }
+      });
       const baseLocks = repo.jobLocks;
       Object.defineProperty(repo, "jobLocks", {
         value: {

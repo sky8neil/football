@@ -28,6 +28,9 @@ function loadCommonJs(file, requires) {
     if (id === "../../utils/freshness.js") {
       return loadCommonJs(join(HERE, "..", "..", "utils", "freshness.js"), {});
     }
+    if (id === "../../utils/match-snapshot.js") {
+      return loadCommonJs(join(HERE, "..", "..", "utils", "match-snapshot.js"), {});
+    }
     if (id === "../../utils/predictions-dirty.js") {
       return {
         markPredictionsDirty: ({ userId } = {}) => {
@@ -892,4 +895,269 @@ describe("match detail crowd card", () => {
     expect(page.data.roundText).toBe("第 5 轮");
     expect(page.data.leagueRoundText).toBe("英超 · 第 5 轮");
   });
+  it("R4-23: 详情倒退响应保留整组比分/阶段/分钟/观测时间，资格与取消提示独立更新", () => {
+    vi.useFakeTimers();
+    let page = null;
+    try {
+      vi.setSystemTime(new Date("2026-12-15T12:00:00.000Z"));
+      page = loadPage().page;
+      page.setData({ matchId: "match-1" });
+      const current = {
+        match_id: "match-1",
+        match_status: "live",
+        live_phase: "second_half",
+        display_minute: 70,
+        live_home_score: 2,
+        live_away_score: 1,
+        regular_home_score: null,
+        regular_away_score: null,
+        live_score_updated_at: "2026-12-15T11:57:00.000Z",
+        last_valid_observed_at: "2026-12-15T11:58:00.000Z",
+        server_now: "2026-12-15T12:00:00.000Z",
+        can_predict: false,
+        can_predict_reason: "CLOSED",
+        my_prediction: null,
+        settlement_status: "pending",
+        home_team: {},
+        away_team: {},
+      };
+      page.applyDetailResult({ statusCode: 200, data: current });
+      const firstOffset = page._freshnessServerOffset;
+      expect(page.data.regularScoreText).toBe("2 : 1");
+      expect(page.data.freshnessText).toBe("最后更新于 120 秒前");
+
+      vi.setSystemTime(new Date("2026-12-15T12:00:30.000Z"));
+      const older = {
+        ...current,
+        live_phase: "first_half",
+        display_minute: 65,
+        live_home_score: 1,
+        live_away_score: 1,
+        live_score_updated_at: "2026-12-15T11:40:00.000Z",
+        last_valid_observed_at: "2026-12-15T11:50:00.000Z",
+        server_now: "2026-12-15T11:55:00.000Z",
+      };
+      page.applyDetailResult({ statusCode: 200, data: older });
+      expect(page.data.displayScoreHome).toBe(2);
+      expect(page.data.displayScoreAway).toBe(1);
+      expect(page.data.regularScoreText).toBe("2 : 1");
+      expect(page._freshnessMatch.live_phase).toBe("second_half");
+      expect(page._freshnessMatch.display_minute).toBe(70);
+      expect(page.data.serverNow).toBe("2026-12-15T12:00:00.000Z");
+      expect(page._freshnessServerOffset).toBe(firstOffset);
+      // 时钟偏移沿用旧值，延迟秒数继续增长
+      expect(page.data.freshnessText).toBe("最后更新于 150 秒前");
+
+      // 资格、取消提示、封盘字段独立更新，不影响已展示比分
+      page.applyDetailResult({
+        statusCode: 200,
+        data: {
+          ...older,
+          can_predict: false,
+          can_predict_reason: "USER_DELETED",
+          my_prediction: {
+            pred_home_score: 1,
+            pred_away_score: 0,
+            eligibility: "cancelled_early_start",
+            match_score: null,
+            submitted_at: "2026-12-15T11:00:00.000Z",
+          },
+        },
+      });
+      expect(page.data.regularScoreText).toBe("2 : 1");
+      expect(page.data.myPredictionChipText).toBe("不计分");
+      expect(page.data.predictionResultText).toContain("已取消");
+      expect(page.data.userDeleted).toBe(true);
+
+      // 明确更新的正式纠错按新版本处理
+      page.applyDetailResult({
+        statusCode: 200,
+        data: {
+          ...older,
+          live_home_score: 1,
+          live_away_score: 1,
+          live_score_updated_at: "2026-12-15T12:05:00.000Z",
+        },
+      });
+      expect(page.data.regularScoreText).toBe("1 : 1");
+    } finally {
+      page && page.clearFreshnessTimer && page.clearFreshnessTimer();
+      vi.useRealTimers();
+    }
+  });
+
+  it("R5-10: 响应时间前进但同场非终态比分版本倒退时详情保留旧比分与原偏移，提示独立更新并支持纠错、终态与换场隔离", () => {
+    vi.useFakeTimers();
+    let page = null;
+    try {
+      vi.setSystemTime(new Date("2026-12-15T10:00:30.000Z"));
+      page = loadPage().page;
+      page.setData({ matchId: "match-1" });
+      const base = (patch = {}) => ({
+        match_id: "match-1",
+        match_status: "live",
+        live_phase: "second_half",
+        display_minute: 68,
+        live_home_score: 2,
+        live_away_score: 0,
+        regular_home_score: null,
+        regular_away_score: null,
+        live_score_updated_at: "2026-12-15T10:00:00.000Z",
+        last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+        server_now: "2026-12-15T10:01:00.000Z",
+        can_predict: true,
+        can_predict_reason: null,
+        is_prediction_closed: false,
+        my_prediction: null,
+        settlement_status: "pending",
+        home_team: {},
+        away_team: {},
+        ...patch,
+      });
+
+      page.applyDetailResult({ statusCode: 200, data: base() });
+      const originalOffset = page._freshnessServerOffset;
+      expect(originalOffset).toBe(30000);
+      expect(page.data.regularScoreText).toBe("2 : 0");
+      expect(page.data.freshness).toBe("fresh");
+      expect(page.data.freshnessText).toBe("");
+
+      // server_now 前进到 10:02，观测时间保持 10:00，live_score_updated_at 倒退到 09:59，主队比分从 2 变成 1
+      vi.setSystemTime(new Date("2026-12-15T10:01:10.000Z"));
+      page.applyDetailResult({
+        statusCode: 200,
+        data: base({
+          live_home_score: 1,
+          live_phase: "first_half",
+          display_minute: 60,
+          live_score_updated_at: "2026-12-15T09:59:00.000Z",
+          last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+          server_now: "2026-12-15T10:02:00.000Z",
+          can_predict: false,
+          can_predict_reason: "USER_DELETED",
+          is_prediction_closed: true,
+          my_prediction: {
+            pred_home_score: 2,
+            pred_away_score: 0,
+            eligibility: "cancelled_early_start",
+            match_score: null,
+            submitted_at: "2026-12-15T09:30:00.000Z",
+          },
+        }),
+      });
+      expect(page.data.displayScoreHome).toBe(2);
+      expect(page.data.regularScoreText).toBe("2 : 0");
+      expect(page._freshnessMatch.live_score_updated_at).toBe("2026-12-15T10:00:00.000Z");
+      expect(page.data.serverNow).toBe("2026-12-15T10:01:00.000Z");
+      expect(page._freshnessServerOffset).toBe(originalOffset);
+      expect(page.data.freshnessText).toBe("最后更新于 100 秒前");
+      expect(page.data.canSubmit).toBe(false);
+      expect(page.data.userDeleted).toBe(true);
+      expect(page.data.myPredictionChipText).toBe("不计分");
+      expect(page.data.predictionResultText).toContain("已取消");
+
+      // 再传 10:03 版本的正式纠错为 1，应接受并更新时钟偏移
+      vi.setSystemTime(new Date("2026-12-15T10:03:00.000Z"));
+      page.applyDetailResult({
+        statusCode: 200,
+        data: base({
+          live_home_score: 1,
+          live_score_updated_at: "2026-12-15T10:03:00.000Z",
+          last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+          server_now: "2026-12-15T10:03:00.000Z",
+        }),
+      });
+      expect(page.data.displayScoreHome).toBe(1);
+      expect(page.data.regularScoreText).toBe("1 : 0");
+      expect(page._freshnessServerOffset).toBe(0);
+
+      // 合法终态即使版本更小也应接受
+      for (const status of ["cancelled", "abandoned", "postponed", "finished"]) {
+        const matchIdForStatus = `match-terminal-${status}`;
+        page.setData({ matchId: matchIdForStatus });
+        page.applyDetailResult({
+          statusCode: 200,
+          data: base({
+            match_id: matchIdForStatus,
+            live_home_score: 2,
+            live_score_updated_at: "2026-12-15T10:00:00.000Z",
+            server_now: "2026-12-15T10:01:00.000Z",
+          }),
+        });
+        page.applyDetailResult({
+          statusCode: 200,
+          data: base({
+            match_id: matchIdForStatus,
+            match_status: status,
+            live_phase: status === "finished" ? "full_time" : null,
+            regular_home_score: status === "finished" ? 1 : null,
+            regular_away_score: status === "finished" ? 0 : null,
+            live_score_updated_at: "2026-12-15T09:59:00.000Z",
+            last_valid_observed_at: null,
+            server_now: "2026-12-15T10:02:00.000Z",
+          }),
+        });
+        expect(page.data.match.match_status).toBe(status);
+      }
+
+      // 换场缓存隔离：切到 match-2 时不被 match-1 的快照与时钟偏移污染
+      vi.setSystemTime(new Date("2026-12-15T09:55:00.000Z"));
+      page.setData({ matchId: "match-1" });
+      page.applyDetailResult({
+        statusCode: 200,
+        data: base({
+          match_id: "match-1",
+          live_home_score: 4,
+          live_away_score: 1,
+          live_score_updated_at: "2026-12-15T10:05:00.000Z",
+          last_valid_observed_at: "2026-12-15T10:05:00.000Z",
+          server_now: "2026-12-15T10:06:00.000Z",
+        }),
+      });
+      expect(page.data.regularScoreText).toBe("4 : 1");
+      const match1Offset = page._freshnessServerOffset;
+      expect(match1Offset).toBe(660000);
+
+      page.setData({ matchId: "match-2" });
+      page.applyDetailResult({
+        statusCode: 200,
+        data: base({
+          match_id: "match-2",
+          live_home_score: 0,
+          live_away_score: 1,
+          live_score_updated_at: "2026-12-15T09:50:00.000Z",
+          last_valid_observed_at: "2026-12-15T09:50:00.000Z",
+          server_now: "2026-12-15T09:55:00.000Z",
+        }),
+      });
+      expect(page.data.match.match_id).toBe("match-2");
+      expect(page.data.regularScoreText).toBe("0 : 1");
+      expect(page._freshnessServerOffset).toBe(0);
+
+      // 切回 match-1 时仍恢复 match-1 的缓存快照与原偏移
+      page.setData({ matchId: "match-1" });
+      page.applyDetailResult({
+        statusCode: 200,
+        data: base({
+          match_id: "match-1",
+          live_home_score: 1,
+          live_away_score: 1,
+          live_score_updated_at: "2026-12-15T10:04:00.000Z",
+          last_valid_observed_at: "2026-12-15T10:05:00.000Z",
+          server_now: "2026-12-15T10:07:00.000Z",
+        }),
+      });
+      expect(page.data.regularScoreText).toBe("4 : 1");
+      expect(page._freshnessServerOffset).toBe(match1Offset);
+
+      // 通过 onLoad 切换到新场次 match-3 时应清空 _freshnessMatch 与原时钟偏移
+      page.onLoad({ id: "match-3" });
+      expect(page._freshnessMatch).toBe(null);
+      expect(page._freshnessServerOffset).toBe(null);
+    } finally {
+      page && page.clearFreshnessTimer && page.clearFreshnessTimer();
+      vi.useRealTimers();
+    }
+  });
+
 });

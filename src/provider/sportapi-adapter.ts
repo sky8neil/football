@@ -117,7 +117,8 @@ export class SportApiAdapter implements ProviderAdapter {
       }
       const rows = parseFixtures(response.data);
       const bytes = Buffer.byteLength(JSON.stringify(rows), "utf8");
-      if (bytes <= SP_CACHE_MAX_BYTES) {
+      const etag = response.headers.get("etag");
+      if (etag !== null && etag.length > 0 && bytes <= SP_CACHE_MAX_BYTES) {
         if (cached !== undefined) this.cacheBytes -= cached.bytes;
         while (this.cacheBytes + bytes > SP_CACHE_MAX_BYTES && this.cache.size > 0) {
           const oldest = this.cache.keys().next();
@@ -126,8 +127,11 @@ export class SportApiAdapter implements ProviderAdapter {
           this.cache.delete(oldest.value);
           this.cacheBytes -= entry?.bytes ?? 0;
         }
-        this.cache.set(date, { etag: response.headers.get("etag"), rows, bytes });
+        this.cache.set(date, { etag, rows, bytes });
         this.cacheBytes += bytes;
+      } else if (cached !== undefined) {
+        this.cache.delete(date);
+        this.cacheBytes -= cached.bytes;
       }
       const fixtures = rows
         .map((row) => mapFixture(row, league))

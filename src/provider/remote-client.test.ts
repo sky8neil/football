@@ -1,6 +1,15 @@
+import http from "node:http";
+import net from "node:net";
 import { describe, expect, it, vi } from "vitest";
-import { buildCollectorRequest, RemoteAdapter, RemoteCollectorClient } from "./remote-client.js";
-import { COLLECTOR_PROTOCOL_VERSION, type CollectorRequest, type CollectorResponse } from "../shared/collector-contract.js";
+import { CollectorService } from "../collector/service.js";
+import { loadCollectorConfig } from "../collector/config.js";
+import { CollectorLedger, type CollectorTaskHandle } from "./collector-ledger.js";
+import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
+import { buildCollectorRequest, ProviderErrorFromTransport, RemoteAdapter, RemoteCollectorClient, searchTeamViaCollector } from "./remote-client.js";
+import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
+import { ProviderStatePersistenceError } from "./key-pool.js";
+import { ProviderBudgetDeferredError } from "./budget.js";
+import { COLLECTOR_PROTOCOL_VERSION, isUuidV4, type CollectorRequest, type CollectorResponse } from "../shared/collector-contract.js";
 
 function responseFor(req: CollectorRequest, overrides: Partial<CollectorResponse> = {}): CollectorResponse {
   return {
@@ -50,7 +59,7 @@ describe("RemoteCollectorClient", () => {
       nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
       fetchImpl: (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch,
     });
-    await expect(clientWith(responseFor(req, { request_id: "d646dbc6-c225-4600-b971-df621312be7c" })).collect("B", "/internal/v1/fixtures", req)).rejects.toThrow(/rejected|invalid/);
+    await expect(clientWith(responseFor(req, { request_id: "d646dbc6-c225-4600-b971-df621312be7c" })).collect("B", "/internal/v1/fixtures", req)).rejects.toThrow(/N_INVALID_ENVELOPE/);
     await expect(clientWith(responseFor(req, { complete: false, execution: "started", next_cursor: "x" })).collect("B", "/internal/v1/fixtures", req)).rejects.toThrow();
     await expect(clientWith({ nope: true }).collect("B", "/internal/v1/fixtures", req)).rejects.toThrow(/invalid envelope/);
   });
@@ -75,5 +84,1192 @@ describe("RemoteCollectorClient", () => {
     expect(before).toHaveBeenCalledTimes(1);
     expect(seen).toEqual([1]);
     expect(fetchMock.mock.calls[0]?.[0]).toContain("/internal/v1/live");
+  });
+
+  it("sends page 2 through CollectorService.handle with a new wire attempt id", async () => {
+    let upstream = 0;
+    let nowMs = Date.parse("2026-12-15T10:00:00.000Z");
+    const service = new CollectorService(loadCollectorConfig({
+      NODE_ID: "B",
+      COLLECTOR_AUTH_TOKEN: "secret-token",
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+      FOOTBALL_PROVIDER_KEY_FD_1: "real-key-1",
+    }), {
+      now: () => new Date(nowMs),
+      fetchImpl: (async () => {
+        upstream += 1;
+        if (upstream === 1) nowMs += 60_000;
+        return new Response(JSON.stringify({
+          matches: [{
+            id: upstream,
+            utcDate: "2026-12-15T12:00:00.000Z",
+            status: "SCHEDULED",
+            competition: { code: "PL", name: "Premier League" },
+            season: { startDate: "2026-08-01" },
+            matchday: 1,
+            homeTeam: { id: 10, name: "Home" },
+            awayTeam: { id: 20, name: "Away" },
+            score: { duration: "REGULAR", fullTime: { home: null, away: null } },
+          }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch,
+    });
+    const wireAttempts: string[] = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as CollectorRequest;
+      wireAttempts.push(body.attempt_id);
+      const result = await service.handle(new URL(url).pathname, body);
+      return new Response(JSON.stringify(result.response), { status: result.status });
+    }) as unknown as typeof fetch;
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      fetchImpl,
+      now: () => new Date("2026-12-15T10:00:00.000Z"),
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "fd",
+      keyRef: "fd#1",
+      job: "fixtures",
+      maxCalls: 2,
+      budgetMs: 20_000,
+      query: {
+        league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" },
+        mode: "range",
+        from: "2026-12-15",
+        to: "2026-12-16",
+      },
+    });
+    const res = await client.collect("B", "/internal/v1/fixtures", req);
+    expect(res.ok).toBe(true);
+    expect(res.complete).toBe(true);
+    expect(wireAttempts).toHaveLength(2);
+    expect(wireAttempts[0]).not.toBe(wireAttempts[1]);
+    expect(wireAttempts.every((id) => isUuidV4(id))).toBe(true);
+    expect(res.error).toBeNull();
+  });
+
+  it("[R4-06] 改派成功只晋升实际成功的节点，失败节点按自身结果结算", async () => {
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const settled: Array<{ node: string; outcome: string | undefined }> = [];
+    let dispatchedB = false;
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      if (url.includes("collector-b")) {
+        dispatchedB = true;
+        // 连接被拒（未确认已发出）触发改派。
+        throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+      }
+      const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(parsed)), { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "b" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "c" },
+      ],
+      fetchImpl,
+      selectNode: async () => "C" as const,
+      now: () => new Date("2026-12-15T10:00:00.000Z"),
+      onDispatchSettled: (node, _trialId, outcome) => { settled.push({ node, outcome }); },
+    });
+    await client.collect("B", "/internal/v1/fixtures", req, 25_000);
+    expect(dispatchedB).toBe(true);
+    // R4-06：已实际派发到 B 但连接失败/报错的节点按 failure 结算（仅未派发/缓存命中才计 not_executed），C 按自身成功计 success。
+    expect(settled).toEqual([
+      { node: "B", outcome: "failure" },
+      { node: "C", outcome: "success" },
+    ]);
+  });
+
+  it("[R4-06/P0-1] 真实外呼 304 缓存验证按 success 结算，本地账本命中未外呼计 not_executed", async () => {
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const settledOutbound: Array<string | undefined> = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(parsed, { cache_status: "validated_304" })), { status: 200 });
+    }) as unknown as typeof fetch;
+    const outboundClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl,
+      now: () => new Date("2026-12-15T10:00:00.000Z"),
+      onDispatchSettled: (_node, _trialId, outcome) => { settledOutbound.push(outcome); },
+    });
+    await outboundClient.collect("B", "/internal/v1/fixtures", req, 25_000);
+    expect(settledOutbound).toEqual(["success"]);
+
+    const settledLedgerHit: Array<string | undefined> = [];
+    const hitClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl: vi.fn(async () => { throw new Error("must not call fetch on ledger hit"); }) as unknown as typeof fetch,
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000809",
+        queryHash: () => "q-hit",
+        recordStart: async (): Promise<CollectorTaskHandle> => ({
+          request_id: req.request_id,
+          batch_id: "00000000-0000-4000-8000-000000000809",
+          start_page: 1,
+          ordinal: 1,
+          attempt_id: req.attempt_id,
+          cached: true,
+          collected: true,
+          result_state: "collected",
+          result_payload: [],
+          quota_settled: true,
+        }),
+      } as unknown as CollectorLedger,
+      onDispatchSettled: (_node, _tok, outcome) => { settledLedgerHit.push(outcome); },
+    });
+    await hitClient.collect("B", "/internal/v1/fixtures", req, 25_000);
+    expect(settledLedgerHit).toEqual(["not_executed"]);
+  });
+
+  it("[R4-03] 缓存命中返回原始 request_id/attempt_id/observed_at 与实际状态，零外呼零计费", async () => {
+    const origReqId = "00000000-0000-4000-8000-000000000801";
+    const origAttemptId = "00000000-0000-4000-8000-000000000802";
+    const origObservedAt = new Date("2026-12-15T10:00:05.000Z");
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("must not call outbound network on ledger cache hit");
+    }) as unknown as typeof fetch;
+    const makeCacheLedger = (state: "collected" | "applied") => ({
+      batchIdFor: () => "00000000-0000-4000-8000-000000000899",
+      queryHash: () => "qhash",
+      recordStart: async (): Promise<CollectorTaskHandle> => ({
+        request_id: origReqId,
+        batch_id: "00000000-0000-4000-8000-000000000899",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: origAttemptId,
+        cached: true,
+        applied: state === "applied",
+        collected: state === "collected",
+        result_state: state,
+        observed_at: origObservedAt,
+        result_payload: [{ fixture: { id: 77 }, provider: "bsd" }],
+        quota_settled: true,
+      }),
+      recordFinish: vi.fn(async () => undefined),
+      settleQuotaHandle: vi.fn(async () => ({ already: true, missing: false, settlementState: "released", releaseUnits: 0 })),
+    }) as unknown as CollectorLedger;
+
+    for (const state of ["collected", "applied"] as const) {
+      const client = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+        fetchImpl,
+        now: () => new Date("2026-12-15T10:00:30.000Z"),
+        ledger: makeCacheLedger(state),
+      });
+      const req = buildCollectorRequest({
+        node: "B",
+        provider: "bsd",
+        keyRef: "bsd#1",
+        job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+      });
+      const res = await client.collect("B", "/internal/v1/fixtures", req, 25_000);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(res.request_id).toBe(origReqId);
+      expect(res.attempt_id).toBe(origAttemptId);
+      expect(res.observed_at).toBe(origObservedAt.toISOString());
+      expect(res.calls).toBe(0);
+      expect(res.cache_status).toBe("validated_304");
+      expect((res as unknown as { collector_cache_state?: string }).collector_cache_state).toBe(state);
+    }
+  });
+
+  it("[R4-03] 纯查询 teams 标记 replayable=false 与 consumer='query'", async () => {
+    const finishCalls: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000811",
+      queryHash: () => "qhash-teams",
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: req.request_id,
+        batch_id: "00000000-0000-4000-8000-000000000811",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: req.attempt_id,
+      }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
+        finishCalls.push(input);
+      }),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(parsed, { data: [] })), { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl,
+      ledger,
+      now: () => new Date("2026-12-15T10:00:00.000Z"),
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "teams",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    });
+    await client.collect("B", "/internal/v1/teams", req, 25_000);
+    expect(finishCalls).toHaveLength(1);
+    expect(finishCalls[0]).toMatchObject({
+      consumer: "query",
+      replayable: false,
+      jobType: null,
+      seasonId: "2026_2027",
+    });
+    expect(finishCalls[0]?.observedAt).toBeInstanceOf(Date);
+    expect(typeof finishCalls[0]?.normalizedDigest).toBe("string");
+  });
+
+  it("[R4-11] HTTP 206 用尽调用预算时以 deferred=true 交账并保留游标批次", async () => {
+    const finishCalls: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const pages: Array<Parameters<CollectorLedger["recordPage"]>[0]> = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000821",
+      queryHash: () => "qhash-206",
+      findActiveBatch: async () => null,
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: req.request_id,
+        batch_id: "00000000-0000-4000-8000-000000000821",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: req.attempt_id,
+      }),
+      recordPage: vi.fn(async (input: Parameters<CollectorLedger["recordPage"]>[0]) => {
+        pages.push(input);
+      }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
+        finishCalls.push(input);
+      }),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(parsed, {
+        execution: "started",
+        complete: false,
+        calls: 1,
+        data: [{ fixture: { id: 1 } }],
+        next_cursor: "cursor-page-2",
+      })), { status: 206 });
+    }) as unknown as typeof fetch;
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl,
+      ledger,
+      now: () => new Date("2026-12-15T10:00:00.000Z"),
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      maxCalls: 1,
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    });
+    await expect(client.collect("B", "/internal/v1/fixtures", req, 25_000)).rejects.toThrow(/calls exhausted/);
+    expect(pages).toHaveLength(1);
+    expect(pages[0]?.next_cursor).toBe("cursor-page-2");
+    expect(finishCalls).toHaveLength(1);
+    expect(finishCalls[0]).toMatchObject({
+      execution: "started",
+      ok: true,
+      complete: false,
+      deferred: true,
+    });
+  });
+
+  it("[R4-04] HTTP 200 calls=null 与 206 calls=null 严格按 unknown/null 结算封账，不回退 0 或前页累计", async () => {
+    // 1) 首段 200 calls=null
+    const settledDirect: Array<{ handleId: string; execution: string; calls: number | null }> = [];
+    const finishDirect: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const obsDirect: Array<{ execution: string; calls: number | null }> = [];
+    const ledgerDirect = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000831",
+      queryHash: () => "q-null-1",
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000831", start_page: 1, ordinal: 1, attempt_id: req.attempt_id,
+      }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishDirect.push(input); }),
+      markPageInFlight: vi.fn(async () => undefined),
+    } as unknown as CollectorLedger;
+    const clientDirect = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger: ledgerDirect,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(req, { calls: null })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req1 = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 4, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const res1 = await clientDirect.collect("B", "/internal/v1/fixtures", req1, 25_000, {
+      initialAttempt: { handleId: "h-null-1", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (handleId, outcome) => { settledDirect.push({ handleId, ...outcome }); },
+      onRemoteResponse: async (obs) => { obsDirect.push({ execution: obs.execution, calls: obs.calls }); },
+    });
+    expect(res1.calls).toBeNull();
+    expect(settledDirect).toEqual([{ handleId: "h-null-1", execution: "unknown", calls: null }]);
+    expect(finishDirect[0]).toMatchObject({ execution: "unknown", ok: true, complete: true, calls: null });
+    expect(obsDirect).toEqual([{ execution: "unknown", calls: null }]);
+
+    // 2) 第1页 206 calls=2 后，第2页 200 calls=null：绝不回退为 recordedPageCalls=2，也不把 200 当 complete 释放余量。
+    const settledP2: Array<{ execution: string; calls: number | null }> = [];
+    const finishP2: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    let callIdx = 0;
+    const ledgerP2 = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000832",
+      queryHash: () => "q-null-2",
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000832", start_page: 1, ordinal: 1, attempt_id: req.attempt_id,
+      }),
+      recordPage: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishP2.push(input); }),
+      markPageInFlight: vi.fn(async () => undefined),
+    } as unknown as CollectorLedger;
+    const clientP2 = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger: ledgerP2,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        callIdx += 1;
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        if (callIdx === 1) {
+          return new Response(JSON.stringify(responseFor(req, { execution: "started", complete: false, calls: 2, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+        }
+        return new Response(JSON.stringify(responseFor(req, { execution: "complete", complete: true, calls: null, data: [{ id: 2 }] })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req2 = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 4, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const res2 = await clientP2.collect("B", "/internal/v1/fixtures", req2, 25_000, {
+      initialAttempt: { handleId: "h-null-2", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { settledP2.push(outcome); },
+    });
+    expect(res2.calls).toBeNull();
+    expect(settledP2).toEqual([{ execution: "unknown", calls: null }]);
+    expect(finishP2[0]).toMatchObject({ execution: "unknown", ok: true, complete: true, calls: null });
+
+    // 3) 206 calls=null 且 recordPage 抛出时同样保持 unknown/null，且禁止发第2页。
+    let p3Fetch = 0;
+    const settledP3: Array<{ execution: string; calls: number | null }> = [];
+    const finishP3: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const clientP3 = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger: {
+        ...ledgerP2,
+        recordPage: async () => { throw new Error("record_page_io_err"); },
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        p3Fetch += 1;
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(req, { execution: "started", complete: false, calls: null, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(clientP3.collect("B", "/internal/v1/fixtures", req2, 25_000, {
+      initialAttempt: { handleId: "h-null-3", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { settledP3.push(outcome); },
+    })).rejects.toThrow("record_page_io_err");
+    expect(p3Fetch).toBe(1);
+    expect(settledP3).toEqual([{ execution: "unknown", calls: null }]);
+    // markPageInFlight 失败前不会写入 page 2；再验证 206 calls=null + recordPage 成功时也不发 page 2。
+    expect(finishP3).toHaveLength(0);
+    let p4Fetch = 0;
+    const settledP4: Array<{ execution: string; calls: number | null }> = [];
+    const finishP4: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const clientP4 = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger: {
+        ...ledgerP2,
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishP4.push(input); }),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        p4Fetch += 1;
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(req, { execution: "started", complete: false, calls: null, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(clientP4.collect("B", "/internal/v1/fixtures", req2, 25_000, {
+      initialAttempt: { handleId: "h-null-4", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { settledP4.push(outcome); },
+    })).rejects.toThrow(/page usage unknown/);
+    expect(p4Fetch).toBe(1);
+    expect(settledP4).toEqual([{ execution: "unknown", calls: null }]);
+    expect(finishP4[0]).toMatchObject({ execution: "unknown", calls: null, endReason: "COLLECTOR_PAGE_USAGE_UNKNOWN" });
+  });
+
+  it("[R4-04] COLLECTOR_BUSY 接在前序 206 页之后时元数据与账本均写 started，错误页用量逐段累计", async () => {
+    const finishBusy: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const settledBusy: Array<{ execution: string; calls: number | null }> = [];
+    let busyStep = 0;
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000833",
+        queryHash: () => "q-busy",
+        recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000833", start_page: 1, ordinal: 1, attempt_id: req.attempt_id,
+        }),
+        recordPage: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishBusy.push(input); }),
+        markPageInFlight: vi.fn(async () => undefined),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        busyStep += 1;
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        if (busyStep === 1) {
+          return new Response(JSON.stringify(responseFor(req, { execution: "started", complete: false, calls: 2, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+        }
+        return new Response(JSON.stringify(responseFor(req, {
+          ok: false, execution: "none", complete: false, calls: 0, data: null,
+          error: { code: "COLLECTOR_BUSY", stage: "collector", upstream_status: null, retry_after_ms: 500 },
+        })), { status: 429 });
+      }) as unknown as typeof fetch,
+    });
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 4, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const err = await client.collect("B", "/internal/v1/fixtures", req, 25_000, {
+      initialAttempt: { handleId: "h-busy", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { settledBusy.push(outcome); },
+    }).then(() => null, (e: unknown) => e as Error & { collectorExecution?: string; collectorCalls?: number | null });
+    expect(err?.collectorExecution).toBe("started");
+    expect(err?.collectorCalls).toBe(2);
+    expect(finishBusy[0]).toMatchObject({ execution: "started", calls: 2, endReason: "COLLECTOR_BUSY" });
+    expect(settledBusy).toEqual([{ execution: "started", calls: 2 }]);
+
+    // 206 用 2 后第2页 P_TIMEOUT started calls=1 -> 净累计 3/4；畸形信封 ok=false+complete 走 N_INVALID_ENVELOPE 不写密钥。
+    let errStep = 0;
+    const settledErr: Array<{ execution: string; calls: number | null }> = [];
+    const clientErr = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        errStep += 1;
+        const reqItem = JSON.parse(String(init?.body)) as CollectorRequest;
+        if (errStep === 1) {
+          return new Response(JSON.stringify(responseFor(reqItem, { execution: "started", complete: false, calls: 2, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+        }
+        return new Response(JSON.stringify(responseFor(reqItem, {
+          ok: false, execution: "started", complete: false, calls: 1, data: null,
+          error: { code: "P_TIMEOUT", stage: "upstream", upstream_status: 504, retry_after_ms: null },
+        })), { status: 504 });
+      }) as unknown as typeof fetch,
+    });
+    const timeoutErr = await clientErr.collect("B", "/internal/v1/fixtures", req, 25_000, {
+      initialAttempt: { handleId: "h-err-sum", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { settledErr.push(outcome); },
+    }).then(() => null, (e: unknown) => e as Error & { collectorCalls?: number | null });
+    expect(timeoutErr?.collectorCalls).toBe(3);
+    expect(settledErr).toEqual([{ execution: "started", calls: 3 }]);
+
+    const onRespBad = vi.fn();
+    const badEnvClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const reqItem = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify({
+          ...responseFor(reqItem),
+          ok: false,
+          complete: false,
+          execution: "complete",
+          calls: 1,
+          data: null,
+          error: { code: "P_TIMEOUT", stage: "upstream", upstream_status: 504, retry_after_ms: null },
+        }), { status: 504 });
+      }) as unknown as typeof fetch,
+    });
+    const badSettled: Array<{ execution: string; calls: number | null }> = [];
+    await expect(badEnvClient.collect("B", "/internal/v1/fixtures", req, 25_000, {
+      initialAttempt: { handleId: "h-bad-env", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { badSettled.push(outcome); },
+      onRemoteResponse: onRespBad,
+    })).rejects.toThrow(/N_INVALID_ENVELOPE|invalid envelope/);
+    expect(badSettled).toEqual([{ execution: "unknown", calls: null }]);
+    expect(onRespBad).not.toHaveBeenCalled();
+  });
+
+  it("[R4-05] 发页前先持久化 page_in_flight 再发送 HTTP 请求", async () => {
+    const timeline: string[] = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000834",
+      queryHash: () => "q-inflight",
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => {
+        timeline.push("recordStart");
+        return { request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000834", start_page: 1, ordinal: 1, attempt_id: req.attempt_id };
+      },
+      markPageInFlight: async (input: { pageNo: number }) => {
+        timeline.push(`markPageInFlight:${input.pageNo}`);
+      },
+      recordPage: async (input: { page_no: number }) => {
+        timeline.push(`recordPage:${input.page_no}`);
+      },
+      recordFinish: async () => {
+        timeline.push("recordFinish");
+      },
+    } as unknown as CollectorLedger;
+    let page = 0;
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      ledger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        page += 1;
+        timeline.push(`post:${page}`);
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        if (page === 1) {
+          return new Response(JSON.stringify(responseFor(req, { execution: "started", complete: false, calls: 1, data: [{ id: 1 }], next_cursor: "next" })), { status: 206 });
+        }
+        return new Response(JSON.stringify(responseFor(req, { execution: "complete", complete: true, calls: 1, data: [{ id: 2 }] })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 5, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    await client.collect("B", "/internal/v1/fixtures", req);
+    expect(timeline).toEqual([
+      "recordStart",
+      "markPageInFlight:1",
+      "post:1",
+      "recordPage:1",
+      "markPageInFlight:2",
+      "post:2",
+      "recordFinish",
+    ]);
+  });
+
+  it("[R4-06] cache_status='miss' 按 success 结算；预留/领取失败与 search 缺 keyRef 不计成功或泄漏槽位", async () => {
+    const settledMiss: Array<{ node: string; outcome: string | undefined }> = [];
+    const missClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const req = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(req, { cache_status: "miss" as unknown as CollectorResponse["cache_status"] })), { status: 200 });
+      }) as unknown as typeof fetch,
+      onDispatchSettled: (node, _tok, outcome) => { settledMiss.push({ node, outcome }); },
+    });
+    const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    await missClient.collect("B", "/internal/v1/fixtures", req);
+    expect(settledMiss).toEqual([{ node: "B", outcome: "success" }]);
+
+    // beforeRequest 返回后预留/选 key 失败：RemoteAdapter 必须按 not_executed 释放槽位。
+    const settledPreFail: Array<{ node: string; outcome: string | undefined }> = [];
+    const preFailClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      selectRoute: async () => ({
+        node: "B", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "tok-prefail", trial_id: "trial-1",
+      }),
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      onDispatchSettled: (node, _tok, outcome) => { settledPreFail.push({ node, outcome }); },
+    });
+    const adapter = new RemoteAdapter(preFailClient, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1"] });
+    await expect(adapter.fetchSeasonFixtures(
+      { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" },
+      {
+        jobType: "future_schedule" as never,
+        serverNow: new Date(),
+        beforeRequest: async () => { throw new Error("quota_unavailable"); },
+      },
+    )).rejects.toThrow("quota_unavailable");
+    expect(settledPreFail).toEqual([{ node: "B", outcome: "not_executed" }]);
+
+    // searchTeamViaCollector 在 keyRef 为 null 时先拒绝，不领选路槽位。
+    const selectSpy = vi.fn();
+    const searchClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "b" }],
+      selectRoute: selectSpy,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+    });
+    await expect(searchTeamViaCollector(searchClient, {
+      league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" },
+      name: "Arsenal",
+      keyRef: null,
+      provider: "bsd",
+    })).rejects.toThrow(/key_ref missing/);
+    expect(selectSpy).not.toHaveBeenCalled();
+
+    // C 验证失败后再切换 B 成功：先 settle C=failure，再选 B 并将 B settle=success。
+    const cFailSettled: Array<{ node: string; token: string | null | undefined; outcome: string | undefined }> = [];
+    const selectOrder: string[] = [];
+    const cFailClient = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "b" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "c" },
+      ],
+      selectRoute: async (_p, _j, opts) => {
+        if (!opts?.excludeNodes?.includes("C")) {
+          selectOrder.push("select:C");
+          return { node: "C", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "tok-c", trial_id: null };
+        }
+        selectOrder.push("select:B");
+        return { node: "B", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "tok-b", trial_id: null };
+      },
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (url.includes("collector-c")) throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+      onDispatchSettled: (node, token, outcome) => {
+        selectOrder.push(`settle:${node}:${outcome}`);
+        cFailSettled.push({ node, token, outcome });
+      },
+    });
+    const cAdapter = new RemoteAdapter(cFailClient, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1"] });
+    await cAdapter.fetchSeasonFixtures({ league_id: "premier_league", source_league_ref: "1", season_ref: "2026" });
+    expect(selectOrder).toEqual(["select:C", "settle:C:failure", "select:B", "settle:B:success"]);
+    expect(cFailSettled).toEqual([
+      { node: "C", token: "tok-c", outcome: "failure" },
+      { node: "B", token: "tok-b", outcome: "success" },
+    ]);
+  });
+
+  it("[R4-12] 路由约束首派与改派 key_ref、改派有 2 次余量按 max_calls=2 发送，选后禁用 0 外呼", async () => {
+    // 1) B 仅允许 bsd#2，C 仅允许 bsd#1；首派 10 遇 B 失败，改派 C 仅剩 2 次余量 -> max_calls=2 且 key_ref=bsd#1。
+    const sentRequests: Array<{ node: string; keyRef: string | null; maxCalls: number }> = [];
+    const client = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "b" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "c" },
+      ],
+      selectRoute: async (_p, _j, opts) => {
+        if (opts?.excludeNodes?.includes("B")) {
+          return { node: "C", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "tok-c", trial_id: null };
+        }
+        return { node: "B", allowed_key_refs: ["bsd#2"], route_epoch: 1, config_version: 1, token: "tok-b", trial_id: null };
+      },
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        sentRequests.push({ node: body.node, keyRef: body.key_ref, maxCalls: body.max_calls });
+        if (body.node === "B") throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const adapter = new RemoteAdapter(client, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1", "bsd#2"] });
+    const reserveAttempt = vi.fn(async (units: number, allowed?: readonly string[] | null) => {
+      if (allowed?.includes("bsd#1")) return { handleId: "h-c", keyId: "bsd#1", reserved: Math.min(units, 2) };
+      return null;
+    });
+    await adapter.fetchSeasonFixtures(
+      { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" },
+      {
+        jobType: "future_schedule" as never,
+        serverNow: new Date(),
+        beforeRequest: async (route) => ({ keyId: route!.allowedKeyRefs![0]!, reserved: 10, handleId: "h-b" }),
+        reserveAttempt,
+      },
+    );
+    expect(sentRequests).toEqual([
+      { node: "B", keyRef: "bsd#2", maxCalls: 10 },
+      { node: "C", keyRef: "bsd#1", maxCalls: 2 },
+    ]);
+
+    // 2) recordStart 返回 reselect_required（选路后被禁用）-> 绝不向已禁用节点 B 发送任何外呼。
+    const calledNodes: string[] = [];
+    let routeCalls = 0;
+    const reselectClient = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "b" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "c" },
+      ],
+      selectRoute: async () => {
+        routeCalls += 1;
+        return routeCalls === 1
+          ? { node: "B", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "t1", trial_id: null }
+          : { node: "C", allowed_key_refs: ["bsd#2"], route_epoch: 2, config_version: 1, token: "t2", trial_id: null };
+      },
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000835",
+        queryHash: () => "q-reselect",
+        recordStart: async (reqItem: CollectorRequest): Promise<CollectorTaskHandle> => {
+          if (reqItem.node === "B") {
+            return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000835", start_page: 1, ordinal: 0, attempt_id: reqItem.attempt_id, reselect_required: true, reselect_reason: "node_disabled" };
+          }
+          return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000835", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
+        },
+        recordFinish: vi.fn(async () => undefined),
+        markPageInFlight: vi.fn(async () => undefined),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        calledNodes.push(body.node);
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const reselectAdapter = new RemoteAdapter(reselectClient, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1", "bsd#2"] });
+    await reselectAdapter.fetchSeasonFixtures({ league_id: "premier_league", source_league_ref: "1", season_ref: "2026" });
+    expect(calledNodes).toEqual(["C"]);
+  });
+
+  it("[R4-13] 建连超时仅约束 TCP/TLS 建连而不误杀慢 TTFB（<=3s 建连 + 4s 首包在 12s 内成功，TLS 建连超时失败）", async () => {
+    // 1) 真实 Node http server：立即建连（<100ms），但 4000ms 后才返回首包响应头；connect_timeout_s=3、attempt_timeout_s=12 必须成功。
+    const slowTtfbServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as CollectorRequest;
+        setTimeout(() => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(responseFor(parsed, { data: [] })));
+        }, 4_000);
+      });
+    });
+    await new Promise<void>((resolve) => slowTtfbServer.listen(0, "127.0.0.1", () => resolve()));
+    const slowAddr = slowTtfbServer.address() as net.AddressInfo;
+
+    // 2) 真实 raw TCP server 挂在 https:// 地址上不回复 TLS ServerHello，模拟 > connect_timeout_s 的 TLS 建连阻塞。
+    const hangingSockets = new Set<net.Socket>();
+    const stallTlsServer = net.createServer((sock) => {
+      hangingSockets.add(sock);
+      sock.on("close", () => hangingSockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => stallTlsServer.listen(0, "127.0.0.1", () => resolve()));
+    const stallAddr = stallTlsServer.address() as net.AddressInfo;
+
+    try {
+      const slowClient = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: `http://127.0.0.1:${slowAddr.port}`, token: "tok" }],
+        configSnapshotProvider: () => ({
+          version: 2,
+          body: { ...OPS_CONFIG_DEFAULTS, connect_timeout_s: 1, attempt_timeout_s: 12, task_timeout_s: 15 },
+          loadedAtMs: Date.now(),
+          digest: "cfg-2",
+        }),
+      });
+      const req = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 2, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+      const res = await slowClient.collect("B", "/internal/v1/fixtures", req);
+      expect(res.ok).toBe(true);
+
+      const tlsHangClient = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: `https://127.0.0.1:${stallAddr.port}`, token: "tok" }],
+        configSnapshotProvider: () => ({
+          version: 2,
+          body: { ...OPS_CONFIG_DEFAULTS, connect_timeout_s: 0.25, attempt_timeout_s: 12, task_timeout_s: 15 },
+          loadedAtMs: Date.now(),
+          digest: "cfg-hang",
+        }),
+      });
+      const started = Date.now();
+      await expect(tlsHangClient.collect("B", "/internal/v1/fixtures", buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 2, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } }))).rejects.toThrow(/connect timeout/);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      for (const s of hangingSockets) s.destroy();
+      await new Promise<void>((resolve) => slowTtfbServer.close(() => resolve()));
+      await new Promise<void>((resolve) => stallTlsServer.close(() => resolve()));
+    }
+  }, 15_000);
+
+  it("[R4-13/R4-14] 在途任务绑定开始配置版本且跨分钟窗口不发新页；持久化告警不静默", async () => {
+    // 1) 配置切换：v1(attempt=6, task=12) 启动任务 A，期间配置切到 v2(attempt=2, task=4)，任务 A 仍保持 budget_ms=6000，新任务 B 采用 2000。
+    let activeSnap = {
+      version: 1,
+      body: { ...OPS_CONFIG_DEFAULTS, attempt_timeout_s: 6, task_timeout_s: 12 },
+      loadedAtMs: 0,
+      digest: "d1",
+    };
+    const seenBudgets: number[] = [];
+    let releaseFirst!: () => void;
+    const holdFirst = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let callNum = 0;
+    const clientCfg = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      configSnapshotProvider: () => activeSnap,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        callNum += 1;
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        seenBudgets.push(body.budget_ms);
+        if (callNum === 1) await holdFirst;
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const reqA = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const pA = clientCfg.collect("B", "/internal/v1/fixtures", reqA);
+    await new Promise((r) => setTimeout(r, 15));
+    activeSnap = {
+      version: 2,
+      body: { ...OPS_CONFIG_DEFAULTS, attempt_timeout_s: 2, task_timeout_s: 4 },
+      loadedAtMs: 15,
+      digest: "d2",
+    };
+    releaseFirst();
+    await pA;
+    await clientCfg.collect("B", "/internal/v1/fixtures", buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } }));
+    expect(seenBudgets[0]).toBe(6_000);
+    expect(seenBudgets[1]).toBe(2_000);
+
+    // 2) 跨额度窗口阻止发第 2 页 + observe 持久化异常记录结构化日志并抛出（不再静默吞掉）。
+    let clockMs = Date.parse("2026-12-15T10:00:50.000Z");
+    const windowEnd = new Date("2026-12-15T10:01:00.000Z");
+    const logs: Array<Record<string, unknown>> = [];
+    let pagesSent = 0;
+    const crossClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(clockMs),
+      log: (entry) => logs.push(entry),
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        pagesSent += 1;
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        clockMs += 12_000; // 第 1 页 206 返回后已跨过 10:01:00 窗口边界
+        return new Response(JSON.stringify(responseFor(body, { execution: "started", complete: false, calls: 1, data: [{ id: 1 }], next_cursor: "c2" })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    const reqCross = buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 5, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } });
+    const crossErr = await crossClient.collect("B", "/internal/v1/fixtures", reqCross, 25_000, {
+      initialAttempt: { handleId: "h-cross", keyId: "bsd#1", reserved: 5, windowEndsAt: windowEnd, reservedAt: new Date("2026-12-15T10:00:50.000Z") },
+    }).catch((e: unknown) => e);
+    expect(crossErr).toBeInstanceOf(ProviderBudgetDeferredError);
+    expect(pagesSent).toBe(1);
+
+    const obsClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      log: (entry) => logs.push(entry),
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(obsClient.collect("B", "/internal/v1/fixtures", reqCross, 25_000, {
+      onRemoteResponse: async () => {
+        throw new ProviderStatePersistenceError("key state write failed", { keyId: "bsd#1" });
+      },
+    })).rejects.toMatchObject({ name: "ProviderStatePersistenceError" });
+    expect(logs).toContainEqual(expect.objectContaining({ diag_code: "DIAG_PROVIDER_KEY_STATE_PERSIST_FAILED", key_id: "bsd#1" }));
+  });
+
+  it("[R4-05/R4-12] CollectorLedger.markPageInFlight、按固定锁序恢复、missing->held 与 recordStart 事务内复查回滚", async () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    });
+
+    // 1) markPageInFlight 在事务内先锁 collector_task 再更新 current_page_no/page_in_flight/page_sent_at。
+    const pageSqlLog: string[] = [];
+    const makeSessionQuery = (handler: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number }>): PostgresQueryFn => {
+      const fn = (async (sql: string, params?: unknown[]) => handler(sql, params)) as PostgresQueryFn;
+      fn.withSession = async <T>(run: (sessionQ: PostgresQueryFn) => Promise<T>) => run(fn);
+      return fn;
+    };
+    const inFlightLedger = new CollectorLedger(makeSessionQuery(async (sql) => {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      pageSqlLog.push(normalized);
+      if (normalized.includes("collector_task") && normalized.includes("WHERE request_id = $1 FOR UPDATE")) {
+        return { rows: [{ request_id: req.request_id, active_attempt: req.attempt_id, deadline: new Date(now.getTime() + 60_000) }] };
+      }
+      if (normalized.includes("collector_attempt") && normalized.includes("SET current_page_no = $3, page_in_flight = true")) {
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }), "test");
+    await inFlightLedger.markPageInFlight({ requestId: req.request_id, attemptId: req.attempt_id, pageNo: 2, now });
+    expect(pageSqlLog.some((s) => s.includes("SELECT request_id, active_attempt, deadline FROM") && s.includes("collector_task"))).toBe(true);
+    expect(pageSqlLog.some((s) => s.includes("SET current_page_no = $3, page_in_flight = true, page_sent_at = $4"))).toBe(true);
+
+    // 2) recoverUnsettledQuotaHandles：严格 task->attempt->handle 加锁；page_in_flight=true 和 missing attempt 均 held，已 finish 且 page_in_flight=false 退回 reserved-known_used。
+    const lockOrder: string[] = [];
+    const settlementUpdates: Array<{ handleId: string; state: string }> = [];
+    const releasedUnits: number[] = [];
+    const recoverLedger = new CollectorLedger(makeSessionQuery(async (sql, params) => {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.includes("collector_quota_handle") && normalized.includes("LEFT JOIN")) {
+        return {
+          rows: [
+            { handle_id: "h-inflight", attempt_id: "a-inflight", request_id: "r-inflight" },
+            { handle_id: "h-proved", attempt_id: "a-proved", request_id: "r-proved" },
+            { handle_id: "h-orphan", attempt_id: null, request_id: null },
+          ],
+        };
+      }
+      if (normalized.includes("collector_task") && normalized.includes("WHERE request_id = $1 FOR UPDATE")) {
+        lockOrder.push(`task:${String(params?.[0])}`);
+        return { rows: [{ request_id: params?.[0], deadline: new Date(now.getTime() - 10_000), active_attempt: null, state: "failed" }] };
+      }
+      if (normalized.includes("collector_attempt") && normalized.includes("WHERE attempt_id = $1 FOR UPDATE")) {
+        lockOrder.push(`attempt:${String(params?.[0])}`);
+        if (params?.[0] === "a-inflight") {
+          return { rows: [{ attempt_id: "a-inflight", request_id: "r-inflight", result_class: "partial", known_used: 2, finished_at: null, page_in_flight: true }] };
+        }
+        return { rows: [{ attempt_id: "a-proved", request_id: "r-proved", result_class: "failed", known_used: 2, finished_at: new Date(now.getTime() - 5_000), page_in_flight: false }] };
+      }
+      if (normalized.includes("collector_quota_handle") && normalized.includes("WHERE handle_id = $1 FOR UPDATE")) {
+        lockOrder.push(`handle:${String(params?.[0])}`);
+        const hid = String(params?.[0]);
+        return {
+          rows: [{
+            handle_id: hid,
+            reserved: 10,
+            known_used: hid === "h-orphan" ? null : 2,
+            settled: false,
+            buckets: [{ id: hid }],
+            attempt_id: hid === "h-orphan" ? null : hid === "h-inflight" ? "a-inflight" : "a-proved",
+          }],
+        };
+      }
+      if (normalized.includes("UPDATE") && normalized.includes("collector_quota_handle") && normalized.includes("SET settled = true")) {
+        const hid = String(params?.[0]);
+        const state = normalized.includes("settlement_state = 'held'")
+          ? "held"
+          : normalized.includes("settlement_state = 'released'")
+            ? "released"
+            : "settled";
+        settlementUpdates.push({ handleId: hid, state });
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }), "test");
+    const count = await recoverLedger.recoverUnsettledQuotaHandles(now, async (_tx, _b, units) => {
+      releasedUnits.push(units);
+    });
+    expect(count).toBe(3);
+    expect(lockOrder).toEqual([
+      "task:r-inflight", "attempt:a-inflight", "handle:h-inflight",
+      "task:r-proved", "attempt:a-proved", "handle:h-proved",
+      "handle:h-orphan",
+    ]);
+    expect(settlementUpdates).toEqual([
+      { handleId: "h-inflight", state: "held" },
+      { handleId: "h-proved", state: "settled" },
+      { handleId: "h-orphan", state: "held" },
+    ]);
+    expect(releasedUnits).toEqual([8]);
+
+    // 3) recordStart 事务内复查检测到配置/路由/健康变化时执行 ROLLBACK 并返回 reselect_required=true。
+    const txEvents: string[] = [];
+    const reselectLedger = new CollectorLedger(makeSessionQuery(async (sql) => {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized === "BEGIN" || normalized === "COMMIT" || normalized === "ROLLBACK") txEvents.push(normalized);
+      if (normalized.includes("ops_config") && normalized.includes("ORDER BY version DESC LIMIT 1")) {
+        return { rows: [{ version: 2 }] };
+      }
+      return { rows: [], rowCount: 0 };
+    }), "test");
+    const handle = await reselectLedger.recordStart(req, {
+      scheduled_at: now,
+      start_page: 1,
+      config_version: 1,
+      deadline: new Date(now.getTime() + 25_000),
+      reserved: 2,
+      attempt_started_at: now,
+      recheck_eligibility: true,
+      expected_config_version: 1,
+      expected_route_epoch: 1,
+    });
+    expect(handle).toMatchObject({ reselect_required: true, reselect_reason: "config_version_changed" });
+    expect(txEvents).toEqual(["BEGIN", "ROLLBACK"]);
+  });
+
+  it("[P0-3/P1-1/P1-2/P1-3] 配置变更强制刷新避免死循环、错误 calls=null 全口径 unknown、recover 取 max(handle,attempt) 且 recordFinish 先锁 task", async () => {
+    // 1) P0-3(a)：15s 缓存仍持 v1 时 DB 升到有效 v2 -> config_version_changed 强制刷新并成功完成（不报 route_reselect_exhausted）。
+    let snapCalls = 0;
+    let currentCfg = { version: 1, body: { ...OPS_CONFIG_DEFAULTS }, loadedAtMs: 0, digest: "d1" };
+    const startVersions: number[] = [];
+    let forceCount = 0;
+    const cfgUpdateClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      configSnapshotProvider: (force) => {
+        snapCalls += 1;
+        if (force) {
+          forceCount += 1;
+          currentCfg = { version: 2, body: { ...OPS_CONFIG_DEFAULTS }, loadedAtMs: 100, digest: "d2" };
+        }
+        return currentCfg;
+      },
+      selectRoute: async () => ({ node: "B", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: currentCfg.version, token: "t1", trial_id: null }),
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000841",
+        queryHash: () => "q-cfg-upd",
+        recordStart: async (reqItem: CollectorRequest, input: { expected_config_version?: number | null }): Promise<CollectorTaskHandle> => {
+          startVersions.push(input.expected_config_version ?? -1);
+          if ((input.expected_config_version ?? 0) < 2) {
+            return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000841", start_page: 1, ordinal: 0, attempt_id: reqItem.attempt_id, reselect_required: true, reselect_reason: "config_version_changed" };
+          }
+          return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000841", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
+        },
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async () => undefined),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    await cfgUpdateClient.collect("B", "/internal/v1/fixtures", buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } }), 25_000, {
+      expectedConfigVersion: 1,
+      configSnapshot: { version: 1, body: OPS_CONFIG_DEFAULTS, loadedAtMs: 0, digest: "d1" },
+    });
+    expect(forceCount).toBe(1);
+    expect(snapCalls).toBe(1);
+    expect(startVersions).toEqual([1, 2]);
+
+    // 2) P0-3(b)：DB 最新 v2 校验失败被拒绝、强制刷新仍保留 v1 -> 跳过本轮 config_version_changed 校验不阻塞采集。
+    const badStartVersions: Array<number | null> = [];
+    const badCfgClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      configSnapshotProvider: () => ({ version: 1, body: OPS_CONFIG_DEFAULTS, loadedAtMs: 0, digest: "d1" }),
+      selectRoute: async () => ({ node: "B", allowed_key_refs: ["bsd#1"], route_epoch: 1, config_version: 1, token: "t1", trial_id: null }),
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000842",
+        queryHash: () => "q-cfg-bad",
+        recordStart: async (reqItem: CollectorRequest, input: { expected_config_version?: number | null }): Promise<CollectorTaskHandle> => {
+          badStartVersions.push(input.expected_config_version ?? null);
+          if (input.expected_config_version === 1) {
+            return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000842", start_page: 1, ordinal: 0, attempt_id: reqItem.attempt_id, reselect_required: true, reselect_reason: "config_version_changed" };
+          }
+          return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000842", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
+        },
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async () => undefined),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body)), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const badRes = await badCfgClient.collect("B", "/internal/v1/fixtures", buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } }), 25_000, {
+      expectedConfigVersion: 1,
+      configSnapshot: { version: 1, body: OPS_CONFIG_DEFAULTS, loadedAtMs: 0, digest: "d1" },
+    });
+    expect(badRes.ok).toBe(true);
+    expect(badStartVersions).toEqual([1, null]);
+
+    // 3) P1-1：HTTP 504 P_TIMEOUT 携带 execution='started' 但 calls=null -> 账本、预算、异常元数据统一为 unknown/null。
+    const p11Finish: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const p11Settled: Array<{ execution: string; calls: number | null }> = [];
+    const p11Client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000843",
+        queryHash: () => "q-p11",
+        recordStart: async (reqItem: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000843", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id,
+        }),
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { p11Finish.push(input); }),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body, {
+          ok: false, execution: "started", complete: false, calls: null, data: null,
+          error: { code: "P_TIMEOUT", stage: "upstream", upstream_status: 504, retry_after_ms: null },
+        })), { status: 504 });
+      }) as unknown as typeof fetch,
+    });
+    const p11Err = await p11Client.collect("B", "/internal/v1/fixtures", buildCollectorRequest({ node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 4, query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" } }), 25_000, {
+      initialAttempt: { handleId: "h-p11", keyId: "bsd#1", reserved: 4 },
+      settleAttempt: async (_id, outcome) => { p11Settled.push(outcome); },
+    }).then(() => null, (e: unknown) => e as Error & { collectorExecution?: string; collectorCalls?: number | null });
+    expect(p11Err?.collectorExecution).toBe("unknown");
+    expect(p11Err?.collectorCalls).toBeNull();
+    expect(p11Settled).toEqual([{ execution: "unknown", calls: null }]);
+    expect(p11Finish[0]).toMatchObject({ execution: "unknown", calls: null, timedOut: true, endReason: "P_TIMEOUT" });
+
+    // 4) P1-2 & P1-3：recoverUnsettledQuotaHandles 取 max(handleKnown, attemptKnown)，且 recordFinish 先锁 task 再更新 attempt。
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const makeSessionQuery = (handler: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number }>): PostgresQueryFn => {
+      const fn = (async (sql: string, params?: unknown[]) => handler(sql, params)) as PostgresQueryFn;
+      fn.withSession = async <T>(run: (sessionQ: PostgresQueryFn) => Promise<T>) => run(fn);
+      return fn;
+    };
+    const finishLockOrder: string[] = [];
+    const orderLedger = new CollectorLedger(makeSessionQuery(async (sql) => {
+      const s = sql.replace(/\s+/g, " ").trim();
+      if (s.includes("collector_task") && s.includes("FOR UPDATE")) finishLockOrder.push("lock_task");
+      if (s.includes("UPDATE") && s.includes("collector_attempt")) finishLockOrder.push("update_attempt");
+      if (s.includes("SELECT") && s.includes("collector_quota_handle") && s.includes("LEFT JOIN")) {
+        return { rows: [{ handle_id: "h-max", attempt_id: "a-max", request_id: "r-max" }] };
+      }
+      if (s.includes("collector_attempt") && s.includes("WHERE attempt_id = $1 FOR UPDATE")) {
+        return { rows: [{ attempt_id: "a-max", request_id: "r-max", result_class: "failed", known_used: 3, finished_at: new Date(now.getTime() - 1_000), page_in_flight: false }] };
+      }
+      if (s.includes("collector_task") && s.includes("WHERE request_id = $1 FOR UPDATE")) {
+        return { rows: [{ request_id: "r-max", deadline: new Date(now.getTime() - 5_000), active_attempt: null, state: "failed" }] };
+      }
+      if (s.includes("collector_quota_handle") && s.includes("WHERE handle_id = $1 FOR UPDATE")) {
+        return { rows: [{ handle_id: "h-max", reserved: 10, known_used: 1, settled: false, buckets: [{ id: "b" }], attempt_id: "a-max" }] };
+      }
+      return { rows: [], rowCount: 1 };
+    }), "test");
+    await orderLedger.recordFinish({
+      handle: { request_id: "r-max", batch_id: "b-max", start_page: 1, ordinal: 1, attempt_id: "a-max" },
+      calls: 3, execution: "started", ok: false, complete: false, now,
+    });
+    expect(finishLockOrder).toEqual(["lock_task", "update_attempt"]);
+    const maxReleased: number[] = [];
+    await orderLedger.recoverUnsettledQuotaHandles(now, async (_tx, _b, units) => { maxReleased.push(units); });
+    expect(maxReleased).toEqual([7]);
+  });
+
+  it("[R4-16] 真实上游与客户端定时器超时写入 timedOut=true，连接拒绝与非法信封标记 timedOut=false", async () => {
+    expect(new ProviderErrorFromTransport(Object.assign(new Error("The operation was aborted due to timeout"), { name: "AbortError" })).timedOut).toBe(true);
+    expect(new ProviderErrorFromTransport(Object.assign(new Error("connect timeout"), { name: "ConnectTimeoutError", code: "ERR_CONNECT_TIMEOUT", connectTimedOut: true })).timedOut).toBe(true);
+    expect(new ProviderErrorFromTransport(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })).timedOut).toBe(false);
+    expect(new ProviderErrorFromTransport(new Error("collector response aborted")).timedOut).toBe(false);
+
+    // 1) 客户端尝试定时器中断（AbortError） -> 写 endReason='COLLECTOR_CLIENT_TIMEOUT', timedOut=true
+    const abortFinishes: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const abortClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000844",
+        queryHash: () => "q-abort",
+        recordStart: async (reqItem: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000844", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id,
+        }),
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { abortFinishes.push(input); }),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async () => {
+        throw Object.assign(new Error("aborted by attempt timer"), { name: "AbortError" });
+      }) as unknown as typeof fetch,
+    });
+    await expect(abortClient.collect("B", "/internal/v1/fixtures", buildCollectorRequest({
+      node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    }), 25_000)).rejects.toThrow(/transport/i);
+    expect(abortFinishes[0]).toMatchObject({ endReason: "COLLECTOR_CLIENT_TIMEOUT", timedOut: true });
+
+    // 2) 非法信封 -> 明确先调用 markEnd('N_INVALID_ENVELOPE', false) 再 finishLedger
+    const badFinishes: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const badEnvClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000845",
+        queryHash: () => "q-badenv",
+        recordStart: async (reqItem: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000845", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id,
+        }),
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { badFinishes.push(input); }),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async () => new Response("not-json-envelope", { status: 502 })) as unknown as typeof fetch,
+    });
+    await expect(badEnvClient.collect("B", "/internal/v1/fixtures", buildCollectorRequest({
+      node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    }), 25_000)).rejects.toThrow(/invalid envelope/i);
+    expect(badFinishes[0]).toMatchObject({ endReason: "N_INVALID_ENVELOPE", timedOut: false, execution: "unknown" });
+
+    // 3) 上游 504 COLLECTOR_TIMEOUT execution="started" -> endReason='COLLECTOR_TIMEOUT', timedOut=true
+    const timeout504Finishes: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const timeout504Client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      ledger: {
+        batchIdFor: () => "00000000-0000-4000-8000-000000000846",
+        queryHash: () => "q-504-started",
+        recordStart: async (reqItem: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000846", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id,
+        }),
+        markPageInFlight: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { timeout504Finishes.push(input); }),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(body, {
+          ok: false, execution: "started", complete: false, calls: 1, data: null,
+          error: { code: "COLLECTOR_TIMEOUT", stage: "budget", upstream_status: 504, retry_after_ms: null },
+        })), { status: 504 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(timeout504Client.collect("B", "/internal/v1/fixtures", buildCollectorRequest({
+      node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    }), 25_000)).rejects.toThrow(/timeout/i);
+    expect(timeout504Finishes[0]).toMatchObject({ endReason: "COLLECTOR_TIMEOUT", timedOut: true, execution: "started", calls: 1 });
   });
 });

@@ -16,6 +16,7 @@ import {
 } from "../domain/time.js";
 import type { BoardSnapshot, Match, RankingEntry } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
+import { assertCanonicalEvidenceApplying, type CanonicalEvidenceGuard } from "./canonical-lock.js";
 import { rebuildPeriodRankings } from "./ranking-rebuild.js";
 import {
   activeSettlement,
@@ -114,6 +115,7 @@ export class RebuildPeriodRankingsService {
     periodType: PeriodType,
     periodKey: string,
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildPeriodRankingsOutcome> {
     assertPeriodType(periodType);
     assertPeriodKey(periodType, periodKey);
@@ -148,7 +150,7 @@ export class RebuildPeriodRankingsService {
         });
       }
       return await this.repo.withTransaction((tx) =>
-        this.rebuildPeriodRankingsInTransaction(tx, periodType, periodKey, serverNow),
+        this.rebuildPeriodRankingsInTransaction(tx, periodType, periodKey, serverNow, guard),
       );
     } finally {
       if (rankingAcquired) {
@@ -164,10 +166,12 @@ export class RebuildPeriodRankingsService {
     periodType: PeriodType,
     periodKey: string,
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildPeriodRankingsOutcome> {
     assertPeriodType(periodType);
     assertPeriodKey(periodType, periodKey);
     assertValidServerNow(serverNow);
+    if (guard != null) await assertCanonicalEvidenceApplying(tx, guard);
     assertRankingPort(tx);
     return this.rebuildPeriodRankingsWhileHoldingRankingLock(
       tx,
@@ -279,7 +283,7 @@ export class RebuildPeriodRankingsService {
         .map((user) => user.user_id),
     );
     const rebuilt = rebuildPeriodRankings(
-      items,
+      facts.map((fact) => fact.item),
       periodByPrediction,
       anchorByPrediction,
       deletedUserIds,
@@ -382,6 +386,7 @@ export class RebuildPeriodRankingsService {
   async rebuildBoardSnapshot(
     board: BoardSnapshot["board"],
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildBoardSnapshotOutcome> {
     assertValidServerNow(serverNow);
     if (
@@ -407,7 +412,7 @@ export class RebuildPeriodRankingsService {
 
     try {
       return await this.repo.withTransaction((tx) =>
-        this.rebuildBoardSnapshotInTransaction(tx, board, serverNow),
+        this.rebuildBoardSnapshotInTransaction(tx, board, serverNow, guard),
       );
     } finally {
       await this.repo.jobLocks.release(lockKey, ownerId);
@@ -418,8 +423,10 @@ export class RebuildPeriodRankingsService {
     tx: UnitOfWork,
     board: BoardSnapshot["board"],
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildBoardSnapshotOutcome> {
     assertValidServerNow(serverNow);
+    if (guard != null) await assertCanonicalEvidenceApplying(tx, guard);
     const supportedLeagueIds = new Set(SUPPORTED_LEAGUES.map((league) => league.league_id));
     const seasonIds = new Set(
       SUPPORTED_LEAGUES.flatMap((league) => activeSeasonIds(league, serverNow)),

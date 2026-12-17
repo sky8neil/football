@@ -99,7 +99,8 @@ export function summarizePersonalLeague(input: PersonalLeagueSummaryInput): Pers
     matches.set(match.canonical_match_id, records);
   }
   const predictions = input.predictions.filter((prediction) => prediction.user_id === input.userId
-    && matches.has(prediction.canonical_match_id));
+    && matches.has(prediction.canonical_match_id)
+    && prediction.eligibility !== "cancelled_early_start");
   if (new Set(predictions.map((prediction) => prediction.canonical_match_id)).size !== predictions.length) {
     return { ...empty, reason: "data_conflict", has_duplicate_predictions: true };
   }

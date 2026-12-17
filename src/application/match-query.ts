@@ -356,9 +356,11 @@ export function toPublicSettlementStatus(status: Match["settlement_status"]): Pu
   return status;
 }
 
-function isPredictionClosed(match: Match, serverNow: Date): boolean {
+export function isPredictionClosed(match: Match, serverNow: Date): boolean {
+  const actualKickoffAt = match.actual_kickoff_at ?? null;
   return match.prediction_closed_at !== null ||
-    (match.prediction_deadline_at !== null && serverNow.getTime() >= match.prediction_deadline_at.getTime());
+    (match.prediction_deadline_at !== null && serverNow.getTime() >= match.prediction_deadline_at.getTime()) ||
+    (actualKickoffAt !== null && serverNow.getTime() >= actualKickoffAt.getTime());
 }
 
 function mapMyPrediction(
@@ -403,14 +405,17 @@ function toItem(
   if ((reason === null) !== canPredict) {
     throw internalError(`match 可预测状态不一致（match_id=${match.match_id}）`);
   }
-  const inProgress = match.match_status === MatchStatus.Live || match.live_phase === "halftime";
+  const inProgress = match.match_status === MatchStatus.Live;
+  const freshnessSince = inProgress
+    ? (match.live_observed_since ?? match.actual_kickoff_at ?? match.kickoff_at)
+    : null;
   const freshness = computeFreshness({
     in_progress: inProgress,
     archived: match.match_status === MatchStatus.Finished && match.kickoff_at.getTime() < serverNow.getTime() - 48 * 3600_000,
     last_valid_observed_at: match.last_valid_observed_at ?? null,
     server_now: serverNow,
     ...(thresholds === undefined ? {} : { thresholds }),
-    freshness_since: match.last_request_at ?? null,
+    freshness_since: freshnessSince,
   });
   return {
     match_id: match.match_id,

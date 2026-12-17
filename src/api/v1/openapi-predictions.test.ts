@@ -28,6 +28,8 @@ const HISTORY_ITEM = {
   match_score: 12,
   wdl_hit: true,
   exact_hit: true,
+  eligibility: "valid",
+  cancelled_at: null,
 };
 
 describe("prediction submit OpenAPI contract", () => {

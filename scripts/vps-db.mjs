@@ -87,12 +87,27 @@ async function loadClient(url) {
   return client;
 }
 
+function schemaDiffHasDrift(diff) {
+  return diff.pending.schema
+    || diff.pending.tables.length > 0
+    || diff.pending.indexes.length > 0
+    || diff.pending.functions.length > 0
+    || (diff.pendingMigrations?.length ?? 0) > 0
+    || diff.driftedIndexes.length > 0
+    || (diff.missingColumns?.length ?? 0) > 0
+    || (diff.driftedNotNull?.length ?? 0) > 0
+    || (diff.driftedConstraints?.length ?? 0) > 0;
+}
+
 function printDiff(diff, plan, pendingStatements) {
   const pendingCount =
     (diff.pending.schema ? 1 : 0) +
     diff.pending.tables.length +
     diff.pending.indexes.length +
     diff.pending.functions.length;
+  const missingColumns = diff.missingColumns ?? [];
+  const driftedNotNull = diff.driftedNotNull ?? [];
+  const driftedConstraints = diff.driftedConstraints ?? [];
   console.log(JSON.stringify({
     schema: diff.schema,
     namespace: diff.namespace,
@@ -116,6 +131,10 @@ function printDiff(diff, plan, pendingStatements) {
       functions: diff.pending.functions,
     },
     driftedIndexes: diff.driftedIndexes,
+    pendingMigrations: diff.pendingMigrations,
+    missingColumns,
+    driftedNotNull,
+    driftedConstraints,
     counts: {
       expected_tables: diff.expected.tables.length,
       expected_indexes: diff.expected.indexes.length,
@@ -123,8 +142,11 @@ function printDiff(diff, plan, pendingStatements) {
       existing_tables: diff.existing.tables.length,
       existing_indexes: diff.existing.indexes.length,
       existing_functions: diff.existing.functions.length,
-      pending: pendingCount,
+      pending: pendingCount + diff.pendingMigrations.length + missingColumns.length + driftedNotNull.length + driftedConstraints.length,
       drifted_indexes: diff.driftedIndexes.length,
+      missing_columns: missingColumns.length,
+      drifted_not_null: driftedNotNull.length,
+      drifted_constraints: driftedConstraints.length,
       ops_tables: plan.opsTables.length,
       ops_indexes: plan.opsIndexes.length,
     },
@@ -145,7 +167,8 @@ function expectedIndexesCount(plan) {
   return plan.indexes.length + 3 + plan.opsIndexes.length;
 }
 
-export async function main(args = process.argv.slice(2), env = process.env) {
+export async function main(args = process.argv.slice(2), env = process.env, deps = {}) {
+  const connectClient = deps.connectClient ?? loadClient;
   const validateOnly = hasFlag(args, "--validate");
   const apply = hasFlag(args, "--apply");
   const allowProd = hasFlag(args, "--allow-prod");
@@ -182,13 +205,15 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       "ops_config", "ops_route", "ops_health", "collector_task", "collector_attempt",
       "ops_event", "ops_delivery", "ops_command", "collector_page", "ops_process",
       "ops_key_binding", "prediction_risk", "ops_daily", "backup_status",
-      "kickoff_evidence", "prediction_adjustment",
+      "kickoff_evidence", "prediction_adjustment", "backup_wal_marker",
+      "collector_result", "collector_quota_handle",
+      "collector_consumption_item", "kickoff_followup_job", "collector_due_poll_pair",
+      "collector_recovery_task",
     ];
     const tables = new Set(plan.opsTables.map((item) => item.table));
     const missing = requiredOps.filter((name) => !tables.has(name));
     if (missing.length > 0) throw new Error(`missing ops tables in schema plan: ${missing.join(",")}`);
-    console.log(JSON.stringify({
-      valid: true,
+    const offline = {
       schema,
       namespace,
       ops_tables: plan.opsTables.length,
@@ -196,13 +221,54 @@ export async function main(args = process.argv.slice(2), env = process.env) {
       expected_tables: expectedTablesCount(plan),
       expected_indexes: expectedIndexesCount(plan),
       migration_order: ["new_tables_and_indexes", "read_compatible_version", "write_new_fields", "feature_flags"],
+    };
+    if (trimmedUrl.length === 0) {
+      // 没有数据库地址只能做离线计划校验，不得声称目标库已通过。
+      console.log(JSON.stringify({
+        valid: true,
+        target_database_checked: false,
+        offline_only: true,
+        ...offline,
+      }, null, 2));
+      return;
+    }
+    const client = await connectClient(trimmedUrl);
+    let inspection;
+    try {
+      inspection = await inspectPostgresSchema(async (sql, params) => client.query(sql, params), plan);
+    } finally {
+      await client.end();
+    }
+    if (
+      inspection.schemaExists
+      && (inspection.columns === undefined || inspection.notNullColumns === undefined || inspection.constraintDefs === undefined)
+    ) {
+      throw new Error("schema validate failed: catalog column or constraint metadata is unavailable");
+    }
+    const diff = diffPostgresSchema(plan, inspection);
+    const drift = schemaDiffHasDrift(diff);
+    console.log(JSON.stringify({
+      valid: !drift,
+      target_database_checked: true,
+      offline_only: false,
+      ...offline,
+      pending: diff.pending,
+      pendingMigrations: diff.pendingMigrations,
+      driftedIndexes: diff.driftedIndexes,
+      missingColumns: diff.missingColumns,
+      driftedNotNull: diff.driftedNotNull,
+      driftedConstraints: diff.driftedConstraints,
     }, null, 2));
+    printDiff(diff, plan, pendingPostgresSchemaStatements);
+    if (drift) {
+      throw new Error("schema validate failed: target database has pending or drifted objects");
+    }
     return;
   }
   if (!apply) {
     let inspection = null;
     if (trimmedUrl.length > 0) {
-      const client = await loadClient(trimmedUrl);
+      const client = await connectClient(trimmedUrl);
       try {
         inspection = await inspectPostgresSchema(async (sql, params) => client.query(sql, params), plan);
       } finally {
@@ -213,7 +279,7 @@ export async function main(args = process.argv.slice(2), env = process.env) {
     return;
   }
   const applyUrl = required(trimmedUrl, "FOOTBALL_DATABASE_URL or --database-url is required for --apply");
-  const client = await loadClient(applyUrl);
+  const client = await connectClient(applyUrl);
   try {
     const queryFn = Object.assign(
       async (sql, params) => client.query(sql, params),

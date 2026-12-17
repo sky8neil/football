@@ -23,7 +23,7 @@ import type { Match, Prediction, Team } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { assertLeagueSeasonAttached } from "./league-season-validation.js";
 import { fetchByIds } from "./match-identity.js";
-import { toPublicSettlementStatus, type PublicSettlementStatus } from "./match-query.js";
+import { isPredictionClosed, toPublicSettlementStatus, type PublicSettlementStatus } from "./match-query.js";
 
 export interface ShareCardQuery {
   league_id: SupportedLeagueId;
@@ -168,14 +168,6 @@ function isCurrentSettledFact(prediction: Prediction, match: Match): boolean {
     isValidMatchScore(prediction.match_score) &&
     typeof prediction.wdl_hit === "boolean" &&
     typeof prediction.exact_hit === "boolean"
-  );
-}
-
-function isPredictionClosed(match: Match, serverNow: Date): boolean {
-  return (
-    match.prediction_closed_at !== null ||
-    (match.prediction_deadline_at !== null &&
-      serverNow.getTime() >= match.prediction_deadline_at.getTime())
   );
 }
 

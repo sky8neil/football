@@ -10,4 +10,4 @@ Slice=football-backup.slice
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-ExecStart=/bin/sh -c 'if [ "${BACKUP_CN_ENABLED:-false}" = true ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh cn; fi; if [ "${BACKUP_C_ENABLED:-false}" = true ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh overseas; fi'
+ExecStart=/bin/sh -c 'rc=0; if [ "${BACKUP_CN_ENABLED:-false}" = "true" ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh cn || rc=$?; fi; if [ "${BACKUP_C_ENABLED:-false}" = "true" ]; then /home/neilxu/football/current/ops/backup/football-backup-verify.sh overseas || rc=$?; fi; exit $rc'

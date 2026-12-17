@@ -17,6 +17,7 @@ import {
   COLLECTOR_PROTOCOL_VERSION,
   emptyQueryFromRequest,
   errorDetail,
+  isUuidV4,
   validateCollectorRequest,
   validateCollectorResponse,
   type CollectorErrorCode,
@@ -34,7 +35,22 @@ import {
   CountingProviderHttpClient,
   RateLimitTracker,
 } from "./transport.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveHostBootId(): string {
+  try {
+    const raw = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (UUID_RE.test(raw)) return raw.toLowerCase();
+  } catch {
+    // 非 Linux 环境回退为进程内稳定随机 boot_id。
+  }
+  return randomUUID();
+}
+
+const PROCESS_BOOT_ID = resolveHostBootId();
 
 interface ProviderStatusEntry {
   provider: string;
@@ -48,6 +64,7 @@ interface ProviderStatusEntry {
 interface IdempotencyEntry {
   digest: string;
   response: CollectorResponse;
+  status: number;
   expiresAt: number;
   bytes: number;
 }
@@ -89,6 +106,8 @@ export interface CollectorExecuteResult {
 
 export interface CollectorStatusSnapshot {
   node: string;
+  instance_id: string;
+  boot_id: string;
   build: string;
   protocol: number;
   ready: boolean;
@@ -216,14 +235,18 @@ export class CollectorService {
   private readonly fetchImpl: typeof fetch;
   private readonly log: (entry: Record<string, unknown>) => void;
   private readonly configDigest: string;
+  readonly instanceId: string;
+  readonly bootId: string;
 
   constructor(
     private readonly config: CollectorConfig,
-    options: { fetchImpl?: typeof fetch; now?: () => Date; log?: (entry: Record<string, unknown>) => void } = {},
+    options: { fetchImpl?: typeof fetch; now?: () => Date; log?: (entry: Record<string, unknown>) => void; instanceId?: string; bootId?: string } = {},
   ) {
     this.now = options.now ?? (() => new Date());
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.instanceId = options.instanceId ?? randomUUID();
+    this.bootId = options.bootId ?? PROCESS_BOOT_ID;
     this.configDigest = createHash("sha256").update(JSON.stringify(collectorKeyFingerprints(config))).digest("hex").slice(0, 16);
     for (const source of config.providerSources.sources) {
       this.sources.set(source.source_id, source);
@@ -272,6 +295,8 @@ export class CollectorService {
     const ready = this.inflight.size <= this.config.maxConcurrent;
     return {
       node: this.config.node,
+      instance_id: this.instanceId,
+      boot_id: this.bootId,
       build: this.config.build,
       protocol: this.config.protocol,
       ready,
@@ -414,17 +439,17 @@ export class CollectorService {
     }
   }
 
-  async handle(path: string, body: unknown): Promise<CollectorExecuteResult> {
+  async handle(path: string, body: unknown, options: { signal?: AbortSignal } = {}): Promise<CollectorExecuteResult> {
     const startedAt = this.now().getTime();
     const validated = validateCollectorRequest(body);
     if (!validated.ok) {
       const raw = typeof body === "object" && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : {};
       const fallback: CollectorRequest = {
         protocol: COLLECTOR_PROTOCOL_VERSION,
-        request_id: typeof raw.request_id === "string" && /^[0-9a-f-]{36}$/i.test(raw.request_id)
+        request_id: isUuidV4(raw.request_id)
           ? raw.request_id
           : "00000000-0000-4000-8000-000000000000",
-        attempt_id: typeof raw.attempt_id === "string" && /^[0-9a-f-]{36}$/i.test(raw.attempt_id)
+        attempt_id: isUuidV4(raw.attempt_id)
           ? raw.attempt_id
           : "00000000-0000-4000-8000-000000000001",
         node: this.config.node,
@@ -462,7 +487,7 @@ export class CollectorService {
       if (cached.digest !== digest) {
         return this.errorResult(request, "ATTEMPT_CONFLICT", "idempotency", startedAt, { httpStatus: 409 });
       }
-      return { status: cached.response.ok && !cached.response.complete ? 206 : cached.response.ok ? 200 : statusForError(cached.response.error?.code ?? "P_SERVER_ERROR"), response: cached.response };
+      return { status: cached.status, response: cached.response };
     }
     const pending = this.pendingAttempts.get(request.attempt_id);
     if (pending !== undefined) {
@@ -485,6 +510,9 @@ export class CollectorService {
     } else if (request.key_ref !== null) {
       return this.errorResult(request, "INVALID_REQUEST", "key", startedAt, { httpStatus: 400 });
     }
+    if (request.max_calls === 0) {
+      return this.errorResult(request, "INVALID_REQUEST", "budget", startedAt, { httpStatus: 400 });
+    }
     if (this.inflight.size >= this.config.maxConcurrent) {
       return this.errorResult(request, "COLLECTOR_BUSY", "queue", startedAt, { httpStatus: 429 });
     }
@@ -493,11 +521,12 @@ export class CollectorService {
     this.oldestInflight.set(request.attempt_id, startedAt);
     const executionPromise = (async (): Promise<CollectorExecuteResult> => {
       try {
-        const result = await this.execute(path, request, startedAt);
+        const result = await this.execute(path, request, startedAt, options.signal);
         const bytes = Buffer.byteLength(JSON.stringify(result.response), "utf8");
         this.idempotency.set(request.attempt_id, {
           digest,
           response: result.response,
+          status: result.status,
           expiresAt: nowMs + COLLECTOR_IDEMPOTENCY_TTL_MS,
           bytes,
         });
@@ -521,7 +550,7 @@ export class CollectorService {
     return executionPromise;
   }
 
-  private async execute(path: string, request: CollectorRequest, startedAt: number): Promise<CollectorExecuteResult> {
+  private async execute(path: string, request: CollectorRequest, startedAt: number, signal?: AbortSignal): Promise<CollectorExecuteResult> {
     const now = this.now();
     const deadlineMs = startedAt + Math.max(1, request.budget_ms);
     const gate = new CollectorCallGate({ maxCalls: request.max_calls, deadlineMs, now: () => this.now().getTime() });
@@ -580,6 +609,7 @@ export class CollectorService {
         upstreamTimeoutMs: Math.min(this.config.upstreamTimeoutMs, request.budget_ms),
         fetchImpl: this.fetchImpl,
         log: this.log,
+        ...(signal === undefined ? {} : { signal }),
       });
       const clients = new Map<string, CountingProviderHttpClient>([[keyId, counting]]);
 
@@ -668,7 +698,7 @@ export class CollectorService {
               });
               rows.push(...fixtures);
             } catch (error) {
-              if (error instanceof CollectorCallLimitError && rows.length > 0) {
+              if (error instanceof CollectorCallLimitError && gate.calls > 0) {
                 return {
                   kind: "partial" as const,
                   data: rows,
@@ -687,9 +717,6 @@ export class CollectorService {
               };
             }
           }
-          if (source.source_id === "sp" && rows.length === 0 && gate.saw304) {
-            throw new ProviderDataError("CACHE_MISS");
-          }
           return { kind: "data" as const, data: rows, complete: true, nextCursor: null as string | null };
         }
         const fixtures = await adapter.fetchSeasonFixtures(league, {
@@ -697,9 +724,6 @@ export class CollectorService {
           serverNow: this.now(),
           disableTransientRetry: true,
         });
-        if (source.source_id === "sp" && fixtures.length === 0 && gate.saw304) {
-          throw new ProviderDataError("CACHE_MISS");
-        }
         return { kind: "data" as const, data: fixtures, complete: true, nextCursor: null as string | null };
       });
 
@@ -740,7 +764,10 @@ export class CollectorService {
       });
       return { status: result.complete ? 200 : 206, response };
     } catch (error) {
-      const mapped = mapError(error, this.now());
+      let mapped = mapError(error, this.now());
+      if (error instanceof CollectorCallLimitError && gate.calls > 0) {
+        mapped = { code: "COLLECTOR_TIMEOUT", stage: "budget", upstreamStatus: null, retryAfterMs: null, httpStatus: 504 };
+      }
       const statusEntryNow = this.providerStatus.get(statusKey);
       if (statusEntryNow !== undefined) {
         statusEntryNow.last_error = { code: mapped.code, at: isoNow(this.now()) };
@@ -760,7 +787,9 @@ export class CollectorService {
       });
       const response = this.baseResponse(request, {
         ok: false,
-        execution: gate.calls > 0 ? "unknown" : "none",
+        execution: error instanceof CollectorCallLimitError
+          ? (gate.calls > 0 ? "started" : "none")
+          : (gate.calls > 0 ? "unknown" : "none"),
         calls: gate.calls > 0 ? gate.calls : 0,
         elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
         upstream_ms: Math.max(0, this.now().getTime() - startedAt),
@@ -769,7 +798,7 @@ export class CollectorService {
         error: errorDetail(mapped.code, mapped.stage, mapped.upstreamStatus, mapped.retryAfterMs),
         next_cursor: null,
         rate_limit: tracker.snapshot(),
-        cache_status: null,
+        cache_status: mapped.code === "CACHE_MISS" ? "miss" : null,
       });
       void statusEntry;
       return { status: mapped.httpStatus, response };

@@ -16,3 +16,6 @@ IOSchedulingPriority=7
 ExecStart=/home/neilxu/football/current/ops/backup/football-backup-wal.sh
 Restart=on-failure
 RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

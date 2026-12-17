@@ -1,6 +1,8 @@
 import { SyncJobType } from "../domain/enums.js";
+import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import { ProviderError } from "./http.js";
 import type { ProviderSource, ProviderSourceId } from "./sources.js";
+import { isManualKeyDisabled, ProviderStatePersistenceError, type ProviderKeyState, type ProviderKeyStateStore } from "./key-pool.js";
 
 export type ProviderBudgetJob =
   | typeof SyncJobType.PostFinishVerify
@@ -44,6 +46,9 @@ export interface ProviderUsageStore {
   reserve(bucket: ProviderUsageBucket, limit: number, now: Date): Promise<boolean>;
   release(bucket: ProviderUsageBucket): Promise<void>;
   read(bucket: ProviderUsageBucket): Promise<number>;
+  /** 使用调用方的 PG 事务查询器增减窗口计数，不单独提交。 */
+  reserveBucketsInTx(txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<boolean>;
+  releaseBucketsInTx(txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<void>;
 }
 
 export type ProviderBudgetDecision =
@@ -178,6 +183,23 @@ export class InMemoryProviderUsageStore implements ProviderUsageStore {
   async read(bucket: ProviderUsageBucket): Promise<number> {
     return this.counters.get(usageBucketId(bucket)) ?? 0;
   }
+
+  async reserveBucketsInTx(_txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<boolean> {
+    const count = Math.max(0, Math.floor(units));
+    for (const bucket of buckets) {
+      const key = usageBucketId(bucket);
+      this.counters.set(key, (this.counters.get(key) ?? 0) + count);
+    }
+    return true;
+  }
+
+  async releaseBucketsInTx(_txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<void> {
+    const count = Math.max(0, Math.floor(units));
+    for (const bucket of buckets) {
+      const key = usageBucketId(bucket);
+      this.counters.set(key, Math.max(0, (this.counters.get(key) ?? 0) - count));
+    }
+  }
 }
 
 export function usageBucketId(bucket: ProviderUsageBucket): string {
@@ -190,14 +212,280 @@ export function usageBucketId(bucket: ProviderUsageBucket): string {
 export class ProviderBudget {
   private readonly sources = new Map<ProviderSourceId, ProviderSource>();
   private readonly blockedUntil = new Map<string, number>();
-  private readonly observedRemaining = new Map<string, { count: number; reset_at: number }>();
+  /** 余额与重置时间独立存储；只有上游明确给出余额时才写 count，缺失不推断为 0。 */
+  private readonly observedRemaining = new Map<string, { count: number | null; reset_at: number }>();
+  /** 派发时读到的 source:<id> updated_at。兼容未传 handleId 的调用方。 */
+  private readonly sourceDispatchVersion = new Map<string, Date | null>();
+  /** R4-14：每次尝试按 handleId 隔离来源状态版本，互不覆盖。 */
+  private readonly sourceDispatchByHandle = new Map<string, { sourceId: ProviderSourceId; observedUpdatedAt: Date | null }>();
+  /** 持久化失败后的本地紧急暂停；重试落库成功前拒绝该来源派发。 */
+  private readonly persistencePausedSources = new Map<ProviderSourceId, {
+    generation: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    pendingState: ProviderKeyState | null;
+    pendingObserved: Date | null;
+    handleId?: string;
+  }>();
+  private persistenceGeneration = 0;
+  private readonly retryDelayMs: number;
+
+  private readonly keyStateStore: ProviderKeyStateStore | undefined;
 
   constructor(
     sources: readonly ProviderSource[],
     private readonly store: ProviderUsageStore,
     private readonly log?: (entry: Record<string, unknown>) => void,
+    options: { keyStateStore?: ProviderKeyStateStore; retryDelayMs?: number } = {},
   ) {
     for (const source of sources) this.sources.set(source.source_id, source);
+    this.keyStateStore = options.keyStateStore;
+    this.retryDelayMs = Math.max(10, options.retryDelayMs ?? 5_000);
+  }
+
+  isSourcePersistencePaused(sourceId: ProviderSourceId): boolean {
+    return this.persistencePausedSources.has(sourceId);
+  }
+
+  pauseSourceForPersistenceFailure(sourceId: ProviderSourceId, reason: string, now = new Date()): void {
+    this.pauseSource(sourceId, new Date(now.getTime() + 60_000), reason);
+    this.scheduleSourcePersistenceRetry(sourceId, null, null, new Error(reason));
+  }
+
+  private scheduleSourcePersistenceRetry(
+    sourceId: ProviderSourceId,
+    pendingState: ProviderKeyState | null,
+    pendingObserved: Date | null,
+    error: unknown,
+    handleId?: string,
+    attempt = 0,
+  ): void {
+    const existing = this.persistencePausedSources.get(sourceId);
+    if (existing?.timer !== null && existing?.timer !== undefined) {
+      clearTimeout(existing.timer);
+    }
+    this.persistenceGeneration += 1;
+    const generation = this.persistenceGeneration;
+    this.log?.({
+      level: "error",
+      event: "provider_source_state_persist_failed",
+      diag_code: "DIAG_PROVIDER_SOURCE_STATE_PERSIST_FAILED",
+      source_id: sourceId,
+      attempt,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    const entry = {
+      generation,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      pendingState,
+      pendingObserved,
+      ...(handleId === undefined ? {} : { handleId }),
+    };
+    this.persistencePausedSources.set(sourceId, entry);
+    if (this.keyStateStore === undefined) return;
+    const store = this.keyStateStore;
+    const delay = Math.min(30_000, this.retryDelayMs * 2 ** Math.min(4, attempt));
+    const timer = setTimeout(() => {
+      const current = this.persistencePausedSources.get(sourceId);
+      if (current === undefined || current.generation !== generation) return;
+      current.timer = null;
+      const runRetry = async () => {
+        if (current.pendingState !== null) {
+          const saved = await store.save(current.pendingState, current.pendingObserved);
+          if (saved && current.handleId !== undefined && this.sourceDispatchByHandle.has(current.handleId)) {
+            this.sourceDispatchByHandle.set(current.handleId, {
+              sourceId,
+              observedUpdatedAt: new Date(current.pendingState.updated_at),
+            });
+          } else if (saved && current.handleId === undefined && this.sourceDispatchVersion.has(sourceId)) {
+            this.sourceDispatchVersion.set(sourceId, new Date(current.pendingState.updated_at));
+          }
+        } else {
+          await store.get(`source:${sourceId}`);
+        }
+      };
+      void runRetry().then(() => {
+        const latest = this.persistencePausedSources.get(sourceId);
+        if (latest !== undefined && latest.generation === generation) {
+          this.persistencePausedSources.delete(sourceId);
+        }
+      }).catch((retryError) => {
+        const latest = this.persistencePausedSources.get(sourceId);
+        if (latest !== undefined && latest.generation === generation) {
+          this.scheduleSourcePersistenceRetry(sourceId, pendingState, pendingObserved, retryError, handleId, attempt + 1);
+        }
+      });
+    }, delay);
+    if (typeof timer.unref === "function") timer.unref();
+    entry.timer = timer;
+  }
+
+  private async persistedSourceBlocked(sourceId: ProviderSourceId, now: Date): Promise<number | undefined> {
+    if (this.keyStateStore === undefined) return undefined;
+    let state: ProviderKeyState | null;
+    try {
+      state = await this.keyStateStore.get(`source:${sourceId}`);
+    } catch (error) {
+      this.pauseSource(sourceId, new Date(now.getTime() + 60_000), "persistence_outage");
+      this.scheduleSourcePersistenceRetry(sourceId, null, null, error);
+      throw new ProviderStatePersistenceError("failed to read provider source state", {
+        sourceId,
+        cause: error,
+      });
+    }
+    if (state?.status === "cooldown" && state.cooldown_until !== null && now.getTime() < state.cooldown_until.getTime()) {
+      return state.cooldown_until.getTime();
+    }
+    return undefined;
+  }
+
+  /** 仍生效的内存阻塞。过期项删掉并视为不存在，避免短路掉更长的来源冷却。 */
+  private activeMemoryBlock(stateKey: string, now: Date): number | undefined {
+    const value = this.blockedUntil.get(stateKey);
+    if (value === undefined) return undefined;
+    if (!(Number.isFinite(value) && value > now.getTime())) {
+      this.blockedUntil.delete(stateKey);
+      return undefined;
+    }
+    return value;
+  }
+
+  private async effectiveBlockedUntil(
+    sourceId: ProviderSourceId,
+    keyId: string | undefined,
+    now: Date,
+  ): Promise<number | undefined> {
+    if (this.isSourcePersistencePaused(sourceId)) {
+      throw new ProviderStatePersistenceError("provider source paused due to persistence outage", { sourceId });
+    }
+    const keyMemoryKey = providerStateKey(sourceId, keyId);
+    const sourceMemoryKey = providerStateKey(sourceId);
+    const memKey = this.activeMemoryBlock(keyMemoryKey, now);
+    const memSource = keyMemoryKey === sourceMemoryKey ? memKey : this.activeMemoryBlock(sourceMemoryKey, now);
+    const persisted = await this.persistedSourceBlocked(sourceId, now);
+    let max: number | undefined;
+    for (const value of [memKey, memSource, persisted]) {
+      if (value === undefined) continue;
+      if (max === undefined || value > max) max = value;
+    }
+    return max;
+  }
+
+  /** 派发时记下 source_state_version。关联 handleId 后只属于本次尝试。 */
+  async observeSourceDispatch(sourceId: ProviderSourceId, handleId?: string): Promise<void> {
+    if (handleId !== undefined) {
+      if (this.sourceDispatchByHandle.has(handleId)) return;
+      if (this.keyStateStore === undefined) {
+        this.sourceDispatchByHandle.set(handleId, { sourceId, observedUpdatedAt: null });
+        return;
+      }
+      let state: ProviderKeyState | null;
+      try {
+        state = await this.keyStateStore.get(`source:${sourceId}`);
+      } catch (error) {
+        this.pauseSourceForPersistenceFailure(sourceId, "persistence_outage");
+        throw new ProviderStatePersistenceError("failed to read provider source state", { sourceId, cause: error });
+      }
+      this.sourceDispatchByHandle.set(handleId, {
+        sourceId,
+        observedUpdatedAt: state ? new Date(state.updated_at) : null,
+      });
+      return;
+    }
+    if (this.sourceDispatchVersion.has(sourceId)) return;
+    if (this.keyStateStore === undefined) {
+      this.sourceDispatchVersion.set(sourceId, null);
+      return;
+    }
+    let state: ProviderKeyState | null;
+    try {
+      state = await this.keyStateStore.get(`source:${sourceId}`);
+    } catch (error) {
+      this.pauseSourceForPersistenceFailure(sourceId, "persistence_outage");
+      throw new ProviderStatePersistenceError("failed to read provider source state", { sourceId, cause: error });
+    }
+    this.sourceDispatchVersion.set(sourceId, state ? new Date(state.updated_at) : null);
+  }
+
+  endSourceDispatch(sourceId: ProviderSourceId, handleId?: string): void {
+    if (handleId !== undefined) {
+      this.sourceDispatchByHandle.delete(handleId);
+      return;
+    }
+    this.sourceDispatchVersion.delete(sourceId);
+  }
+
+  async blockSource(
+    sourceId: ProviderSourceId,
+    until: Date,
+    providerCode: string | null,
+    keyId: string | undefined,
+    now: Date,
+    handleId?: string,
+  ): Promise<void> {
+    this.pauseSource(sourceId, until, providerCode, keyId);
+    if (this.keyStateStore === undefined) return;
+    const stateKey = `source:${sourceId}`;
+    let current: ProviderKeyState | null = null;
+    try {
+      current = await this.keyStateStore.get(stateKey);
+    } catch (error) {
+      const fallbackObserved = handleId !== undefined && this.sourceDispatchByHandle.has(handleId)
+        ? (this.sourceDispatchByHandle.get(handleId)?.observedUpdatedAt ?? null)
+        : this.sourceDispatchVersion.has(sourceId)
+          ? (this.sourceDispatchVersion.get(sourceId) ?? null)
+          : null;
+      const fallbackNext: ProviderKeyState = {
+        key_id: stateKey,
+        status: "cooldown",
+        cooldown_until: until,
+        network_errors: 0,
+        last_error_code: providerCode ?? "rate_limit",
+        updated_at: now,
+      };
+      this.scheduleSourcePersistenceRetry(sourceId, fallbackNext, fallbackObserved, error, handleId);
+      throw new ProviderStatePersistenceError("failed to read provider source state", { sourceId, cause: error });
+    }
+    if (current?.status === "invalid" || current?.status === "disabled" || (current !== null && isManualKeyDisabled(current))) {
+      return;
+    }
+    let cooldown = until;
+    if (current?.cooldown_until && current.cooldown_until.getTime() > cooldown.getTime()) {
+      cooldown = current.cooldown_until;
+    }
+    const observed = handleId !== undefined && this.sourceDispatchByHandle.has(handleId)
+      ? (this.sourceDispatchByHandle.get(handleId)?.observedUpdatedAt ?? null)
+      : this.sourceDispatchVersion.has(sourceId)
+        ? (this.sourceDispatchVersion.get(sourceId) ?? null)
+        : (current ? current.updated_at : null);
+    const next: ProviderKeyState = {
+      key_id: stateKey,
+      status: "cooldown",
+      cooldown_until: cooldown,
+      network_errors: current?.network_errors ?? 0,
+      last_error_code: providerCode ?? current?.last_error_code ?? "rate_limit",
+      ...(current?.key_fingerprint !== undefined ? { key_fingerprint: current.key_fingerprint } : {}),
+      updated_at: now,
+    };
+    let saved: boolean;
+    try {
+      saved = await this.keyStateStore.save(next, observed);
+    } catch (error) {
+      this.scheduleSourcePersistenceRetry(sourceId, next, observed, error, handleId);
+      throw new ProviderStatePersistenceError("failed to persist provider source state", { sourceId, cause: error });
+    }
+    // 同一尝试内本次写入成功后仅推进自身 handleId 的派发版本，避免并发尝试相互覆盖。
+    if (saved) {
+      if (handleId !== undefined) {
+        if (this.sourceDispatchByHandle.has(handleId)) {
+          this.sourceDispatchByHandle.set(handleId, {
+            sourceId,
+            observedUpdatedAt: new Date(next.updated_at),
+          });
+        }
+      } else if (this.sourceDispatchVersion.has(sourceId)) {
+        this.sourceDispatchVersion.set(sourceId, new Date(next.updated_at));
+      }
+    }
   }
 
   async candidateKeys(sourceId: ProviderSourceId, now: Date, excluded: readonly string[] = []): Promise<string[]> {
@@ -229,16 +517,13 @@ export class ProviderBudget {
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
     if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = this.blockedUntil.get(stateKey);
-    if (blocked !== undefined) {
-      if (now.getTime() < blocked) {
-        return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
-      }
-      this.blockedUntil.delete(stateKey);
+    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
+    if (blocked !== undefined && now.getTime() < blocked) {
+      return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
     }
     const observation = this.observedRemaining.get(stateKey);
     if (observation !== undefined) {
-      if (now.getTime() < observation.reset_at && observation.count <= 0) {
+      if (now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
         return { allowed: false, reason: "provider_quota", key_id: key.key_id, retry_at: new Date(observation.reset_at) };
       }
       if (now.getTime() >= observation.reset_at) this.observedRemaining.delete(stateKey);
@@ -298,7 +583,9 @@ export class ProviderBudget {
     }
 
     const currentObservation = this.observedRemaining.get(stateKey);
-    if (currentObservation && now.getTime() < currentObservation.reset_at) currentObservation.count -= 1;
+    if (currentObservation && currentObservation.count !== null && now.getTime() < currentObservation.reset_at) {
+      currentObservation.count -= 1;
+    }
 
     const [minuteUsed, dailyUsed] = await Promise.all([this.store.read(minute), dailyLimit > 0 ? this.store.read(day) : Promise.resolve(0)]);
     if (dailyLimit > 0 && dailyUsed >= Math.ceil(source.daily_cap * 0.8)) {
@@ -326,10 +613,33 @@ export class ProviderBudget {
     this.log?.({ event: "provider_quota_observed", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), remaining_requests: remaining, resets_at: reset.toISOString() });
   }
 
+  observeRemoteQuotaSnapshot(
+    sourceId: ProviderSourceId,
+    keyId: string | null,
+    rateLimit: { remaining: number | null; reset_at: string | null; scope: string | null },
+    now: Date,
+  ): void {
+    if (rateLimit.remaining === null && rateLimit.reset_at === null) return;
+    const stateKey = providerStateKey(sourceId, keyId ?? undefined);
+    const previous = this.observedRemaining.get(stateKey);
+    const validPrevious = previous !== undefined && now.getTime() < previous.reset_at ? previous : undefined;
+    const resetMs = rateLimit.reset_at !== null && Number.isFinite(Date.parse(rateLimit.reset_at))
+      ? Date.parse(rateLimit.reset_at)
+      : validPrevious?.reset_at ?? now.getTime() + 60_000;
+    // 只有 reset_at 时保留“余额未知”，不能凭空记成 0 并封禁来源，且不跨重置窗口继承过期余额。
+    const count: number | null = rateLimit.remaining !== null
+      ? rateLimit.remaining
+      : validPrevious?.count ?? null;
+    this.observedRemaining.set(stateKey, { count, reset_at: resetMs });
+  }
+
   pauseSource(sourceId: ProviderSourceId, until: Date, providerCode: string | null, keyId?: string): void {
     const stateKey = providerStateKey(sourceId, keyId);
-    this.blockedUntil.set(stateKey, until.getTime());
-    this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: until.toISOString() });
+    const next = until.getTime();
+    const current = this.blockedUntil.get(stateKey);
+    const kept = current !== undefined && current > next ? current : next;
+    this.blockedUntil.set(stateKey, kept);
+    this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: new Date(kept).toISOString() });
   }
 
   async usageSnapshot(now: Date): Promise<Partial<Record<ProviderSourceId, { used: number; cap: number; warning: boolean; minute_used: number; hour_used: number; month_used: number; remote_remaining: number | null; remote_reset_at: string | null }>>> {
@@ -373,12 +683,12 @@ export class ProviderBudget {
     if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
     const n = Math.max(1, Math.min(10, Math.floor(units)));
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = this.blockedUntil.get(stateKey);
+    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
     if (blocked !== undefined && now.getTime() < blocked) {
       return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
     }
     const observation = this.observedRemaining.get(stateKey);
-    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count <= 0) {
+    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
       return { allowed: false, reason: "provider_quota", key_id: key.key_id, retry_at: new Date(observation.reset_at) };
     }
     const minute = minuteBucket(sourceId, now);
@@ -443,7 +753,9 @@ export class ProviderBudget {
       buckets.push(leagueDay);
     }
     const currentObservation = this.observedRemaining.get(stateKey);
-    if (currentObservation && now.getTime() < currentObservation.reset_at) currentObservation.count -= n;
+    if (currentObservation && currentObservation.count !== null && now.getTime() < currentObservation.reset_at) {
+      currentObservation.count -= n;
+    }
     return { allowed: true, key_id: key.key_id, reserved: n, buckets };
   }
 
@@ -452,6 +764,75 @@ export class ProviderBudget {
     for (const bucket of buckets) {
       for (let i = 0; i < count; i += 1) await this.store.release(bucket);
     }
+  }
+
+  /** 远程预留要写入的窗口。不改计数；真正增减走 reserveBucketsInTx。 */
+  bucketsForRemote(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string,
+    leagueId?: string,
+  ): ProviderUsageBucket[] {
+    const source = this.sources.get(sourceId);
+    if (source === undefined) return [];
+    const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
+    if (key === undefined) return [];
+    const minute = minuteBucket(sourceId, now);
+    const keyMinute = sourceId === "fd" ? minuteBucket(sourceId, now, key.key_id) : minute;
+    const day = dayBucket(source, now);
+    const share = PRIORITY_SHARE[jobType];
+    const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
+    const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
+    const buckets: ProviderUsageBucket[] = [minute];
+    if (keyMinute !== minute) buckets.push(keyMinute);
+    if (source.hourly_cap !== null) buckets.push(hourBucket(sourceId, now));
+    if (dailyLimit > 0 || (pool !== undefined && source.daily_cap > 0)) {
+      buckets.push(day);
+      if (pool !== undefined) buckets.push({ ...day, pool });
+    }
+    if (source.monthly_cap !== null) {
+      const month = monthBucket(sourceId, now);
+      buckets.push(month);
+      if (pool !== undefined) buckets.push({ ...month, pool });
+    }
+    if (leagueId !== undefined) buckets.push(dayBucket(source, now, leagueId));
+    return buckets;
+  }
+
+  /** 返回当前这组预算窗口中最早结束的边界时刻，跨界前禁止再发起新外呼。 */
+  remoteWindowEndsAt(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+  ): Date {
+    const source = this.sources.get(sourceId);
+    let earliest = nextMinuteStart(now);
+    if (source === undefined) return earliest;
+    if (source.hourly_cap !== null) {
+      const h = nextHourStart(now);
+      if (h.getTime() < earliest.getTime()) earliest = h;
+    }
+    const share = PRIORITY_SHARE[jobType];
+    const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
+    const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
+    if (dailyLimit > 0 || (pool !== undefined && source.daily_cap > 0)) {
+      const d = nextDayStart(source, now);
+      if (d.getTime() < earliest.getTime()) earliest = d;
+    }
+    if (source.monthly_cap !== null) {
+      const m = nextMonthStart(now);
+      if (m.getTime() < earliest.getTime()) earliest = m;
+    }
+    return earliest;
+  }
+
+  async reserveBucketsInTx(txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<boolean> {
+    return this.store.reserveBucketsInTx(txQuery, buckets, units);
+  }
+
+  async releaseBucketsInTx(txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<void> {
+    await this.store.releaseBucketsInTx(txQuery, buckets, units);
   }
 
   /** 计算远程任务当前可预留的 N 与拒绝原因（按窗口剩余额度取最小，上限 10）。 */
@@ -468,10 +849,10 @@ export class ProviderBudget {
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
     if (key === undefined) return { units: 0, reason: "source_unconfigured" };
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = this.blockedUntil.get(stateKey);
+    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
     if (blocked !== undefined && now.getTime() < blocked) return { units: 0, reason: "provider_cooldown", retry_at: new Date(blocked) };
     const observation = this.observedRemaining.get(stateKey);
-    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count <= 0) {
+    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
       return { units: 0, reason: "provider_quota", retry_at: new Date(observation.reset_at) };
     }
     const minute = minuteBucket(sourceId, now);

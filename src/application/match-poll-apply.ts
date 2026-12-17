@@ -1,16 +1,28 @@
-import { MatchStatus, ResultSource } from "../domain/enums.js";
+import { AnomalyType, MatchStatus, ResultSource } from "../domain/enums.js";
+import { internalError } from "../domain/errors.js";
 import { decidePredictionClosedAt } from "../domain/prediction-deadline.js";
 import type { Match, MatchProviderLastObserved } from "../domain/types.js";
+import type { AnomalyRepository, AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
+import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { CanonicalGroupMoved } from "./canonical-lock.js";
 import {
   computeNextPollAt,
   isExtraOrPenaltyLivePhase,
   isLivePollObservation,
   type MatchPollObservation,
   type MatchPollScheduleChange,
+  type MatchPrimarySourceFailure,
 } from "./match-poll-scheduler.js";
 import { advanceLiveState, derivePeriodStartedAt, isLiveKickoffAllowed, shouldReplacePeriodStartedAt } from "./live-minute.js";
 import { isManualControlActive } from "./manual-match-control.js";
+import {
+  insideCollectedTransaction,
+  repositoryTransactionQuery,
+  runWithTransactionScope,
+  scheduleAfterCollectedCommit,
+} from "./collected-apply.js";
 import { planActualStartFields, type ActualStartOps, type ActualStartPredictionRef } from "./actual-start-gate.js";
+import { getActualStartRuntime, processSpecificKickoffFollowupJob } from "./actual-start-ops.js";
 
 const FINISH_RECHECK_MS = 60 * 60_000;
 const MANUAL_OBSERVATION_POLL_MS = 3 * 60_000;
@@ -147,7 +159,37 @@ export interface MatchPollApplyRepository {
   matches: {
     update(match: Match): Promise<void>;
     patchFields?(matchId: string, fields: Partial<Match>): Promise<void>;
+    findById?(matchId: string): Promise<Match | null>;
+    lockByCanonicalMatchId?(canonicalMatchId: string): Promise<Match[]>;
   };
+  anomalies?: AnomalyRepository;
+  predictions?: {
+    findByCanonicalMatch(canonicalMatchId: string): Promise<readonly ActualStartPredictionRef[]>;
+  };
+  withTransaction?<T>(fn: (tx: MatchPollApplyRepository) => Promise<T>): Promise<T>;
+}
+
+/**
+ * 纯只读前置判断：在事务外决定是否需要拉取 BSD 备源。
+ * 真正写库前还会在 canonical 锁内再次重算。
+ */
+export function needsBsdFallbackForMatch(
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+): MatchPrimarySourceFailure | null {
+  if (isManualControlActive(match)) {
+    if (match.match_status === MatchStatus.Cancelled || match.match_status === MatchStatus.Abandoned) {
+      return null;
+    }
+    const primaryFailed = observed === null || observed.primary_failure != null;
+    if (primaryFailed && observed?.fallback_source !== true) {
+      return observed?.primary_failure ?? "not_found";
+    }
+    return null;
+  }
+  const change = computeNextPollAt(match, observed, now);
+  return change.needs_bsd_fallback ?? null;
 }
 
 export interface MatchPollFreezeInput {
@@ -159,6 +201,72 @@ export interface MatchPollFreezeInput {
 
 export type MatchPollFreeze = (input: MatchPollFreezeInput) => Promise<Match>;
 
+const POLL_STATUS_FIELDS = [
+  "match_status",
+  "kickoff_at",
+  "kickoff_confirmed",
+  "prediction_deadline_at",
+  "prediction_closed_at",
+  "period_anchor_at",
+  "live_observed_since",
+  "live_phase",
+  "display_minute",
+  "stoppage_time",
+  "live_home_score",
+  "live_away_score",
+  "live_score_updated_at",
+  "period_started_at",
+  "regular_home_score",
+  "regular_away_score",
+  "extra_home_score",
+  "extra_away_score",
+  "penalty_home_score",
+  "penalty_away_score",
+] as const;
+
+function isTerminalPollStatus(status: Match["match_status"]): boolean {
+  return status === MatchStatus.Finished
+    || status === MatchStatus.Cancelled
+    || status === MatchStatus.Abandoned;
+}
+
+function reconcileLockedPollFields(fresh: Match, fields: Partial<Match>): void {
+  if (fresh.prediction_closed_at != null) delete fields.prediction_closed_at;
+  if (fresh.match_status === MatchStatus.Live || (fresh.live_observed_since ?? null) !== null) {
+    delete fields.live_observed_since;
+  }
+  if (!isTerminalPollStatus(fresh.match_status) && !isManualControlActive(fresh)) return;
+  for (const key of POLL_STATUS_FIELDS) delete fields[key];
+}
+
+function stripKickoffEvidence(fields: Partial<Match>): void {
+  delete fields.evidence_version;
+  delete fields.eligibility_state;
+  delete fields.actual_kickoff_at;
+}
+
+async function writeMatchFields(
+  repo: MatchPollApplyRepository,
+  matchId: string,
+  baseMatch: Match,
+  fields: Partial<Match>,
+  now: Date,
+  touchUpdatedAt: boolean,
+): Promise<void> {
+  if (touchUpdatedAt) fields.updated_at = now;
+  else delete fields.updated_at;
+  if (repo.matches.patchFields !== undefined) {
+    await repo.matches.patchFields(matchId, fields);
+  } else {
+    await repo.matches.update({ ...baseMatch, ...fields });
+  }
+}
+
+interface PersistActualStartContext {
+  observed: MatchPollObservation | null;
+  actualStart?: MatchPollActualStartHooks;
+}
+
 async function persistMatchFields(
   repo: MatchPollApplyRepository,
   matchId: string,
@@ -166,16 +274,137 @@ async function persistMatchFields(
   fields: Partial<Match>,
   now: Date,
   touchUpdatedAt = true,
+  actualContext?: PersistActualStartContext,
 ): Promise<void> {
-  if (touchUpdatedAt) {
-    fields.updated_at = now;
+  stripKickoffEvidence(fields);
+  const run = async (active: MatchPollApplyRepository): Promise<void> => {
+    const lock = active.matches.lockByCanonicalMatchId;
+    if (lock === undefined) throw internalError("缺少 canonical 比赛锁");
+    const canonical = baseMatch.canonical_match_id ?? baseMatch.match_id;
+    const locked = await lock(canonical);
+    const fresh = locked.find((row) => row.match_id === matchId);
+    if (fresh === undefined) {
+      const findById = active.matches.findById;
+      if (findById === undefined) throw internalError("缺少比赛读取");
+      const reread = await findById(matchId);
+      if (reread === null) throw internalError("比赛不存在");
+      if ((reread.canonical_match_id ?? reread.match_id) !== canonical) throw new CanonicalGroupMoved();
+      throw internalError("比赛 canonical 归属异常");
+    }
+    if ((fresh.canonical_match_id ?? fresh.match_id) !== canonical) throw new CanonicalGroupMoved();
+    reconcileLockedPollFields(fresh, fields);
+
+    let siblingHeader: {
+      actual_kickoff_at: Date;
+      evidence_version: number;
+      eligibility_state: "applying";
+    } | null = null;
+
+    if (actualContext?.observed?.actual_start_evidence != null && actualContext.actualStart !== undefined) {
+      const evidence = actualContext.observed.actual_start_evidence;
+      const actualStart = actualContext.actualStart;
+      const predictions = active.predictions !== undefined
+        ? await active.predictions.findByCanonicalMatch(canonical)
+        : await actualStart.findPredictions(canonical);
+      const plan = planActualStartFields(fresh, evidence, now, {
+        source: actualContext.observed.provider ?? evidence.source,
+        event_id: actualContext.observed.provider_match_id ?? evidence.event_id,
+      }, predictions);
+      if (plan.kind === "pending") {
+        if (active.anomalies !== undefined) {
+          await persistAnomalyInTransaction(
+            { anomalies: active.anomalies },
+            fresh.match_id,
+            AnomalyType.ProviderDataInvalid,
+            { open: true, blocking: true },
+            { field: "actual_start", reason: plan.reason, provider: actualContext.observed.provider ?? null },
+            now,
+          );
+        }
+        const reason = plan.reason;
+        const provider = actualContext.observed.provider ?? null;
+        await scheduleAfterCollectedCommit(() => actualStart.alertPending({
+          match_id: fresh.match_id,
+          reason,
+          provider,
+          now,
+        }));
+      } else if (plan.kind === "clear" || plan.kind === "needs_7b") {
+        const runtime = getActualStartRuntime(actualStart);
+        const txQuery = repositoryTransactionQuery(active as unknown as UnitOfWork);
+        const actualStartAt = plan.kind === "clear" ? plan.fields.actual_kickoff_at : plan.actual_start_at;
+        const expectedVersion = plan.kind === "clear" ? Math.max(0, plan.fields.evidence_version - 1) : plan.expected_version;
+        const nextVersion = plan.kind === "clear" ? plan.fields.evidence_version : plan.expected_version + 1;
+        const source = plan.kind === "clear" ? (actualContext.observed.provider ?? evidence.source) : plan.source;
+        const evidenceRef = plan.kind === "clear" ? (evidence.payload_digest ?? evidence.field ?? "actual_start") : plan.evidence_ref;
+        const timezone = plan.kind === "clear" ? "UTC" : plan.timezone;
+        const reason = plan.kind === "clear" ? "early_actual_start" : plan.reason;
+
+        if (runtime !== undefined && txQuery !== null) {
+          const versionOk = locked.every((row) => (row.evidence_version ?? 0) === expectedVersion)
+            && actualStartAt.getTime() <= now.getTime();
+          if (versionOk) {
+            fields.actual_kickoff_at = actualStartAt;
+            fields.evidence_version = nextVersion;
+            fields.eligibility_state = "applying";
+            if (fresh.prediction_closed_at == null) {
+              fields.prediction_closed_at = now;
+            }
+            siblingHeader = {
+              actual_kickoff_at: actualStartAt,
+              evidence_version: nextVersion,
+              eligibility_state: "applying",
+            };
+            await runtime.store.recordKickoffHeaderAndFollowupInTx(txQuery, {
+              canonical_match_id: canonical,
+              evidence_version: nextVersion,
+              match_id: fresh.match_id,
+              actual_start_at: actualStartAt,
+              timezone,
+              source,
+              evidence_ref: evidenceRef,
+              reason,
+              operator: "system",
+              now,
+            });
+            await scheduleAfterCollectedCommit(async () => {
+              await processSpecificKickoffFollowupJob(runtime, canonical, nextVersion, now);
+            });
+          }
+        } else {
+          await scheduleAfterCollectedCommit(() => actualStart.runFullCancel({
+            match_id: fresh.match_id,
+            actual_start_at: actualStartAt,
+            timezone,
+            source,
+            evidence_ref: evidenceRef,
+            reason,
+            operator: "system",
+            expected_version: expectedVersion,
+            now,
+          }));
+        }
+      }
+    }
+
+    if (Object.keys(fields).length > 0) {
+      await writeMatchFields(active, matchId, fresh, fields, now, touchUpdatedAt);
+    }
+    if (siblingHeader !== null) {
+      for (const sibling of locked) {
+        if (sibling.match_id === matchId) continue;
+        await writeMatchFields(active, sibling.match_id, sibling, {
+          ...siblingHeader,
+          ...(sibling.prediction_closed_at == null ? { prediction_closed_at: now } : {}),
+        }, now, true);
+      }
+    }
+  };
+  if (repo.withTransaction !== undefined && !insideCollectedTransaction()) {
+    await runWithTransactionScope(repo as unknown as Pick<AppRepository, "withTransaction">, (txRepo) =>
+      run(txRepo as unknown as MatchPollApplyRepository));
   } else {
-    delete fields.updated_at;
-  }
-  if (repo.matches.patchFields !== undefined) {
-    await repo.matches.patchFields(matchId, fields);
-  } else {
-    await repo.matches.update({ ...baseMatch, ...fields });
+    await run(repo);
   }
 }
 
@@ -264,6 +493,31 @@ export async function applyMatchPollSchedule(
   log?: (entry: Record<string, unknown>) => void,
   actualStart?: MatchPollActualStartHooks,
 ): Promise<MatchPollScheduleChange> {
+  let current = match;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await applyMatchPollScheduleOnce(repo, current, observed, now, freeze, log, actualStart);
+    } catch (error) {
+      if (!(error instanceof CanonicalGroupMoved) || attempt >= 2 || repo.matches.findById === undefined) {
+        throw error;
+      }
+      const fresh = await repo.matches.findById(current.match_id);
+      if (fresh === null) throw error;
+      current = fresh;
+    }
+  }
+  throw internalError("比赛 canonical 归属异常");
+}
+
+async function applyMatchPollScheduleOnce(
+  repo: MatchPollApplyRepository,
+  match: Match,
+  observed: MatchPollObservation | null,
+  now: Date,
+  freeze: MatchPollFreeze,
+  log?: (entry: Record<string, unknown>) => void,
+  actualStart?: MatchPollActualStartHooks,
+): Promise<MatchPollScheduleChange> {
   logDelayedKickoffObserved(match, observed, now, log);
 
   if (isManualControlActive(match)) {
@@ -283,51 +537,18 @@ export async function applyMatchPollSchedule(
     fields.finish_first_snapshot = change.finish_first_snapshot;
   }
 
-  let actualFollowup: (() => Promise<void>) | null = null;
+  const hasActualStart = observed?.actual_start_evidence != null && actualStart !== undefined;
   const persistPoll = async (base: Match, extra: Partial<Match>, touchUpdatedAt = true): Promise<void> => {
-    await persistMatchFields(repo, match.match_id, base, extra, now, touchUpdatedAt);
-    if (actualFollowup === null) return;
-    const followup = actualFollowup;
-    actualFollowup = null;
-    await followup();
+    await persistMatchFields(
+      repo,
+      match.match_id,
+      base,
+      extra,
+      now,
+      touchUpdatedAt,
+      hasActualStart ? { observed, actualStart } : undefined,
+    );
   };
-
-  if (observed?.actual_start_evidence != null && actualStart !== undefined) {
-    const predictions = await actualStart.findPredictions(match.canonical_match_id ?? match.match_id);
-    const plan = planActualStartFields(match, observed.actual_start_evidence, now, {
-      source: observed.provider ?? observed.actual_start_evidence.source,
-      event_id: observed.provider_match_id ?? observed.actual_start_evidence.event_id,
-    }, predictions);
-    if (plan.kind === "clear" || plan.kind === "pending") {
-      Object.assign(fields, plan.fields);
-    } else if (plan.kind === "needs_7b") {
-      const captured = plan;
-      actualFollowup = () => actualStart.runFullCancel({
-        match_id: match.match_id,
-        actual_start_at: captured.actual_start_at,
-        timezone: captured.timezone,
-        source: captured.source,
-        evidence_ref: captured.evidence_ref,
-        reason: captured.reason,
-        operator: "system",
-        expected_version: captured.expected_version,
-        now,
-      });
-    }
-    if (plan.kind === "pending") {
-      const reason = plan.reason;
-      const cancelFollowup = actualFollowup;
-      actualFollowup = async () => {
-        if (cancelFollowup !== null) await cancelFollowup();
-        await actualStart.alertPending({
-          match_id: match.match_id,
-          reason,
-          provider: observed.provider ?? null,
-          now,
-        });
-      };
-    }
-  }
 
   if (applyAutoKickoffSync(match, observed, now, fields)) {
     // 用同步后的新开球时间重新计算轮询窗口，覆盖旧 kickoff 得出的 next_poll_at。
@@ -365,12 +586,8 @@ export async function applyMatchPollSchedule(
         latest.result_version <= 0 ||
         latest.result_source !== ResultSource.Provider
       ) {
-        if (Object.keys(fields).length > 0) {
+        if (Object.keys(fields).length > 0 || hasActualStart) {
           await persistPoll(latest, fields);
-        } else if (actualFollowup !== null) {
-          const followup = actualFollowup;
-          actualFollowup = null;
-          await followup();
         }
         return { ...unfrozenChange, frozen: false };
       }
@@ -412,12 +629,14 @@ export async function applyMatchPollSchedule(
   const mono = (previous: Date | null | undefined): Date =>
     previous !== null && previous !== undefined && previous.getTime() > now.getTime() ? previous : now;
   fields.last_request_at = mono(match.last_request_at);
+  if (observed === null || observed.primary_failure != null) {
+    delete fields.live_observed_since;
+  }
   if (observed !== null && observed.primary_failure == null) {
     fields.last_success_at = mono(match.last_success_at);
     fields.last_valid_observed_at = mono(match.last_valid_observed_at);
   }
-  if (Object.keys(fields).length === 0) {
-    if (actualFollowup !== null) await actualFollowup();
+  if (Object.keys(fields).length === 0 && !hasActualStart) {
     return change;
   }
 
@@ -467,6 +686,9 @@ function applyLivePollFields(
 ): void {
   if (match.match_status !== MatchStatus.Live) {
     fields.match_status = MatchStatus.Live;
+    if ((match.live_observed_since ?? null) === null) {
+      fields.live_observed_since = now;
+    }
   }
   const closedAt = decidePredictionClosedAt(
     {

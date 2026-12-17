@@ -2,6 +2,7 @@ import { isChampionPollDue } from "../application/champion-poll.js";
 import { isSupportedLeagueId } from "../domain/config.js";
 import { MatchStatus, SCHEMA_VERSION, SettlementItemStatus, SettlementStatus } from "../domain/enums.js";
 import { internalError } from "../domain/errors.js";
+import type { PostgresQueryFn } from "./postgres-schema.js";
 import type {
   Admin,
   AdminAuditLog,
@@ -621,6 +622,25 @@ export class CloudBaseAppRepository implements AppRepository {
         await this.update("matches", match.match_id, match);
       },
       findByIdForUpdate: async (matchId) => this.byIdForUpdate<Match>("matches", matchId),
+      lockByCanonicalMatchId: async (canonicalMatchId) => {
+        if (this.db.lockCanonicalMatches !== undefined) {
+          return (await this.db.lockCanonicalMatches(this.collection("matches"), canonicalMatchId))
+            .map((doc) => withoutId<Match>("matches", doc));
+        }
+        if (this.db.getForUpdate === undefined) {
+          throw new Error("getForUpdate is not implemented");
+        }
+        const candidates = (await this.all<Match>("matches"))
+          .filter((match) => (match.canonical_match_id ?? match.match_id) === canonicalMatchId)
+          .map((match) => match.match_id)
+          .sort();
+        const locked: Match[] = [];
+        for (const id of candidates) {
+          const row = await this.byIdForUpdate<Match>("matches", id);
+          if (row !== null) locked.push(row);
+        }
+        return locked;
+      },
       patchFields: async (matchId, fields) => {
         await this.patchFields("matches", matchId, repositoryPatchPayload("matches", fields, { match_id: matchId }));
       },
@@ -762,8 +782,8 @@ export class CloudBaseAppRepository implements AppRepository {
       },
     };
     this.jobLocks = {
-      acquire: async (lockKey, ownerId, leaseUntil) => {
-        const now = new Date();
+      acquire: async (lockKey, ownerId, leaseUntil, asOf) => {
+        const now = asOf ?? new Date();
         const next: JobLock = {
           schema_version: SCHEMA_VERSION,
           lock_key: lockKey,
@@ -803,8 +823,8 @@ export class CloudBaseAppRepository implements AppRepository {
         const lock = await this.byId<JobLock>("job_locks", lockKey);
         return lock !== null && lock.owner_id === ownerId && lock.lease_until.getTime() > asOf.getTime();
       },
-      renew: async (lockKey, ownerId, leaseUntil) => {
-        const now = new Date();
+      renew: async (lockKey, ownerId, leaseUntil, asOf) => {
+        const now = asOf ?? new Date();
         if (this.db.renewJobLock !== undefined) {
           return this.db.renewJobLock(
             this.collection("job_locks"),
@@ -1043,6 +1063,11 @@ export class CloudBaseAppRepository implements AppRepository {
       insert: async (member) => { assertGroupMemberInvariants(member); await this.add("group_members", compositeId(member.group_id, member.user_id), member); },
       update: async (member) => { assertGroupMemberInvariants(member); await this.update("group_members", compositeId(member.group_id, member.user_id), member); },
     };
+  }
+
+  transactionQuery(): PostgresQueryFn | null {
+    const db = this.db as { transactionQuery?: () => PostgresQueryFn | null };
+    return typeof db.transactionQuery === "function" ? db.transactionQuery() : null;
   }
 
   async withTransaction<T>(

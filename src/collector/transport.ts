@@ -102,6 +102,7 @@ export interface CountingHttpClientOptions {
   upstreamTimeoutMs: number;
   fetchImpl?: typeof fetch;
   log?: (entry: Record<string, unknown>) => void;
+  signal?: AbortSignal;
 }
 
 /**
@@ -110,12 +111,14 @@ export interface CountingHttpClientOptions {
 export class CountingProviderHttpClient implements ProviderHttpClient {
   private readonly inner: FetchProviderHttpClient;
   private readonly baseFetch: typeof fetch;
+  private readonly outerSignal: AbortSignal | undefined;
   private activeSignal: AbortSignal | undefined;
 
   constructor(options: CountingHttpClientOptions) {
     this.gate = options.gate;
     this.tracker = options.tracker;
     this.source = options.source;
+    this.outerSignal = options.signal;
     this.baseFetch = options.fetchImpl ?? fetch;
     const fetchImpl: typeof fetch = (input, init) => {
       const outer = init?.signal;
@@ -165,6 +168,11 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
     if (remaining <= 0) throw new CollectorCallLimitError("deadline");
     this.gate.beforeCall();
     const controller = new AbortController();
+    const onOuterAbort = () => controller.abort();
+    if (this.outerSignal !== undefined) {
+      if (this.outerSignal.aborted) controller.abort();
+      else this.outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
     this.activeSignal = controller.signal;
     const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
     if (typeof timer.unref === "function") timer.unref();
@@ -182,6 +190,7 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
       throw error;
     } finally {
       clearTimeout(timer);
+      this.outerSignal?.removeEventListener("abort", onOuterAbort);
       this.activeSignal = undefined;
     }
   }

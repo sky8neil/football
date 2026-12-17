@@ -1,4 +1,5 @@
 import http from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { readFile, rename, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -36,6 +37,10 @@ export interface RelayOptions {
   now?: () => Date;
   notifyPort?: number;
   notifyHost?: string;
+  tlsCheck?: boolean;
+  clockCheck?: boolean;
+  onClockRecovered?: (summary: { node: "B" | "C"; offset_ms: number | null; at: string }) => Promise<void>;
+  tlsProbeTimeoutMs?: number;
 }
 
 export function relayConfigFromEnv(env: Record<string, string | undefined>): RelayOptions {
@@ -66,6 +71,9 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
     bGraceMs: Number(env.RELAY_B_GRACE_MS ?? "90000"),
     notifyPort: env.RELAY_NOTIFY_PORT === undefined ? 8791 : Number(env.RELAY_NOTIFY_PORT),
     notifyHost: env.RELAY_NOTIFY_HOST?.trim() || "127.0.0.1",
+    tlsCheck: env.RELAY_TLS_CHECK === "true",
+    clockCheck: env.RELAY_CLOCK_CHECK === "true",
+    tlsProbeTimeoutMs: Number(env.RELAY_TLS_PROBE_TIMEOUT_MS ?? "3000"),
     ...(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
       ? { sendTelegram: createTelegramSender(env.TELEGRAM_BOT_TOKEN.trim(), env.TELEGRAM_CHAT_ID.trim()) }
       : {}),
@@ -146,6 +154,8 @@ export class RelayMonitor {
   private clockBadRounds = 0;
   private lastClockOffsetMs: number | null = null;
   private lastClockAlertLevel: string | null = null;
+  private infraBusy = false;
+  private readonly tlsErrorAlerted = new Set<string>();
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly log: (entry: Record<string, unknown>) => void;
@@ -190,53 +200,81 @@ export class RelayMonitor {
   }
 
   private async monitorInfra(now: Date): Promise<void> {
-    if (process.env.RELAY_TLS_CHECK === "true") {
-      const target = urlHostPort(this.options.aReadyUrl);
-      if (target !== null) {
-        const last = this.tlsCheckedAt.get(target.host) ?? 0;
-        if (now.getTime() - last >= 86_400_000) {
-          this.tlsCheckedAt.set(target.host, now.getTime());
-          try {
-            const cert = await checkTlsCertificate(target.host, target.port, 3000, now);
-            if (cert.severity !== null) {
-              await this.deliver(renderNotifyText("tls_expiry", {
-                target: target.host,
-                cert_serial: cert.serial,
-                days_left: cert.days_left,
-                at: now.toISOString(),
-              }));
+    if (this.infraBusy) return;
+    this.infraBusy = true;
+    try {
+      if (this.options.tlsCheck === true) {
+        const target = urlHostPort(this.options.aReadyUrl);
+        if (target !== null) {
+          const key = `${target.host}:${target.port}`;
+          const last = this.tlsCheckedAt.get(key) ?? 0;
+          if (now.getTime() - last >= 86_400_000) {
+            try {
+              const cert = await checkTlsCertificate(target.host, target.port, this.options.tlsProbeTimeoutMs ?? 3000, now);
+              this.tlsCheckedAt.set(key, now.getTime());
+              if (cert.severity !== null) {
+                await this.deliver(renderNotifyText("tls_expiry", {
+                  target: target.host,
+                  cert_serial: cert.serial,
+                  days_left: cert.days_left,
+                  at: now.toISOString(),
+                }));
+              }
+              this.tlsErrorAlerted.delete(key);
+            } catch (error) {
+              if (!this.tlsErrorAlerted.has(key)) {
+                this.tlsErrorAlerted.add(key);
+                const message = error instanceof Error ? error.message : String(error);
+                await this.deliver(`【N_TLS_ERROR】\ntarget: ${target.host}\nmessage: ${message}\nat: ${now.toISOString()}`);
+                this.log({ event: "relay_tls_error", observer: this.options.node, target: target.host, message });
+              }
             }
-          } catch { /* ignore transient tls probe */ }
-        }
-      }
-    }
-    if (process.env.RELAY_CLOCK_CHECK === "true" && now.getTime() - this.lastClockCheck >= 60_000) {
-      this.lastClockCheck = now.getTime();
-      try {
-        const exec = promisify(execFile);
-        const result = await collectClockOffset(async (cmd, args) => {
-          const output = await exec(cmd, args, { timeout: 2000 });
-          return String(output.stdout ?? "");
-        });
-        if (result.offset_ms !== null) {
-          this.lastClockOffsetMs = result.offset_ms;
-          this.clockBadRounds = Math.abs(result.offset_ms) > 1000 ? this.clockBadRounds + 1 : 0;
-          const evaluation = evaluateClockOffset(result.offset_ms, this.clockBadRounds);
-          if (evaluation.alert) {
-            if (this.lastClockAlertLevel !== evaluation.level) {
-              this.lastClockAlertLevel = evaluation.level;
-              await this.deliver(renderNotifyText("clock_offset", {
-                node: this.options.node,
-                offset_ms: this.lastClockOffsetMs,
-                level: evaluation.level,
-                at: now.toISOString(),
-              }));
-            }
-          } else {
-            this.lastClockAlertLevel = null;
           }
         }
-      } catch { /* ignore */ }
+      }
+      if (this.options.clockCheck === true && now.getTime() - this.lastClockCheck >= 60_000) {
+        this.lastClockCheck = now.getTime();
+        try {
+          const exec = promisify(execFile);
+          const result = await collectClockOffset(async (cmd, args) => {
+            const output = await exec(cmd, args, { timeout: 2000 });
+            return String(output.stdout ?? "");
+          });
+          const bad = !result.synced || result.offset_ms === null || Math.abs(result.offset_ms) > 1000;
+          if (bad) {
+            this.clockBadRounds += 1;
+            this.lastClockOffsetMs = result.offset_ms;
+            const level = result.offset_ms !== null && Math.abs(result.offset_ms) > 5000
+              ? "critical"
+              : "warning";
+            if (this.clockBadRounds >= 2 || level === "critical") {
+              if (this.lastClockAlertLevel !== level) {
+                this.lastClockAlertLevel = level;
+                await this.deliver(renderNotifyText("clock_offset", {
+                  node: this.options.node,
+                  offset_ms: this.lastClockOffsetMs,
+                  level,
+                  ...(level === "critical" ? { evidence_pending: true } : {}),
+                  at: now.toISOString(),
+                }));
+              }
+            }
+          } else {
+            this.clockBadRounds = 0;
+            this.lastClockOffsetMs = result.offset_ms;
+            this.lastClockAlertLevel = null;
+            if (typeof this.options.onClockRecovered === "function") {
+              await this.options.onClockRecovered({
+                node: this.options.node,
+                offset_ms: result.offset_ms,
+                at: now.toISOString(),
+              });
+            }
+          }
+        } catch { /* ignore */ }
+      }
+    } finally {
+      this.infraBusy = false;
     }
   }
 
@@ -344,9 +382,9 @@ export class RelayMonitor {
   }
 
   async notify(recipient: "telegram", envelope: NotifyEnvelope): Promise<{ status: number; body: Record<string, unknown> }> {
-    if (recipient !== "telegram") return { status: 422, body: { ok: false, error: "unsupported channel" } };
+    if (recipient !== "telegram") return { status: 422, body: { ok: false, error: "unsupported channel", execution: "none" } };
     if (Date.parse(envelope.expires_at) <= this.now().getTime()) {
-      return { status: 422, body: { ok: false, error: "expired" } };
+      return { status: 422, body: { ok: false, error: "expired", execution: "none" } };
     }
     if (this.options.sendTelegram === undefined) {
       return { status: 503, body: { ok: false, error: "telegram not configured", execution: "none" } };
@@ -387,7 +425,14 @@ export function createRelayServer(monitor: RelayMonitor, authToken: string): htt
         res.end(JSON.stringify({ ok: false, error: "AUTH_REQUIRED", execution: "none" }));
         return;
       }
-      if (!/^Bearer\s+(\S+)$/i.test(auth) || auth.replace(/^Bearer\s+/i, "").trim() !== authToken) {
+      const bearerMatch = /^Bearer\s+(\S+)$/i.exec(auth);
+      const provided = bearerMatch?.[1] ?? "";
+      const expectedBytes = Buffer.from(authToken, "utf8");
+      const providedBytes = Buffer.from(provided, "utf8");
+      const tokenOk = bearerMatch !== null
+        && expectedBytes.length === providedBytes.length
+        && timingSafeEqual(expectedBytes, providedBytes);
+      if (!tokenOk) {
         res.statusCode = 403;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.end(JSON.stringify({ ok: false, error: "ACCESS_DENIED", execution: "none" }));
@@ -448,6 +493,25 @@ export function createRelayServer(monitor: RelayMonitor, authToken: string): htt
 
 export async function startRelay(env: Record<string, string | undefined> = process.env): Promise<{ monitor: RelayMonitor; server: http.Server | null; close(): Promise<void> }> {
   const options = relayConfigFromEnv(env);
+  let closePool: (() => Promise<void>) | null = null;
+  const databaseUrl = env.FOOTBALL_DATABASE_URL;
+  const schema = env.FOOTBALL_DATABASE_SCHEMA;
+  if (databaseUrl && schema) {
+    const { createPostgresPool } = await import("../gateway/repository-factory.js");
+    const { createPostgresQueryFn } = await import("../infrastructure/postgres-document-db.js");
+    const { OpsStore } = await import("./store.js");
+    const pool = createPostgresPool(databaseUrl, env);
+    const store = new OpsStore(createPostgresQueryFn(pool), schema, env.FOOTBALL_RESOURCE_NAMESPACE);
+    options.onClockRecovered = async (summary) => {
+      if (summary.offset_ms === null || Math.abs(summary.offset_ms) > 1000) return;
+      await store.resolveEvent("clock_offset", summary.node, {
+        node: summary.node,
+        offset_ms: summary.offset_ms,
+        at: summary.at,
+      });
+    };
+    closePool = () => pool.end();
+  }
   const monitor = new RelayMonitor(options);
   await monitor.init();
   monitor.start();
@@ -466,6 +530,7 @@ export async function startRelay(env: Record<string, string | undefined> = proce
     close: async () => {
       monitor.stop();
       if (server !== null) await new Promise<void>((resolve) => server!.close(() => resolve()));
+      if (closePool !== null) await closePool();
     },
   };
 }

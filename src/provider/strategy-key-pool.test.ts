@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { SyncJobType, Provider } from "../domain/enums.js";
 import { InMemoryProviderUsageStore, ProviderBudget, ProviderBudgetDeferredError } from "./budget.js";
-import { InMemoryProviderKeyStateStore, KeyPool, keyFingerprint } from "./key-pool.js";
+import { InMemoryProviderKeyStateStore, KeyPool, keyFingerprint, ProviderStatePersistenceError } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore } from "./league-state.js";
 import { ProviderRegistry } from "./registry.js";
+import { RemoteCollectorClient } from "./remote-client.js";
+import type { CollectorLedger } from "./collector-ledger.js";
 import { planRequests } from "./strategy.js";
 import type { ProviderRole, ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
 
@@ -112,6 +114,28 @@ describe("KeyPool and per-key budget accounting", () => {
     const logs = JSON.stringify(log.mock.calls);
     expect(logs).not.toContain("secret-one");
     expect(logs).not.toContain("secret-two");
+  });
+
+  it("[14.4] advances the attempt dispatch version after a 206 page success so the next page 429 is persisted", async () => {
+    const keys = [
+      { key_id: "fd#1", api_key: "secret-one", env_name: "FD_1", max_per_minute: 30 },
+    ];
+    const store = new InMemoryProviderKeyStateStore();
+    const pool = new KeyPool(source("fd", [{ league_id: "premier_league" }], keys), store);
+    const stale = new KeyPool(source("fd", [{ league_id: "premier_league" }], keys), store);
+    const t0 = new Date("2026-10-12T12:00:00.000Z");
+    await pool.observeDispatch("fd#1");
+    await stale.observeDispatch("fd#1");
+    // 第 1 页 206 成功：把库内 updated_at 推进到 t0+1s。
+    await pool.markSuccess("fd#1", new Date(t0.getTime() + 1_000));
+    expect((await store.get("fd#1"))?.status).toBe("healthy");
+    // 第 2 页 429：同一尝试的派发版本已推进到 t0+1s，冷却必须落库。
+    const resetAt = new Date(t0.getTime() + 61_000);
+    await pool.markFailure("fd#1", 429, "429", new Date(t0.getTime() + 2_000), resetAt);
+    expect(await store.get("fd#1")).toMatchObject({ status: "cooldown", cooldown_until: resetAt });
+    // 另一个实例在同一次派发上的迟到 401 仍会被条件更新拒绝。
+    await stale.markFailure("fd#1", 401, "401", new Date(t0.getTime() + 500), null);
+    expect((await store.get("fd#1"))?.status).toBe("cooldown");
   });
 
   it("keeps the two football-data minute buckets independent and chooses the less-used key", async () => {
@@ -233,6 +257,7 @@ describe("ProviderRegistry request selection and diagnostics", () => {
       config: config(bsdSource),
       keyStateStore: keyStore,
       budget: new ProviderBudget([bsdSource], new InMemoryProviderUsageStore()),
+      now: () => t0,
       fetchImpl: async () => {
         firstProcessCalls += 1;
         return new Response(JSON.stringify({ code: "taster_exhausted" }), {
@@ -309,5 +334,198 @@ describe("ProviderRegistry request selection and diagnostics", () => {
     const second = await wafStore.get("sp#1");
     expect(second?.network_errors).toBe(2);
     expect(second?.cooldown_until).toEqual(new Date(t1.getTime() + 30 * 60_000));
+  });
+
+  it("[R4-14] 按 handleId 隔离同进程同 key 并发倒序回调，并以响应接收时刻计算 429 冷却", async () => {
+    const store = new InMemoryProviderKeyStateStore();
+    const keys = [{ key_id: "fd#1", api_key: "sec-1", env_name: "FD_1", max_per_minute: 30 }];
+    const pool = new KeyPool(source("fd", [{ league_id: "premier_league" }], keys), store);
+    const readerPool = new KeyPool(source("fd", [{ league_id: "premier_league" }], keys), store);
+    const t0 = new Date("2026-10-12T10:00:00.000Z");
+
+    // 同一进程同 key 两个并发句柄 h1、h2 分别观测派发前状态版本。
+    await pool.observeDispatch("fd#1", "h1");
+    await pool.observeDispatch("fd#1", "h2");
+    // h2 先在第 20 秒收到 429（无 Retry-After），落库至少 60s 冷却。
+    const resetAt = new Date(t0.getTime() + 80_000);
+    await pool.markFailure("fd#1", 429, "429", new Date(t0.getTime() + 20_000), resetAt, "h2");
+    // 另一实例在第 79 秒仍禁止派发，第 80 秒允许。
+    await expect(readerPool.candidates(new Date(t0.getTime() + 79_000))).resolves.toEqual([]);
+    // 较早发出但迟到返回的 h1 成功回调带自身 handleId，不得覆盖 h2 的冷却。
+    await pool.markSuccess("fd#1", new Date(t0.getTime() + 10_000), "h1");
+    await expect(readerPool.candidates(new Date(t0.getTime() + 79_000))).resolves.toEqual([]);
+    await expect(readerPool.candidates(new Date(t0.getTime() + 80_000))).resolves.toEqual(["fd#1"]);
+    pool.endDispatch("fd#1", "h1");
+    pool.endDispatch("fd#1", "h2");
+  });
+
+  it("[R4-14] 本地 429 按响应收到时刻+60s冷却，且持久化失败立即暂停并禁止换 key 或换源降级", async () => {
+    const startMs = Date.parse("2026-10-12T10:00:00.000Z");
+    let clockMs = startMs;
+    const keyStore = new InMemoryProviderKeyStateStore();
+    const configured = source("bsd", [{ league_id: "premier_league" }], [
+      { key_id: "bsd#1", api_key: "k1", env_name: "K1", max_per_minute: 10 },
+    ]);
+    const registry = new ProviderRegistry({
+      config: config(configured),
+      keyStateStore: keyStore,
+      budget: new ProviderBudget([configured], new InMemoryProviderUsageStore()),
+      now: () => new Date(clockMs),
+      minimumGapMs: 0,
+      fetchImpl: async () => {
+        clockMs += 20_000; // 第 20 秒才收到响应
+        return new Response(JSON.stringify({ detail: "rate limit" }), { status: 429 });
+      },
+    });
+    await expect(registry.asClient().getFixtures({
+      leagueId: "39", season: "2026", dateFrom: "2026-10-12", dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule, serverNow: new Date(startMs),
+    })).rejects.toMatchObject({ status: 429 });
+
+    // 第 79 秒（10:01:19）仍处于冷却；第 80 秒（10:01:20）才恢复。
+    expect((await keyStore.get("bsd#1"))?.cooldown_until).toEqual(new Date(startMs + 80_000));
+    const at79 = await registry.asClient().getFixtures({
+      leagueId: "39", season: "2026", dateFrom: "2026-10-12", dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule, serverNow: new Date(startMs + 79_000),
+    }).catch((err: unknown) => err);
+    expect(at79).toBeInstanceOf(ProviderBudgetDeferredError);
+    expect((at79 as ProviderBudgetDeferredError).retry_at).toEqual(new Date(startMs + 80_000));
+
+    // keyStateStore.save 失败时：立即暂停、告警、禁止 failover 到 key2，也不降级到 fallback 源。
+    const logs: Array<Record<string, unknown>> = [];
+    const primary = source("fd", [{ league_id: "premier_league", schedule: "primary" }], [
+      { key_id: "fd#1", api_key: "sec-1", env_name: "FD_1", max_per_minute: 10 },
+      { key_id: "fd#2", api_key: "sec-2", env_name: "FD_2", max_per_minute: 10 },
+    ]);
+    const fallback = source("5d", [{ league_id: "premier_league", schedule: "fallback" }], [
+      { key_id: "5d#1", api_key: "sec-5d", env_name: "5D_1", max_per_minute: 10 },
+    ]);
+    let calledKeys = 0;
+    let calledFallback = false;
+    const outageStore = {
+      get: async () => null,
+      list: async () => [],
+      save: async () => { throw new Error("pg_persist_failed"); },
+    };
+    const outageReg = new ProviderRegistry({
+      config: config(primary, fallback),
+      keyStateStore: outageStore,
+      budget: new ProviderBudget([primary, fallback], new InMemoryProviderUsageStore()),
+      now: () => new Date(startMs),
+      minimumGapMs: 0,
+      log: (entry) => logs.push(entry),
+      fetchImpl: async (url) => {
+        if (String(url).includes("5dollar")) calledFallback = true;
+        calledKeys += 1;
+        return new Response("too many", { status: 429 });
+      },
+    });
+    const outageErr = await outageReg.asClient().getFixtures({
+      leagueId: "39", season: "2026", dateFrom: "2026-10-12", dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule, serverNow: new Date(startMs),
+    }).catch((err: unknown) => err);
+    expect(outageErr).toBeInstanceOf(ProviderStatePersistenceError);
+    expect(calledKeys).toBe(1);
+    expect(calledFallback).toBe(false);
+    expect(logs).toContainEqual(expect.objectContaining({ diag_code: "DIAG_PROVIDER_KEY_STATE_PERSIST_FAILED", source_id: "fd", key_id: "fd#1" }));
+  });
+
+  it("[R4-05] Registry 启动恢复失败时记录告警并调度重试而非静默吞错", async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    let recoverCalls = 0;
+    const ledger = {
+      recoverUnsettledQuotaHandles: async () => {
+        recoverCalls += 1;
+        if (recoverCalls === 1) throw new Error("db_temporarily_unavailable");
+        return 1;
+      },
+    } as unknown as CollectorLedger;
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      ledger,
+    });
+    const bsdRemote = {
+      ...source("bsd", [{ league_id: "premier_league" }], [
+        { key_id: "bsd#1", api_key: "", env_name: "BSD_1", max_per_minute: 10 },
+      ]),
+      remote: true,
+    };
+    new ProviderRegistry({
+      config: { ...config(bsdRemote), remote: true },
+      budget: new ProviderBudget([bsdRemote], new InMemoryProviderUsageStore()),
+      remoteClient,
+      log: (entry) => logs.push(entry),
+      recoveryRetryDelayMs: 15,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(recoverCalls).toBeGreaterThanOrEqual(2);
+    expect(logs).toContainEqual(expect.objectContaining({
+      diag_code: "DIAG_COLLECTOR_QUOTA_RECOVERY_FAILED",
+      event: "collector_quota_recovery_failed",
+    }));
+  });
+
+  it("[P1-6] pool.markFailure 持久化失败时，scope=source 限流仍必须尝试落库 source:<id>", async () => {
+    const t0 = new Date("2026-10-12T10:00:00.000Z");
+    const savedKeys: string[] = [];
+    const mixedStore = {
+      get: async () => null,
+      list: async () => [],
+      save: async (state: { key_id: string }) => {
+        savedKeys.push(state.key_id);
+        if (state.key_id === "bsd#1") throw new Error("key_row_write_failed");
+        return true;
+      },
+    };
+    const bsdRemote = {
+      ...source("bsd", [{ league_id: "premier_league" }], [
+        { key_id: "bsd#1", api_key: "", env_name: "BSD_1", max_per_minute: 10 },
+      ]),
+      remote: true,
+    };
+    const budget = new ProviderBudget([bsdRemote], new InMemoryProviderUsageStore(), undefined, { keyStateStore: mixedStore });
+    const fakeRemoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      fetchImpl: (async (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { request_id: string; attempt_id: string; node: "B"; provider: "bsd" };
+        return new Response(JSON.stringify({
+          protocol: 1,
+          request_id: body.request_id,
+          attempt_id: body.attempt_id,
+          node: "B",
+          provider: "bsd",
+          ok: false,
+          execution: "none",
+          calls: 0,
+          observed_at: t0.toISOString(),
+          elapsed_ms: 1,
+          upstream_ms: 1,
+          complete: false,
+          data: null,
+          error: { code: "P_RATE_LIMIT", stage: "upstream", upstream_status: 429, retry_after_ms: 30_000 },
+          next_cursor: null,
+          rate_limit: { remaining: 0, reset_at: new Date(t0.getTime() + 30_000).toISOString(), scope: "source" },
+          cache_status: null,
+        }), { status: 502 });
+      }) as unknown as typeof fetch,
+    });
+    const registry = new ProviderRegistry({
+      config: { ...config(bsdRemote), remote: true },
+      budget,
+      keyStateStore: mixedStore,
+      remoteClient: fakeRemoteClient,
+      now: () => t0,
+      minimumGapMs: 0,
+    });
+    await expect(registry.asClient().getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-10-12",
+      dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: t0,
+    })).rejects.toMatchObject({ name: "ProviderStatePersistenceError" });
+    expect(savedKeys).toContain("bsd#1");
+    expect(savedKeys).toContain("source:bsd");
   });
 });

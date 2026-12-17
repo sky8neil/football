@@ -121,7 +121,16 @@ function presentMatchItem(item, leagueId, options = {}) {
   let footChipClass = "chip-done";
   let rowClass = "";
 
-  if (canFollow) {
+  if (cancelledEarlyStart) {
+    statusClass = "voided";
+    statusText = "已取消，提交时比赛已开赛";
+    pointsText = "不计分";
+    headChipText = "已取消";
+    headChipClass = "chip-done";
+    footChipText = "已取消";
+    footChipClass = "chip-done";
+    rowClass = "";
+  } else if (canFollow) {
     statusText = "未开赛 · 可预测";
     statusClass = "open";
     headChipText = "未开赛";
@@ -166,11 +175,6 @@ function presentMatchItem(item, leagueId, options = {}) {
     headChipText = "比赛腰斩";
     headChipClass = "chip-done";
     footChipText = "不计分";
-  } else if (cancelledEarlyStart) {
-    statusClass = "voided";
-    statusText = "已取消，提交时比赛已开赛";
-    footChipText = "已取消";
-    pointsText = "不计分";
   } else if (cancelled) {
     statusText = "比赛取消 · 不计分";
     statusClass = "voided";

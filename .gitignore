@@ -11,3 +11,6 @@ scripts/__pycache__/
 
 # 小程序端到端截图
 .e2e-screenshots/
+
+# 本地部署包/备份快照，绝不提交
+backups/

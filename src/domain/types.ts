@@ -304,6 +304,8 @@ export interface Match extends BaseDoc {
   last_valid_observed_at?: Date | null;
   last_data_changed_at?: Date | null;
   actual_kickoff_at?: Date | null;
+  /** 直播首次被观测到的时间（单调，不随后续轮询覆盖）。 */
+  live_observed_since?: Date | null;
   evidence_version?: number;
   eligibility_state?: "clear" | "pending" | "applying";
   result_version: number;

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loadCollectorConfig } from "./config.js";
 import { CollectorService } from "./service.js";
@@ -127,5 +130,49 @@ describe("CollectorService", () => {
     const status = JSON.stringify(service.status());
     expect(status).not.toContain("real-key-1");
     expect(service.status().keys[0]?.fingerprint).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("[R4-15] status 暴露稳定的 instance_id 与 boot_id；watchdog 启动宽限按 boot_id 固化且不随定时器重置", async () => {
+    const first = new CollectorService(loadCollectorConfig(env()));
+    const snap1 = first.status();
+    const snap2 = first.status();
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    expect(snap1.instance_id).toMatch(uuidRe);
+    expect(snap1.boot_id).toMatch(uuidRe);
+    expect(snap2.instance_id).toBe(snap1.instance_id);
+    expect(snap2.boot_id).toBe(snap1.boot_id);
+
+    const restarted = new CollectorService(loadCollectorConfig(env()));
+    expect(restarted.status().instance_id).not.toBe(snap1.instance_id);
+    expect(restarted.status().boot_id).toBe(snap1.boot_id);
+
+    // @ts-expect-error ESM script module lacks .d.ts declarations
+    const watchdogMod = await import("../../scripts/ops-watchdog.mjs") as unknown as {
+      expectedProcessRoles(env?: Record<string, string | undefined>): Array<{ node: string; role: string }>;
+      resolveBootAtMs(env?: Record<string, string | undefined>, nowMs?: number, opts?: { uptimeSeconds?: number; bootId?: string }): Promise<number>;
+    };
+    const rolesDefault = watchdogMod.expectedProcessRoles({ FOOTBALL_PERIODIC_ENABLED: "true", FOOTBALL_WATCHDOG_COLLECTOR_NODES: "B,C" });
+    expect(rolesDefault).toEqual(expect.arrayContaining([
+      { node: "A", role: "periodic" },
+      { node: "B", role: "collector" },
+      { node: "C", role: "collector" },
+    ]));
+    const rolesOnlyB = watchdogMod.expectedProcessRoles({ COLLECTOR_B_URL: "https://b.example" });
+    expect(rolesOnlyB.filter((r) => r.role === "collector")).toEqual([{ node: "B", role: "collector" }]);
+
+    const dir = mkdtempSync(join(tmpdir(), "watchdog-boot-"));
+    try {
+      const bootFile = join(dir, "boot.json");
+      const t1 = Date.parse("2026-12-15T12:00:00.000Z");
+      const boot1 = await watchdogMod.resolveBootAtMs({ FOOTBALL_WATCHDOG_BOOT_FILE: bootFile }, t1, { uptimeSeconds: 10, bootId: "boot-1" });
+      const boot2 = await watchdogMod.resolveBootAtMs({ FOOTBALL_WATCHDOG_BOOT_FILE: bootFile }, t1 + 150_000, { uptimeSeconds: 5, bootId: "boot-1" });
+      expect(boot2).toBe(boot1);
+      expect(t1 + 150_000 - boot2).toBeGreaterThanOrEqual(120_000);
+
+      const bootNewHost = await watchdogMod.resolveBootAtMs({ FOOTBALL_WATCHDOG_BOOT_FILE: bootFile }, t1 + 200_000, { uptimeSeconds: 5, bootId: "boot-2" });
+      expect(bootNewHost).toBe(t1 + 195_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

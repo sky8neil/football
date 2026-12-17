@@ -62,6 +62,28 @@ export const COLLECTOR_INTERNAL_ERROR_CODES = new Set<CollectorErrorCode>([
   "COLLECTOR_CONFIG_ERROR",
 ]);
 
+/** 主规范 3.2：A 端只接受下列 HTTP 状态码与 error.code 组合；N_INVALID_ENVELOPE、A_ 前缀与 N_ 前缀不在此表。 */
+export const ALLOWED_REMOTE_ERROR_BY_STATUS: Readonly<Record<number, readonly CollectorErrorCode[]>> = Object.freeze({
+  400: ["INVALID_REQUEST"],
+  401: ["AUTH_REQUIRED"],
+  403: ["ACCESS_DENIED"],
+  409: ["PROTOCOL_CONFLICT", "ATTEMPT_CONFLICT", "CURSOR_INVALID"],
+  413: ["PAYLOAD_LIMIT"],
+  422: ["UNSUPPORTED_CAPABILITY"],
+  429: ["COLLECTOR_BUSY"],
+  502: [
+    "P_RATE_LIMIT",
+    "P_UNAUTHORIZED",
+    "P_SERVER_ERROR",
+    "P_INVALID_DATA",
+    "COLLECTOR_PARSE_ERROR",
+    "CACHE_MISS",
+    "PAYLOAD_LIMIT",
+  ],
+  503: ["COLLECTOR_NOT_READY", "COLLECTOR_CONFIG_ERROR"],
+  504: ["P_TIMEOUT", "COLLECTOR_TIMEOUT"],
+});
+
 export const COLLECTOR_UPSTREAM_ERROR_CODES = new Set<CollectorErrorCode>([
   "P_RATE_LIMIT",
   "P_UNAUTHORIZED",
@@ -344,6 +366,37 @@ export function validateCollectorResponse(input: unknown): CollectorValidation<C
   return issues.length === 0
     ? { ok: true, value: input as unknown as CollectorResponse }
     : { ok: false, issues };
+}
+
+/** 所有响应（含错误）共用同一份身份、版本、用量一致性校验；不通过统一按 N_INVALID_ENVELOPE 处理。 */
+export function validateCollectorEnvelope(
+  response: CollectorResponse,
+  expected: {
+    request_id: string;
+    attempt_id: string;
+    node: CollectorNode;
+    provider: CollectorProvider;
+    max_calls?: number | null;
+  },
+  httpStatus: number,
+): boolean {
+  if (response.protocol !== COLLECTOR_PROTOCOL_VERSION) return false;
+  if (response.request_id !== expected.request_id || response.attempt_id !== expected.attempt_id) return false;
+  if (response.node !== expected.node || response.provider !== expected.provider) return false;
+  if (!validateCollectorResponse(response).ok) return false;
+  // 200/206 必须是 ok=true，其它状态必须是 ok=false。
+  if (httpStatus === 200 || httpStatus === 206) {
+    if (!response.ok) return false;
+  } else if (response.ok) {
+    return false;
+  }
+  if (!response.ok && response.execution === "complete") return false;
+  // execution=none 必须明确 calls=0；携带 null 或正用量说明身份/用量不一致。
+  if (response.execution === "none" && response.calls !== 0) return false;
+  if (expected.max_calls !== undefined && expected.max_calls !== null) {
+    if (response.calls !== null && response.calls > expected.max_calls) return false;
+  }
+  return true;
 }
 
 /** 只有 HTTP 200、身份与编号完全一致、complete=true 且结构验证通过才允许最终入库。 */

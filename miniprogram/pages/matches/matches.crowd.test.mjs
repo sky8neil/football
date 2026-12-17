@@ -21,6 +21,11 @@ function loadPage() {
       runInThisContext(`(function(module, exports){${readFileSync(join(HERE, "../../utils/freshness.js"), "utf8")}})`)(freshness, freshness.exports);
       return freshness.exports;
     }
+    if (id === "../../utils/match-snapshot.js") {
+      const snapshot = { exports: {} };
+      runInThisContext(`(function(module, exports){${readFileSync(join(HERE, "../../utils/match-snapshot.js"), "utf8")}})`)(snapshot, snapshot.exports);
+      return snapshot.exports;
+    }
     if (id === "../../utils/ui-layout.js") return { headerHeight: () => 88 };
     if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "", getLeagueLogo: () => "" };
     if (id === "../../utils/team-presentation.js") {

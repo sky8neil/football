@@ -253,6 +253,7 @@ async function findLatestScoringAnchorAt(
     const prediction = original.prediction_id === updatedPrediction.prediction_id
       ? updatedPrediction
       : original;
+    if (prediction.eligibility === "cancelled_early_start") continue;
     if (scoreOf(prediction) <= MatchScoreValue.Miss || prediction.applied_result_version < 1) {
       continue;
     }
@@ -623,7 +624,8 @@ export class SettlementItemApplicationService {
         const predictions = await tx.predictions.findByUser(user.user_id);
         const scoringMatchIds = predictions
           .map((original) => original.prediction_id === updatedPrediction.prediction_id ? updatedPrediction : original)
-          .filter((prediction) => scoreOf(prediction) > MatchScoreValue.Miss && prediction.applied_result_version >= 1)
+          .filter((prediction) => prediction.eligibility !== "cancelled_early_start"
+            && scoreOf(prediction) > MatchScoreValue.Miss && prediction.applied_result_version >= 1)
           .map((prediction) => prediction.match_id);
         const effectiveMatches = await resolveEffectiveMatchesByIds(
           tx.matches,

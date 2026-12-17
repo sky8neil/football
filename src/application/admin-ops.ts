@@ -20,6 +20,63 @@ export type OpsAction = typeof OPS_ACTIONS[number];
 
 const PROVIDER_IDS = new Set(["fd", "bsd", "5d", "of", "sp", "wikidata"]);
 
+function mapCommandErrorHttpStatus(code: string | null | undefined, explicit?: unknown): number {
+  if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) {
+    return explicit;
+  }
+  switch (code) {
+    case "CONFIG_VERSION_CONFLICT":
+    case "COMMAND_CONFLICT":
+    case "DRILL_ALREADY_ACTIVE":
+    case "RATE_LIMITED":
+    case "LAST_NODE_UNAVAILABLE":
+    case "ROUTE_LEASE_LOST":
+    case "ROUTE_EPOCH_CONFLICT":
+    case "DRILL_PRECONDITION_FAILED":
+    case "NODE_UNAVAILABLE":
+    case "NODE_DISABLED":
+      return 409;
+    case "VERSION_NOT_FOUND":
+    case "ROUTE_NOT_FOUND":
+    case "OPS_COMMAND_NOT_FOUND":
+    case "NOT_FOUND":
+      return 404;
+    case "VALIDATION_ERROR":
+    case "INVALID_PARAMS":
+    case "DISABLE_UNTIL_EXPIRED":
+    case "UNKNOWN_ACTION":
+    case "REJECTED":
+      return 400;
+    case "RECHECK_UNAVAILABLE":
+    case "SUPPLEMENTAL_UNAVAILABLE":
+    case "REBUILD_UNAVAILABLE":
+      return 503;
+    case "TEST_DELIVERY_FAILED":
+      return 502;
+    default:
+      return 500;
+  }
+}
+
+function buildCommandReplayError(stored: Record<string, unknown> | null): DomainError {
+  const code = typeof stored?.code === "string" && stored.code.length > 0 ? stored.code : "REJECTED";
+  const message = typeof stored?.message === "string" && stored.message.length > 0 ? stored.message : "命令已被拒绝";
+  const httpStatus = mapCommandErrorHttpStatus(code, stored?.http_status);
+  if (httpStatus === 409) return conflictError(code, message);
+  const err = new DomainError(code, message);
+  Object.assign(err, { httpStatus });
+  return err;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 export interface OpsCommandRequest {
   command_id: string;
   expected_version: number;
@@ -170,11 +227,19 @@ export class AdminOpsService {
   }
 
   async submitCommand(rawBody: unknown, actor: string): Promise<{ command_id: string; status: string; replay: boolean }> {
-    const auditReject = async (error: unknown, parsed: Partial<OpsCommandRequest> | null): Promise<never> => {
-      if (parsed !== null && typeof parsed.command_id === "string" && /^[0-9a-f-]{36}$/i.test(parsed.command_id)
+    const auditReject = async (
+      error: unknown,
+      parsed: Partial<OpsCommandRequest> | null,
+      hashOverride?: string,
+    ): Promise<never> => {
+      if (parsed !== null && typeof parsed.command_id === "string" && isUuidV4(parsed.command_id)
         && typeof parsed.action === "string" && typeof parsed.reason === "string") {
         try {
-          const payloadHash = createHash("sha256").update(JSON.stringify(rawBody)).digest("hex");
+          const payloadHash = hashOverride ?? createHash("sha256").update(canonicalJson({
+            action: parsed.action,
+            params: parsed.params ?? {},
+            expected_version: parsed.expected_version ?? null,
+          })).digest("hex");
           await this.store.insertFailedCommand({
             command_id: parsed.command_id,
             actor,
@@ -182,35 +247,81 @@ export class AdminOpsService {
             action: parsed.action,
             reason: parsed.reason,
             before: null,
-            error: { code: error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "REJECTED" },
+            error: {
+              code: error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "REJECTED",
+              message: error instanceof Error ? error.message : "REJECTED",
+              http_status: mapCommandErrorHttpStatus(
+                error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "REJECTED",
+                error !== null && typeof error === "object" && "status" in error ? (error as { status?: unknown }).status : undefined,
+              ),
+            },
           });
         } catch { /* audit best effort */ }
       }
       throw error;
     };
+    const raw = typeof rawBody === "object" && rawBody !== null ? rawBody as Record<string, unknown> : {};
+    let payloadHash: string | undefined;
+    if (typeof raw.command_id === "string" && isUuidV4(raw.command_id)) {
+      payloadHash = createHash("sha256").update(canonicalJson({
+        action: typeof raw.action === "string" ? raw.action : "",
+        params: raw.params ?? {},
+        expected_version: raw.expected_version ?? null,
+      })).digest("hex");
+      const existing = await this.store.getCommand(raw.command_id);
+      if (existing !== null) {
+        if (existing.actor !== actor || existing.payload_hash !== payloadHash) {
+          throw conflictError("COMMAND_CONFLICT", "同一 command_id 内容不一致");
+        }
+        if (existing.status === "failed") {
+          throw buildCommandReplayError(existing.after);
+        }
+        return {
+          command_id: existing.command_id,
+          status: existing.status,
+          replay: true,
+        };
+      }
+    }
     let command: OpsCommandRequest;
     try {
       command = this.validateCommandBody(rawBody);
     } catch (error) {
-      const raw = typeof rawBody === "object" && rawBody !== null ? rawBody as Record<string, unknown> : {};
       return auditReject(error, {
         command_id: typeof raw.command_id === "string" ? raw.command_id : undefined,
         action: typeof raw.action === "string" ? raw.action as OpsAction : undefined,
         reason: typeof raw.reason === "string" ? raw.reason : undefined,
-      } as Partial<OpsCommandRequest>);
+        params: (raw.params ?? {}) as OpsCommandRequest["params"],
+        expected_version: typeof raw.expected_version === "number" ? raw.expected_version : undefined,
+      } as Partial<OpsCommandRequest>, payloadHash);
+    }
+    if (payloadHash === undefined) {
+      payloadHash = createHash("sha256").update(canonicalJson({
+        action: command.action,
+        params: command.params,
+        expected_version: command.expected_version,
+      })).digest("hex");
     }
     const latest = await this.store.getLatestConfig();
     if (command.expected_version !== latest.version) {
-      return auditReject(conflictError("CONFIG_VERSION_CONFLICT", "当前配置版本不符"), command);
+      return auditReject(conflictError("CONFIG_VERSION_CONFLICT", "当前配置版本不符"), command, payloadHash);
     }
     const now = this.now();
     if (command.action === "test_delivery") {
       const last = this.testDeliveryAt.get(actor) ?? 0;
       const recentInDb = typeof this.store.hasRecentTestDelivery === "function"
-        ? await this.store.hasRecentTestDelivery(actor, new Date(now.getTime() - 60_000))
+        ? await this.store.hasRecentTestDelivery(actor, new Date(now.getTime() - 60_000), command.command_id)
         : false;
       if (now.getTime() - last < 60_000 || recentInDb) {
-        return auditReject(conflictError("RATE_LIMITED", "每管理员每分钟仅可测试一次"), command);
+        const raced = await this.store.getCommand(command.command_id);
+        if (raced !== null) {
+          if (raced.actor !== actor || raced.payload_hash !== payloadHash) {
+            throw conflictError("COMMAND_CONFLICT", "同一 command_id 内容不一致");
+          }
+          if (raced.status === "failed") throw buildCommandReplayError(raced.after);
+          return { command_id: raced.command_id, status: raced.status, replay: true };
+        }
+        return auditReject(conflictError("RATE_LIMITED", "每管理员每分钟仅可测试一次"), command, payloadHash);
       }
     }
     if (command.action === "set_node" && command.params.enabled === false) {
@@ -218,35 +329,33 @@ export class AdminOpsService {
       const health = await this.store.getHealth();
       const other = target === "B" ? "C" : "B";
       const otherHealth = health.find((item) => item.node === other);
+      const otherManualDisabled = otherHealth?.manual_state === "disabled"
+        && (otherHealth.manual_blocked_until === null || otherHealth.manual_blocked_until === undefined || now < otherHealth.manual_blocked_until);
       if (otherHealth === undefined || otherHealth.state !== "healthy"
+        || otherManualDisabled
         || (otherHealth.blocked_until !== null && now < otherHealth.blocked_until)) {
-        return auditReject(validationError("最后一个可用节点禁止手工停用"), command);
+        return auditReject(conflictError("LAST_NODE_UNAVAILABLE", "最后一个可用节点禁止手工停用"), command, payloadHash);
       }
     }
     if (command.action === "drill") {
       const route = await this.store.getRoute();
       if (route.drill_state !== null && now < new Date(route.drill_state.until)) {
-        return auditReject(conflictError("DRILL_ALREADY_ACTIVE", "已有演练进行中"), command);
+        return auditReject(conflictError("DRILL_ALREADY_ACTIVE", "已有演练进行中"), command, payloadHash);
       }
     }
     if (command.action === "rollback_config") {
       const version = command.params.version as number;
       const row = await this.store.getConfigVersion(version);
-      if (row === null) return auditReject(validationError("指定配置版本不存在"), command);
+      if (row === null) return auditReject(validationError("指定配置版本不存在"), command, payloadHash);
     }
     if (command.action === "patch_config") {
       const patch = command.params.config as Record<string, unknown>;
       const result = validateOpsConfigPatch(patch, latest.body);
-      if (!result.ok) return auditReject(validationError(result.errors.join("; ")), command);
+      if (!result.ok) return auditReject(validationError(result.errors.join("; ")), command, payloadHash);
     }
-    const payload = {
-      action: command.action,
-      params: command.params,
-      expected_version: command.expected_version,
-    };
-    const payloadHash = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
     const before = {
       config_version: latest.version,
+      expected_version: command.expected_version,
       params: command.params,
       route: await this.store.getRoute(),
     };
@@ -259,25 +368,43 @@ export class AdminOpsService {
       before: before as unknown as Record<string, unknown>,
     });
     if (result.conflict) throw conflictError("COMMAND_CONFLICT", "同一 command_id 内容不一致");
-    if (command.action === "test_delivery" && result.row.status === "pending") {
+    if (!result.inserted && result.row.status === "failed") {
+      throw buildCommandReplayError(result.row.after);
+    }
+    if (command.action === "test_delivery" && result.inserted && result.row.status === "pending") {
       this.testDeliveryAt.set(actor, now.getTime());
     }
     return {
       command_id: command.command_id,
       status: result.row.status,
-      replay: result.row.status !== "pending",
+      replay: !result.inserted,
     };
   }
 
   async getCommand(commandId: string): Promise<Record<string, unknown>> {
+    if (!isUuidV4(commandId)) {
+      throw new DomainError("INVALID_PARAMS", "command_id 必须为 UUID v4");
+    }
     const row = await this.store.getCommand(commandId);
     if (row === null) throw notFoundError("OPS_COMMAND");
+    const after = row.after as Record<string, unknown> | null;
+    const errorCode = row.status === "failed"
+      ? (typeof after?.code === "string" && after.code.length > 0
+          ? after.code
+          : typeof after?.error === "string" && after.error.length > 0
+            ? after.error
+            : "COMMAND_FAILED")
+      : null;
+    const httpStatus = row.status === "failed"
+      ? mapCommandErrorHttpStatus(errorCode, after?.http_status)
+      : 200;
     return {
       command_id: row.command_id,
       action: row.action,
       reason: row.reason,
       status: row.status,
-      error_code: row.status === "failed" ? "COMMAND_FAILED" : null,
+      error_code: errorCode,
+      http_status: httpStatus,
       created_at: row.created_at.toISOString(),
       finished_at: row.finished_at?.toISOString() ?? null,
       after: row.after,
@@ -291,13 +418,18 @@ export class AdminOpsService {
     }
     const limit = limitRaw === undefined ? 20 : Number(limitRaw);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw validationError("limit 必须为 1～100 整数");
-    if (cursor !== undefined && !Number.isFinite(Date.parse(cursor))) throw validationError("cursor 不合法");
+    if (cursor !== undefined) {
+      const atRaw = cursor.includes("|") ? cursor.slice(0, cursor.indexOf("|")) : cursor;
+      if (!Number.isFinite(Date.parse(atRaw))) throw validationError("cursor 不合法");
+    }
     const items = await this.store.listHistory(kind, limit, cursor ?? null);
     const last = items[items.length - 1];
-    const next = items.length === limit && last !== undefined
-      ? String(last.created_at ?? last.opened_at ?? last.next_at ?? "")
+    const lastAt = last === undefined ? null : String(last.created_at ?? last.opened_at ?? last.next_at ?? "");
+    const lastId = last === undefined ? "" : String(last.id ?? "");
+    const next = items.length === limit && lastAt !== null && lastAt.length > 0
+      ? `${lastAt}|${lastId}`
       : null;
-    return { items, next_cursor: next && next.length > 0 ? next : null };
+    return { items, next_cursor: next };
   }
 
   async getFreshnessThresholds(): Promise<{ t1: number; t2: number; t3: number }> {
@@ -337,10 +469,14 @@ export class AdminOpsService {
           node,
           role: raw.route.active_node === node ? "active" : "standby",
           health: health?.state ?? "unknown",
+          manual_state: health?.manual_state ?? null,
+          manual_blocked_until: health?.manual_blocked_until?.toISOString() ?? null,
+          blocked_until: health?.blocked_until?.toISOString() ?? null,
           observed_at: health?.observed_at?.toISOString() ?? null,
           last_success: health?.last_success?.toISOString() ?? null,
           last_error: health?.last_error ?? null,
           heartbeat_at: process?.heartbeat_at.toISOString() ?? null,
+          observation_source: "remote_observation",
           relay_heartbeat_at: relay?.heartbeat_at.toISOString() ?? null,
           build: process?.build ?? null,
           protocol: process?.protocol ?? null,
@@ -349,6 +485,7 @@ export class AdminOpsService {
       }),
       processes: raw.processes.map((item) => ({
         ...item,
+        observation_source: item.node === "A" ? "local_heartbeat" : "remote_observation",
         heartbeat_at: item.heartbeat_at.toISOString(),
         next_wake_at: item.next_wake_at?.toISOString() ?? null,
         tick_started_at: item.tick_started_at?.toISOString() ?? null,

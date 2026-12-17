@@ -9,7 +9,14 @@ import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { runScheduledJobs } from "../runtime/scheduled-jobs.js";
 import { DUE_MATCH_POLL_LOCK_KEY } from "./due-match-poll.js";
 import { pollDueMatches } from "./due-match-poll-run.js";
+import {
+  attachObservedReceiptMeta,
+  installCollectedResultLedger,
+  type CollectorReceipt,
+} from "./collected-apply.js";
+import type { CollectorLedger } from "../provider/collector-ledger.js";
 import type { MatchPollFreeze } from "./match-poll-apply.js";
+import type { MatchPollObservation } from "./match-poll-scheduler.js";
 
 const NOW = new Date("2026-08-09T01:00:00.000Z");
 const NEXT_POLL_AT = new Date("2026-08-09T01:01:00.000Z");
@@ -17,6 +24,25 @@ const LEAGUE_ID = "premier_league";
 const SEASON_ID = "2026_2027";
 const IN_PLAY = { live_phase: MatchLivePhase.FirstHalf };
 const noopFreeze: MatchPollFreeze = async ({ match }) => match;
+
+function withPollTransaction<T extends { matches: InMemoryRepository["matches"] }>(
+  repo: InMemoryRepository,
+  stub: T,
+): T & { withTransaction: InMemoryRepository["withTransaction"] } {
+  return {
+    ...stub,
+    withTransaction: (fn) => repo.withTransaction(async (tx) => fn({
+      ...tx,
+      matches: {
+        ...tx.matches,
+        update: stub.matches.update.bind(stub.matches),
+        ...(stub.matches.patchFields === undefined ? {} : { patchFields: stub.matches.patchFields.bind(stub.matches) }),
+        findById: tx.matches.findById.bind(tx.matches),
+        lockByCanonicalMatchId: tx.matches.lockByCanonicalMatchId!.bind(tx.matches),
+      },
+    } as never)),
+  };
+}
 
 function makeMatch(
   matchId: string,
@@ -260,10 +286,10 @@ describe("pollDueMatches", () => {
       const matches = repo.matches;
       const patchFields = vi.fn((matchId: string, fields: Partial<Match>) =>
         matches.patchFields!(matchId, fields));
-      const repoStub = {
+      const repoStub = withPollTransaction(repo, {
         matches: { ...matches, patchFields },
         jobLocks: repo.jobLocks,
-      };
+      });
       let releaseFirst!: () => void;
       const gate = new Promise<void>((resolve) => {
         releaseFirst = resolve;
@@ -376,7 +402,7 @@ describe("pollDueMatches", () => {
         events.push("update");
         return matches.patchFields!(matchId, fields);
       });
-      const repoStub = {
+      const repoStub = withPollTransaction(repo, {
         matches: { ...matches, patchFields },
         jobLocks: {
           acquire: baseLocks.acquire,
@@ -385,7 +411,7 @@ describe("pollDueMatches", () => {
           renew,
           release: baseLocks.release,
         },
-      };
+      });
       let releaseFirst!: () => void;
       const gate = new Promise<void>((resolve) => {
         releaseFirst = resolve;
@@ -752,7 +778,7 @@ describe("pollDueMatches 5 分钟双源交叉校验", () => {
       await repo.matches.insert(match);
       const baseLocks = repo.jobLocks;
       const renew = vi.fn(async () => false);
-      const repoStub = {
+      const repoStub = withPollTransaction(repo, {
         matches: repo.matches,
         jobLocks: {
           acquire: baseLocks.acquire,
@@ -761,7 +787,7 @@ describe("pollDueMatches 5 分钟双源交叉校验", () => {
           renew,
           release: baseLocks.release,
         },
-      };
+      });
       let releaseSecondary!: () => void;
       const gate = new Promise<void>((resolve) => {
         releaseSecondary = resolve;
@@ -1837,5 +1863,382 @@ describe("pollDueMatches tick 预算与优先级", () => {
     });
 
     expect(order).toEqual([liveMatch.match_id, recheckMatch.match_id]);
+  });
+});
+
+describe("due match poll collected receipts (14.3)", () => {
+  function receipt(attemptId: string): CollectorReceipt {
+    return { request_id: "req-1", attempt_id: attemptId, job: "fixtures" };
+  }
+
+  /** 采集事务内需要 transactionQuery，才能把业务写入与 applied 放进同一事务。 */
+  function withCollectedTransaction(repo: InMemoryRepository): InMemoryRepository {
+    // 用原型链保留 jobLocks/matches 等 getter，只覆写事务入口。
+    const wrapper = Object.create(repo) as InMemoryRepository;
+    wrapper.withTransaction = ((fn: (tx: InMemoryRepository) => Promise<unknown>) =>
+      repo.withTransaction(async (tx) => {
+        const txWrapper = Object.create(tx) as InMemoryRepository & { transactionQuery: () => unknown };
+        txWrapper.transactionQuery = () => async () => ({ rows: [] });
+        return fn(txWrapper);
+      })) as InMemoryRepository["withTransaction"];
+    return wrapper;
+  }
+
+  function fakeLedger(accepted: string): CollectorLedger {
+    return {
+      applyCollectedResult: async (
+        _tx: unknown,
+        input: { attemptId: string },
+        applyBusinessFn?: () => Promise<void>,
+      ) => {
+        if (input.attemptId !== accepted) return "expired";
+        await applyBusinessFn?.();
+        return "applied";
+      },
+    } as unknown as CollectorLedger;
+  }
+
+  it("有效回执在同一事务内写比赛", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch("00000000-0000-4000-8000-000000000321", new Date(NOW.getTime() - 60_000));
+    await repo.matches.insert(match);
+    const observed: MatchPollObservation = { ...IN_PLAY, raw: { collector_receipt: receipt("attempt-ok") } };
+    installCollectedResultLedger(fakeLedger("attempt-ok"));
+    try {
+      const result = await pollDueMatches({
+        repo: withCollectedTransaction(repo),
+        freeze: noopFreeze,
+        observe: async () => observed,
+        serverNow: NOW,
+      });
+      expect(result.updated).toBe(1);
+      expect(result.errors).toEqual([]);
+      expect((await repo.matches.findById(match.match_id))?.next_poll_at).toEqual(NEXT_POLL_AT);
+    } finally {
+      installCollectedResultLedger(null);
+    }
+  });
+
+  it("过期回执不修改比赛文档", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch("00000000-0000-4000-8000-000000000322", new Date(NOW.getTime() - 60_000));
+    await repo.matches.insert(match);
+    const observed: MatchPollObservation = { ...IN_PLAY, raw: { collector_receipt: receipt("attempt-replaced") } };
+    installCollectedResultLedger(fakeLedger("attempt-ok"));
+    try {
+      const result = await pollDueMatches({
+        repo: withCollectedTransaction(repo),
+        freeze: noopFreeze,
+        observe: async () => observed,
+        serverNow: NOW,
+      });
+      expect(result.updated).toBe(0);
+      expect(result.errors).toEqual([]);
+      const stored = await repo.matches.findById(match.match_id);
+      expect(stored?.next_poll_at).toEqual(match.next_poll_at);
+      expect(stored?.updated_at).toEqual(match.updated_at);
+    } finally {
+      installCollectedResultLedger(null);
+    }
+  });
+});
+
+describe("R4-01 / R4-02 due match poll 事务与观测边界", () => {
+  it("[R4-02] observe 与 observeFallback 均在 repo.withTransaction 外执行，并把 BSD 异常落入同一事务", async () => {
+    const repo = new InMemoryRepository();
+    const due = makeMatch("00000000-0000-4000-8000-000000000951", new Date(NOW.getTime() - 60_000));
+    due.regular_home_score = null;
+    due.regular_away_score = null;
+    due.result_version = 0;
+    due.settled_result_version = 0;
+    due.settlement_status = "pending";
+    due.match_status = "live";
+    await repo.matches.insert(due);
+
+    const timeline: string[] = [];
+    const trackedRepo = Object.create(repo) as InMemoryRepository;
+    trackedRepo.withTransaction = ((fn: (tx: InMemoryRepository) => Promise<unknown>) =>
+      repo.withTransaction(async (tx) => {
+        timeline.push("tx_enter");
+        const txWrapper = Object.create(tx) as InMemoryRepository & { transactionQuery: () => unknown };
+        txWrapper.transactionQuery = () => async () => ({ rows: [] });
+        try {
+          return await fn(txWrapper);
+        } finally {
+          timeline.push("tx_exit");
+        }
+      })) as InMemoryRepository["withTransaction"];
+
+    await pollDueMatches({
+      repo: trackedRepo,
+      freeze: noopFreeze,
+      observe: async () => {
+        timeline.push("observe");
+        return { primary_failure: "http_error", fallback_source: false };
+      },
+      observeFallback: async () => {
+        timeline.push("observeFallback");
+        return {
+          provider: "bsd",
+          status_code: "AET",
+          live_phase: MatchLivePhase.Aet,
+          regular_home_score: null,
+          regular_away_score: null,
+          primary_failure: null,
+          fallback_source: true,
+        };
+      },
+      serverNow: NOW,
+    });
+
+    const firstTx = timeline.indexOf("tx_enter");
+    expect(timeline.indexOf("observe")).toBeGreaterThan(-1);
+    expect(timeline.indexOf("observeFallback")).toBeGreaterThan(timeline.indexOf("observe"));
+    expect(timeline.indexOf("observeFallback")).toBeLessThan(firstTx);
+    expect(await repo.anomalies.findByKey(`${due.match_id}:${AnomalyType.ProviderResultPending}`)).toMatchObject({
+      status: AnomalyStatus.Open,
+      details: { reason: "bsd_extra_time_score_not_regular" },
+    });
+  });
+
+  it("[R4-01] 同日 3 场到期共享同一回执全部更新，非到期比赛不入清单且不被改写", async () => {
+    const repo = new InMemoryRepository();
+    const m1 = makeMatch("00000000-0000-4000-8000-000000000961", new Date(NOW.getTime() - 60_000));
+    const m2 = makeMatch("00000000-0000-4000-8000-000000000962", new Date(NOW.getTime() - 60_000));
+    const m3 = makeMatch("00000000-0000-4000-8000-000000000963", new Date(NOW.getTime() - 60_000));
+    const notDue = makeMatch("00000000-0000-4000-8000-000000000964", new Date(NOW.getTime() + 600_000));
+    for (const m of [m1, m2, m3, notDue]) await repo.matches.insert(m);
+
+    const registeredManifests: Array<{ requestId: string; targets: string[] }> = [];
+    const itemOutcomes = new Map<string, string>();
+    const ledger = {
+      registerConsumptionManifest: vi.fn(async (input: { requestId: string; items: Array<{ target_id: string }> }) => {
+        registeredManifests.push({
+          requestId: input.requestId,
+          targets: input.items.map((item) => item.target_id),
+        });
+        const statuses = new Map<string, "pending" | "applied" | "skipped">();
+        for (const item of input.items) {
+          statuses.set(item.target_id, (itemOutcomes.get(item.target_id) as "applied" | "skipped") ?? "pending");
+        }
+        return { status: "collected" as const, items: input.items, itemStatuses: statuses, observedAt: NOW };
+      }),
+      applyCollectedItemsTransaction: vi.fn(async (
+        _tx: unknown,
+        input: { receipts: Array<{ requestId: string; attemptId: string; targetId: string }> },
+        fn: (v: Map<string, { status: "collected"; observedAt: Date }>) => Promise<Map<string, { status: string }>>,
+      ) => {
+        const key = `${input.receipts[0]!.requestId}|${input.receipts[0]!.attemptId}`;
+        const validated = new Map([[key, { status: "collected" as const, observedAt: NOW }]]);
+        const outcomes = await fn(validated);
+        const out = outcomes.get(key);
+        if (out !== undefined) itemOutcomes.set(input.receipts[0]!.targetId, out.status);
+        return new Map([[key, "collected" as const]]);
+      }),
+      completeEmptyCollectedResult: vi.fn(async () => "applied" as const),
+      expireCollectedResult: vi.fn(async () => true),
+    } as unknown as CollectorLedger;
+
+    const sharedTxRepo = Object.create(repo) as InMemoryRepository;
+    sharedTxRepo.withTransaction = ((fn: (tx: InMemoryRepository) => Promise<unknown>) =>
+      repo.withTransaction(async (tx) => {
+        const txWrapper = Object.create(tx) as InMemoryRepository & { transactionQuery: () => unknown };
+        txWrapper.transactionQuery = () => async () => ({ rows: [] });
+        return fn(txWrapper);
+      })) as InMemoryRepository["withTransaction"];
+
+    const sharedReceipt: CollectorReceipt = { request_id: "req-day-1", attempt_id: "att-day-1", job: "fixtures" };
+    installCollectedResultLedger(ledger);
+    try {
+      const result = await pollDueMatches({
+        repo: sharedTxRepo,
+        freeze: noopFreeze,
+        observe: async () => ({ ...IN_PLAY, raw: { collector_receipt: sharedReceipt } }),
+        serverNow: NOW,
+      });
+      expect(result.due).toBe(3);
+      expect(result.updated).toBe(3);
+      expect(registeredManifests).toEqual([
+        {
+          requestId: "req-day-1",
+          targets: [m1.match_id, m2.match_id, m3.match_id],
+        },
+      ]);
+      expect(registeredManifests[0]!.targets).not.toContain(notDue.match_id);
+      for (const m of [m1, m2, m3]) {
+        expect((await repo.matches.findById(m.match_id))?.next_poll_at).toEqual(NEXT_POLL_AT);
+        expect(itemOutcomes.get(m.match_id)).toBe("applied");
+      }
+      expect((await repo.matches.findById(notDue.match_id))?.next_poll_at).toEqual(notDue.next_poll_at);
+    } finally {
+      installCollectedResultLedger(null);
+    }
+  });
+
+  it("[R4-01] 合法空响应完成零行消费，不刷新比赛观测时间戳", async () => {
+    const repo = new InMemoryRepository();
+    const m1 = makeMatch("00000000-0000-4000-8000-000000000971", new Date(NOW.getTime() - 60_000));
+    await repo.matches.insert(m1);
+    const before = structuredClone(await repo.matches.findById(m1.match_id));
+    const completeEmpty = vi.fn(async () => "applied" as const);
+    const applyItems = vi.fn();
+    const ledger = {
+      registerConsumptionManifest: vi.fn(),
+      applyCollectedItemsTransaction: applyItems,
+      completeEmptyCollectedResult: completeEmpty,
+    } as unknown as CollectorLedger;
+    const sharedTxRepo = Object.create(repo) as InMemoryRepository;
+    sharedTxRepo.withTransaction = ((fn: (tx: InMemoryRepository) => Promise<unknown>) =>
+      repo.withTransaction(async (tx) => {
+        const txWrapper = Object.create(tx) as InMemoryRepository & { transactionQuery: () => unknown };
+        txWrapper.transactionQuery = () => async () => ({ rows: [] });
+        return fn(txWrapper);
+      })) as InMemoryRepository["withTransaction"];
+    installCollectedResultLedger(ledger);
+    try {
+      await pollDueMatches({
+        repo: sharedTxRepo,
+        freeze: noopFreeze,
+        observe: async () => attachObservedReceiptMeta(
+          { primary_failure: "not_found" as const, provider: null, fallback_source: false },
+          { receipt: { request_id: "req-empty-1", attempt_id: "att-empty-1", job: "fixtures" }, empty_payload: true },
+        ),
+        serverNow: NOW,
+      });
+      expect(completeEmpty).toHaveBeenCalledWith("req-empty-1", "att-empty-1", "due_match_poll", NOW);
+      expect(applyItems).not.toHaveBeenCalled();
+      expect(await repo.matches.findById(m1.match_id)).toEqual(before);
+    } finally {
+      installCollectedResultLedger(null);
+    }
+  });
+
+  it("[R5-02] 三个独立查询组按组即时消费提交，第一组先提交再启动第二组（2s / 13s / 13s 均成功）", async () => {
+    const repo = new InMemoryRepository();
+    const m1 = makeMatch("00000000-0000-4000-8000-000000000981", new Date(NOW.getTime() - 60_000));
+    m1.league_id = "premier_league";
+    const m2 = makeMatch("00000000-0000-4000-8000-000000000982", new Date(NOW.getTime() - 60_000));
+    m2.league_id = "la_liga";
+    const m3 = makeMatch("00000000-0000-4000-8000-000000000983", new Date(NOW.getTime() - 60_000));
+    m3.league_id = "serie_a";
+    for (const m of [m1, m2, m3]) await repo.matches.insert(m);
+
+    let nowMs = 0;
+    const timeline: string[] = [];
+    const origUpdate = repo.matches.update.bind(repo.matches);
+    const wrappedRepo = withPollTransaction(repo, {
+      jobLocks: repo.jobLocks,
+      matches: {
+        ...repo.matches,
+        update: async (match: Match) => {
+          timeline.push(`commit:${match.league_id}@${nowMs}`);
+          await origUpdate(match);
+        },
+        ...(repo.matches.patchFields === undefined
+          ? {}
+          : {
+              patchFields: async (id: string, fields: Partial<Match>) => {
+                const found = await repo.matches.findById(id);
+                timeline.push(`commit:${found?.league_id ?? id}@${nowMs}`);
+                await repo.matches.patchFields!(id, fields);
+              },
+            }),
+      },
+    });
+
+    const durationsByLeague: Record<string, number> = {
+      premier_league: 2_000,
+      la_liga: 13_000,
+      serie_a: 13_000,
+    };
+
+    const res = await pollDueMatches({
+      repo: wrappedRepo,
+      freeze: noopFreeze,
+      observe: async (match) => {
+        timeline.push(`observe:${match.league_id}@${nowMs}`);
+        nowMs += durationsByLeague[match.league_id] ?? 0;
+        return IN_PLAY;
+      },
+      serverNow: NOW,
+      tickBudgetMs: 45_000,
+      clockMs: () => nowMs,
+    });
+
+    expect(res).toMatchObject({ bucket: "ran", due: 3, polled: 3, updated: 3, deferred: 0, errors: [] });
+    expect(timeline).toEqual([
+      "observe:premier_league@0",
+      "commit:premier_league@2000",
+      "observe:la_liga@2000",
+      "commit:la_liga@15000",
+      "observe:serie_a@15000",
+      "commit:serie_a@28000",
+    ]);
+  });
+
+  it("[R6-02] 多备源逐级查找仅对未命中场次请求下一备源，次源失败不影响首源已命中场次", async () => {
+    const repo = new InMemoryRepository();
+    const mA = makeMatch("00000000-0000-4000-8000-000000000991", new Date(NOW.getTime() - 100 * 60_000));
+    const mB = makeMatch("00000000-0000-4000-8000-000000000992", new Date(NOW.getTime() - 100 * 60_000));
+    mA.match_status = "live" as Match["match_status"];
+    mB.match_status = "live" as Match["match_status"];
+    await repo.matches.insert(mA);
+    await repo.matches.insert(mB);
+
+    const calledBySource: Record<string, string[]> = { bsd: [], sp: [] };
+    const observeFallback = Object.assign(
+      async () => null,
+      {
+        listFallbackSources: () => ["bsd", "sp"] as const,
+        observeFromSource: async (sourceId: "bsd" | "sp", match: Match) => {
+          calledBySource[sourceId]!.push(match.match_id);
+          if (sourceId === "bsd") {
+            if (match.match_id === mA.match_id) {
+              return {
+                sourceId,
+                fixtures: [],
+                observation: {
+                  match_status: "finished" as Match["match_status"],
+                  provider: "bsd",
+                  regular_home_score: 2,
+                  regular_away_score: 1,
+                  fallback_source: true,
+                },
+                hit: true,
+                emptyPayload: false,
+              };
+            }
+            return {
+              sourceId,
+              fixtures: [],
+              observation: null,
+              hit: false,
+              emptyPayload: false,
+            };
+          }
+          throw new Error("sp upstream timeout");
+        },
+      },
+    );
+
+    const res = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(calledBySource.bsd).toEqual([mA.match_id, mB.match_id]);
+    expect(calledBySource.sp).toEqual([mB.match_id]);
+
+    const afterA = (await repo.matches.findById(mA.match_id))!;
+    const afterB = (await repo.matches.findById(mB.match_id))!;
+    expect(afterA.finish_first_snapshot?.provider).toBe("bsd");
+    expect(afterA.finish_first_snapshot?.home_score).toBe(2);
+    expect(afterA.finish_first_snapshot?.away_score).toBe(1);
+    expect(afterB.finish_first_snapshot).toBeUndefined();
+    expect(afterB.next_poll_at!.getTime()).toBeLessThanOrEqual(NOW.getTime());
   });
 });

@@ -3,7 +3,6 @@ import {
   FIXED_CONFIG_V1,
   nextLeagueSeasonId,
   previousLeagueSeasonId,
-  seasonBounds,
   SUPPORTED_LEAGUES,
   type SupportedLeagueId,
 } from "../domain/config.js";
@@ -11,7 +10,6 @@ import { SyncJobType } from "../domain/enums.js";
 import { internalError, validationError } from "../domain/errors.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
-import { parseKickoff } from "../provider/kickoff.js";
 import type {
   ApiFootballFixturesQuery,
   ApiFootballSeasonFixturesQuery,
@@ -20,6 +18,13 @@ import type {
   ApiFootballFixture,
 } from "../provider/types.js";
 import { SYNC_TASKS_V1 } from "../sync/config.js";
+import {
+  buildChildCollectorContext,
+  recordSkippedCollectorTarget,
+  runWithCollectorContext,
+  type CollectorSyncContext,
+} from "./collected-apply.js";
+import { filterAndClassifySyncFixtures } from "./provider-sync-filter.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
 
 type ProviderFixtureBatchLoader = (serverNow: Date) => Promise<readonly ProviderFixtureBatchItem[]>;
@@ -62,19 +67,6 @@ function assertValidDate(value: Date): void {
 
 function formatUtcDate(value: Date): string {
   return value.toISOString().slice(0, 10);
-}
-
-/**
- * 安全读取原始 fixture 的 kickoff（31.5 逐条容错）：结构非法项返回 null，
- * 交由窗口保留为「无法解析」项，最终由 mapper 以实体级 PROVIDER_DATA_INVALID 失败。
- */
-function parseFixtureKickoff(fixture: ApiFootballFixture): Date | null {
-  const raw = (fixture as { fixture?: unknown } | null | undefined)?.fixture;
-  if (typeof raw !== "object" || raw === null) {
-    return null;
-  }
-  const fields = raw as { timestamp?: unknown; date?: unknown };
-  return parseKickoff(fields.timestamp, fields.date).kickoffAt;
 }
 
 /**
@@ -133,28 +125,18 @@ export async function resolveRolloverTargetSeasons(
   return result;
 }
 
-function fixtureMatchesTargetSeason(fixture: ApiFootballFixture, seasonId: string, isSecondaryProbe: boolean): boolean {
-  const rawSeason = fixture?.league?.season;
-  if (typeof rawSeason === "string" || typeof rawSeason === "number") {
-    const seasonYear = String(rawSeason).slice(0, 4);
-    if (/^\d{4}$/.test(seasonYear)) {
-      return seasonYear === seasonId.split("_")[0];
-    }
-  }
-  if (!isSecondaryProbe) {
-    return true;
-  }
-  const bounds = seasonBounds(seasonId);
-  const kickoff = parseFixtureKickoff(fixture);
-  if (bounds === null || kickoff === null) return false;
-  return kickoff.getTime() >= bounds.start.getTime() && kickoff.getTime() < bounds.end.getTime();
-}
-
 async function loadFixturesForSupportedLeagues(
   client: { orderLeagues?: (leagueIds: readonly string[], jobType: SyncJobType, now: Date) => Promise<string[]> },
   load: (leagueId: string, leagueKey: string, season: string, jobType: SyncJobType, serverNow: Date, seasonId?: string) => Promise<readonly ApiFootballFixture[]>,
   jobType: SyncJobType,
   serverNow: Date,
+  buildSyncContext: (params: {
+    leagueId: SupportedLeagueId;
+    effectiveSeasonId: string;
+    seasonIds: string[];
+    multiSeasonProbe: boolean;
+    isSecondaryProbe: boolean;
+  }) => CollectorSyncContext,
   leagueIds?: readonly string[],
   targetSeasons?: Partial<Record<SupportedLeagueId, string | readonly string[]>>,
 ): Promise<ProviderFixtureBatchItem[]> {
@@ -177,23 +159,49 @@ async function loadFixturesForSupportedLeagues(
       ? [{ seasonId: undefined, isSecondaryProbe: false }]
       : (typeof configured === "string" ? [configured] : [...new Set(configured)])
           .map((seasonId, index) => ({ seasonId, isSecondaryProbe: index > 0 }));
+    const allSeasonIds = seasonEntries.map((entry) => entry.seasonId ?? activeLeagueSeason(league, serverNow).season_id);
 
     for (const entry of seasonEntries) {
       if (!entry.isSecondaryProbe) attemptedPrimary += 1;
       try {
         const effectiveSeasonId = entry.seasonId ?? activeLeagueSeason(league, serverNow).season_id;
-        const rows = await load(
-          league.api_football_league_id,
-          league.league_id,
-          entry.seasonId?.split("_")[0] ?? activeLeagueSeason(league, serverNow).api_football_season,
-          jobType,
-          serverNow,
-          entry.seasonId,
+        const syncContext = buildSyncContext({
+          leagueId: league.league_id,
+          effectiveSeasonId,
+          seasonIds: allSeasonIds,
+          multiSeasonProbe: seasonEntries.length > 1,
+          isSecondaryProbe: entry.isSecondaryProbe,
+        });
+        const rows = await runWithCollectorContext(
+          buildChildCollectorContext({
+            jobType,
+            seasonId: entry.seasonId ?? effectiveSeasonId,
+            syncContext,
+          }),
+          () => load(
+            league.api_football_league_id,
+            league.league_id,
+            entry.seasonId?.split("_")[0] ?? activeLeagueSeason(league, serverNow).api_football_season,
+            jobType,
+            serverNow,
+            entry.seasonId,
+          ),
         );
-        const filteredRows = seasonEntries.length > 1
-          ? rows.filter((fixture) => fixtureMatchesTargetSeason(fixture, effectiveSeasonId, entry.isSecondaryProbe))
-          : rows;
-        fixtures.push(...filteredRows.map((fixture) => ({ fixture, payload: { fixture }, ...(entry.seasonId === undefined ? {} : { seasonId: entry.seasonId }) })));
+        const classified = await filterAndClassifySyncFixtures({
+          fixtures: rows,
+          syncContext,
+          serverNow,
+        });
+        for (const skipped of classified.skipped) {
+          recordSkippedCollectorTarget(skipped.fixture, skipped.skipReason, entry.seasonId ?? effectiveSeasonId);
+        }
+        fixtures.push(
+          ...classified.accepted.map((item) => ({
+            fixture: item.fixture,
+            payload: item.payload,
+            ...(entry.seasonId === undefined ? {} : { seasonId: entry.seasonId }),
+          })),
+        );
         if (!entry.isSecondaryProbe) succeededPrimary += 1;
       } catch (error) {
         if (!entry.isSecondaryProbe) {
@@ -243,11 +251,13 @@ export function createFutureScheduleLoader(
     const dateTo = new Date(
       serverNow.getTime() + FIXED_CONFIG_V1.SYNC_FUTURE_DAYS * DAY_MS,
     );
-    const fixtures = await loadFixturesForSupportedLeagues(
+    const fromDate = formatUtcDate(serverNow);
+    const toDate = formatUtcDate(dateTo);
+    return loadFixturesForSupportedLeagues(
       client,
       (leagueId, leagueKey, season, jobType, now, seasonId) => client.getFixtures({
-        dateFrom: formatUtcDate(serverNow),
-        dateTo: formatUtcDate(dateTo),
+        dateFrom: fromDate,
+        dateTo: toDate,
         leagueId,
         leagueKey,
         season,
@@ -257,21 +267,26 @@ export function createFutureScheduleLoader(
       }),
       SyncJobType.FutureSchedule,
       serverNow,
+      ({ leagueId, effectiveSeasonId, seasonIds, multiSeasonProbe, isSecondaryProbe }) => ({
+        season_id: effectiveSeasonId,
+        season_ids: seasonIds,
+        window: {
+          mode: "kickoff_range",
+          league_id: leagueId,
+          from: fromDate,
+          to: toDate,
+          min_kickoff_ms: serverNow.getTime(),
+          max_kickoff_ms: dateTo.getTime(),
+          multi_season_probe: multiSeasonProbe,
+          is_secondary_probe: isSecondaryProbe,
+        },
+        target_match_ids: null,
+        filter_mode: "kickoff_bounds",
+        source_purpose: "schedule_sync",
+      }),
       leagueIds,
       targetSeasons,
     );
-    return fixtures.flatMap((item) => {
-      const { fixture } = item;
-      const kickoff = parseFixtureKickoff(fixture);
-      if (
-        kickoff === null ||
-        kickoff.getTime() >= serverNow.getTime() &&
-          kickoff.getTime() <= dateTo.getTime()
-      ) {
-        return [item];
-      }
-      return [];
-    });
   };
 }
 
@@ -284,11 +299,13 @@ export function createNearMatchLoader(
     const window = nearMatchWindowHours();
     const earliestKickoff = new Date(serverNow.getTime() + window.earliest * HOUR_MS);
     const latestKickoff = new Date(serverNow.getTime() + window.latest * HOUR_MS);
-    const fixtures = await loadFixturesForSupportedLeagues(
+    const fromDate = formatUtcDate(earliestKickoff);
+    const toDate = formatUtcDate(latestKickoff);
+    return loadFixturesForSupportedLeagues(
       client,
       (leagueId, leagueKey, season, jobType, now) => client.getFixtures({
-        dateFrom: formatUtcDate(earliestKickoff),
-        dateTo: formatUtcDate(latestKickoff),
+        dateFrom: fromDate,
+        dateTo: toDate,
         leagueId,
         leagueKey,
         season,
@@ -297,20 +314,24 @@ export function createNearMatchLoader(
       }),
       SyncJobType.NearMatch,
       serverNow,
+      ({ leagueId, effectiveSeasonId, seasonIds, multiSeasonProbe, isSecondaryProbe }) => ({
+        season_id: effectiveSeasonId,
+        season_ids: seasonIds,
+        window: {
+          mode: "kickoff_range",
+          league_id: leagueId,
+          from: fromDate,
+          to: toDate,
+          min_kickoff_ms: earliestKickoff.getTime(),
+          max_kickoff_ms: latestKickoff.getTime(),
+          multi_season_probe: multiSeasonProbe,
+          is_secondary_probe: isSecondaryProbe,
+        },
+        target_match_ids: null,
+        filter_mode: "kickoff_bounds",
+        source_purpose: "primary_window",
+      }),
     );
-
-    return fixtures.flatMap((item) => {
-      const { fixture } = item;
-      const kickoff = parseFixtureKickoff(fixture);
-      if (
-        kickoff === null ||
-        kickoff.getTime() >= earliestKickoff.getTime() &&
-          kickoff.getTime() <= latestKickoff.getTime()
-      ) {
-        return [item];
-      }
-      return [];
-    });
   };
 }
 
@@ -328,11 +349,15 @@ export function createLiveMatchLoader(
     const latestKickoff = new Date(
       serverNow.getTime() + config.windowStartHoursBeforeKickoff * HOUR_MS,
     );
-    const fixtures = await loadFixturesForSupportedLeagues(
+    const fromDate = formatUtcDate(serverNow);
+    const toDate = formatUtcDate(latestKickoff);
+    // 32.4：窗口为「T-2h ～ finished」，不设下界——已开赛（kickoff < server_now）
+    // 且未 finished 的场次必须继续进入高频批次，直到收到 finished 为止。
+    return loadFixturesForSupportedLeagues(
       client,
       (leagueId, leagueKey, season, jobType, now) => client.getFixtures({
-        dateFrom: formatUtcDate(serverNow),
-        dateTo: formatUtcDate(latestKickoff),
+        dateFrom: fromDate,
+        dateTo: toDate,
         leagueId,
         leagueKey,
         season,
@@ -341,18 +366,24 @@ export function createLiveMatchLoader(
       }),
       SyncJobType.LiveMatch,
       serverNow,
+      ({ leagueId, effectiveSeasonId, seasonIds, multiSeasonProbe, isSecondaryProbe }) => ({
+        season_id: effectiveSeasonId,
+        season_ids: seasonIds,
+        window: {
+          mode: "kickoff_range",
+          league_id: leagueId,
+          from: fromDate,
+          to: toDate,
+          min_kickoff_ms: null,
+          max_kickoff_ms: latestKickoff.getTime(),
+          multi_season_probe: multiSeasonProbe,
+          is_secondary_probe: isSecondaryProbe,
+        },
+        target_match_ids: null,
+        filter_mode: "kickoff_bounds",
+        source_purpose: "primary_window",
+      }),
     );
-
-    return fixtures.flatMap((item) => {
-      const { fixture } = item;
-      const kickoff = parseFixtureKickoff(fixture);
-      // 32.4：窗口为「T-2h ～ finished」，不设下界——已开赛（kickoff < server_now）
-      // 且未 finished 的场次必须继续进入高频批次，直到收到 finished 为止。
-      if (kickoff === null || kickoff.getTime() <= latestKickoff.getTime()) {
-        return [item];
-      }
-      return [];
-    });
   };
 }
 
@@ -364,14 +395,26 @@ export function createFullScheduleVerifyLoader(
 ): ProviderFixtureBatchLoader {
   return async (serverNow) => {
     assertValidDate(serverNow);
-    const fixtures = await loadFixturesForSupportedLeagues(
+    return loadFixturesForSupportedLeagues(
       client,
       (leagueId, leagueKey, season, jobType, now, seasonId) => client.getSeasonFixtures({ leagueId, leagueKey, season, jobType, serverNow: now, ...(seasonId === undefined ? {} : { seasonId }) }),
       SyncJobType.FullScheduleVerify,
       serverNow,
+      ({ leagueId, effectiveSeasonId, seasonIds, multiSeasonProbe, isSecondaryProbe }) => ({
+        season_id: effectiveSeasonId,
+        season_ids: seasonIds,
+        window: {
+          mode: "season",
+          league_id: leagueId,
+          multi_season_probe: multiSeasonProbe,
+          is_secondary_probe: isSecondaryProbe,
+        },
+        target_match_ids: null,
+        filter_mode: "season_only",
+        source_purpose: "full_season",
+      }),
       leagueIds,
       targetSeasons,
     );
-    return fixtures;
   };
 }

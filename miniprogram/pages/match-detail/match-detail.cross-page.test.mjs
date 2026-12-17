@@ -24,6 +24,7 @@ function loadCommonJs(file, requires) {
   factory(module, module.exports, (id) => {
     if (Object.hasOwn(requires, id)) return requires[id];
     if (id === "../../utils/freshness.js") return loadUtil("freshness.js");
+    if (id === "../../utils/match-snapshot.js") return loadUtil("match-snapshot.js");
     throw new Error(`Unexpected require: ${id}`);
   });
   return module.exports;

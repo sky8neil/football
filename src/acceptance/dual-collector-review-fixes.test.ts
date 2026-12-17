@@ -99,6 +99,13 @@ describe("code review P0/P1/P2 回归", () => {
       async reserve() { return true; },
       async release(bucket: ProviderUsageBucket) { released.push(bucket); },
       async read() { return 0; },
+      async reserveBucketsInTx(_tx: unknown, buckets: readonly ProviderUsageBucket[], units: number) {
+        for (const bucket of buckets) for (let i = 0; i < units; i += 1) await this.reserve();
+        return true;
+      },
+      async releaseBucketsInTx(_tx: unknown, buckets: readonly ProviderUsageBucket[], units: number) {
+        for (const bucket of buckets) for (let i = 0; i < units; i += 1) await this.release(bucket);
+      },
     };
     const source = {
       source_id: "bsd" as const, provider: "bsd" as const, adapter: "bsd" as const, base_url: "https://x", api_key: "k", api_keys: [{ key_id: "bsd#1", api_key: "k", env_name: "K", max_per_minute: 30 }],
@@ -149,7 +156,7 @@ describe("code review P0/P1/P2 回归", () => {
     expect(result.calls).toBe(2);
     expect(result.data).toEqual([1, 2]);
     expect(ledger.recordPage).toHaveBeenCalledTimes(1);
-    expect(ledger.recordFinish).toHaveBeenCalledTimes(2);
+    expect(ledger.recordFinish).toHaveBeenCalledTimes(1);
     const firstReq = JSON.parse(String((fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0]?.[1]?.body)) as CollectorRequest;
     const secondReq = JSON.parse(String((fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[1]?.[1]?.body)) as CollectorRequest;
     expect(secondReq.request_id).not.toBe(firstReq.request_id);

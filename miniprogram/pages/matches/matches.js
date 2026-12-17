@@ -1,4 +1,5 @@
 const { computeFreshnessClient, serverClockOffsetMs } = require("../../utils/freshness.js");
+const { createMatchSnapshotStore, resolveMatchSnapshot, snapshotOf } = require("../../utils/match-snapshot.js");
 const { headerHeight, headerMetrics } = require("../../utils/ui-layout.js");
 const { getLeagueLogo } = require("../../utils/logo-registry.js");
 const { presentTeam } = require("../../utils/team-presentation.js");
@@ -194,11 +195,11 @@ Page({
     headerCapsuleHeight: INITIAL_HEADER.height,
     headerRightReserve: INITIAL_HEADER.rightReserve,
     avatarText: "球",
-    state: "loading", items: [], errorMessage: "", hasMore: false, nextCursor: null, loadingMore: false, nickname: "",
+    state: "loading", items: [], errorMessage: "", hasMore: false, nextCursor: null, loadingMore: false, refreshing: false, nickname: "",
     leagues: [], leagueStatusById: {}, selectedLeague: "premier_league", dates: [], selectedDate: "", dateScrollIntoView: "", nextMatch: null, offseasonInfo: null, emptyIsBreak: false, openCount: 0, doneCount: 0, hintText: "", recentScore: null, levelSeasonLabel: "", submitErrors: {},
     scrollIntoView: "", resultsTransition: "results-enter",
   },
-  drafts: {}, uiStates: {}, submittedMap: {}, idempotencyKeys: {}, lastPayloads: {}, leagueStatusCache: null, requestSerial: 0, statusSerial: 0, loginGeneration: undefined, reloadTimer: null, scrollTimer: null,
+  drafts: {}, uiStates: {}, submittedMap: {}, idempotencyKeys: {}, lastPayloads: {}, leagueStatusCache: null, requestSerial: 0, statusSerial: 0, loginGeneration: undefined, reloadTimer: null, scrollTimer: null, snapshotStore: null, itemsQueryKey: null,
 
   onLoad() {
     // 兜底初始化：uiStates/drafts 等只依赖 Page 顶层字段，首次进入页面时
@@ -297,6 +298,8 @@ Page({
       this.idempotencyKeys = {};
       this.lastPayloads = {};
       this.leagueStatusCache = null;
+      this.snapshotStore = null;
+      this.itemsQueryKey = null;
       this.setData({
         items: [],
         submitErrors: {},
@@ -313,6 +316,53 @@ Page({
     if (loginGeneration === currentLoginGeneration()) return null;
     if (this.loginGeneration !== currentLoginGeneration()) return this.loadFirstPage();
     return Promise.resolve();
+  },
+
+  currentQueryKey() {
+    return `${this.data.selectedLeague}:${this.data.selectedDate}`;
+  },
+
+  getSnapshotStore() {
+    if (!this.snapshotStore) this.snapshotStore = createMatchSnapshotStore();
+    return this.snapshotStore;
+  },
+
+  // 按查询条件、比赛 ID 和请求代次合并同一场比赛的响应：
+  // 倒退或直播观测丢失时保留整组旧快照，资格/取消提示/封盘字段仍取新响应。
+  mergeSnapshotItem(rawItem, options = {}) {
+    const store = this.getSnapshotStore();
+    const queryKey = options.queryKey || this.currentQueryKey();
+    const requestSerial = Number.isFinite(options.requestSerial) ? options.requestSerial : this.requestSerial;
+    const replace = options.replace !== false;
+    const previousItem = options.previousItem || null;
+    const cached = rawItem && rawItem.match_id ? store.get(queryKey, rawItem.match_id) : null;
+    const newerEntry = Boolean(cached && store.hasNewer(queryKey, rawItem.match_id, requestSerial));
+    const previous = cached ? cached.snapshot : (previousItem ? snapshotOf(previousItem) : null);
+    let item;
+    let regressed;
+    if (newerEntry) {
+      // 展示中的快照来自更新代次：旧响应只能补非观测字段
+      item = Object.assign({}, rawItem, cached.snapshot);
+      regressed = true;
+    } else {
+      ({ item, regressed } = resolveMatchSnapshot(previous, rawItem));
+    }
+    let offset;
+    if (regressed) {
+      offset = cached && Number.isFinite(cached.offset)
+        ? cached.offset
+        : (previousItem && Number.isFinite(previousItem._serverOffset)
+          ? previousItem._serverOffset
+          : serverClockOffsetMs(item.server_now, Date.now()));
+    } else if (!replace && previousItem && Number.isFinite(previousItem._serverOffset)) {
+      offset = previousItem._serverOffset;
+    } else {
+      offset = serverClockOffsetMs(item.server_now, Date.now());
+    }
+    if (!newerEntry && rawItem && rawItem.match_id) {
+      store.save(queryKey, rawItem.match_id, { snapshot: snapshotOf(item), serial: requestSerial, offset });
+    }
+    return { item, offset, regressed };
   },
 
   refreshFreshness() {
@@ -387,7 +437,9 @@ Page({
     this.clearReloadTimer();
     this.requestSerial += 1;
     this.statusSerial += 1;
-    this.setData({ selectedLeague: league, scrollIntoView: "", state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-exit" });
+    this._explicitEmptyFilter = true;
+    const keepList = Array.isArray(this.data.items) && this.data.items.length > 0;
+    this.setData(Object.assign({ selectedLeague: league, scrollIntoView: "", nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-exit" }, keepList ? { refreshing: true } : { state: "loading", refreshing: false }));
     this.reloadTimer = setTimeout(() => {
       this.reloadTimer = null;
       this.loadFirstPage();
@@ -401,7 +453,9 @@ Page({
     this.clearReloadTimer();
     this.requestSerial += 1;
     this.statusSerial += 1;
-    this.setData({ selectedDate: date, dateScrollIntoView: "", state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", scrollIntoView: "", resultsTransition: "results-exit" });
+    this._explicitEmptyFilter = true;
+    const keepList = Array.isArray(this.data.items) && this.data.items.length > 0;
+    this.setData(Object.assign({ selectedDate: date, dateScrollIntoView: "", nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", scrollIntoView: "", resultsTransition: "results-exit" }, keepList ? { refreshing: true } : { state: "loading", refreshing: false }));
     this.reloadTimer = setTimeout(() => {
       this.reloadTimer = null;
       this.loadFirstPage();
@@ -416,7 +470,9 @@ Page({
     this.clearReloadTimer();
     this.requestSerial += 1;
     this.statusSerial += 1;
-    this.setData({ selectedDate: date, dateScrollIntoView: `date-${date}`, state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", scrollIntoView: "", resultsTransition: "results-exit" });
+    this._explicitEmptyFilter = true;
+    const keepList = Array.isArray(this.data.items) && this.data.items.length > 0;
+    this.setData(Object.assign({ selectedDate: date, dateScrollIntoView: `date-${date}`, nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, openCount: 0, doneCount: 0, hintText: "", scrollIntoView: "", resultsTransition: "results-exit" }, keepList ? { refreshing: true } : { state: "loading", refreshing: false }));
     return this.loadFirstPage();
   },
 
@@ -467,7 +523,12 @@ Page({
     if (forceRefreshStatus) {
       this.leagueStatusCache = null;
     }
-    this.setData({ state: "loading", items: [], nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, errorMessage: "", loadingMore: false, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-enter" });
+    const keepList = Array.isArray(this.data.items) && this.data.items.length > 0;
+    if (keepList) {
+      this.setData({ refreshing: true, errorMessage: "", loadingMore: false, resultsTransition: "results-enter" });
+    } else {
+      this.setData({ state: "loading", items: [], refreshing: false, nextMatch: null, offseasonInfo: null, hasMore: false, nextCursor: null, errorMessage: "", loadingMore: false, openCount: 0, doneCount: 0, hintText: "", resultsTransition: "results-enter" });
+    }
 
     const cachedStatuses = forceRefreshStatus ? null : this.getCachedLeagueStatus();
     const shouldChooseDefault = Boolean((chooseDefault || this.needsDefaultLeague) && !this.userChangedLeague);
@@ -523,13 +584,13 @@ Page({
         if (serial !== this.requestSerial || selectedLeague !== this.data.selectedLeague) return;
         const staleAfterError = this.handleStaleLoginGeneration(loginGeneration);
         if (staleAfterError) return staleAfterError;
-        this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
+        this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, refreshing: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
         return;
       }
       if (serial !== this.requestSerial || selectedLeague !== this.data.selectedLeague) return;
       const staleAfterList = this.handleStaleLoginGeneration(loginGeneration);
       if (staleAfterList) return staleAfterList;
-      return this.applyListResult(result, true, loginGeneration);
+      return this.applyListResult(result, true, loginGeneration, { queryKey: `${selectedLeague}:${this.data.selectedDate}`, serial });
     }
 
     const selectedDate = this.data.selectedDate;
@@ -558,10 +619,10 @@ Page({
 
     if (!listOutcome.ok) {
       const error = listOutcome.error;
-      this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
+      this.setData({ state: "error", errorMessage: (error && error.message) || "加载失败，请重试", loadingMore: false, refreshing: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
       return;
     }
-    return this.applyListResult(listOutcome.value, true, loginGeneration);
+    return this.applyListResult(listOutcome.value, true, loginGeneration, { queryKey: `${leagueId}:${selectedDate}`, serial });
   },
 
   loadEmptyStateFollowup(_serial, loginGeneration) {
@@ -573,7 +634,7 @@ Page({
     const now = new Date();
     const status = this.data.leagueStatusById[leagueId];
     if (!status || !["completed", "between_seasons"].includes(status.phase)) {
-      this.setData({ state: "no-match", nextMatch: status && status.next_matchday ? upcomingMatchInfo(status.next_matchday, now, this.data.dates) : null, emptyIsBreak: !!status && status.phase === "break", offseasonInfo: null });
+      this.setData({ state: "no-match", refreshing: false, nextMatch: status && status.next_matchday ? upcomingMatchInfo(status.next_matchday, now, this.data.dates) : null, emptyIsBreak: !!status && status.phase === "break", offseasonInfo: null });
       return;
     }
     const leagueName = (LEAGUES.find((league) => league.id === leagueId) || {}).name || "本联赛";
@@ -581,12 +642,13 @@ Page({
     const championTeamName = typeof status.champion_team_name === "string" ? status.champion_team_name.trim() : "";
     this.setData({
       state: "offseason",
+      refreshing: false,
       nextMatch: null,
       offseasonInfo: { leagueName, seasonLabel, championTeamName },
     });
   },
 
-  applyListResult(result, replace, loginGeneration) {
+  applyListResult(result, replace, loginGeneration, request = null) {
     if (loginGeneration !== undefined) {
       const stale = this.handleStaleLoginGeneration(loginGeneration);
       if (stale) return stale;
@@ -594,17 +656,52 @@ Page({
     if (!result || typeof result !== "object" || result.statusCode !== 200) {
       const errMsg = result && (result.message || (result.code || result.statusCode ? String(result.code || result.statusCode) : "")) || "加载失败，请重试";
       if (replace === false && this.data.items.length > 0) {
-        this.setData({ errorMessage: errMsg, loadingMore: false });
+        this.setData({ errorMessage: errMsg, loadingMore: false, refreshing: false });
         return;
       }
-      this.setData({ state: "error", errorMessage: errMsg, loadingMore: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
+      this.setData({ state: "error", errorMessage: errMsg, loadingMore: false, refreshing: false, nextMatch: null, offseasonInfo: null, openCount: 0, doneCount: 0, hintText: "" });
       return;
     }
     const payload = result.data || {};
     const rawItems = Array.isArray(payload.items) ? payload.items : [];
-    const items = (replace ? rawItems : this.data.items.concat(rawItems)).map((item) => this.decorateItem(item));
+    const existingItems = Array.isArray(this.data.items) ? this.data.items : [];
+    const explicitEmpty = Boolean(this._explicitEmptyFilter);
+    this._explicitEmptyFilter = false;
+    if (replace && rawItems.length === 0 && existingItems.length > 0 && !explicitEmpty) {
+      this.setData({ loadingMore: false, refreshing: false });
+      return;
+    }
+    const queryKey = request && request.queryKey ? request.queryKey : this.currentQueryKey();
+    const requestSerial = request && Number.isFinite(request.serial) ? request.serial : this.requestSerial;
+    // 筛选切换时屏幕上可能仍是上一筛选的数据，不能当作本筛选的快照基线
+    const sameQuery = this.itemsQueryKey === queryKey;
+    const existingById = {};
+    existingItems.forEach((item) => { if (item && item.match_id) existingById[item.match_id] = item; });
+    const normalizedRaw = rawItems.map((rawItem) => {
+      if (!rawItem || typeof rawItem !== "object") return rawItem;
+      const merged = this.mergeSnapshotItem(rawItem, {
+        queryKey,
+        requestSerial,
+        previousItem: sameQuery ? existingById[rawItem.match_id] : null,
+        replace,
+      });
+      return Object.assign({}, merged.item, { _serverOffset: merged.offset });
+    });
     const page = payload.page || {};
     const hasMore = page.has_more === true;
+    let baseItems;
+    if (replace) {
+      // 分页还没取完时，不能因为本页没返回就丢掉已经展示的有效比赛
+      const incomingIds = new Set(normalizedRaw.map((item) => item && item.match_id).filter(Boolean));
+      const preserved = hasMore && sameQuery
+        ? existingItems.filter((item) => item && item.match_id && !incomingIds.has(item.match_id))
+        : [];
+      baseItems = normalizedRaw.concat(preserved);
+    } else {
+      baseItems = existingItems.concat(normalizedRaw);
+    }
+    const items = baseItems.map((item) => this.decorateItem(item));
+    this.itemsQueryKey = queryKey;
     const { openCount, doneCount } = listCounts(items);
     const today = beijingParts();
     this.setData({
@@ -616,6 +713,7 @@ Page({
       nextCursor: page.next_cursor || null,
       errorMessage: "",
       loadingMore: false,
+      refreshing: false,
       openCount,
       doneCount,
       hintText: buildHintText({
@@ -647,7 +745,7 @@ Page({
     }
     const submitted = resolveSubmitted(item, this.submittedMap[key], loginGeneration);
     const cardState = buildCardState(item, submitted);
-    const serverOffset = serverClockOffsetMs(item.server_now, Date.now());
+    const serverOffset = Number.isFinite(item._serverOffset) ? item._serverOffset : 0;
     const freshness = computeFreshnessClient({
       in_progress: item.match_status === "live" || item.live_phase === "halftime",
       archived: item.match_status === "finished",
@@ -919,9 +1017,17 @@ Page({
     const currentItems = Array.isArray(this.data.items) && this.data.items.length > 0
       ? this.data.items
       : result.data.items;
+    const queryKey = `${selectedLeague}:${selectedDate}`;
     const nextItems = currentItems.map((entry) => {
       const fresh = entry && entry.match_id ? freshById.get(entry.match_id) : null;
-      return this.decorateItem(fresh || entry);
+      if (!fresh || !entry) return this.decorateItem(fresh || entry);
+      const merged = this.mergeSnapshotItem(fresh, {
+        queryKey,
+        requestSerial: serial,
+        previousItem: entry,
+        replace: false,
+      });
+      return this.decorateItem(Object.assign({}, merged.item, { _serverOffset: merged.offset }));
     });
     const { openCount, doneCount } = listCounts(nextItems);
     const today = beijingParts();
@@ -943,6 +1049,7 @@ Page({
     if (this.data.loadingMore || !this.data.hasMore || !this.data.nextCursor) return;
     const previousGeneration = this.loginGeneration;
     const serial = this.requestSerial;
+    const queryKey = this.currentQueryKey();
     const loginGeneration = this.rememberLoginGeneration();
     if (previousGeneration !== undefined && previousGeneration !== loginGeneration) {
       return this.loadFirstPage();
@@ -961,7 +1068,7 @@ Page({
     }
     return pending.then((result) => {
       if (serial !== this.requestSerial) return;
-      return this.applyListResult(result, false, loginGeneration);
+      return this.applyListResult(result, false, loginGeneration, { queryKey, serial });
     }).catch((error) => {
       if (serial !== this.requestSerial) return;
       const stale = this.handleStaleLoginGeneration(loginGeneration);

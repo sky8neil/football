@@ -110,8 +110,11 @@ export async function sendEmailViaSmtp(config: EmailConfig, message: EmailMessag
       }, timeoutMs);
       if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
       const onReady = () => resolve();
-      socket.once("connect", onReady);
-      socket.once("secureConnect", onReady);
+      if (secure) {
+        socket.once("secureConnect", onReady);
+      } else {
+        socket.once("connect", onReady);
+      }
       socket.once("error", reject);
     });
     await readResponse(socket, buffer);

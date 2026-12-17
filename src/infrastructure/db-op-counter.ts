@@ -98,6 +98,9 @@ export function createCountingDb(db: CloudBaseDb): { db: CloudBaseDb; counter: D
           : inner.transaction(wrappedWork, options);
       },
     };
+    if (inner.transactionQuery) {
+      wrapped.transactionQuery = () => inner.transactionQuery!();
+    }
     if (inner.getForUpdate) {
       wrapped.getForUpdate = async (collection, id) => {
         bump("read", collection);

@@ -1,10 +1,14 @@
 import { newUuid } from "../domain/ids.js";
 import type { Match } from "../domain/types.js";
 import type { JobLockRepository } from "../infrastructure/repositories.js";
-import { startJobLockRenewal } from "./provider-sync-job.js";
+import {
+  COLLECTOR_SYNC_RENEW_INTERVAL_MS,
+  startJobLockRenewal,
+} from "./provider-sync-job.js";
 
 export const DUE_MATCH_POLL_LOCK_KEY = "sync:due_match_poll";
-const DUE_MATCH_POLL_LEASE_MS = 90_000;
+export const DUE_MATCH_POLL_LEASE_MS = 90_000;
+export const DUE_MATCH_POLL_RENEW_INTERVAL_MS = COLLECTOR_SYNC_RENEW_INTERVAL_MS;
 
 export interface DueMatchPollRepository {
   matches?: {
@@ -22,7 +26,9 @@ export type DueMatchPollResult =
   | { bucket: "unavailable"; match_ids: string[] };
 
 export interface DueMatchPollLease {
+  lock_key: string;
   owner_id: string;
+  lease_generation: string;
   assertHeld(): Promise<void>;
   release(): Promise<void>;
 }
@@ -36,21 +42,28 @@ export async function acquireDueMatchPollLease(
   if (!jobLocks) return null;
 
   const ownerId = newUuid();
-  const leaseUntil = new Date(
-    Math.max(Date.now(), serverNow.getTime()) + DUE_MATCH_POLL_LEASE_MS,
-  );
-  const acquired = await jobLocks.acquire(DUE_MATCH_POLL_LOCK_KEY, ownerId, leaseUntil);
+  const wallNowMs = Date.now();
+  const effectiveNowMs = Math.max(wallNowMs, serverNow.getTime());
+  const leaseUntil = new Date(effectiveNowMs + DUE_MATCH_POLL_LEASE_MS);
+  const acquired = effectiveNowMs > wallNowMs
+    ? await jobLocks.acquire(DUE_MATCH_POLL_LOCK_KEY, ownerId, leaseUntil, new Date(effectiveNowMs))
+    : await jobLocks.acquire(DUE_MATCH_POLL_LOCK_KEY, ownerId, leaseUntil);
   if (!acquired) {
     log?.({ event: "due_match_poll_skipped", reason: "lock_held" });
     return null;
   }
 
+  const leaseGeneration = `${ownerId}:${effectiveNowMs}`;
   const renewal = startJobLockRenewal({ jobLocks }, DUE_MATCH_POLL_LOCK_KEY, ownerId, {
     leaseMs: DUE_MATCH_POLL_LEASE_MS,
+    renewIntervalMs: DUE_MATCH_POLL_RENEW_INTERVAL_MS,
+    ...(effectiveNowMs > wallNowMs ? { now: () => Math.max(Date.now(), serverNow.getTime()) } : {}),
   });
 
   return {
+    lock_key: DUE_MATCH_POLL_LOCK_KEY,
     owner_id: ownerId,
+    lease_generation: leaseGeneration,
     assertHeld: () => renewal.assertHeld(),
     release: async () => {
       renewal.stop();

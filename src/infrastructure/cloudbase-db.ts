@@ -52,9 +52,13 @@ export interface CloudBasePredictionHistoryPage {
 
 export interface CloudBaseDb {
   authSessions?: AuthSessionRevoker;
+  /** 当前会话的查询器；只在事务内返回，供采集账本与业务写入共用同一连接。 */
+  transactionQuery?(): import("./postgres-schema.js").PostgresQueryFn | null;
   get(collection: string, id: string): Promise<CloudBaseDocument | null>;
   /** 事务内行锁读取（SELECT ... FOR UPDATE）。事务外调用必须拒绝。 */
   getForUpdate?(collection: string, id: string): Promise<CloudBaseDocument | null>;
+  /** 事务内按 canonical 归属锁定整组比赛（按 _id 升序 FOR UPDATE）。 */
+  lockCanonicalMatches?(collection: string, canonicalMatchId: string): Promise<CloudBaseDocument[]>;
   /** 原子新增；主键或唯一索引冲突时拒绝。 */
   add(collection: string, id: string, document: CloudBaseDocument): Promise<void>;
   /** 仅合并传入字段，与 SDK doc.update 一致。 */

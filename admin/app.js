@@ -30,11 +30,16 @@ let reviewsRequestSerial = 0;
 let auditRequestSerial = 0;
 let matchLoadSerial = 0;
 let opsPollTimer = null;
+let opsCommandPollGeneration = 0;
 let opsRequestSerial = 0;
 let opsLastStatus = null;
 const opsHistoryCursors = [null];
 let opsHistoryNextCursor = null;
 let opsHistoryKind = "command";
+let opsHistoryRequestSerial = 0;
+let opsHistoryBusy = false;
+let opsHistoryUserPaged = false;
+let adminSessionGeneration = 0;
 const BATCH_ANOMALY_MAX = 25;
 let batchAnomalyItems = [];
 let batchAnomalyPrechecked = false;
@@ -181,7 +186,46 @@ function setVisible(element, visible) {
   element.classList.toggle("hidden", !visible);
 }
 
+/** 作废所有在途的列表/运维请求与命令回调，避免退出、切页或重新登录后旧响应回填。 */
+function invalidateAdminSession({ resetPaging = false } = {}) {
+  adminSessionGeneration += 1;
+  anomaliesRequestSerial += 1;
+  teamsRequestSerial += 1;
+  teamCandidatesRequestSerial += 1;
+  seasonsRequestSerial += 1;
+  reviewsRequestSerial += 1;
+  auditRequestSerial += 1;
+  matchLoadSerial += 1;
+  matchesRequestSerial += 1;
+  opsRequestSerial += 1;
+  opsHistoryRequestSerial += 1;
+  opsCommandPollGeneration += 1;
+  cupTierFilterSerial += 1;
+  opsHistoryBusy = false;
+  if (resetPaging) resetAdminPaging();
+}
+
+/** 分页与历史状态回到首屏，按钮同步禁用。 */
+function resetAdminPaging() {
+  anomalyPager.reset();
+  auditPager.reset();
+  opsHistoryCursors.length = 0;
+  opsHistoryCursors.push(null);
+  opsHistoryNextCursor = null;
+  opsHistoryKind = "command";
+  opsHistoryUserPaged = false;
+  const kindSelect = el("ops-history-kind");
+  if (kindSelect) kindSelect.value = "command";
+  for (const id of ["anomaly-prev-btn", "anomaly-next-btn", "audit-prev-btn", "audit-next-btn", "ops-history-prev-btn", "ops-history-next-btn"]) {
+    const btn = el(id);
+    if (btn) btn.disabled = true;
+  }
+}
+
 function showLoginView(message) {
+  stopOpsPolling();
+  invalidateAdminSession({ resetPaging: true });
+  opsLastStatus = null;
   setVisible(el("login-view"), true);
   setVisible(el("dashboard-view"), false);
   setVisible(el("session-bar"), false);
@@ -281,7 +325,9 @@ function populateStaticSelects() {
 }
 
 function switchTab(tab) {
+  const changed = currentTab !== tab;
   currentTab = tab;
+  if (changed) invalidateAdminSession({ resetPaging: true });
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   });
@@ -295,8 +341,8 @@ function switchTab(tab) {
   if (tab === "seasons") void loadLeagueSeasons();
   if (tab === "audit") void loadAuditLogs();
   if (tab === "ops") {
-    void loadOpsStatus();
     startOpsPolling();
+    void loadOpsStatus();
   } else {
     stopOpsPolling();
   }
@@ -1022,6 +1068,7 @@ async function loadLeagueSeasons() {
 
 async function loadAuditLogs(transition = null) {
   const requestSerial = ++auditRequestSerial;
+  const session = adminSessionGeneration;
   try {
     const cursor = transition ? transition.currentCursor : auditPager.currentCursor;
     const data = await api.listAuditLogs({
@@ -1031,7 +1078,7 @@ async function loadAuditLogs(transition = null) {
       limit: el("audit-limit-filter").value,
       cursor,
     });
-    if (requestSerial !== auditRequestSerial) return;
+    if (requestSerial !== auditRequestSerial || session !== adminSessionGeneration) return;
     auditPager.commit(transition, data.page);
     el("audit-prev-btn").disabled = !auditPager.canGoBack();
     el("audit-next-btn").disabled = !auditPager.hasMore;
@@ -1065,7 +1112,8 @@ async function loadAuditLogs(transition = null) {
       tbody.appendChild(tr);
     }
   } catch (err) {
-    if (requestSerial !== auditRequestSerial) return;
+    if (requestSerial !== auditRequestSerial || session !== adminSessionGeneration) return;
+    // 失败保留原筛选、数据、按钮与游标，错误单独提示
     showToast(formatApiError(err), "error");
   }
 }
@@ -1414,6 +1462,7 @@ function bindEvents() {
     try {
       const data = await api.loginWithToken(el("login-token-input").value.trim());
       el("login-token-input").value = "";
+      invalidateAdminSession({ resetPaging: true });
       showDashboardView(data.admin);
       switchTab("anomalies");
       showToast("登录成功");
@@ -1431,6 +1480,7 @@ function bindEvents() {
         el("login-passcode-input").value,
       );
       el("login-passcode-input").value = "";
+      invalidateAdminSession({ resetPaging: true });
       showDashboardView(data.admin);
       switchTab("anomalies");
       showToast("登录成功");
@@ -1796,12 +1846,11 @@ function bindEvents() {
   el("match-auto-form").addEventListener("submit", (event) => void submitMatchAuto(event));
 
   // Audit logs
+  const auditFirstPage = { currentCursor: null, history: [], reset: true };
   for (const filterId of ["audit-action-filter", "audit-target-type-filter", "audit-limit-filter"]) {
     el(filterId).addEventListener("change", () => {
-      auditPager.reset();
-      el("audit-prev-btn").disabled = true;
-      el("audit-next-btn").disabled = true;
-      void loadAuditLogs();
+      // 请求成功后才提交新的分页状态，失败保留原游标与按钮
+      void loadAuditLogs(auditFirstPage);
     });
   }
   el("audit-target-id-filter").addEventListener("input", () => {
@@ -1810,10 +1859,7 @@ function bindEvents() {
     el("audit-next-btn").disabled = true;
   });
   el("audit-refresh-btn").addEventListener("click", () => {
-    auditPager.reset();
-    el("audit-prev-btn").disabled = true;
-    el("audit-next-btn").disabled = true;
-    void loadAuditLogs();
+    void loadAuditLogs(auditFirstPage);
   });
   el("audit-prev-btn").addEventListener("click", () => {
     const prev = auditPager.planBack();
@@ -1842,16 +1888,20 @@ function bindEvents() {
     el("ops-set-mode-auto-btn").addEventListener("click", () => void quickOpsCommand("set_mode", { mode: "auto" }));
     el("ops-drill-btn").addEventListener("click", () => void quickOpsCommand("drill", { target: "C" }));
     el("ops-history-kind").addEventListener("change", () => {
-      opsHistoryKind = el("ops-history-kind").value;
-      void loadOpsHistory(opsHistoryKind, null, false);
+      // 类别在请求成功后才生效，失败保留原列表
+      opsHistoryUserPaged = true;
+      void loadOpsHistory(el("ops-history-kind").value, null, false);
     });
     el("ops-history-next-btn").addEventListener("click", () => {
-      if (opsHistoryNextCursor) void loadOpsHistory(opsHistoryKind, opsHistoryNextCursor);
+      if (!opsHistoryNextCursor) return;
+      opsHistoryUserPaged = true;
+      void loadOpsHistory(opsHistoryKind, opsHistoryNextCursor);
     });
     el("ops-history-prev-btn").addEventListener("click", () => {
       if (opsHistoryCursors.length <= 1) return;
-      opsHistoryCursors.pop();
-      const prev = opsHistoryCursors[opsHistoryCursors.length - 1];
+      // 先按候选游标栈加载，成功后才回退，失败保留原分页状态
+      opsHistoryUserPaged = true;
+      const prev = opsHistoryCursors[opsHistoryCursors.length - 2];
       void loadOpsHistory(opsHistoryKind, prev, false);
     });
   }
@@ -1860,6 +1910,8 @@ function bindEvents() {
 async function quickOpsCommand(action, params) {
   if (!opsLastStatus) return;
   if (!window.confirm(`确认执行 ${action}？\n参数：${JSON.stringify(params)}\n影响范围：${action === "drill" ? "切换采集主节点到 C，持续 10 分钟" : action === "set_mode" ? "调整主备选路偏好" : "触发受控运维探测"}。操作者与时间由后端记录。`)) return;
+  const session = adminSessionGeneration;
+  const pollGen = opsCommandPollGeneration;
   const commandId = generateCommandId();
   try {
     const result = await api.submitOpsCommand({
@@ -1870,9 +1922,11 @@ async function quickOpsCommand(action, params) {
       reason: "管理后台受控操作",
       confirmed: true,
     });
+    if (session !== adminSessionGeneration || pollGen !== opsCommandPollGeneration) return;
     showToast(`命令已提交：${result.command_id}`);
-    void pollOpsCommand(result.command_id, 0);
+    void pollOpsCommand(result.command_id, 0, pollGen, session);
   } catch (err) {
+    if (session !== adminSessionGeneration || pollGen !== opsCommandPollGeneration) return;
     showToast(formatApiError(err), "error");
   }
 }
@@ -1883,10 +1937,16 @@ function stopOpsPolling() {
     clearInterval(opsPollTimer);
     opsPollTimer = null;
   }
+  // 命令轮询、状态与历史请求一并作废：离开页面或退出后旧响应不得回填
+  opsCommandPollGeneration += 1;
+  opsRequestSerial += 1;
+  opsHistoryRequestSerial += 1;
+  opsHistoryBusy = false;
 }
 
 function startOpsPolling() {
   stopOpsPolling();
+  opsHistoryUserPaged = false;
   opsPollTimer = setInterval(() => {
     if (document.hidden || currentTab !== "ops") return;
     void loadOpsStatus();
@@ -1895,10 +1955,11 @@ function startOpsPolling() {
 
 async function loadOpsStatus() {
   const serial = ++opsRequestSerial;
+  const session = adminSessionGeneration;
   const errorBox = el("ops-error");
   try {
     const status = await api.getOpsStatus();
-    if (serial !== opsRequestSerial) return;
+    if (serial !== opsRequestSerial || session !== adminSessionGeneration) return;
     opsLastStatus = status;
     setVisible(errorBox, false);
     el("ops-updated-at").textContent = `更新于 ${formatReviewCreatedAt(status.server_now)}`;
@@ -1911,37 +1972,62 @@ async function loadOpsStatus() {
       row.textContent = `${node.node} · ${node.role} · 健康：${node.health} · 心跳：${formatReviewCreatedAt(node.heartbeat_at)} · 构建：${node.build ?? "—"}`;
       nodesGrid.appendChild(row);
     }
-    if (opsHistoryCursors.length <= 1) await loadOpsHistory(opsHistoryKind, null, false);
+    if (!opsHistoryBusy && !opsHistoryUserPaged && opsHistoryCursors.length <= 1) {
+      void loadOpsHistory(opsHistoryKind, null, false);
+    }
     el("ops-notify-json").textContent = JSON.stringify({ events: status.events, deliveries: status.deliveries }, null, 2);
     el("ops-backup-grid").textContent = JSON.stringify(status.backups, null, 2);
     el("ops-config-json").textContent = JSON.stringify({ config: status.config, keys: status.keys }, null, 2);
   } catch (err) {
-    if (serial !== opsRequestSerial) return;
+    if (serial !== opsRequestSerial || session !== adminSessionGeneration) return;
     errorBox.textContent = `加载失败（保留上次数据）：${formatApiError(err)}`;
     setVisible(errorBox, true);
   }
 }
 
-async function loadOpsHistory(kind, cursor, pushCursor = true) {
-  if (cursor === null && pushCursor === false) {
-    if (opsHistoryCursors.length > 1) {
-      opsHistoryCursors.splice(1);
-    } else if (opsHistoryCursors.length === 0) {
-      opsHistoryCursors.push(null);
-    }
-  } else if (cursor === null) {
-    opsHistoryCursors.length = 0;
-    opsHistoryCursors.push(null);
-    opsHistoryNextCursor = null;
-  } else if (pushCursor) {
-    opsHistoryCursors.push(cursor);
+function planOpsHistoryCursors(cursor, pushCursor) {
+  const nextCursors = opsHistoryCursors.slice();
+  if (pushCursor) {
+    nextCursors.push(cursor);
+    return nextCursors;
   }
-  const data = await api.getOpsHistory({ kind, limit: 20, ...(cursor ? { cursor } : {}) });
-  el("ops-history-json").textContent = JSON.stringify(data, null, 2);
-  opsHistoryNextCursor = data.next_cursor || null;
-  el("ops-history-prev-btn").disabled = opsHistoryCursors.length <= 1;
-  el("ops-history-next-btn").disabled = !opsHistoryNextCursor;
-  if (kind === "command") el("ops-commands-json").textContent = JSON.stringify(data, null, 2);
+  // 不推栈：cursor 为 null 表示回到第一页，否则是上一页
+  if (cursor === null) {
+    nextCursors.length = 0;
+    nextCursors.push(null);
+    return nextCursors;
+  }
+  if (nextCursors.length > 1) nextCursors.pop();
+  return nextCursors;
+}
+
+async function loadOpsHistory(kind, cursor, pushCursor = true) {
+  const serial = ++opsHistoryRequestSerial;
+  const session = adminSessionGeneration;
+  const targetKind = kind || opsHistoryKind;
+  const nextCursors = planOpsHistoryCursors(cursor, pushCursor);
+  opsHistoryBusy = true;
+  try {
+    const data = await api.getOpsHistory({ kind: targetKind, limit: 20, ...(cursor ? { cursor } : {}) });
+    // 只有仍是最新请求、且属于当前登录会话时才一次性提交
+    if (serial !== opsHistoryRequestSerial || session !== adminSessionGeneration) return;
+    opsHistoryKind = targetKind;
+    opsHistoryCursors.length = 0;
+    opsHistoryCursors.push(...nextCursors);
+    opsHistoryNextCursor = data.next_cursor || null;
+    el("ops-history-json").textContent = JSON.stringify(data, null, 2);
+    el("ops-history-prev-btn").disabled = opsHistoryCursors.length <= 1;
+    el("ops-history-next-btn").disabled = !opsHistoryNextCursor;
+    if (targetKind === "command") el("ops-commands-json").textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    if (serial !== opsHistoryRequestSerial || session !== adminSessionGeneration) return;
+    // 失败保留原类别/数据/按钮/游标，错误单独提示
+    const kindSelect = el("ops-history-kind");
+    if (kindSelect) kindSelect.value = opsHistoryKind;
+    showToast(`运维历史加载失败（保留上次数据）：${formatApiError(err)}`, "error");
+  } finally {
+    if (serial === opsHistoryRequestSerial) opsHistoryBusy = false;
+  }
 }
 
 async function submitOpsCommand(event) {
@@ -1957,6 +2043,8 @@ async function submitOpsCommand(event) {
   } catch {
     return showToast("params 必须是合法 JSON", "error");
   }
+  const session = adminSessionGeneration;
+  const pollGen = opsCommandPollGeneration;
   const commandId = generateCommandId();
   try {
     const result = await api.submitOpsCommand({
@@ -1967,30 +2055,40 @@ async function submitOpsCommand(event) {
       reason,
       confirmed: true,
     });
+    if (session !== adminSessionGeneration || pollGen !== opsCommandPollGeneration) return;
     showToast(`命令已提交：${result.command_id}`);
     el("ops-command-confirm").checked = false;
-    void pollOpsCommand(result.command_id, 0);
+    void pollOpsCommand(result.command_id, 0, pollGen, session);
     void loadOpsStatus();
   } catch (err) {
+    if (session !== adminSessionGeneration || pollGen !== opsCommandPollGeneration) return;
     showToast(formatApiError(err), "error");
   }
 }
 
-async function pollOpsCommand(commandId, attempts) {
+async function pollOpsCommand(commandId, attempts, generation = opsCommandPollGeneration, session = adminSessionGeneration) {
+  if (session !== adminSessionGeneration || generation !== opsCommandPollGeneration) return;
   if (attempts >= 30) {
     showToast("命令仍在执行，已停止轮询；可稍后在历史记录查看结果", "error");
     return;
   }
   try {
     const result = await api.getOpsCommand(commandId);
+    if (session !== adminSessionGeneration || generation !== opsCommandPollGeneration) return;
     if (result.status === "pending" || result.status === "running") {
-      setTimeout(() => void pollOpsCommand(commandId, attempts + 1), 2000);
+      setTimeout(() => void pollOpsCommand(commandId, attempts + 1, generation, session), 2000);
       return;
     }
     showToast(`命令 ${commandId}：${result.status}`);
     void loadOpsStatus();
-  } catch {
-    setTimeout(() => void pollOpsCommand(commandId, attempts + 1), 2000);
+  } catch (err) {
+    if (session !== adminSessionGeneration || generation !== opsCommandPollGeneration) return;
+    if (err && (err.status === 401 || err.status === 403)) {
+      stopOpsPolling();
+      showLoginView(formatApiError(err));
+      return;
+    }
+    setTimeout(() => void pollOpsCommand(commandId, attempts + 1, generation, session), 2000);
   }
 }
 

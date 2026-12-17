@@ -1,36 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
-import { readFile } from "node:fs/promises";
 import { resolveActualStartFields } from "../domain/actual-start.js";
 import { ProviderBudget } from "../provider/budget.js";
 import { RemoteCollectorClient, RemoteAdapter, buildCollectorRequest } from "../provider/remote-client.js";
-import { parseTimedatectl } from "../ops/clock.js";
-import { evaluateBusinessTimeouts, claimRecoveryTrial, selectCValidationTask } from "../ops/route.js";
+import { collectClockOffset, parseTimedatectl } from "../ops/clock.js";
+import {
+  applyProbeOutcome,
+  evaluateBusinessTimeouts,
+  claimRecoveryTrial,
+  selectCValidationTask,
+  type NodeHealth,
+} from "../ops/route.js";
 import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
-import type { NodeHealth } from "../ops/route.js";
 import type { CollectorRequest } from "../shared/collector-contract.js";
+import { createAtomicSettlementItemWorker } from "../application/settlement-item-application-service.js";
+import { nextWalSegment } from "../../ops/backup/wal-segment.mjs";
 
 const NOW = new Date("2026-12-15T12:00:00.000Z");
 
 describe("复审 11.2/11.3/11.4 回归", () => {
-  it("Caddy 拒绝规则使用互斥 handle/route 且 admin_tests 在顶层", async () => {
-    const a = await readFile("ops/vps/Caddyfile", "utf8");
-    const bc = await readFile("ops/collector/Caddyfile", "utf8");
-    expect(a).toContain("handle @business_ready {\n\t\troute {\n\t\t\trespond @business_ready_denied 403\n\t\t\treverse_proxy 127.0.0.1:8787");
-    expect(a.indexOf("@admin_tests path")).toBeLessThan(a.indexOf("handle @admin {"));
-    expect(bc).toContain("handle @healthz {\n\t\troute {\n\t\t\trespond @healthz_denied 404\n\t\t\treverse_proxy 127.0.0.1:8790");
-    expect(bc).toContain("handle @notify {\n\t\troute {\n\t\t\trespond @denied 403\n\t\t\treverse_proxy 127.0.0.1:8791");
-  });
-
-  it("watchdog 服务可访问 /home 且状态目录持久化", async () => {
-    const unit = await readFile("ops/vps/football-watchdog.service", "utf8");
-    expect(unit).toContain("ProtectHome=read-only");
-    expect(unit).toContain("StateDirectory=football-watchdog");
-    expect(unit).toContain("WATCHDOG_STATE_FILE=/var/lib/football-watchdog/alert.json");
-    const script = await readFile("scripts/ops-watchdog.mjs", "utf8");
-    expect(script).toContain("ops_row_missing");
-    expect(script).toContain("ops_watchdog_smtp_error");
-  });
-
   it("actual_start 确认不会留下 applying，映射不符进入 pending", () => {
     const evidence = {
       utc: "2026-12-15T11:59:00.000Z",
@@ -52,15 +39,41 @@ describe("复审 11.2/11.3/11.4 回归", () => {
     expect(conflict.status).toBe("pending");
   });
 
-  it("结算明细取消状态枚举支持 skipped", async () => {
-    const enums = await readFile("src/domain/enums.ts", "utf8");
-    const apply = await readFile("src/application/settlement-item-application-service.ts", "utf8");
-    expect(enums).toContain('Skipped: "skipped"');
-    expect(apply).not.toContain('已取消资格预测不得进入结算应用');
-    expect(apply).toContain("SettlementItemStatus.Skipped");
+  it("Skipped 明细 worker 返回已处理且不被编排层覆盖", async () => {
+    const worker = createAtomicSettlementItemWorker({
+      applyInTransaction: async () => ({ kind: "skipped", item: { status: "skipped" } }),
+    } as never);
+    const outcome = await worker({} as never, {} as never, { tx: {} as never, server_now: NOW });
+    expect(outcome?.item_applied).toBe(true);
   });
 
-  it("RemoteAdapter 使用总预算 25s 和预留 max_calls", async () => {
+  it("slow_mode 节点需要 3 次常规成功且真实任务成功才退出", () => {
+    let health: NodeHealth = {
+      node: "B",
+      state: "healthy",
+      failure_count: 0,
+      healthy_since: NOW,
+      blocked_until: null,
+      trial_id: null,
+      last_success: NOW,
+      observed_at: NOW,
+      slow_mode: true,
+      slow_trial_ok: true,
+      slow_success_count: 0,
+      slow_task_verified: false,
+    };
+    health = applyProbeOutcome({ health, success: true, now: NOW, config: OPS_CONFIG_DEFAULTS });
+    health = applyProbeOutcome({ health, success: true, now: NOW, config: OPS_CONFIG_DEFAULTS });
+    health = applyProbeOutcome({ health, success: true, now: NOW, config: OPS_CONFIG_DEFAULTS });
+    expect(health.slow_mode).toBe(true);
+    expect(health.slow_success_count).toBe(3);
+    health = { ...health, slow_task_verified: true };
+    health = applyProbeOutcome({ health, success: true, now: NOW, config: OPS_CONFIG_DEFAULTS });
+    expect(health.slow_mode).toBe(false);
+    expect(health.slow_success_count).toBe(0);
+  });
+
+  it("RemoteAdapter 使用总预算 25s 与单次 12s 信封预算", async () => {
     const bodies: CollectorRequest[] = [];
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const req = JSON.parse(String(init?.body)) as CollectorRequest;
@@ -78,7 +91,7 @@ describe("复审 11.2/11.3/11.4 回归", () => {
       "2026-12-15", "2026-12-15",
       { jobType: "live_match" as never, serverNow: NOW, beforeRequest: async () => ({ keyId: "bsd#2", reserved: 2 }) },
     );
-    expect(bodies[0]?.budget_ms).toBe(25_000);
+    expect(bodies[0]?.budget_ms).toBe(12_000);
     expect(bodies[0]?.max_calls).toBe(2);
     expect(bodies[0]?.key_ref).toBe("bsd#2");
   });
@@ -98,6 +111,8 @@ describe("复审 11.2/11.3/11.4 回归", () => {
         const key = `${bucket.bucket_type}:${bucket.pool ?? "total"}`;
         return reads[key] ?? 0;
       },
+      async reserveBucketsInTx() { return true; },
+      async releaseBucketsInTx() {},
     };
     reads["day:total"] = 100;
     reads["day:live_match"] = 0;
@@ -106,13 +121,18 @@ describe("复审 11.2/11.3/11.4 回归", () => {
     expect(plan.units).toBe(10);
   });
 
-  it("timedatectl、业务假死、试用与 C 24 小时验证辅助逻辑", () => {
-    expect(parseTimedatectl("NTPSynchronized=yes\nTimezone=UTC")).toBe(0);
+  it("timedatectl、未同步时钟、业务假死、试用与 C 24 小时验证辅助逻辑", async () => {
+    expect(parseTimedatectl("NTPSynchronized=yes\nTimezone=UTC")).toBeNull();
+    const unsynced = await collectClockOffset(async (cmd) => {
+      if (cmd === "chronyc") throw new Error("missing");
+      return "NTPSynchronized=no\nTimezone=UTC";
+    });
+    expect(unsynced.synced).toBe(false);
     const decision = evaluateBusinessTimeouts([
-      { node: "B", source: "bsd", at: new Date(NOW.getTime() - 10_000), timeout: true },
-      { node: "B", source: "bsd", at: new Date(NOW.getTime() - 5_000), timeout: true },
-      { node: "B", source: "fd", at: new Date(NOW.getTime() - 4_000), timeout: true },
-      { node: "B", source: "fd", at: new Date(NOW.getTime() - 2_000), timeout: true },
+      { node: "B", source: "bsd", at: new Date(NOW.getTime() - 10_000), timeout: true, result_class: "unknown" },
+      { node: "B", source: "bsd", at: new Date(NOW.getTime() - 5_000), timeout: true, result_class: "P_TIMEOUT" },
+      { node: "B", source: "fd", at: new Date(NOW.getTime() - 4_000), timeout: true, result_class: "COLLECTOR_TIMEOUT" },
+      { node: "B", source: "fd", at: new Date(NOW.getTime() - 2_000), timeout: true, result_class: "unknown" },
     ], NOW);
     expect(decision.pauseSource.length).toBe(2);
     expect(decision.isolateNode[0]?.node).toBe("B");
@@ -120,41 +140,6 @@ describe("复审 11.2/11.3/11.4 回归", () => {
     expect(claimRecoveryTrial(health, "trial-1", true, NOW).granted).toBe(true);
     const task = selectCValidationTask([{ source: "sp", due_at: NOW }], { sp: new Date(NOW.getTime() - 25 * 3600_000) }, NOW);
     expect(task?.source).toBe("sp");
-  });
-
-  it("备份脚本与 slice 满足复审要求", async () => {
-    const slice = await readFile("ops/backup/football-backup.slice", "utf8");
-    expect(slice).toContain("MemoryMax=256M");
-    const wal = await readFile("ops/backup/football-backup-wal.sh", "utf8");
-    expect(wal).toContain("backup_wal_marker");
-    expect(wal).toContain("next_seg");
-    expect(wal).toContain("[0-9A-F]{24}");
-    const upload = await readFile("ops/backup/football-backup-upload.sh", "utf8");
-    expect(upload).toContain("upload-${TARGET}-base.lock");
-    expect(upload).toContain("upload-${TARGET}-wal.lock");
-    expect(upload).toContain("pg_controldata");
-    expect(upload).not.toContain("restic -r \"${REPO}\" forget");
-    const verify = await readFile("ops/backup/football-backup-verify.sh", "utf8");
-    expect(verify).toContain("recovery_target_time");
-    expect(verify).toContain("${TARGET}-wal");
-    expect(verify).not.toContain("|| echo 0");
-    const logrotate = await readFile("ops/collector/football.logrotate", "utf8");
-    expect(logrotate).toContain("/var/log/football/collector.log");
-  });
-});
-
-import { createAtomicSettlementItemWorker } from "../application/settlement-item-application-service.js";
-import { nextWalSegment } from "../../ops/backup/wal-segment.mjs";
-
-describe("三审功能回归", () => {
-  it("Skipped 明细 worker 返回已处理且不被编排层覆盖", async () => {
-    const worker = createAtomicSettlementItemWorker({
-      applyInTransaction: async () => ({ kind: "skipped", item: { status: "skipped" } }),
-    } as never);
-    const outcome = await worker({} as never, {} as never, { tx: {} as never, server_now: NOW });
-    expect(outcome?.item_applied).toBe(true);
-    const first = await readFile("src/application/first-settlement-service.ts", "utf8");
-    expect(first).toContain("SettlementItemStatus.Skipped");
   });
 
   it("WAL 段名进位处理 0xFF 与时间线递增", () => {

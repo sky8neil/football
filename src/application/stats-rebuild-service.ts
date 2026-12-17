@@ -41,6 +41,7 @@ import {
   type UserSeasonStats,
 } from "../domain/types.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
+import { assertCanonicalEvidenceApplying, type CanonicalEvidenceGuard } from "./canonical-lock.js";
 import type { AppliedSettlementFact } from "./rebuild-service-support.js";
 
 const REBUILD_LEASE_MILLISECONDS = FIXED_CONFIG_V1.JOB_LEASE_MINUTES * 60 * 1000;
@@ -292,6 +293,7 @@ export class RebuildUserStatsService {
   async rebuildUserStats(
     userId: string,
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildUserStatsOutcome> {
     assertValidServerNow(serverNow);
     const lockKey = userStatsRebuildLockKey(userId);
@@ -310,7 +312,7 @@ export class RebuildUserStatsService {
 
     try {
       return await this.repo.withTransaction((tx) =>
-        this.rebuildUserStatsInTransaction(tx, userId, serverNow),
+        this.rebuildUserStatsInTransaction(tx, userId, serverNow, guard),
       );
     } finally {
       await this.repo.jobLocks.release(lockKey, ownerId);
@@ -322,7 +324,9 @@ export class RebuildUserStatsService {
     tx: UnitOfWork,
     userId: string,
     serverNow: Date,
+    guard?: CanonicalEvidenceGuard | null,
   ): Promise<RebuildUserStatsOutcome> {
+    if (guard != null) await assertCanonicalEvidenceApplying(tx, guard);
     assertStatsAggregationPorts(tx);
     const findUserForUpdate = tx.users.findByIdForUpdate;
     const patchUser = tx.users.patchFields;
@@ -370,7 +374,7 @@ export class RebuildUserStatsService {
       facts.map((fact) => [fact.item.prediction_id, fact.match.period_anchor_at as Date] as const),
     );
     const rebuilt = rebuildStatsFromLedger(
-      appliedItems,
+      facts.map((fact) => fact.item),
       levelSeasonByPrediction,
       periodAnchorByPrediction,
     );

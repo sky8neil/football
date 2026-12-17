@@ -17,6 +17,7 @@ import type { ProviderSourceId } from "../provider/sources.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { computeNextPollAt, type MatchPollObservation } from "./match-poll-scheduler.js";
 import { findFixtureForMatch } from "./provider-cross-source.js";
+import { buildChildCollectorContext, runWithCollectorContext } from "./collected-apply.js";
 import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
 import type { ImmediateMatchSync, ImmediateMatchSyncResult } from "./manual-match-control.js";
 
@@ -105,19 +106,38 @@ export function createImmediateMatchSync(
     const fetchWindow = async (
       dateFrom: string,
       dateTo: string,
-    ): Promise<readonly ApiFootballFixture[]> => deps.client.getFixtures({
-      leagueId: league.api_football_league_id,
-      leagueKey: league.league_id,
-      season,
-      seasonId: match.season_id,
-      dateFrom,
-      dateTo,
-      // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
-      jobType: SyncJobType.FutureSchedule,
-      serverNow: now,
-      // 8 秒同步预算：列表请求同样不能叠加 5 秒瞬时重试。
-      disableTransientRetry: true,
-    });
+    ): Promise<readonly ApiFootballFixture[]> => runWithCollectorContext(
+      buildChildCollectorContext({
+        consumer: "fixture_sync",
+        jobType: SyncJobType.FutureSchedule,
+        seasonId: match.season_id,
+        syncContext: {
+          season_id: match.season_id,
+          window: {
+            mode: "date_range",
+            league_id: league.league_id,
+            from: dateFrom,
+            to: dateTo,
+          },
+          target_match_ids: [match.match_id],
+          filter_mode: "non_replayable",
+          source_purpose: "manual_sync",
+        },
+      }),
+      () => deps.client.getFixtures({
+        leagueId: league.api_football_league_id,
+        leagueKey: league.league_id,
+        season,
+        seasonId: match.season_id,
+        dateFrom,
+        dateTo,
+        // 使用赛程权威源（bsd/fd）而不是 result 主源（5dollar），否则状态接管会被忽略。
+        jobType: SyncJobType.FutureSchedule,
+        serverNow: now,
+        // 8 秒同步预算：列表请求同样不能叠加 5 秒瞬时重试。
+        disableTransientRetry: true,
+      }),
+    );
 
     let raw: ApiFootballFixture | undefined;
 
@@ -128,13 +148,30 @@ export function createImmediateMatchSync(
     const bsdMapping = matchMappings.find((mapping) => mapping.provider === Provider.Bsd);
     if (bsdMapping !== undefined && deps.client.getFixtureBySourceId !== undefined) {
       try {
-        const single = await deps.client.getFixtureBySourceId(
-          "bsd",
-          bsdMapping.provider_match_id,
-          match.league_id,
-          match.season_id,
-          now,
-          { disableTransientRetry: true },
+        const single = await runWithCollectorContext(
+          buildChildCollectorContext({
+            consumer: "fixture_sync",
+            jobType: SyncJobType.PostFinishVerify,
+            seasonId: match.season_id,
+            syncContext: {
+              season_id: match.season_id,
+              window: {
+                mode: "date_range",
+                league_id: league.league_id,
+              },
+              target_match_ids: [match.match_id],
+              filter_mode: "non_replayable",
+              source_purpose: "manual_sync",
+            },
+          }),
+          () => deps.client.getFixtureBySourceId!(
+            "bsd",
+            bsdMapping.provider_match_id,
+            match.league_id,
+            match.season_id,
+            now,
+            { disableTransientRetry: true },
+          ),
         );
         if (single !== null) raw = await resolveFixture([single]);
       } catch (error) {

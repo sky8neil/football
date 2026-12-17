@@ -1,4 +1,5 @@
 import { targetProviderSeasonRef, SUPPORTED_LEAGUES } from "../domain/config.js";
+import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import type { ApiFootballFixturesQuery, ApiFootballSeasonFixturesQuery, ApiFootballTeamQuery, ProviderHttpClient as LegacyProviderHttpClient } from "./http.js";
 import { ApiFootballClient, ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
@@ -11,12 +12,14 @@ import { SportApiAdapter } from "./sportapi-adapter.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
 import type { ProviderResponseMetadata } from "./transport.js";
 import { FetchProviderHttpClient, parseResetHeader } from "./transport.js";
-import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob } from "./budget.js";
-import { KeyPool, InMemoryProviderKeyStateStore, type ProviderKeyStateStore } from "./key-pool.js";
+import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob, type ProviderUsageBucket } from "./budget.js";
+import { quotaSettlementPlan } from "./collector-ledger.js";
+import { KeyPool, InMemoryProviderKeyStateStore, ProviderStatePersistenceError, type ProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore, type ProviderLeagueState, type ProviderLeagueStateStore } from "./league-state.js";
 import { SyncJobType } from "../domain/enums.js";
 import { planRequests } from "./strategy.js";
 import { RemoteAdapter, type RemoteCollectorClient } from "./remote-client.js";
+import { newUuid } from "../domain/ids.js";
 
 export interface ProviderRegistryClient {
   getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
@@ -50,19 +53,25 @@ export interface ProviderRegistryOptions {
   sleepImpl?: (ms: number) => Promise<void>;
   /** 远程模式采集客户端；仅 remote sources 使用。 */
   remoteClient?: RemoteCollectorClient;
+  /** 收到响应时的时钟：冷却与冷却截止时间按接收时刻计算，不用任务开始时间。 */
+  now?: () => Date;
+  /** 恢复或持久化重试延迟（毫秒，默认 5000）。 */
+  recoveryRetryDelayMs?: number;
 }
 
 class PooledProviderHttpClient implements ProviderHttpClient {
   private selectedKeyId: string;
   private retrySelector: ((excluded: readonly string[]) => Promise<string | null>) | undefined;
-  private context: { jobType: ProviderBudgetJob; serverNow: Date } | undefined;
+  private context: { jobType: ProviderBudgetJob; serverNow: Date; windowEndsAt?: Date; reservedAtWallMs: number } | undefined;
 
   constructor(
     private readonly source: ProviderSource,
     private readonly clients: Map<string, FetchProviderHttpClient>,
     private readonly pool: KeyPool,
+    private readonly nowFn: () => Date,
     private readonly log?: (entry: Record<string, unknown>) => void,
     private readonly beforeSend?: () => Promise<void>,
+    private readonly hasCustomNow = false,
   ) {
     this.selectedKeyId = source.api_keys[0]!.key_id;
   }
@@ -71,8 +80,12 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     jobType: ProviderBudgetJob,
     serverNow: Date,
     selectRetryKey: (excluded: readonly string[]) => Promise<string | null>,
+    windowEndsAt?: Date,
   ): void {
-    this.context = { jobType, serverNow };
+    const reservedAtWallMs = Date.now();
+    this.context = windowEndsAt === undefined
+      ? { jobType, serverNow, reservedAtWallMs }
+      : { jobType, serverNow, windowEndsAt, reservedAtWallMs };
     this.retrySelector = selectRetryKey;
   }
 
@@ -88,23 +101,39 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     return (await this.getJsonResponse(path, query, undefined, options)).data;
   }
 
+  private responseNow(): Date {
+    if (this.hasCustomNow) return this.nowFn();
+    if (this.context !== undefined && Math.abs(this.context.reservedAtWallMs - this.context.serverNow.getTime()) >= 5 * 60_000) {
+      const elapsed = Math.max(0, Date.now() - this.context.reservedAtWallMs);
+      return new Date(this.context.serverNow.getTime() + (elapsed < 20 ? 0 : elapsed));
+    }
+    return this.nowFn();
+  }
+
   async getJsonResponse(
     path: string,
     query: Record<string, string>,
     headers?: Record<string, string>,
     options?: ProviderHttpRequestOptions,
   ): Promise<ProviderHttpResponse> {
+    if (this.pool.isPersistencePaused()) {
+      throw new ProviderStatePersistenceError("provider key pool paused due to persistence outage", {
+        sourceId: this.source.source_id,
+      });
+    }
     const firstKey = this.selectedKeyId;
+    const firstHandleId = newUuid();
     try {
-      const response = await this.request(firstKey, path, query, headers, options);
-      const now = this.context?.serverNow ?? new Date();
-      if (!await this.enforceSpMonthQuota(firstKey, response, now)) {
-        await this.pool.markSuccess(firstKey, now);
+      const response = await this.request(firstKey, firstHandleId, path, query, headers, options);
+      const now = this.responseNow();
+      if (!await this.enforceSpMonthQuota(firstKey, response, now, firstHandleId)) {
+        await this.pool.markSuccess(firstKey, now, firstHandleId);
       }
       return response;
     } catch (error) {
+      if (error instanceof ProviderStatePersistenceError || error instanceof ProviderBudgetDeniedError) throw error;
       if (!(error instanceof ProviderDataError)) {
-        const failureNow = this.context?.serverNow ?? new Date();
+        const failureNow = this.responseNow();
         const status = providerErrorStatus(error);
         const resetAt = error instanceof ProviderQuotaExceededError
           ? quotaResetAt(this.source.source_id, failureNow, error)
@@ -112,28 +141,33 @@ class PooledProviderHttpClient implements ProviderHttpClient {
         const code = error instanceof ProviderQuotaExceededError || error instanceof ProviderHttpError
           ? (error.providerCode ?? (status ? String(status) : null))
           : (status ? String(status) : null);
-        await this.pool.markFailure(firstKey, status, code, failureNow, resetAt);
+        await this.pool.markFailure(firstKey, status, code, failureNow, resetAt, firstHandleId);
+      }
+      if (this.pool.isPersistencePaused()) {
+        throw error;
       }
       if (!isRetryable(error) || this.retrySelector === undefined) throw error;
       const secondKey = await this.retrySelector([firstKey]);
       if (secondKey === null) throw error;
       const retryMetaStatus = providerErrorStatus(error);
       this.log?.({ event: "provider_key_failover", source_id: this.source.source_id, from_key_id: firstKey, to_key_id: secondKey, status: retryMetaStatus });
+      const secondHandleId = newUuid();
       try {
         // 传输层重试已在首把 Key 上消耗过一次；failover 到第二把 Key 时不再叠加 5 秒重试，
         // 避免多 Key 源把最坏耗时放大到 4 次请求、超掉 45 秒 tick 预算。
-        const response = await this.request(secondKey, path, query, headers, {
+        const response = await this.request(secondKey, secondHandleId, path, query, headers, {
           ...options,
           disableTransientRetry: true,
         });
-        const retryNow = this.context?.serverNow ?? new Date();
-        if (!await this.enforceSpMonthQuota(secondKey, response, retryNow)) {
-          await this.pool.markSuccess(secondKey, retryNow);
+        const retryNow = this.responseNow();
+        if (!await this.enforceSpMonthQuota(secondKey, response, retryNow, secondHandleId)) {
+          await this.pool.markSuccess(secondKey, retryNow, secondHandleId);
         }
         return response;
       } catch (retryError) {
+        if (retryError instanceof ProviderStatePersistenceError || retryError instanceof ProviderBudgetDeniedError) throw retryError;
         if (!(retryError instanceof ProviderDataError)) {
-          const retryNow = this.context?.serverNow ?? new Date();
+          const retryNow = this.responseNow();
           const retryStatus = providerErrorStatus(retryError);
           const retryResetAt = retryError instanceof ProviderQuotaExceededError
             ? quotaResetAt(this.source.source_id, retryNow, retryError)
@@ -141,20 +175,24 @@ class PooledProviderHttpClient implements ProviderHttpClient {
           const retryCode = retryError instanceof ProviderQuotaExceededError || retryError instanceof ProviderHttpError
             ? (retryError.providerCode ?? (retryStatus ? String(retryStatus) : null))
             : (retryStatus ? String(retryStatus) : null);
-          await this.pool.markFailure(secondKey, retryStatus, retryCode, retryNow, retryResetAt);
+          await this.pool.markFailure(secondKey, retryStatus, retryCode, retryNow, retryResetAt, secondHandleId);
         }
         throw retryError;
+      } finally {
+        this.pool.endDispatch(secondKey, secondHandleId);
       }
+    } finally {
+      this.pool.endDispatch(firstKey, firstHandleId);
     }
   }
 
-  private async enforceSpMonthQuota(keyId: string, response: ProviderHttpResponse, now: Date): Promise<boolean> {
+  private async enforceSpMonthQuota(keyId: string, response: ProviderHttpResponse, now: Date, handleId?: string): Promise<boolean> {
     if (this.source.source_id !== "sp") return false;
     const raw = response.headers.get("x-ratelimit-month-remaining");
     if (raw === null || !Number.isFinite(Number(raw)) || Number(raw) > 0) return false;
     const header = response.headers.get("x-ratelimit-month-reset");
     const resetAt = parseResetHeader("x-ratelimit-month-reset", header ?? "") ?? monthStartAfter(now);
-    await this.pool.markFailure(keyId, 429, "month_remaining_0", now, resetAt);
+    await this.pool.markFailure(keyId, 429, "month_remaining_0", now, resetAt, handleId);
     this.log?.({
       event: "provider_source_month_exhausted",
       source_id: "sp",
@@ -167,6 +205,7 @@ class PooledProviderHttpClient implements ProviderHttpClient {
 
   private async request(
     keyId: string,
+    handleId: string,
     path: string,
     query: Record<string, string>,
     headers?: Record<string, string>,
@@ -174,7 +213,16 @@ class PooledProviderHttpClient implements ProviderHttpClient {
   ): Promise<ProviderHttpResponse> {
     const client = this.clients.get(keyId);
     if (client === undefined) throw new Error("provider key client is not configured");
+    await this.pool.observeDispatch(keyId, handleId);
     await this.beforeSend?.();
+    if (this.context?.windowEndsAt !== undefined) {
+      const checkMs = this.hasCustomNow || Math.abs(this.context.reservedAtWallMs - this.context.serverNow.getTime()) < 5 * 60_000
+        ? this.nowFn().getTime()
+        : this.context.serverNow.getTime() + Math.max(0, Date.now() - this.context.reservedAtWallMs);
+      if (checkMs >= this.context.windowEndsAt.getTime()) {
+        throw new ProviderBudgetDeferredError("quota_window_crossed", this.context.windowEndsAt);
+      }
+    }
     return client.getJsonResponse(path, query, headers, options);
   }
 }
@@ -233,6 +281,7 @@ export class ProviderRegistry {
   private readonly lastRequestsByJob = new Map<string, number>();
   private readonly legacyClient: ApiFootballClient | undefined;
   private readonly budget: ProviderBudget | undefined;
+  private readonly remoteClient: RemoteCollectorClient | undefined;
   private readonly providerConfig: ProviderSourcesConfig;
   private readonly log: ((entry: Record<string, unknown>) => void) | undefined;
   private readonly lastRequests = new Map<string, ProviderLastRequest>();
@@ -265,9 +314,16 @@ export class ProviderRegistry {
     at: Date;
   }>();
 
+  private readonly nowOption: (() => Date) | undefined;
+  private readonly recoveryRetryDelayMs: number;
+  private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
   constructor(options: ProviderRegistryOptions) {
+    this.nowOption = options.now;
+    this.recoveryRetryDelayMs = Math.max(10, options.recoveryRetryDelayMs ?? 5_000);
     this.legacyClient = options.legacyClient;
     this.budget = options.budget;
+    this.remoteClient = options.remoteClient;
     this.providerConfig = options.config;
     this.log = options.log;
     this.syncProfile = options.config.sync_profile;
@@ -276,7 +332,7 @@ export class ProviderRegistry {
     const keyStateStore = options.keyStateStore ?? new InMemoryProviderKeyStateStore();
     for (const source of options.config.sources) {
       this.sources.set(source.source_id, source);
-      const pool = new KeyPool(source, keyStateStore, this.log);
+      const pool = new KeyPool(source, keyStateStore, this.log, { retryDelayMs: this.recoveryRetryDelayMs });
       this.pools.set(source.source_id, pool);
       let adapter: ProviderAdapter;
       if (source.remote === true) {
@@ -303,7 +359,15 @@ export class ProviderRegistry {
             }),
           }));
         }
-        const http = new PooledProviderHttpClient(source, transports, pool, this.log, () => this.waitForSourceGap(source.source_id));
+        const http = new PooledProviderHttpClient(
+          source,
+          transports,
+          pool,
+          () => this.nowOption?.() ?? new Date(),
+          this.log,
+          () => this.waitForSourceGap(source.source_id),
+          options.now !== undefined,
+        );
         this.httpBySource.set(source.source_id, http);
         adapter = adapterForSource(source, http, this.log, (remaining, resetAt, now) => {
           this.budget?.observeRemoteQuota("of", remaining, resetAt, now);
@@ -320,6 +384,40 @@ export class ProviderRegistry {
         this.sourceLeagues.set(league.league_id, entries);
       }
     }
+    if (options.remoteClient !== undefined && this.budget !== undefined) {
+      this.runStartupQuotaRecovery(0);
+    }
+  }
+
+  private runStartupQuotaRecovery(attempt: number): void {
+    const remoteClient = this.remoteClient;
+    const budget = this.budget;
+    if (remoteClient === undefined || budget === undefined) return;
+    void remoteClient.recoverUnsettledQuota(async (tx, buckets, units) => {
+      if (!Array.isArray(buckets) || units <= 0) return;
+      await budget.releaseBucketsInTx(tx, buckets as readonly ProviderUsageBucket[], units);
+    }).catch((error) => {
+      this.log?.({
+        level: "error",
+        event: "collector_quota_recovery_failed",
+        diag_code: "DIAG_COLLECTOR_QUOTA_RECOVERY_FAILED",
+        attempt,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      if (attempt >= 10 || this.recoveryRetryTimer !== null) return;
+      const delay = Math.min(30_000, this.recoveryRetryDelayMs * 2 ** Math.min(4, attempt));
+      const timer = setTimeout(() => {
+        this.recoveryRetryTimer = null;
+        this.runStartupQuotaRecovery(attempt + 1);
+      }, delay);
+      if (typeof timer.unref === "function") timer.unref();
+      this.recoveryRetryTimer = timer;
+    });
+  }
+
+  private isSourcePersistencePaused(sourceId: ProviderSourceId): boolean {
+    return (this.pools.get(sourceId)?.isPersistencePaused() ?? false)
+      || (this.budget?.isSourcePersistencePaused(sourceId) ?? false);
   }
 
   forLeague(leagueId: string): ProviderAdapter | null {
@@ -739,6 +837,10 @@ export class ProviderRegistry {
       }
       return primaryFixtures;
     } catch (error) {
+      if (error instanceof ProviderStatePersistenceError || this.isSourcePersistencePaused(selected.source.source_id)) {
+        // 持久化故障期间禁止换出口重试。
+        throw error;
+      }
       if (explicitSourceId) throw error;
       if (jobType === SyncJobType.StaleRecovery) throw error;
       if (error instanceof ProviderBudgetDeniedError) {
@@ -813,6 +915,9 @@ export class ProviderRegistry {
           }
           return fallbackFixtures;
         } catch (fallbackError) {
+          if (fallbackError instanceof ProviderStatePersistenceError || this.isSourcePersistencePaused(fallback.source.source_id)) {
+            throw fallbackError;
+          }
           const reason = fallbackError instanceof ProviderBudgetDeniedError ? fallbackError.reason : "provider_unavailable";
           this.markSourceUnavailable(jobType, now, fallback.source.source_id, reason, fallbackError);
           unavailable.set(fallback.source.source_id, reason);
@@ -854,77 +959,218 @@ export class ProviderRegistry {
     disableTransientRetry = false,
     remoteMaxUnits = 10,
   ) {
-    type RemoteReservation = { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] };
-    let attempt1: RemoteReservation | undefined;
-    let extra: RemoteReservation | undefined;
-    const releaseUnused = async (reservation: RemoteReservation | undefined, unused: number): Promise<void> => {
-      if (reservation === undefined || unused <= 0) return;
-      await this.budget?.releaseRemote(reservation.buckets, unused);
+    type StoredAttempt = { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[]; keyId: string };
+    const attempts = new Map<string, StoredAttempt>();
+    const settledHandles = new Set<string>();
+    const sourceId = entry.source.source_id;
+    const pool = this.pools.get(sourceId);
+    const cleanupHandleDispatch = (handleId: string): void => {
+      const stored = attempts.get(handleId);
+      if (stored !== undefined) {
+        pool?.endDispatch(stored.keyId, handleId);
+        this.budget?.endSourceDispatch(sourceId, handleId);
+      }
+    };
+    type InitialAttempt = { handleId: string; reserved: number; keyId: string; buckets: import("./budget.js").ProviderUsageBucket[]; windowEndsAt?: Date; reservedAt?: Date };
+    let initialAttempt: InitialAttempt | undefined;
+    const reserveAttempt = async (units: number, allowedKeyRefs?: readonly string[] | null, at?: Date) => {
+      if (this.budget === undefined || pool === undefined) return null;
+      if (pool.isPersistencePaused() || this.isSourcePersistencePaused(sourceId)) {
+        throw new ProviderStatePersistenceError("provider source paused due to persistence outage", { sourceId });
+      }
+      const requested = Math.max(1, Math.min(10, Math.floor(units)));
+      const currentNow = at ?? this.nowOption?.() ?? serverNow;
+      const preferred = await this.budget.candidateKeys(sourceId, currentNow);
+      const rawCandidates = await pool.candidates(currentNow, preferred);
+      const candidates = allowedKeyRefs == null
+        ? rawCandidates
+        : rawCandidates.filter((id) => allowedKeyRefs.includes(id));
+      for (const keyId of candidates) {
+        const plan = await this.budget.remoteReservationPlan(
+          sourceId,
+          jobType,
+          currentNow,
+          keyId,
+          trackLeagueUsage ? entry.league.league_id : undefined,
+          requested,
+        );
+        // R4-12：改派有正余量时按 min(plan.units, requested) 预留，不因小于首次预留数直接拒绝。
+        if (plan.units <= 0) continue;
+        const targetUnits = Math.min(plan.units, requested);
+        const leagueId = trackLeagueUsage ? entry.league.league_id : undefined;
+        const windowEndsAt = this.budget.remoteWindowEndsAt(sourceId, jobType, currentNow);
+        const handleId = newUuid();
+        if (this.remoteClient?.usesLedger() === true) {
+          const buckets = this.budget.bucketsForRemote(sourceId, jobType, currentNow, keyId, leagueId);
+          await this.noteDispatch(sourceId, keyId, handleId);
+          attempts.set(handleId, { reserved: targetUnits, buckets, keyId });
+          return { handleId, keyId, reserved: targetUnits, buckets, windowEndsAt, reservedAt: currentNow };
+        }
+        const decision = await this.budget.acquireRemote(
+          sourceId,
+          jobType,
+          currentNow,
+          keyId,
+          leagueId,
+          targetUnits,
+        );
+        if (!decision.allowed) continue;
+        if (decision.reserved <= 0) {
+          await this.budget.releaseRemote(decision.buckets, decision.reserved);
+          continue;
+        }
+        await this.noteDispatch(sourceId, keyId, handleId);
+        attempts.set(handleId, { reserved: decision.reserved, buckets: decision.buckets, keyId });
+        return { handleId, keyId, reserved: decision.reserved, buckets: decision.buckets, windowEndsAt, reservedAt: currentNow };
+      }
+      return null;
+    };
+    const onAttemptSettled = (handleId: string): void => {
+      cleanupHandleDispatch(handleId);
+      attempts.delete(handleId);
+    };
+    const settleAttempt = async (
+      handleId: string,
+      outcome: { execution: "none" | "started" | "complete" | "unknown"; calls: number | null },
+    ) => {
+      cleanupHandleDispatch(handleId);
+      if (settledHandles.has(handleId)) return;
+      const stored = attempts.get(handleId);
+      if (stored === undefined) return;
+      settledHandles.add(handleId);
+      if (this.remoteClient?.usesLedger() !== true) {
+        const pageKnown = outcome.execution === "none" ? outcome.calls : null;
+        const plan = quotaSettlementPlan(stored.reserved, pageKnown, outcome);
+        if (plan.releaseUnits > 0) await this.budget?.releaseRemote(stored.buckets, plan.releaseUnits);
+      }
+      attempts.delete(handleId);
     };
     return {
       jobType,
       serverNow,
       ...(disableTransientRetry ? { disableTransientRetry: true } : {}),
-      beforeRequest: async () => {
+      beforeRequest: async (route?: { node?: string; allowedKeyRefs?: readonly string[] | null }) => {
+        const requestNow = this.nowOption?.() ?? serverNow;
+        initialAttempt = undefined;
         const keyId = await this.prepareRequest(
           entry.source.source_id,
           jobType,
-          serverNow,
+          requestNow,
           [],
           trackLeagueUsage ? entry.league.league_id : undefined,
-          (value) => { attempt1 = value; },
+          (value) => {
+            attempts.set(value.handleId, { reserved: value.reserved, buckets: value.buckets, keyId: value.keyId });
+            initialAttempt = {
+              handleId: value.handleId,
+              reserved: value.reserved,
+              keyId: value.keyId,
+              buckets: value.buckets,
+              ...(value.windowEndsAt === undefined ? {} : { windowEndsAt: value.windowEndsAt }),
+              ...(value.reservedAt === undefined ? {} : { reservedAt: value.reservedAt }),
+            };
+          },
           remoteMaxUnits,
+          route?.allowedKeyRefs,
         );
-        return { keyId, reserved: attempt1?.reserved ?? remoteMaxUnits };
+        const captured = initialAttempt as InitialAttempt | undefined;
+        if (captured !== undefined) {
+          return {
+            keyId,
+            reserved: captured.reserved,
+            handleId: captured.handleId,
+            buckets: captured.buckets,
+            ...(captured.windowEndsAt === undefined ? {} : { windowEndsAt: captured.windowEndsAt }),
+            ...(captured.reservedAt === undefined ? {} : { reservedAt: captured.reservedAt }),
+          };
+        }
+        return { keyId, reserved: remoteMaxUnits };
       },
       ...(entry.source.remote === true
         ? {
-            reserveExtraAttempt: async () => {
-              if (this.budget === undefined) return false;
-              const sourceId = entry.source.source_id;
-              const pool = this.pools.get(sourceId);
-              if (pool === undefined) return false;
-              const candidates = await pool.candidates(serverNow);
-              const keyId = candidates[0];
-              if (keyId === undefined) return false;
-              const decision = await this.budget.acquireRemote(
-                sourceId,
-                jobType,
-                serverNow,
-                keyId,
-                trackLeagueUsage ? entry.league.league_id : undefined,
-                1,
-              );
-              if (!decision.allowed) return false;
-              extra = {
-                reserved: (extra?.reserved ?? 0) + decision.reserved,
-                buckets: [...(extra?.buckets ?? []), ...decision.buckets],
-              };
-              return true;
-            },
-            onRemoteResult: async (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => {
-              const first = attempt1;
-              const more = extra;
-              attempt1 = undefined;
-              extra = undefined;
-              if (execution === "unknown") {
-                // 第 1 次执行未知时保留预留给对账，只按已知消耗释放第 2 次。
-                if (more !== undefined && calls !== null) {
-                  const consumedByExtra = Math.max(0, calls - (first?.reserved ?? 0));
-                  await releaseUnused(more, Math.max(0, more.reserved - consumedByExtra));
+            reserveAttempt,
+            settleAttempt,
+            onAttemptSettled,
+            ...(this.budget === undefined ? {} : {
+              reserveBucketsInTx: (tx: PostgresQueryFn, buckets: readonly unknown[], units: number) =>
+                this.budget!.reserveBucketsInTx(tx, buckets as readonly ProviderUsageBucket[], units),
+              releaseBucketsInTx: (tx: PostgresQueryFn, buckets: unknown, units: number) =>
+                this.budget!.releaseBucketsInTx(tx, Array.isArray(buckets) ? buckets as ProviderUsageBucket[] : [], units),
+            }),
+            onRemoteResponse: async (observation: {
+              keyId: string | null;
+              handleId?: string | null;
+              status: number;
+              success: boolean;
+              rateLimit?: { remaining: number | null; reset_at: string | null; scope: string | null } | null;
+              errorCode?: string | null;
+              retryAfterMs?: number | null;
+              execution: "none" | "started" | "complete" | "unknown";
+              calls: number | null;
+            }) => {
+              // 冷却按“收到响应”时刻计算；任务开始时间只用于预算窗口。
+              const observedAt = this.nowOption?.() ?? new Date();
+              const keyId = observation.keyId;
+              const handleId = observation.handleId ?? undefined;
+              if (observation.success) {
+                if (keyId !== null && pool !== undefined) await pool.markSuccess(keyId, observedAt, handleId);
+                if (observation.rateLimit !== null && observation.rateLimit !== undefined) {
+                  this.budget?.observeRemoteQuotaSnapshot(sourceId, keyId, observation.rateLimit, observedAt);
                 }
                 return;
               }
-              if (execution === "none") {
-                if (first !== undefined) await this.budget?.releaseRemote(first.buckets, first.reserved);
-                if (more !== undefined) await this.budget?.releaseRemote(more.buckets, more.reserved);
+              const code = observation.errorCode ?? null;
+              if (
+                code === null
+                || code === "COLLECTOR_BUSY"
+                || code === "COLLECTOR_NOT_READY"
+                || code === "COLLECTOR_TIMEOUT"
+                || code === "INVALID_REQUEST"
+                || code === "AUTH_REQUIRED"
+                || code === "ACCESS_DENIED"
+                || code === "PROTOCOL_CONFLICT"
+                || code === "ATTEMPT_CONFLICT"
+                || code === "CURSOR_INVALID"
+                || code === "PAYLOAD_LIMIT"
+                || code === "UNSUPPORTED_CAPABILITY"
+                || code === "COLLECTOR_CONFIG_ERROR"
+                || code === "N_INVALID_ENVELOPE"
+              ) {
                 return;
               }
-              if (calls === null) return;
-              const usedFirst = Math.min(first?.reserved ?? 0, calls);
-              const usedExtra = Math.min(more?.reserved ?? 0, Math.max(0, calls - usedFirst));
-              await releaseUnused(first, (first?.reserved ?? 0) - usedFirst);
-              await releaseUnused(more, (more?.reserved ?? 0) - usedExtra);
+              if (code === "P_RATE_LIMIT") {
+                const resetAt = observation.retryAfterMs !== null && observation.retryAfterMs !== undefined
+                  ? new Date(observedAt.getTime() + observation.retryAfterMs)
+                  : new Date(observedAt.getTime() + 60_000);
+                let persistErr: unknown = null;
+                if (keyId !== null && pool !== undefined) {
+                  try {
+                    await pool.markFailure(keyId, { kind: "rate_limit", resetAt, ...(handleId === undefined ? {} : { handleId }) }, observedAt);
+                  } catch (error) {
+                    persistErr = error;
+                  }
+                }
+                const scope = observation.rateLimit?.scope ?? null;
+                if (scope === "account" || scope === "source") {
+                  try {
+                    await this.budget?.blockSource(sourceId, resetAt, code, keyId ?? undefined, observedAt, handleId);
+                  } catch (error) {
+                    if (persistErr === null) persistErr = error;
+                  }
+                }
+                if (persistErr !== null) throw persistErr;
+                return;
+              }
+              if (code === "P_UNAUTHORIZED") {
+                if (keyId !== null && pool !== undefined) {
+                  await pool.markFailure(keyId, { kind: "unauthorized", ...(handleId === undefined ? {} : { handleId }) }, observedAt);
+                }
+                return;
+              }
+              if (code === "P_SERVER_ERROR" || code === "P_TIMEOUT") {
+                if (keyId !== null && pool !== undefined) {
+                  await pool.markFailure(keyId, { kind: "server_error", ...(handleId === undefined ? {} : { handleId }) }, observedAt);
+                }
+              }
             },
           }
         : {}),
@@ -948,27 +1194,41 @@ export class ProviderRegistry {
     now: Date,
     excluded: readonly string[] = [],
     leagueId?: string,
-    onRemoteReservation?: (reservation: { reserved: number; buckets: import("./budget.js").ProviderUsageBucket[] }) => void,
+    onRemoteReservation?: (reservation: { handleId: string; keyId: string; reserved: number; buckets: import("./budget.js").ProviderUsageBucket[]; windowEndsAt?: Date; reservedAt?: Date }) => void,
     remoteMaxUnits = 10,
+    allowedKeyRefs?: readonly string[] | null,
   ): Promise<string> {
     const pool = this.pools.get(sourceId)!;
+    if (pool.isPersistencePaused() || this.isSourcePersistencePaused(sourceId)) {
+      throw new ProviderStatePersistenceError("provider source paused due to persistence outage", { sourceId });
+    }
     const http = this.httpBySource.get(sourceId);
-    http?.setContext(jobType, now, (retryExcluded) => this.chooseKey(sourceId, jobType, now, retryExcluded, leagueId));
+    const localWindowEnd = this.budget?.remoteWindowEndsAt(sourceId, jobType, now);
+    http?.setContext(
+      jobType,
+      now,
+      (retryExcluded) => this.chooseKey(sourceId, jobType, this.nowOption?.() ?? now, retryExcluded, leagueId),
+      localWindowEnd,
+    );
     if (this.sources.get(sourceId)?.remote === true) {
       const preferred = this.budget
         ? await this.budget.candidateKeys(sourceId, now, excluded)
         : (this.sources.get(sourceId)?.api_keys.map((key) => key.key_id).filter((id) => !excluded.includes(id)) ?? []);
-      const candidates = (await pool.candidates(now, preferred)).filter((id) => !excluded.includes(id));
+      const rawCandidates = (await pool.candidates(now, preferred)).filter((id) => !excluded.includes(id));
+      const candidates = allowedKeyRefs == null
+        ? rawCandidates
+        : rawCandidates.filter((id) => allowedKeyRefs.includes(id));
       if (candidates.length === 0) {
         const recoveryAt = await pool.nextRecoveryAt(now);
         if (recoveryAt !== null) throw new ProviderBudgetDeferredError("provider_cooldown", recoveryAt);
-        throw new ProviderBudgetDeniedError("provider_cooldown");
+        throw new ProviderBudgetDeferredError("provider_key_unavailable", new Date(now.getTime() + 60_000));
       }
       let lastReason = "provider_cooldown";
       let lastRetryAt: Date | undefined;
       for (const keyId of candidates) {
         if (this.budget === undefined) {
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
+          await this.noteDispatch(sourceId, keyId);
           return keyId;
         }
         const plan = await this.budget.remoteReservationPlan(sourceId, jobType, now, keyId, leagueId, remoteMaxUnits);
@@ -977,9 +1237,19 @@ export class ProviderRegistry {
           lastRetryAt = plan.retry_at;
           continue;
         }
+        const windowEndsAt = this.budget.remoteWindowEndsAt(sourceId, jobType, now);
+        const handleId = newUuid();
+        if (this.remoteClient?.usesLedger() === true) {
+          const buckets = this.budget.bucketsForRemote(sourceId, jobType, now, keyId, leagueId);
+          await this.noteDispatch(sourceId, keyId, handleId);
+          onRemoteReservation?.({ handleId, keyId, reserved: plan.units, buckets, windowEndsAt, reservedAt: now });
+          this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
+          return keyId;
+        }
         const decision = await this.budget.acquireRemote(sourceId, jobType, now, keyId, leagueId, plan.units);
         if (decision.allowed) {
-          onRemoteReservation?.({ reserved: decision.reserved, buckets: decision.buckets });
+          await this.noteDispatch(sourceId, keyId, handleId);
+          onRemoteReservation?.({ handleId, keyId, reserved: decision.reserved, buckets: decision.buckets, windowEndsAt, reservedAt: now });
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
           return keyId;
         }
@@ -987,7 +1257,7 @@ export class ProviderRegistry {
         lastRetryAt = decision.retry_at;
       }
       if (lastRetryAt !== undefined) throw new ProviderBudgetDeferredError(lastReason, lastRetryAt);
-      throw new ProviderBudgetDeniedError(lastReason);
+      throw new ProviderBudgetDeferredError(lastReason, new Date(now.getTime() + 60_000));
     }
     const preferred = this.budget
       ? await this.budget.candidateKeys(sourceId, now, excluded)
@@ -1005,6 +1275,7 @@ export class ProviderRegistry {
       if (decision.allowed) {
         http?.selectKey(keyId);
         this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
+        await this.noteDispatch(sourceId, keyId);
         return keyId;
       }
       lastReason = decision.reason;
@@ -1050,17 +1321,31 @@ export class ProviderRegistry {
         this.log?.({ event: "provider_request", source_id: sourceId, ...this.lastRequests.get(sourceId) });
         return value;
       } catch (error) {
-        if (error instanceof ProviderQuotaExceededError) {
-          const resetAt = quotaResetAt(sourceId, now, error);
+        if (error instanceof ProviderQuotaExceededError && this.sources.get(sourceId)?.remote !== true) {
+          const responseNow = this.nowOption !== undefined
+            ? this.nowOption()
+            : Math.abs(startedAt - now.getTime()) < 5 * 60_000
+              ? new Date()
+              : new Date(now.getTime() + Math.max(0, Date.now() - startedAt));
+          const resetAt = quotaResetAt(sourceId, responseNow, error);
           const keyId = this.activeRequestContext.get(sourceId)?.key_id;
-          this.budget?.pauseSource(sourceId, resetAt, error.providerCode, keyId);
+          await this.budget?.blockSource(sourceId, resetAt, error.providerCode, keyId, responseNow);
         }
         const status = providerErrorStatus(error);
         this.lastRequests.set(sourceId, this.requestInfo(sourceId, status, Date.now() - startedAt, now, error instanceof ProviderHttpError ? error.providerCode : undefined));
         this.log?.({ event: "provider_request", source_id: sourceId, ...this.lastRequests.get(sourceId) });
         throw error;
+      } finally {
+        this.pools.get(sourceId)?.endDispatch();
+        this.budget?.endSourceDispatch(sourceId);
       }
     });
+  }
+
+  /** 派发时同时记下 key 与 source 的版本，供本次尝试的条件更新使用。 */
+  private async noteDispatch(sourceId: ProviderSourceId, keyId: string, handleId?: string): Promise<void> {
+    await this.pools.get(sourceId)?.observeDispatch(keyId, handleId);
+    await this.budget?.observeSourceDispatch(sourceId, handleId);
   }
 
   private async serializeSourceRequest<T>(sourceId: ProviderSourceId, run: () => Promise<T>): Promise<T> {
@@ -1185,8 +1470,7 @@ export class ProviderRegistry {
   private observeProviderResponse(sourceId: ProviderSourceId, keyId: string, metadata: ProviderResponseMetadata): void {
     this.lastResponseMetadata.set(sourceId, metadata);
     this.keyResponseMetadata.set(`${sourceId}:${keyId}`, metadata);
-    const active = this.activeRequestContext.get(sourceId);
-    const now = new Date(active?.now ?? Date.now());
+    const now = this.nowOption?.() ?? new Date();
     const remaining = sourceId === "fd"
       ? parseNumber(metadata.requests_available_minute)
       : sourceId === "bsd"
@@ -1279,7 +1563,7 @@ function quotaResetAt(sourceId: ProviderSourceId, now: Date, error: ProviderQuot
     return midnight;
   }
   if (sourceId === "of") return monthStartAfter(now);
-  return nextMinute(now);
+  return new Date(now.getTime() + 60_000);
 }
 
 export function createProviderRegistry(

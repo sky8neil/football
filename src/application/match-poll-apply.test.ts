@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { MatchLivePhase, ResultSource } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
+import { CanonicalGroupMoved } from "./canonical-lock.js";
 import {
   applyMatchPollSchedule,
   computeManualObservationPollDelayMs,
   hasManualObservationChanged,
+  needsBsdFallbackForMatch,
+  type MatchPollApplyRepository,
   type MatchPollFreeze,
 } from "./match-poll-apply.js";
 
@@ -70,8 +73,20 @@ function makeStubRepo(match: Match) {
   const update = vi.fn(async (next: Match) => {
     stored = next;
   });
+  const matches = {
+    update,
+    patchFields,
+    findById: async () => stored,
+    lockByCanonicalMatchId: async (canonical: string) => {
+      const current = stored.canonical_match_id ?? stored.match_id;
+      return current === canonical ? [stored] : [];
+    },
+  };
   return {
-    repo: { matches: { update, patchFields } },
+    repo: {
+      matches,
+      withTransaction: async <T>(fn: (tx: { matches: typeof matches }) => Promise<T>) => fn({ matches }),
+    },
     patchFields,
     update,
     replace(next: Match) {
@@ -844,12 +859,18 @@ describe("applyMatchPollSchedule", () => {
     expect(restarted.next_poll_at).toEqual(new Date("2026-12-01T21:48:00.000Z"));
 
     let updatedRow = structuredClone(match);
-    const updateOnlyRepo = {
+    const updateOnlyRepo: MatchPollApplyRepository = {
       matches: {
         update: async (next: Match) => {
           updatedRow = next;
         },
+        findById: async () => updatedRow,
+        lockByCanonicalMatchId: async (canonical: string) => {
+          const current = updatedRow.canonical_match_id ?? updatedRow.match_id;
+          return current === canonical ? [updatedRow] : [];
+        },
       },
+      withTransaction: async (fn) => fn(updateOnlyRepo),
     };
     await applyMatchPollSchedule(
       updateOnlyRepo,
@@ -1304,5 +1325,448 @@ describe("applyMatchPollSchedule P0-2 推迟开球时间感知", () => {
       event: "match_kickoff_delayed_observed",
       match_id: match.match_id,
     });
+  });
+});
+
+describe("persistMatchFields canonical 锁内重算", () => {
+  function scheduledMatch(matchId: string, overrides: Partial<Match> = {}): Match {
+    return makeMatch(matchId, {
+      kickoff_at: KICKOFF,
+      match_status: "scheduled",
+      settlement_status: "pending",
+      prediction_closed_at: null,
+      period_anchor_at: null,
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_detected_at: null,
+      settled_at: null,
+      next_poll_at: new Date("2026-12-01T19:57:00.000Z"),
+      ...overrides,
+    });
+  }
+
+  const liveObservation = {
+    match_status: "live" as const,
+    live_phase: MatchLivePhase.FirstHalf,
+    display_minute: 10,
+    live_home_score: 0,
+    live_away_score: 0,
+  };
+
+  it("缺少 canonical 锁时抛出 internalError，即使补丁不含敏感状态字段", async () => {
+    const match = scheduledMatch("00000000-0000-4000-8000-000000000531");
+    const repo: MatchPollApplyRepository = {
+      matches: {
+        update: async () => {},
+        findById: async () => match,
+      },
+    };
+
+    await expect(applyMatchPollSchedule(
+      repo,
+      match,
+      { match_status: "postponed" },
+      NOW,
+      noopFreeze,
+    )).rejects.toMatchObject({ code: "INTERNAL_ERROR", message: "缺少 canonical 比赛锁" });
+  });
+
+  it("canonical 组移动时抛 CanonicalGroupMoved 并按新组重试后写入", async () => {
+    const matchId = "00000000-0000-4000-8000-000000000532";
+    const newCanonical = "00000000-0000-4000-8000-000000000533";
+    let stored = scheduledMatch(matchId);
+    let locks = 0;
+    const matches = {
+      update: async (next: Match) => {
+        stored = next;
+      },
+      patchFields: vi.fn(async (_matchId: string, fields: Partial<Match>) => {
+        stored = { ...stored, ...fields };
+      }),
+      findById: async () => stored,
+      lockByCanonicalMatchId: async (canonical: string) => {
+        locks += 1;
+        if (locks === 1) {
+          stored = { ...stored, canonical_match_id: newCanonical };
+          return [];
+        }
+        return (stored.canonical_match_id ?? stored.match_id) === canonical ? [stored] : [];
+      },
+    };
+    const repo: MatchPollApplyRepository = {
+      matches,
+      withTransaction: async (fn) => fn({ matches }),
+    };
+
+    const result = await applyMatchPollSchedule(
+      repo,
+      scheduledMatch(matchId),
+      { match_status: "postponed" },
+      NOW,
+      noopFreeze,
+    );
+
+    expect(locks).toBe(2);
+    expect(result).toEqual({ next_poll_at: null });
+    expect(stored.canonical_match_id).toBe(newCanonical);
+    expect(stored.next_poll_at).toBeNull();
+    expect(matches.patchFields).toHaveBeenCalledTimes(1);
+  });
+
+  it("canonical 连续移动 3 次后抛出 CanonicalGroupMoved", async () => {
+    const matchId = "00000000-0000-4000-8000-000000000534";
+    let stored = scheduledMatch(matchId);
+    let locks = 0;
+    const matches = {
+      update: async (next: Match) => {
+        stored = next;
+      },
+      findById: async () => stored,
+      lockByCanonicalMatchId: async () => {
+        locks += 1;
+        stored = {
+          ...stored,
+          canonical_match_id: `00000000-0000-4000-8000-00000000053${locks}`,
+        };
+        return [];
+      },
+    };
+    const repo: MatchPollApplyRepository = {
+      matches,
+      withTransaction: async (fn) => fn({ matches }),
+    };
+
+    await expect(applyMatchPollSchedule(
+      repo,
+      stored,
+      { match_status: "postponed" },
+      NOW,
+      noopFreeze,
+    )).rejects.toBeInstanceOf(CanonicalGroupMoved);
+    expect(locks).toBe(3);
+  });
+
+  it("锁内已关闭的 prediction_closed_at 不被后移", async () => {
+    const repo = new InMemoryRepository();
+    const closedAt = new Date("2026-12-01T19:40:00.000Z");
+    const match = scheduledMatch("00000000-0000-4000-8000-000000000535", {
+      prediction_closed_at: closedAt,
+    });
+    await seed(repo, match);
+
+    await applyMatchPollSchedule(
+      repo,
+      { ...match, prediction_closed_at: null },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+
+    expect((await repo.matches.findById(match.match_id))?.prediction_closed_at).toEqual(closedAt);
+  });
+
+  it("已是 live 或已有 live_observed_since 时不覆盖", async () => {
+    const since = new Date("2026-12-01T20:01:00.000Z");
+    const liveRepo = new InMemoryRepository();
+    const liveId = "00000000-0000-4000-8000-000000000536";
+    const liveMatch = scheduledMatch(liveId, {
+      match_status: "live",
+      live_observed_since: since,
+    });
+    await seed(liveRepo, liveMatch);
+    await applyMatchPollSchedule(
+      liveRepo,
+      { ...liveMatch, match_status: "scheduled", live_observed_since: null },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+    expect((await liveRepo.matches.findById(liveId))?.live_observed_since).toEqual(since);
+
+    const nullSinceRepo = new InMemoryRepository();
+    const nullSinceId = "00000000-0000-4000-8000-000000000537";
+    const nullSinceMatch = scheduledMatch(nullSinceId, {
+      match_status: "live",
+      live_observed_since: null,
+    });
+    await seed(nullSinceRepo, nullSinceMatch);
+    await applyMatchPollSchedule(
+      nullSinceRepo,
+      { ...nullSinceMatch, match_status: "scheduled", live_observed_since: null },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+    expect((await nullSinceRepo.matches.findById(nullSinceId))?.live_observed_since ?? null).toBeNull();
+
+    const presetRepo = new InMemoryRepository();
+    const presetId = "00000000-0000-4000-8000-000000000538";
+    const presetMatch = scheduledMatch(presetId, { live_observed_since: since });
+    await seed(presetRepo, presetMatch);
+    await applyMatchPollSchedule(
+      presetRepo,
+      { ...presetMatch, live_observed_since: null },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+    expect((await presetRepo.matches.findById(presetId))?.live_observed_since).toEqual(since);
+  });
+
+  it("锁内已终态或手动控制时不覆写状态字段", async () => {
+    const finishedRepo = new InMemoryRepository();
+    const finishedId = "00000000-0000-4000-8000-000000000539";
+    const finished = makeMatch(finishedId, {
+      kickoff_at: KICKOFF,
+      live_phase: MatchLivePhase.Ft,
+      next_poll_at: NOW,
+    });
+    await seed(finishedRepo, finished);
+    await applyMatchPollSchedule(
+      finishedRepo,
+      {
+        ...finished,
+        match_status: "scheduled",
+        live_phase: null,
+        result_version: 0,
+        settled_result_version: 0,
+        settlement_status: "pending",
+        result_source: null,
+        finish_detected_at: null,
+        settled_at: null,
+      },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+    expect(await finishedRepo.matches.findById(finishedId)).toMatchObject({
+      match_status: "finished",
+      live_phase: MatchLivePhase.Ft,
+      prediction_closed_at: null,
+    });
+
+    const manualRepo = new InMemoryRepository();
+    const manualId = "00000000-0000-4000-8000-000000000540";
+    const manual = scheduledMatch(manualId, { control_mode: "manual" });
+    await seed(manualRepo, manual);
+    await applyMatchPollSchedule(
+      manualRepo,
+      { ...manual, control_mode: "auto" },
+      liveObservation,
+      NOW,
+      noopFreeze,
+    );
+    expect(await manualRepo.matches.findById(manualId)).toMatchObject({
+      match_status: "scheduled",
+      control_mode: "manual",
+      prediction_closed_at: null,
+    });
+  });
+
+  it("[14.7] 旧文档缺失 prediction_closed_at 时不丢弃本次封盘时间", async () => {
+    const match = makeMatch("00000000-0000-4000-8000-000000000399", {
+      match_status: "scheduled",
+      settlement_status: "pending",
+      kickoff_at: NOW,
+      next_poll_at: NOW,
+      prediction_deadline_at: new Date(NOW.getTime() - 600_000),
+      prediction_closed_at: null,
+    });
+    // 模拟历史 JSONB 文档：键缺失而不是显式 null。
+    const legacy = { ...match } as Record<string, unknown>;
+    delete legacy.prediction_closed_at;
+    const patches: Array<Record<string, unknown>> = [];
+    const repo = {
+      matches: {
+        update: async () => {},
+        patchFields: async (_matchId: string, fields: Record<string, unknown>) => {
+          patches.push(fields);
+        },
+        lockByCanonicalMatchId: async () => [legacy as unknown as Match],
+      },
+    } as MatchPollApplyRepository;
+    const freeze: MatchPollFreeze = async ({ match: current }) => current;
+
+    await applyMatchPollSchedule(repo, match, {
+      provider: "fd",
+      status_code: "1H",
+      match_status: "live",
+      live_phase: MatchLivePhase.FirstHalf,
+      display_minute: 5,
+    }, NOW, freeze);
+
+    const written = patches.reduce<Record<string, unknown>>((acc, fields) => ({ ...acc, ...fields }), {});
+    expect(written.prediction_closed_at).toEqual(NOW);
+  });
+
+  it("[R4-02] actualStart 在 canonical 锁内使用最新行评估，提交后才执行 runFullCancel 且回滚时不触发", async () => {
+    const matchId = "00000000-0000-4000-8000-000000000599";
+    const staleMatch = makeMatch(matchId, {
+      match_status: "scheduled",
+      settlement_status: "pending",
+      kickoff_at: new Date("2026-12-01T20:30:00.000Z"),
+      prediction_deadline_at: new Date("2026-12-01T20:20:00.000Z"),
+      prediction_closed_at: null,
+      evidence_version: 0,
+      actual_kickoff_at: null,
+      eligibility_state: "clear",
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      finish_detected_at: null,
+      settled_at: null,
+    });
+    const events: string[] = [];
+    const repo = new InMemoryRepository();
+    await seed(repo, staleMatch);
+    await repo.predictions.insert({
+      schema_version: 1,
+      prediction_id: "00000000-0000-4000-8000-000000000699",
+      user_id: "00000000-0000-4000-8000-000000000001",
+      match_id: matchId,
+      canonical_match_id: matchId,
+      idempotency_key: "00000000-0000-4000-8000-000000000799",
+      pred_home_score: 1,
+      pred_away_score: 0,
+      derived_result: "HOME" as never,
+      submitted_at: new Date("2026-12-01T20:08:00.000Z"),
+      scoring_rule_version: "scoring_v1",
+      match_score: null,
+      wdl_hit: null,
+      exact_hit: null,
+      applied_result_version: 0,
+      eligibility: "valid",
+      cancelled_at: null,
+      evidence_version: 0,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const wrappedRepo: MatchPollApplyRepository = {
+      matches: {
+        update: (m) => {
+          events.push("match_write");
+          return repo.matches.update(m);
+        },
+        patchFields: (id, fields) => {
+          events.push("match_write");
+          return repo.matches.patchFields!(id, fields);
+        },
+        findById: (id) => repo.matches.findById(id),
+        lockByCanonicalMatchId: (canonical) => {
+          events.push("lock");
+          return repo.matches.lockByCanonicalMatchId!(canonical);
+        },
+      },
+      withTransaction: (fn) => repo.withTransaction(async (tx) => {
+        events.push("tx_begin");
+        const out = await fn({
+          matches: {
+            update: (m) => { events.push("match_write"); return tx.matches.update(m); },
+            patchFields: (id, f) => { events.push("match_write"); return tx.matches.patchFields!(id, f); },
+            findById: (id) => tx.matches.findById(id),
+            lockByCanonicalMatchId: (canonical) => {
+              events.push("lock");
+              return tx.matches.lockByCanonicalMatchId!(canonical);
+            },
+          },
+          predictions: tx.predictions,
+          ...(tx.anomalies === undefined ? {} : { anomalies: tx.anomalies }),
+        });
+        events.push("tx_commit");
+        return out;
+      }),
+    };
+    const runFullCancel = vi.fn(async () => { events.push("runFullCancel"); });
+    const alertPending = vi.fn(async () => undefined);
+    const evidenceAt = new Date("2026-12-01T20:05:00.000Z");
+
+    await applyMatchPollSchedule(
+      wrappedRepo,
+      staleMatch,
+      {
+        provider: "bsd",
+        status_code: "1H",
+        match_status: "live",
+        live_phase: MatchLivePhase.FirstHalf,
+        display_minute: 5,
+        actual_start_evidence: {
+          utc: evidenceAt.toISOString(),
+          source: "bsd",
+          field: "event.first_half_started_at",
+          event_id: "ev-599",
+          precision: "second",
+          observed_at: NOW.toISOString(),
+          payload_digest: "a".repeat(64),
+        },
+      },
+      NOW,
+      noopFreeze,
+      undefined,
+      {
+        runFullCancel,
+        alertPending,
+        findPredictions: () => repo.predictions.findByCanonicalMatch(matchId),
+      },
+    );
+
+    expect(runFullCancel).toHaveBeenCalledTimes(1);
+    expect(events.indexOf("lock")).toBeLessThan(events.indexOf("match_write"));
+    expect(events.indexOf("tx_commit")).toBeLessThan(events.indexOf("runFullCancel"));
+
+    // 事务回滚时，已排队的 afterCommit 动作绝不执行
+    runFullCancel.mockClear();
+    const rollbackRepo: MatchPollApplyRepository = {
+      matches: {
+        update: wrappedRepo.matches.update,
+        patchFields: async () => { throw new Error("tx_rollback"); },
+        lockByCanonicalMatchId: wrappedRepo.matches.lockByCanonicalMatchId!,
+      },
+      withTransaction: (fn) => repo.withTransaction(async (tx) => fn({
+        matches: {
+          update: tx.matches.update,
+          patchFields: async () => { throw new Error("tx_rollback"); },
+          lockByCanonicalMatchId: tx.matches.lockByCanonicalMatchId!,
+        },
+        predictions: tx.predictions,
+      })),
+    };
+    await expect(applyMatchPollSchedule(
+      rollbackRepo,
+      staleMatch,
+      {
+        provider: "bsd",
+        status_code: "1H",
+        match_status: "live",
+        live_phase: MatchLivePhase.FirstHalf,
+        display_minute: 5,
+        actual_start_evidence: {
+          utc: evidenceAt.toISOString(),
+          source: "bsd",
+          field: "event.first_half_started_at",
+          event_id: "ev-599",
+          precision: "second",
+          observed_at: NOW.toISOString(),
+          payload_digest: "a".repeat(64),
+        },
+      },
+      NOW,
+      noopFreeze,
+      undefined,
+      {
+        runFullCancel,
+        alertPending,
+        findPredictions: () => repo.predictions.findByCanonicalMatch(matchId),
+      },
+    )).rejects.toThrow("tx_rollback");
+    expect(runFullCancel).not.toHaveBeenCalled();
+
+    // 只读 needsBsdFallbackForMatch 在不触发事务前提下正确判定是否需备源
+    expect(needsBsdFallbackForMatch(staleMatch, { primary_failure: "http_error" }, NOW)).toBe("http_error");
+    expect(needsBsdFallbackForMatch(staleMatch, { live_phase: MatchLivePhase.FirstHalf }, NOW)).toBeNull();
   });
 });

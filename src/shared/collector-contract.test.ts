@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   COLLECTOR_PROTOCOL_VERSION,
   isFinalCollectorResult,
+  validateCollectorEnvelope,
   validateCollectorRequest,
   validateCollectorResponse,
   type CollectorRequest,
@@ -98,5 +99,34 @@ describe("collector contract", () => {
     expect(isFinalCollectorResult(response(), expected, 206)).toBe(false);
     expect(isFinalCollectorResult(response({ node: "C" }), expected, 200)).toBe(false);
     expect(isFinalCollectorResult(response({ complete: false, execution: "started", next_cursor: "x" }), expected, 200)).toBe(false);
+  });
+
+  it("[R4-04] envelope validation covers identity, version, usage consistency and max_calls", () => {
+    const expected = { request_id: REQUEST_ID, attempt_id: ATTEMPT_ID, node: "B" as const, provider: "bsd" as const, max_calls: 3 };
+    const errorResponse = response({
+      ok: false,
+      complete: false,
+      execution: "started",
+      calls: 1,
+      data: null,
+      next_cursor: null,
+      error: { code: "P_TIMEOUT", stage: "upstream", upstream_status: 504, retry_after_ms: null },
+    });
+    expect(validateCollectorEnvelope(errorResponse, expected, 504)).toBe(true);
+    expect(validateCollectorEnvelope(errorResponse, { ...expected, node: "C" }, 504)).toBe(false);
+    expect(validateCollectorEnvelope({ ...errorResponse, attempt_id: "e8df65ee-d966-4a56-a897-60926c975917" }, expected, 504)).toBe(false);
+    expect(validateCollectorEnvelope({ ...errorResponse, protocol: 99 } as unknown as CollectorResponse, expected, 504)).toBe(false);
+    expect(validateCollectorEnvelope(response({ execution: "none", calls: 1 }), expected, 200)).toBe(false);
+    expect(validateCollectorEnvelope(response({ execution: "none", calls: null }), expected, 200)).toBe(false);
+    expect(validateCollectorEnvelope(response({ ok: false, complete: false, execution: "complete", calls: 1, data: null, error: { code: "P_TIMEOUT", stage: "upstream", upstream_status: 504, retry_after_ms: null } }), expected, 504)).toBe(false);
+    expect(validateCollectorEnvelope(response({ ok: false, complete: false, execution: "none", calls: null, data: null, error: { code: "COLLECTOR_BUSY", stage: "collector", upstream_status: null, retry_after_ms: null } }), expected, 429)).toBe(false);
+    expect(validateCollectorEnvelope(response({ ok: false, complete: false, execution: "none", calls: 1, data: null, error: { code: "COLLECTOR_BUSY", stage: "collector", upstream_status: null, retry_after_ms: null } }), expected, 429)).toBe(false);
+    expect(validateCollectorEnvelope(response({ ok: false, complete: false, execution: "none", calls: 0, data: null, error: { code: "COLLECTOR_BUSY", stage: "collector", upstream_status: null, retry_after_ms: null } }), expected, 429)).toBe(true);
+    expect(validateCollectorEnvelope(response({ calls: 4 }), expected, 200)).toBe(false);
+    expect(validateCollectorEnvelope(response({ calls: null }), expected, 200)).toBe(true);
+    expect(validateCollectorEnvelope(response(), expected, 200)).toBe(true);
+    // 错误状态不允许携带 ok=true，200 不允许 ok=false。
+    expect(validateCollectorEnvelope(response(), expected, 504)).toBe(false);
+    expect(validateCollectorEnvelope(errorResponse, expected, 200)).toBe(false);
   });
 });

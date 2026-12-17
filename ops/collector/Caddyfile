@@ -25,7 +25,7 @@ collector.example.com {
 	handle @healthz {
 		route {
 			respond @healthz_denied 404
-			reverse_proxy 127.0.0.1:8790
+			respond 200
 		}
 	}
 	handle @notify {

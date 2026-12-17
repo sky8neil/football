@@ -5,9 +5,10 @@ import { CloudBaseProviderLeagueStateStore } from "../infrastructure/cloudbase-p
 import { ProviderBudget } from "./budget.js";
 import { ProviderRegistry, type ProviderRegistryClient } from "./registry.js";
 import { loadProviderSources, type ProviderSourcesConfig } from "./sources.js";
-import { RemoteCollectorClient } from "./remote-client.js";
+import { RemoteCollectorClient, type DispatchOutcome, type SelectNodeFn, type SelectRouteFn } from "./remote-client.js";
 import type { CollectorLedger } from "./collector-ledger.js";
 import type { CollectorNode } from "../shared/collector-contract.js";
+import type { OpsConfigSnapshot } from "../ops/route-selector.js";
 
 export interface ProviderFactoryInput {
   env: Record<string, string | undefined>;
@@ -15,11 +16,17 @@ export interface ProviderFactoryInput {
   namespace: string;
   log?: (entry: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
-  selectNode?: (provider?: string, job?: string) => Promise<CollectorNode> | CollectorNode;
+  selectNode?: SelectNodeFn;
+  selectRoute?: SelectRouteFn;
   ledger?: CollectorLedger;
+  /** 与采集账本同一 Postgres schema，窗口计数才能进调用方事务。 */
+  databaseSchema?: string;
   approvedKeyFingerprints?: Readonly<Record<string, string>>;
   configVersionProvider?: () => Promise<number> | number;
-  onDispatchSettled?: (node: CollectorNode) => Promise<void> | void;
+  configSnapshotProvider?: (force?: boolean) => Promise<OpsConfigSnapshot> | OpsConfigSnapshot;
+  onDispatchSettled?: (node: CollectorNode, tokenOrTrialId?: string | null, outcome?: DispatchOutcome) => Promise<void> | void;
+  /** 收到响应时的时钟，用于冷却截止时间。 */
+  now?: () => Date;
 }
 
 export interface ProviderFactoryResult {
@@ -45,29 +52,36 @@ export function createProviderFactory(input: ProviderFactoryInput): ProviderFact
       }
     }
   }
+  const providerKeyStateStore = new CloudBaseProviderKeyStateStore(input.db, input.namespace);
   const providerBudget = new ProviderBudget(
     providerSources.sources,
-    new CloudBaseProviderUsageStore(input.db, input.namespace),
+    new CloudBaseProviderUsageStore(input.db, input.namespace, input.databaseSchema),
     logger,
+    { keyStateStore: providerKeyStateStore },
   );
   const remoteClient = providerSources.remote === true
     ? RemoteCollectorClient.fromEnv(input.env, {
+        log: logger,
         ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
         ...(input.selectNode ? { selectNode: input.selectNode } : {}),
+        ...(input.selectRoute ? { selectRoute: input.selectRoute } : {}),
         ...(input.ledger ? { ledger: input.ledger } : {}),
         ...(input.configVersionProvider ? { configVersionProvider: input.configVersionProvider } : {}),
+        ...(input.configSnapshotProvider ? { configSnapshotProvider: input.configSnapshotProvider } : {}),
         ...(input.onDispatchSettled ? { onDispatchSettled: input.onDispatchSettled } : {}),
+        ...(input.now ? { now: input.now } : {}),
       })
     : null;
   const providerRegistry = new ProviderRegistry({
     config: providerSources,
     budget: providerBudget,
-    keyStateStore: new CloudBaseProviderKeyStateStore(input.db, input.namespace),
+    keyStateStore: providerKeyStateStore,
     leagueStateStore: new CloudBaseProviderLeagueStateStore(input.db, input.namespace),
     minimumGapMs: Number(input.env.FOOTBALL_PROVIDER_MIN_GAP_SECONDS ?? "3") * 1000,
     log: logger,
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
     ...(remoteClient ? { remoteClient } : {}),
+    ...(input.now ? { now: input.now } : {}),
   });
   return {
     providerSources,

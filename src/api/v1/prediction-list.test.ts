@@ -366,7 +366,7 @@ describe("GET /v1/predictions/me", () => {
       /    PredictionHistoryData:[\s\S]*?required: \[items, page\]/,
     );
     expect(specification).toMatch(
-      /    PredictionHistoryItem:[\s\S]*?required: \[prediction_id, match_id, league_id, season_id, round_id, home_team_id, away_team_id, home_team, away_team, kickoff_at, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit\]/,
+      /    PredictionHistoryItem:[\s\S]*?required: \[prediction_id, match_id, league_id, season_id, round_id, home_team_id, away_team_id, home_team, away_team, kickoff_at, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit, eligibility, cancelled_at\]/,
     );
     expect(specification).toMatch(
       /    PredictionHistoryItem:[\s\S]*?home_team:\n          \$ref: '#\/components\/schemas\/MatchTeam'[\s\S]*?away_team:\n          \$ref: '#\/components\/schemas\/MatchTeam'/,

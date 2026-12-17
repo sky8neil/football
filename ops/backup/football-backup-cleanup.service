@@ -9,4 +9,7 @@ Type=oneshot
 User=neilxu
 EnvironmentFile=/etc/football/backup.env
 Slice=football-backup.slice
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 ExecStart=/home/neilxu/football/current/ops/backup/football-backup-cleanup.sh

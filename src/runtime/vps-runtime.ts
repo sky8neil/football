@@ -19,17 +19,22 @@ import { ProviderRegistry } from "../provider/registry.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
 import { createProviderFactory, type ProviderFactoryResult } from "../provider/provider-factory.js";
 import { CollectorLedger } from "../provider/collector-ledger.js";
-import { LocalRouteSelector } from "../ops/route-selector.js";
+import { installCollectedResultLedger } from "../application/collected-apply.js";
+import { replayApplicableCollectedResults } from "../application/collected-replay.js";
+import { createDueMatchFallbackObserver } from "../application/due-match-observer.js";
+import { createDueMatchPollFreeze } from "../application/due-match-poll-run.js";
+import { LocalRouteSelector, OpsConfigSnapshotManager, type RouteDispatchSink } from "../ops/route-selector.js";
 import { createImmediateMatchSync } from "../application/manual-match-sync.js";
 import { AdminOpsService } from "../application/admin-ops.js";
 import { OpsStore } from "../ops/store.js";
 import { qualifiedTable } from "../infrastructure/postgres-schema.js";
 import type { ImmediateMatchSync } from "../application/manual-match-control.js";
-import { createActualStartOps, type ActualStartRuntime } from "../application/actual-start-ops.js";
+import { createActualStartOps, drainKickoffFollowupJobs, type ActualStartRuntime } from "../application/actual-start-ops.js";
 import type { ActualStartOps } from "../application/actual-start-gate.js";
 import { RebuildUserStatsService } from "../application/stats-rebuild-service.js";
 import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
 import { PeriodType } from "../domain/enums.js";
+import type { CollectorNode } from "../shared/collector-contract.js";
 
 export interface VpsRuntime {
   db: CloudBaseDb;
@@ -57,6 +62,7 @@ export interface VpsRuntime {
     clock_offset_ms?: number | null;
   }): Promise<void>;
   businessReady(): Promise<Record<string, unknown>>;
+  replayCollectedResults(): Promise<void>;
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -84,19 +90,41 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
   const logger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
   const databaseSchema = input.postgres.database_schema;
   const opsStore = new OpsStore(query, databaseSchema, input.postgres.resource_namespace);
-  const routeSelector = new LocalRouteSelector(opsStore, env);
+  const configManager = new OpsConfigSnapshotManager({
+    loadLatestConfig: () => opsStore.getLatestRawConfig(),
+    refreshIntervalMs: 15_000,
+    log: logger,
+  });
+  void configManager.refresh(true);
+  let routeSelector!: LocalRouteSelector;
   const ledger = new CollectorLedger(query, databaseSchema);
+  installCollectedResultLedger(ledger);
+  let replayInFlight: Promise<void> | null = null;
   const factory = createProviderFactory({
     env,
     db,
     namespace: input.postgres.resource_namespace,
     log: logger,
-    selectNode: (provider?: string, job?: string) => routeSelector.selectNode(provider, job),
-    onDispatchSettled: (node) => routeSelector.releaseDispatch(node),
+    selectNode: (provider?: string, job?: string, options?: { excludeNodes?: CollectorNode[]; taskRemainingMs?: number; dispatch?: RouteDispatchSink; forceConfigRefresh?: boolean }) =>
+      routeSelector.selectNode(provider, job, options),
+    selectRoute: (provider?: string, job?: string, options?: { excludeNodes?: CollectorNode[]; taskRemainingMs?: number; dispatch?: RouteDispatchSink; forceConfigRefresh?: boolean }) =>
+      routeSelector.selectRoute(provider, job, options),
+    onDispatchSettled: (node, tokenOrTrialId, outcome) => routeSelector.releaseDispatch(node, outcome ?? "success", tokenOrTrialId),
     ledger,
-    configVersionProvider: async () => (await opsStore.getLatestConfig()).version,
+    databaseSchema,
+    configVersionProvider: () => configManager.current().version,
+    configSnapshotProvider: (force = false) => configManager.refresh(force),
   });
   const providerSources = factory.providerSources;
+  const keyRefsByProvider: Record<string, string[]> = {};
+  for (const source of providerSources.sources) {
+    keyRefsByProvider[source.source_id] = source.api_keys.map((key) => key.key_id);
+  }
+  routeSelector = new LocalRouteSelector(opsStore, env, {
+    configManager,
+    keyRefsByProvider,
+    log: logger,
+  });
   const providerRegistry = factory.providerRegistry;
   const providerFactory = factory;
   const ops = new AdminOpsService(opsStore);
@@ -108,36 +136,69 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     lastBindingsRefresh = nowMs;
     try {
       const bindings = await opsStore.getKeyBindings();
-      const active = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
-      for (const source of providerSources.sources) {
-        for (const key of source.api_keys) {
-          const expected = active.get(key.key_id);
-          if (expected !== undefined) key.approved_fingerprint = expected;
+      const byRef = new Map<string, (typeof bindings)[number]>();
+      for (const item of bindings) {
+        const existing = byRef.get(item.key_ref);
+        if (
+          existing === undefined
+          || (item.active && !existing.active)
+          || (item.active === existing.active && item.revision > existing.revision)
+        ) {
+          byRef.set(item.key_ref, item);
         }
       }
-    } catch { /* retry next interval */ }
+      for (const source of providerSources.sources) {
+        const providerHasBindings = bindings.some((item) =>
+          item.key_ref.startsWith(`${source.source_id}#`)
+          || item.key_ref.startsWith(`${source.source_id}-`)
+          || item.key_ref.startsWith(`${source.source_id}:`)
+          || source.api_keys.some((k) => k.key_id === item.key_ref),
+        );
+        for (const key of source.api_keys) {
+          const row = byRef.get(key.key_id);
+          const typedKey = key as typeof key & { binding_active?: boolean };
+          if (row !== undefined) {
+            typedKey.binding_active = row.active;
+            if (row.active && row.expected_fingerprint !== null && row.expected_fingerprint !== undefined) {
+              key.approved_fingerprint = row.expected_fingerprint;
+            }
+          } else if (providerHasBindings) {
+            typedKey.binding_active = false;
+          }
+        }
+      }
+    } catch (error) {
+      logger({
+        level: "error",
+        event: "ops_key_bindings_refresh_failed",
+        diag_code: "DIAG_OPS_KEY_BINDINGS_LOAD_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
   void refreshKeyBindings(true);
   const statsRebuild = new RebuildUserStatsService(repo, null);
   const rankingRebuild = new RebuildPeriodRankingsService(repo);
-  const rebuildAfterKickoff: ActualStartRuntime["rebuildAfterKickoff"] = async ({ affected_user_ids, period_key }) => {
+  const rebuildAfterKickoff: ActualStartRuntime["rebuildAfterKickoff"] = async ({ match_id, affected_user_ids, period_key, evidence_version }) => {
     const now = new Date();
+    const guard = evidence_version == null ? null : { match_id, evidence_version };
     for (const userId of affected_user_ids) {
-      await statsRebuild.rebuildUserStats(userId, now);
+      await statsRebuild.rebuildUserStats(userId, now, guard);
     }
     if (period_key !== null) {
-      await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now);
+      await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now, guard);
     }
     for (const board of ["career", "strength", "season"] as const) {
-      await rankingRebuild.rebuildBoardSnapshot(board as never, now);
+      await rankingRebuild.rebuildBoardSnapshot(board as never, now, guard);
     }
   };
-  const actualStartOps = createActualStartOps({
+  const actualStartRuntime: ActualStartRuntime = {
     store: opsStore,
     repo,
     env,
     rebuildAfterKickoff,
-  });
+  };
+  const actualStartOps = createActualStartOps(actualStartRuntime);
   const syncMatchNow = createImmediateMatchSync({
     repo,
     client: factory.providerClient,
@@ -173,8 +234,58 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     providerFactory,
     ops,
     actualStartOps,
+    async replayCollectedResults() {
+      if (replayInFlight !== null) return replayInFlight;
+      let run!: Promise<void>;
+      run = (async () => {
+        const now = new Date();
+        try {
+          await drainKickoffFollowupJobs(actualStartRuntime, now);
+          const observeFallback = createDueMatchFallbackObserver({
+            repo: {
+              matches: repo.matches,
+              matchProviderMappings: repo.matchProviderMappings ?? {
+                findByMatchId: async () => [],
+                findByProviderAndExternalId: async () => null,
+              },
+            },
+            client: {
+              ...(factory.providerClient.getFixturesFromSource === undefined
+                ? {}
+                : { getFixturesFromSource: (sourceId, query) => factory.providerClient.getFixturesFromSource!(sourceId, query) }),
+              ...(factory.providerClient.getResultComparisonSources === undefined
+                ? {}
+                : { getResultComparisonSources: (leagueId) => factory.providerClient.getResultComparisonSources!(leagueId) }),
+              ...(factory.providerClient.getPrimaryResultSource === undefined
+                ? {}
+                : { getPrimaryResultSource: (leagueId) => factory.providerClient.getPrimaryResultSource!(leagueId) }),
+            },
+            serverNow: now,
+            log: logger,
+          }) ?? undefined;
+          await replayApplicableCollectedResults(repo, now, ledger, {
+            actualStartOps,
+            freeze: createDueMatchPollFreeze(repo),
+            observeFallback,
+            ...(providerSources.league_refs === undefined ? {} : { providerLeagueRefs: providerSources.league_refs }),
+            log: logger,
+          });
+        } catch (error) {
+          console.warn(JSON.stringify({
+            event: "collected_result_replay_failed",
+            message: error instanceof Error ? error.message : String(error),
+          }));
+        } finally {
+          if (replayInFlight === run) replayInFlight = null;
+        }
+      })();
+      replayInFlight = run;
+      return run;
+    },
     async heartbeatProcess(input) {
       await refreshKeyBindings();
+      await configManager.refresh();
+      const appliedVersion = input.applied_version ?? configManager.current().version;
       await pool.query(
         `INSERT INTO ${qualifiedTable(databaseSchema, "ops_process")}
            (node, role, instance_id, boot_id, heartbeat_at, applied_version, next_wake_at, tick_started_at, build, protocol, config_digest, clock_offset_ms)
@@ -191,7 +302,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
            clock_offset_ms = EXCLUDED.clock_offset_ms`,
         [
           input.role, input.instance_id, input.boot_id, input.heartbeat_at,
-          input.applied_version ?? null, input.next_wake_at ?? null, input.tick_started_at ?? null,
+          appliedVersion, input.next_wake_at ?? null, input.tick_started_at ?? null,
           input.build ?? null, input.protocol ?? null, input.config_digest ?? null, input.clock_offset_ms ?? null,
         ],
       );

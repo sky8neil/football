@@ -9,7 +9,7 @@
  */
 import { FIXED_CONFIG_V1 } from "../domain/config.js";
 import { SCHEMA_VERSION, UserStatus } from "../domain/enums.js";
-import { conflictError, notFoundError, validationError } from "../domain/errors.js";
+import { conflictError, internalError, notFoundError, validationError } from "../domain/errors.js";
 import { isValidIdempotencyKey, isValidUuid, newUuid } from "../domain/ids.js";
 import {
   assertPredictionPayload,
@@ -20,11 +20,12 @@ import {
   type PredictionScores,
 } from "../domain/prediction-policy.js";
 import { deriveResult } from "../domain/scoring.js";
-import type { Prediction } from "../domain/types.js";
+import type { Match, Prediction } from "../domain/types.js";
 import {
   UniqueConstraintError,
   type AppRepository,
 } from "../infrastructure/repositories.js";
+import { CanonicalGroupMoved } from "./canonical-lock.js";
 
 export interface SubmitPredictionResult {
   prediction: Prediction;
@@ -127,16 +128,32 @@ export class PredictionService {
     const scores = validatePredictionScores(payload.home_score, payload.away_score);
 
     try {
+      for (let canonicalAttempt = 0; canonicalAttempt < 3; canonicalAttempt += 1) {
+      try {
       return await this.repo.withTransaction(async (tx) => {
         const user = await tx.users.findById(userId);
         if (user === null) {
           throw notFoundError("USER");
         }
 
-        const match = await tx.matches.findById(matchId);
+        let match = await tx.matches.findById(matchId);
         if (match === null) {
           throw notFoundError("MATCH");
         }
+        if (tx.matches.lockByCanonicalMatchId === undefined) {
+          throw internalError("缺少 canonical 比赛锁");
+        }
+        const canonical = match.canonical_match_id ?? match.match_id;
+        const lockedMatches = await tx.matches.lockByCanonicalMatchId(canonical);
+        const lockedTarget = lockedMatches.find((row) => row.match_id === matchId);
+        if (lockedTarget === undefined) {
+          const reread = await tx.matches.findById(matchId);
+          if (reread !== null && (reread.canonical_match_id ?? reread.match_id) !== canonical) {
+            throw new CanonicalGroupMoved();
+          }
+          throw notFoundError("MATCH");
+        }
+        match = lockedTarget;
 
         // §49.2 文末 / §8.6：同 key+同 payload 的幂等重放优先于失败表；
         // USER_DELETED（优先级 2）只约束新提交，不挡重放。
@@ -159,7 +176,9 @@ export class PredictionService {
         }
 
         const canonicalMatchId = match.canonical_match_id ?? match.match_id;
-        const matchIds = await tx.matches.findIdsByCanonicalMatchId(canonicalMatchId);
+        const matchIds = lockedMatches.length > 0
+          ? lockedMatches.map((row) => row.match_id)
+          : await tx.matches.findIdsByCanonicalMatchId(canonicalMatchId);
         if (!matchIds.includes(match.match_id)) matchIds.push(match.match_id);
         const byMatch = (await tx.predictions.findByUserAndMatchIds(userId, matchIds))[0] ?? null;
         // 49.2 唯一判定：reason 与 list/detail 的 can_predict_reason 同源同序。
@@ -184,6 +203,12 @@ export class PredictionService {
         await tx.predictions.insert(prediction);
         return { prediction, created: true };
       });
+      } catch (error) {
+        if (error instanceof CanonicalGroupMoved && canonicalAttempt < 2) continue;
+        throw error;
+      }
+      }
+      throw internalError("比赛 canonical 归属异常");
     } catch (err) {
       if (err instanceof UniqueConstraintError) {
         const winner = await this.repo.predictions.findByUserAndIdempotencyKey(

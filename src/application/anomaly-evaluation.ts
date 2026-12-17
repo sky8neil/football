@@ -14,6 +14,7 @@ import {
   type PersistableAnomalyDecision,
 } from "./anomaly-persistence.js";
 import { isManualControlActive } from "./manual-match-control.js";
+import { activeCollectedRepository } from "./collected-apply.js";
 
 export interface MatchAnomalyEvaluationResult {
   type: AnomalyType;
@@ -91,7 +92,11 @@ async function persistDecision(
 
 /** 将 33.1~33.3 的确定性决策在一次事务内写入既有 match anomaly。 */
 export class AnomalyEvaluationService {
-  constructor(private readonly repo: AppRepository) {}
+  constructor(private readonly rootRepo: AppRepository) {}
+
+  private get repo(): AppRepository {
+    return activeCollectedRepository(this.rootRepo);
+  }
 
   async evaluate(
     matchId: string,
