@@ -1047,9 +1047,19 @@ paths:
   /admin/ops/commands:
     post:
       summary: 提交受控运维命令
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpsCommandRequest'
       responses:
         '202':
           description: 已受理，返回 command_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCommandAcceptedEnvelope'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1069,10 +1079,15 @@ paths:
         - name: command_id
           in: path
           required: true
-          schema: { type: string, format: uuid }
+          schema:
+            $ref: '#/components/schemas/OpsCommandId'
       responses:
         '200':
           description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCommandStatusEnvelope'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1081,6 +1096,98 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /v1/admin/ops/status:
+    get:
+      summary: 采集与运维状态（/v1 前缀别名）
+      responses:
+        '200':
+          description: 成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/admin/ops/history:
+    get:
+      summary: 采集与运维历史（/v1 前缀别名）
+      parameters:
+        - name: kind
+          in: query
+          schema: { type: string, enum: [command, config, event, delivery] }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: 成功
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /v1/admin/ops/commands:
+    post:
+      summary: 提交受控运维命令（/v1 前缀别名）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpsCommandRequest'
+      responses:
+        '202':
+          description: 已受理，返回 command_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCommandAcceptedEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/admin/ops/commands/{command_id}:
+    get:
+      summary: 查询运维命令状态（/v1 前缀别名）
+      parameters:
+        - name: command_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/OpsCommandId'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCommandStatusEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationError'
   /admin/auth/login:
     post:
       tags: [admin]
@@ -2589,7 +2696,7 @@ components:
     ShareCardMatchItem:
       type: object
       additionalProperties: false
-      required: [match_id, home_team, away_team, kickoff_at, prediction_deadline_at, match_status, settlement_status, is_prediction_closed, pred_home_score, pred_away_score, derived_result, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit]
+      required: [match_id, home_team, away_team, kickoff_at, prediction_deadline_at, match_status, settlement_status, is_prediction_closed, pred_home_score, pred_away_score, derived_result, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit, eligibility, cancelled_at]
       properties:
         match_id:
           type: string
@@ -3012,6 +3119,88 @@ components:
       type: object
       additionalProperties: false
       maxProperties: 0
+    OpsCommandId:
+      type: string
+      format: uuid
+      description: UUID v4。非法 UUID 返回 422，不会写入数据库。
+    OpsCommandRequest:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_version, action, params, reason, confirmed]
+      properties:
+        command_id:
+          $ref: '#/components/schemas/OpsCommandId'
+        expected_version:
+          type: integer
+          minimum: 0
+        action:
+          type: string
+          enum: [set_mode, set_node, set_source, drill, probe, recheck_match, confirm_kickoff, test_delivery, patch_config, rollback_config]
+        params:
+          type: object
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
+        confirmed:
+          type: boolean
+          const: true
+    OpsCommandAcceptedData:
+      type: object
+      additionalProperties: false
+      required: [command_id, status, replay]
+      properties:
+        command_id:
+          $ref: '#/components/schemas/OpsCommandId'
+        status:
+          type: string
+          enum: [pending, running, succeeded, failed, rolled_back]
+        replay:
+          type: boolean
+    OpsCommandAcceptedEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/OpsCommandAcceptedData'
+        request_id:
+          type: string
+    OpsCommandStatusData:
+      type: object
+      additionalProperties: false
+      required: [command_id, action, reason, status, error_code, created_at, finished_at, after]
+      properties:
+        command_id:
+          $ref: '#/components/schemas/OpsCommandId'
+        action:
+          type: string
+        reason:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, succeeded, failed, rolled_back]
+        error_code:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        after:
+          nullable: true
+    OpsCommandStatusEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/OpsCommandStatusData'
+        request_id:
+          type: string
     JoinGroupRequest:
       type: object
       additionalProperties: false
@@ -3280,7 +3469,7 @@ components:
     PredictionDetailData:
       type: object
       additionalProperties: false
-      required: [prediction_id, match_id, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit]
+      required: [prediction_id, match_id, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit, eligibility, cancelled_at]
       properties:
         prediction_id:
           type: string
@@ -3346,7 +3535,7 @@ components:
     PredictionHistoryItem:
       type: object
       additionalProperties: false
-      required: [prediction_id, match_id, league_id, season_id, round_id, home_team_id, away_team_id, home_team, away_team, kickoff_at, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit]
+      required: [prediction_id, match_id, league_id, season_id, round_id, home_team_id, away_team_id, home_team, away_team, kickoff_at, pred_home_score, pred_away_score, derived_result, submitted_at, scoring_rule_version, match_status, settlement_status, regular_home_score, regular_away_score, match_score, wdl_hit, exact_hit, eligibility, cancelled_at]
       properties:
         prediction_id:
           type: string

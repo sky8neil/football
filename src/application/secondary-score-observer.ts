@@ -10,6 +10,7 @@ import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
 import type { ApiFootballFixture } from "../provider/types.js";
+import { buildChildCollectorContext, runWithCollectorContext } from "./collected-apply.js";
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -154,16 +155,37 @@ function loadLeagueDayFixtures(
 
   const kickoffMs = match.kickoff_at.getTime();
   const [season = match.season_id] = match.season_id.split("_");
-  const pending = deps.client.getFixturesFromSource(sourceId, {
-    leagueId,
-    leagueKey,
-    season,
-    seasonId: match.season_id,
-    dateFrom: formatUtcDate(new Date(kickoffMs - DAY_MS)),
-    dateTo: formatUtcDate(new Date(kickoffMs + DAY_MS)),
-    jobType: SyncJobType.PostFinishVerify,
-    serverNow: deps.serverNow,
-  });
+  const dateFrom = formatUtcDate(new Date(kickoffMs - DAY_MS));
+  const dateTo = formatUtcDate(new Date(kickoffMs + DAY_MS));
+  const pending = runWithCollectorContext(
+    buildChildCollectorContext({
+      consumer: "query",
+      jobType: SyncJobType.PostFinishVerify,
+      seasonId: match.season_id,
+      syncContext: {
+        season_id: match.season_id,
+        window: {
+          mode: "date_range",
+          league_id: leagueKey,
+          from: dateFrom,
+          to: dateTo,
+        },
+        target_match_ids: [match.match_id],
+        filter_mode: "non_replayable",
+        source_purpose: "comparison_only",
+      },
+    }),
+    () => deps.client.getFixturesFromSource(sourceId, {
+      leagueId,
+      leagueKey,
+      season,
+      seasonId: match.season_id,
+      dateFrom,
+      dateTo,
+      jobType: SyncJobType.PostFinishVerify,
+      serverNow: deps.serverNow,
+    }),
+  );
   fixturesByLeagueDay.set(cacheKey, pending);
   return pending;
 }

@@ -122,29 +122,61 @@ export async function main(args = process.argv.slice(2), deps = {}) {
     throw new Error("dist/ is not built yet; run npm run build first");
   }
 
-  const { createPostgresAppRepository } = await import("../dist/gateway/repository-factory.js");
+  const {
+    createPostgresAppRepository,
+    createPostgresDocumentDbFromPool,
+  } = await import("../dist/gateway/repository-factory.js");
+  const { createPostgresQueryFn } = await import("../dist/infrastructure/postgres-document-db.js");
   const { loadProviderSources } = await import("../dist/provider/sources.js");
   const { createProviderRegistry } = await import("../dist/provider/registry.js");
-  const { RemoteCollectorClient } = await import("../dist/provider/remote-client.js");
+  const { createProviderFactory } = await import("../dist/provider/provider-factory.js");
+  const { CollectorLedger } = await import("../dist/provider/collector-ledger.js");
+  const { OpsStore } = await import("../dist/ops/store.js");
+  const { LocalRouteSelector } = await import("../dist/ops/route-selector.js");
   const { suggestTeamMappingCandidates } = await import("../dist/application/team-mapping-candidates.js");
 
   const sourcesConfig = loadProviderSources(env);
-  const remoteClient = sourcesConfig.remote === true ? RemoteCollectorClient.fromEnv(env) : undefined;
-  const registry = createProviderRegistry(sourcesConfig, undefined, undefined, remoteClient);
-  if (typeof registry.fetchTeamsFromSource !== "function") {
-    throw new Error("provider registry does not support fetchTeamsFromSource; rebuild dist/");
-  }
   const serverNow = deps.now instanceof Date ? deps.now : new Date();
-
   const pg = await import("pg");
   const Pg = pg.default ?? pg;
   const pool = new Pg.Pool({ connectionString: url });
   try {
-    const repo = createPostgresAppRepository(pool, {
+    const postgresConfig = {
       database_url: url,
       database_schema: schema,
       resource_namespace: namespace,
-    });
+    };
+    const repo = createPostgresAppRepository(pool, postgresConfig);
+    let registry;
+    if (sourcesConfig.remote === true) {
+      const query = createPostgresQueryFn(pool);
+      const db = createPostgresDocumentDbFromPool(pool, postgresConfig);
+      const opsStore = new OpsStore(query, schema, namespace);
+      const routeSelector = new LocalRouteSelector(opsStore, env);
+      const ledger = new CollectorLedger(query, schema);
+      const bindings = await opsStore.getKeyBindings().catch(() => []);
+      const approvedKeyFingerprints = {};
+      for (const binding of bindings) {
+        if (binding.active) approvedKeyFingerprints[binding.key_ref] = binding.expected_fingerprint;
+      }
+      const factory = createProviderFactory({
+        env,
+        db,
+        namespace,
+        log: (entry) => console.error(JSON.stringify(entry)),
+        selectNode: (provider, job, options) => routeSelector.selectNode(provider, job, options),
+        onDispatchSettled: (node, trialId, ok) => routeSelector.releaseDispatch(node, ok ?? true, trialId),
+        ledger,
+        configVersionProvider: async () => (await opsStore.getLatestConfig()).version,
+        approvedKeyFingerprints,
+      });
+      registry = factory.providerRegistry;
+    } else {
+      registry = createProviderRegistry(sourcesConfig);
+    }
+    if (typeof registry.fetchTeamsFromSource !== "function") {
+      throw new Error("provider registry does not support fetchTeamsFromSource; rebuild dist/");
+    }
     const result = await suggestTeamMappingCandidates({
       repo,
       sourcesConfig,

@@ -848,6 +848,42 @@ describe("ShareCardQueryService", () => {
     expect(ownerSelf.matches).toHaveLength(3);
   });
 
+  it("两个截止时间都在未来但 actual_kickoff_at 等于 serverNow 时分享卡封盘", async () => {
+    const repo = new InMemoryRepository();
+    const user = makeUser();
+    await repo.users.insert(user);
+    const kickedOff = makeMatch({
+      kickoff_at: new Date("2026-08-10T18:00:00.000Z"),
+      prediction_deadline_at: new Date("2026-08-10T17:50:00.000Z"),
+      prediction_closed_at: null,
+      actual_kickoff_at: NOW,
+      match_status: "scheduled",
+      settlement_status: "pending",
+      regular_home_score: null,
+      regular_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+    });
+    await repo.matches.insert(kickedOff);
+    await repo.predictions.insert(makePrediction(user.user_id, kickedOff.match_id, {
+      pred_home_score: 1,
+      pred_away_score: 0,
+      match_score: null,
+      wdl_hit: null,
+      exact_hit: null,
+      applied_result_version: 0,
+    }));
+
+    const card = await new ShareCardQueryService(repo, TEST_SHARE_SECRET).getShareCard(user.user_id, {
+      league_id: "premier_league",
+      season_id: MVP_SEASON.season_id,
+      round_id: "01",
+    }, NOW);
+
+    expect(card.matches).toHaveLength(1);
+    expect(card.matches[0]?.is_prediction_closed).toBe(true);
+  });
+
   it("[D-S1-03] getPublicShareCard masks deleted user as 已注销用户 and never leaks unclosed predictions", async () => {
     const repo = new InMemoryRepository();
     const user = makeUser({

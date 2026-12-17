@@ -180,7 +180,19 @@ export function createCollectorServer(
       }
       return writeJson(res, 400, errorEnvelope(config, "INVALID_REQUEST", "request", 400));
     }
-    const result = await service.handle(pathname, body.value);
+    const controller = new AbortController();
+    const onAborted = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    req.on("aborted", onAborted);
+    res.on("close", onAborted);
+    let result;
+    try {
+      result = await service.handle(pathname, body.value, { signal: controller.signal });
+    } finally {
+      req.off("aborted", onAborted);
+      res.off("close", onAborted);
+    }
     const payload = JSON.stringify(result.response);
     if (Buffer.byteLength(payload, "utf8") > config.maxResponseBytes) {
       return writeJson(res, 502, {

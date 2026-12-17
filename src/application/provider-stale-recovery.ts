@@ -20,6 +20,11 @@ import {
   type ProviderFixtureSyncLockOptions,
   type ProviderFixtureSyncRetryOptions,
 } from "./provider-sync-job.js";
+import {
+  buildChildCollectorContext,
+  runWithCollectorContext,
+  type CollectorSyncContext,
+} from "./collected-apply.js";
 import { fixturesToItems, type ProviderWindowFixtureClient } from "./provider-window-loader.js";
 
 export const STALE_RECOVERY_ROUND_CAP = 10;
@@ -204,21 +209,44 @@ export async function* loadStaleRecoveryBatches(
     let fetchingPhase: "primary" | "of" | null = null;
     try {
       fetchingPhase = "primary";
+      const primaryTargetIds = [...groupMatchIds].sort();
       const primaryFixtures = await fetchCachedDateFixtures(
         activePhaseDates,
         group.leagueId,
         group.seasonId,
         primaryCache,
-        (date) => client.getFixtures({
-          dateFrom: date,
-          dateTo: date,
-          leagueId: league.api_football_league_id,
-          leagueKey: league.league_id,
-          season,
-          seasonId: group.seasonId,
-          jobType: SyncJobType.StaleRecovery,
-          serverNow,
-        }),
+        (date) => {
+          const syncContext: CollectorSyncContext = {
+            season_id: group.seasonId,
+            season_ids: [group.seasonId],
+            window: {
+              mode: "active_window",
+              league_id: group.leagueId,
+              from: date,
+              to: date,
+            },
+            target_match_ids: primaryTargetIds,
+            filter_mode: "target_match_ids",
+            source_purpose: "primary_window",
+          };
+          return runWithCollectorContext(
+            buildChildCollectorContext({
+              jobType: SyncJobType.StaleRecovery,
+              seasonId: group.seasonId,
+              syncContext,
+            }),
+            () => client.getFixtures({
+              dateFrom: date,
+              dateTo: date,
+              leagueId: league.api_football_league_id,
+              leagueKey: league.league_id,
+              season,
+              seasonId: group.seasonId,
+              jobType: SyncJobType.StaleRecovery,
+              serverNow,
+            }),
+          );
+        },
       );
       fetchingPhase = null;
       const primaryItems = await fixturesToItems(
@@ -251,21 +279,44 @@ export async function* loadStaleRecoveryBatches(
       activeTargetIds = remainingIds;
       fetchingPhase = "of";
       const getFromSource = client.getFixturesFromSource.bind(client);
+      const secondaryTargetIds = [...remainingIds].sort();
       const secondaryFixtures = await fetchCachedDateFixtures(
         activePhaseDates,
         group.leagueId,
         group.seasonId,
         secondaryCache,
-        (date) => getFromSource("of", {
-          dateFrom: date,
-          dateTo: date,
-          leagueId: league.api_football_league_id,
-          leagueKey: league.league_id,
-          season,
-          seasonId: group.seasonId,
-          jobType: SyncJobType.StaleRecovery,
-          serverNow,
-        }),
+        (date) => {
+          const syncContext: CollectorSyncContext = {
+            season_id: group.seasonId,
+            season_ids: [group.seasonId],
+            window: {
+              mode: "active_window",
+              league_id: group.leagueId,
+              from: date,
+              to: date,
+            },
+            target_match_ids: secondaryTargetIds,
+            filter_mode: "target_match_ids",
+            source_purpose: "comparison_secondary",
+          };
+          return runWithCollectorContext(
+            buildChildCollectorContext({
+              jobType: SyncJobType.StaleRecovery,
+              seasonId: group.seasonId,
+              syncContext,
+            }),
+            () => getFromSource("of", {
+              dateFrom: date,
+              dateTo: date,
+              leagueId: league.api_football_league_id,
+              leagueKey: league.league_id,
+              season,
+              seasonId: group.seasonId,
+              jobType: SyncJobType.StaleRecovery,
+              serverNow,
+            }),
+          );
+        },
       );
       fetchingPhase = null;
       const secondaryItems = await fixturesToItems(

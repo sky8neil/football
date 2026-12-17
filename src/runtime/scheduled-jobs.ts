@@ -1,19 +1,22 @@
-import { PeriodType, RankingBoard, SyncJobType, type Provider } from "../domain/enums.js";
+import { PeriodType, RankingBoard, SyncJobType } from "../domain/enums.js";
 import { DomainError } from "../domain/errors.js";
 import { FIXED_CONFIG_V1 } from "../domain/config.js";
 import { newUuid } from "../domain/ids.js";
 import { cloudBaseCollectionName, type CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 import { failedJobCooldownMs, LEAGUE_SEASONS_MAINTENANCE_INTERVAL_MINUTES, providerJobIntervalMs, SYNC_TASKS_V1 } from "../sync/config.js";
-import { startJobLockRenewal, type ProviderFixtureFailureDiagnostic } from "../application/provider-sync-job.js";
+import {
+  COLLECTOR_SYNC_LEASE_MS,
+  startJobLockRenewal,
+  type ProviderFixtureFailureDiagnostic,
+} from "../application/provider-sync-job.js";
 import type { ProviderReconcileService } from "../application/provider-reconcile.js";
 import type { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
 import { runSettlementTimer, type SettlementTimerOutcome } from "../application/settlement-timer.js";
 import { createDueMatchFallbackObserver, createDueMatchObserver } from "../application/due-match-observer.js";
 import { createOneHourRecheckObserver } from "../application/one-hour-recheck-run.js";
 import { createSecondaryScoreObserver } from "../application/secondary-score-observer.js";
-import { pollDueMatches } from "../application/due-match-poll-run.js";
+import { createDueMatchPollFreeze, pollDueMatches } from "../application/due-match-poll-run.js";
 import { backfillMissingNextPollAt } from "../application/match-poll-backfill.js";
-import { ProviderResultSyncService } from "../application/provider-result-sync.js";
 import { ProviderSyncDispatcher, type ProviderSyncJobType, type ProviderSyncOutcome } from "../application/provider-sync-dispatcher.js";
 import { DAILY_CONSISTENCY_MISMATCH_CODE } from "../application/daily-consistency-service.js";
 import { sweepStaleScheduledMatches } from "../application/stale-scheduled-sweep.js";
@@ -109,23 +112,6 @@ export function isProviderSyncJobType(value: unknown): value is ProviderSyncJobT
     value === SyncJobType.NearMatch ||
     value === SyncJobType.LiveMatch ||
     value === SyncJobType.PostFinishVerify;
-}
-
-function normalizeFinishRawStatus(
-  statusCode: string | null | undefined,
-): "FT" | "AET" | "PEN" {
-  const normalized = typeof statusCode === "string" ? statusCode.trim().toUpperCase() : "";
-  if (normalized === "PEN" || normalized === "PENS") return "PEN";
-  if (normalized === "AET") return "AET";
-  return "FT";
-}
-
-function finishRawStatus(
-  observation: { live_phase?: string | null; status_code?: string | null } | null | undefined,
-): "FT" | "AET" | "PEN" {
-  if (observation?.live_phase === "pen_ft") return "PEN";
-  if (observation?.live_phase === "aet") return "AET";
-  return normalizeFinishRawStatus(observation?.status_code);
 }
 
 export type ProviderJobScope = "all" | "realtime" | "periodic";
@@ -237,7 +223,7 @@ function intervalSkip(
   const leaseExpired =
     last?.status === "running" &&
     Number.isFinite(lastStartedMs) &&
-    serverNow.getTime() - lastStartedMs >= FIXED_CONFIG_V1.JOB_LEASE_MINUTES * 60_000;
+    serverNow.getTime() - lastStartedMs >= COLLECTOR_SYNC_LEASE_MS;
   const effectiveStatus = leaseExpired ? "failed" : last?.status;
   // failed / 超过租约的僵死 running 不被整个周期锁死：按 exhaustedRetryMinutes 收敛重试。
   const effectiveIntervalMs = effectiveStatus === "failed" ? failedCooldownMs : intervalMs;
@@ -1451,33 +1437,7 @@ export async function runScheduledJobs(input: {
             serverNow,
             log: runtime.log,
           }),
-          freeze: async ({ match, snapshot, observation, now }) => {
-            const mappings = await matchProviderMappings.findByMatchId(match.match_id);
-            const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
-            if (mapping === undefined) {
-              return (await runtime.repo.matches.findById(match.match_id)) ?? match;
-            }
-            const sameSource = observation?.provider === snapshot.provider;
-            const rawStatus = finishRawStatus(observation);
-            await new ProviderResultSyncService(runtime.repo).applyFinishedFixture({
-              provider: mapping.provider,
-              providerMatchId: mapping.provider_match_id,
-              status: { kind: "finished" },
-              fulltime: { home: snapshot.home_score, away: snapshot.away_score },
-              extraScore: sameSource ? {
-                home: observation?.extra_home_score ?? null,
-                away: observation?.extra_away_score ?? null,
-              } : null,
-              penaltyScore: sameSource ? {
-                home: observation?.penalty_home_score ?? null,
-                away: observation?.penalty_away_score ?? null,
-              } : null,
-              rawStatus,
-              resultProvider: snapshot.provider as Provider,
-              comparedProviders: [snapshot.provider as Provider],
-            }, { reason: "due_match_poll_freeze" }, now);
-            return (await runtime.repo.matches.findById(match.match_id)) ?? match;
-          },
+          freeze: createDueMatchPollFreeze(runtime.repo),
           observeFallback: createDueMatchFallbackObserver({
             repo: observerRepo,
             client: {

@@ -134,6 +134,11 @@ function loadHomePage({ stored } = {}) {
         throw new Error("freshness has no dependencies");
       });
     }
+    if (id === "../../utils/match-snapshot.js") {
+      return loadCommonJs(join(HERE, "..", "..", "utils", "match-snapshot.js"), () => {
+        throw new Error("match-snapshot has no dependencies");
+      });
+    }
     if (id === "../../utils/logo-registry.js") {
       return {
         getTeamLogo: () => "team-placeholder.png",

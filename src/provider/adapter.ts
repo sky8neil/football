@@ -1,14 +1,53 @@
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
 import type { ProviderBudgetJob } from "./budget.js";
+import type { CollectorExecution, CollectorRateLimit } from "../shared/collector-contract.js";
+
+export interface RemoteAttemptReservation {
+  handleId: string;
+  keyId: string;
+  reserved: number;
+  buckets?: unknown[];
+  windowEndsAt?: Date;
+  reservedAt?: Date;
+}
+
+export interface RemoteAttemptOutcome {
+  execution: CollectorExecution;
+  calls: number | null;
+}
+
+export interface RemoteResponseObservation {
+  keyId: string | null;
+  handleId?: string | null;
+  status: number;
+  success: boolean;
+  rateLimit?: CollectorRateLimit | null;
+  errorCode?: string | null;
+  retryAfterMs?: number | null;
+  execution: CollectorExecution;
+  calls: number | null;
+}
 
 export interface ProviderAdapterCallOptions {
   jobType: ProviderBudgetJob;
   serverNow: Date;
-  beforeRequest?: () => Promise<string | { keyId: string; reserved: number } | void>;
-  /** 远程模式：一次尝试预留 N 次后的实际消耗回传，用于释放 N-k。 */
+  beforeRequest?: (route?: { node?: string; allowedKeyRefs?: readonly string[] | null }) => Promise<string | { keyId: string; reserved: number; handleId?: string; buckets?: unknown[]; windowEndsAt?: Date; reservedAt?: Date } | void>;
+  /** 远程模式：每次尝试独立预留额度。 */
+  reserveAttempt?: (units: number, allowedKeyRefs?: readonly string[] | null, at?: Date) => Promise<RemoteAttemptReservation | null> | RemoteAttemptReservation | null;
+  /** 远程模式：每次尝试独立结算额度，同一 handleId 幂等。 */
+  settleAttempt?: (handleId: string, outcome: RemoteAttemptOutcome) => Promise<void> | void;
+  /** 尝试完成结算后清理该 handleId 的本地派发版本跟踪。 */
+  onAttemptSettled?: (handleId: string) => void;
+  /** 远程模式：统一回调成功/失败响应，供 KeyPool/Budget 持久化状态。 */
+  onRemoteResponse?: (observation: RemoteResponseObservation) => Promise<void> | void;
+  /** 兼容旧回调：一次逻辑调用合并回传实际消耗。 */
   onRemoteResult?: (calls: number | null, execution: "none" | "started" | "complete" | "unknown") => Promise<void> | void;
-  /** 远程模式：结果未知改派前追加一次预留预算。 */
+  /** 远程模式：结果未知改派前追加一次预留预算（兼容旧路径）。 */
   reserveExtraAttempt?: () => Promise<boolean>;
+  /** 与采集账本同一 PG 事务预留窗口计数。 */
+  reserveBucketsInTx?: (txQuery: import("../infrastructure/postgres-schema.js").PostgresQueryFn, buckets: readonly unknown[], units: number) => Promise<boolean>;
+  /** 与额度句柄结算同一 PG 事务释放窗口计数。 */
+  releaseBucketsInTx?: (txQuery: import("../infrastructure/postgres-schema.js").PostgresQueryFn, buckets: unknown, units: number) => Promise<void>;
   /** 跳过传输层瞬时故障重试（用于 8 秒同步预算的接口）。 */
   disableTransientRetry?: boolean;
 }

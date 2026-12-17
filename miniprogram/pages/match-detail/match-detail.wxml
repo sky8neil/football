@@ -3,14 +3,15 @@
   <view class="stadium-overlay"></view>
 
   <view class="secondary-content">
-    <view wx:if="{{state === 'loading'}}" class="glass-card strong loading"></view>
+    <view wx:if="{{state === 'loading' && !match}}" class="glass-card strong loading"></view>
 
-    <view wx:elif="{{state === 'error'}}" class="glass-card strong state-panel error-state">
+    <view wx:elif="{{state === 'error' && !match}}" class="glass-card strong state-panel error-state">
       <text class="error-text">{{errorMessage}}</text>
       <button class="btn btn-ghost" bindtap="loadDetail">重试</button>
     </view>
 
     <view wx:else class="detail">
+      <view wx:if="{{refreshing}}" class="refreshing-flag">刷新中</view>
       <!-- 对阵头部卡 -->
       <view class="glass-card strong match-head">
         <view class="match-head-top">

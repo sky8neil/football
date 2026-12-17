@@ -1,4 +1,5 @@
 const { computeFreshnessClient, serverClockOffsetMs } = require("../../utils/freshness.js");
+const { createMatchSnapshotStore, resolveMatchSnapshot, snapshotOf } = require("../../utils/match-snapshot.js");
 const { getMatchDetail, getMatchCrowd } = require("../../services/matches.js");
 const { createUuidV4, submitPrediction } = require("../../services/predictions.js");
 const authService = require("../../services/auth.js");
@@ -150,6 +151,7 @@ Page({
   data: {
     matchId: "",
     state: "loading",
+    refreshing: false,
     errorMessage: "",
     match: null,
     regularScoreText: "",
@@ -221,6 +223,7 @@ Page({
   hasUserEditedScore: false,
   unloaded: false,
   unsubscribeAuthRestored: null,
+  snapshotStore: null,
 
   rememberLoginGeneration() {
     const generation = currentLoginGeneration();
@@ -233,6 +236,10 @@ Page({
       this.hasUserEditedScore = false;
       this.detailRequestSerial += 1;
       this.crowdRequestSerial += 1;
+      this.snapshotStore = null;
+      this._freshnessMatch = null;
+      this._freshnessMatchId = null;
+      this._freshnessServerOffset = null;
       this.setData({
         homeScore: 0,
         awayScore: 0,
@@ -279,11 +286,23 @@ Page({
       ? String(query.id)
       : (query && query.match_id ? String(query.match_id) : "");
     const matchId = rawId.trim();
+    const prevMatchId = this.data.matchId;
     this.unloaded = false;
     this.hasShown = false;
     this.prefillScores = parsePrefillPair(query);
     this.prefillApplied = false;
     this.hasUserEditedScore = false;
+    if (prevMatchId !== matchId) {
+      this._freshnessMatch = null;
+      this._freshnessMatchId = null;
+      this._freshnessServerOffset = null;
+      this.clearFreshnessTimer();
+      this.idempotencyKey = null;
+      this.lastPayload = null;
+      this.detailRequestSerial += 1;
+      this.crowdRequestSerial += 1;
+      this.setData({ match: null });
+    }
     if (typeof this.unsubscribeAuthRestored === "function") {
       this.unsubscribeAuthRestored();
       this.unsubscribeAuthRestored = null;
@@ -378,6 +397,11 @@ Page({
     }
   },
 
+  getSnapshotStore() {
+    if (!this.snapshotStore) this.snapshotStore = createMatchSnapshotStore();
+    return this.snapshotStore;
+  },
+
   loadDetail() {
     if (this.unloaded) return Promise.resolve();
     if (!this.data.matchId) {
@@ -387,7 +411,12 @@ Page({
     const loginGeneration = this.rememberLoginGeneration();
     const serial = ++this.detailRequestSerial;
     const matchId = this.data.matchId;
-    this.setData({ state: "loading", errorMessage: "" });
+    const hasDetail = !!(this.data.match && this.data.match.match_id);
+    if (hasDetail) {
+      this.setData({ refreshing: true, errorMessage: "" });
+    } else {
+      this.setData({ state: "loading", refreshing: false, errorMessage: "" });
+    }
     let pending;
     try {
       pending = Promise.resolve(getMatchDetail(matchId));
@@ -407,6 +436,7 @@ Page({
       if (stale) return stale;
       this.setData({
         state: "error",
+        refreshing: false,
         errorMessage: (error && error.message) || "加载失败，请重试",
         submitting: false,
       });
@@ -417,6 +447,7 @@ Page({
     if (!result || typeof result !== "object") {
       this.setData({
         state: "error",
+        refreshing: false,
         errorMessage: "加载失败，请重试",
       });
       return;
@@ -424,6 +455,7 @@ Page({
     if (result.statusCode === 429 && result.code === "RATE_LIMITED") {
       this.setData({
         state: "error",
+        refreshing: false,
         errorMessage: result.message || result.code,
       });
       return;
@@ -431,11 +463,51 @@ Page({
     if (result.statusCode !== 200) {
       this.setData({
         state: "error",
+        refreshing: false,
         errorMessage: result.message || String(result.code || result.statusCode),
       });
       return;
     }
-    const match = result.data || {};
+    const data = result.data || {};
+    // 按比赛 ID 和请求代次保存最近有效快照：倒退响应保留整组比分/阶段/分钟/观测时间，
+    // 资格、取消提示与封盘字段仍按新响应更新。
+    const matchId = data.match_id || this.data.matchId;
+    const queryKey = `detail:${matchId}`;
+    const store = this.getSnapshotStore();
+    const requestSerial = this.detailRequestSerial;
+    const cached = store.get(queryKey, matchId);
+    const newerEntry = Boolean(cached && store.hasNewer(queryKey, matchId, requestSerial));
+    const sameFreshnessMatch = Boolean(
+      this._freshnessMatch && (this._freshnessMatch.match_id || this._freshnessMatchId) === matchId
+    );
+    const previous = cached
+      ? cached.snapshot
+      : (sameFreshnessMatch ? snapshotOf(this._freshnessMatch) : null);
+    let match;
+    let regressed;
+    if (newerEntry) {
+      match = Object.assign({}, data, cached.snapshot);
+      regressed = true;
+    } else {
+      ({ item: match, regressed } = resolveMatchSnapshot(previous, data));
+    }
+    if (regressed) {
+      if (cached && Number.isFinite(cached.offset)) {
+        this._freshnessServerOffset = cached.offset;
+      } else if (!sameFreshnessMatch || !Number.isFinite(this._freshnessServerOffset)) {
+        this._freshnessServerOffset = serverClockOffsetMs(match.server_now, Date.now());
+      }
+    } else {
+      this._freshnessServerOffset = serverClockOffsetMs(match.server_now, Date.now());
+    }
+    this._freshnessMatchId = matchId;
+    if (!newerEntry) {
+      store.save(queryKey, matchId, {
+        snapshot: snapshotOf(match),
+        serial: requestSerial,
+        offset: this._freshnessServerOffset,
+      });
+    }
     this.applyMatch(match);
   },
 
@@ -449,7 +521,7 @@ Page({
     const cancelledEarlyStart = Boolean(myPrediction && myPrediction.eligibility === "cancelled_early_start");
     const cancelled = match.match_status === "cancelled" || match.settlement_status === "voided" || cancelledEarlyStart;
     this._freshnessMatch = match;
-    this._freshnessServerOffset = serverClockOffsetMs(match.server_now, Date.now());
+    const freshnessOffset = Number.isFinite(this._freshnessServerOffset) ? this._freshnessServerOffset : 0;
     const freshness = computeFreshnessClient({
       in_progress: match.match_status === "live" || match.live_phase === "halftime",
       archived: match.match_status === "finished",
@@ -457,7 +529,7 @@ Page({
       server_now: match.server_now,
       freshness_thresholds_s: match.freshness_thresholds_s,
       freshness_since: match.freshness_since,
-      now_ms: Date.now() + this._freshnessServerOffset,
+      now_ms: Date.now() + freshnessOffset,
     });
     const unsettledText = match.match_status === "postponed"
       ? "比赛延期"
@@ -525,6 +597,7 @@ Page({
     if (liveLabel) statusText = liveLabel;
     this.setData({
       state: "ready",
+      refreshing: false,
       match,
       regularScoreText: formatRegularScore(match),
       displayScoreHome: displayScore === null ? null : displayScore.home,

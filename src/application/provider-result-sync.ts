@@ -16,6 +16,7 @@ import type { Match, MatchResult, ProviderSnapshot } from "../domain/types.js";
 import type { Provider } from "../domain/enums.js";
 import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { activeCollectedRepository } from "./collected-apply.js";
 import { transitionMatchSettlementStatus } from "./first-settlement-service.js";
 import { assertValidServerNow } from "./period-finalize.js";
 
@@ -361,7 +362,11 @@ function settlementStatusAfterProviderResult(match: Match): SettlementStatus {
 
 /** 应用 mapper 已验证的 FT regular score；不连接 Provider，也不启动结算。 */
 export class ProviderResultSyncService {
-  constructor(private readonly repo: AppRepository) {}
+  constructor(private readonly rootRepo: AppRepository) {}
+
+  private get repo(): AppRepository {
+    return activeCollectedRepository(this.rootRepo);
+  }
 
   async applyFinishedFixture(
     fixture: ProviderResultFixture,

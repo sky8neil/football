@@ -8,7 +8,7 @@ export interface NotifyTemplate {
 }
 
 export const NOTIFY_TEMPLATES: Readonly<Record<string, NotifyTemplate>> = Object.freeze({
-  node_isolated: { id: "node_isolated", title: "采集节点隔离", fields: ["node", "reason", "at"] },
+  node_isolated: { id: "node_isolated", title: "采集节点隔离", fields: ["node", "reason", "at", "key_ref", "source"] },
   route_switched: { id: "route_switched", title: "采集主备切换", fields: ["from", "to", "reason", "at"] },
   both_unavailable: { id: "both_unavailable", title: "双采集节点不可用", fields: ["reason", "at"] },
   data_delayed: { id: "data_delayed", title: "比赛数据更新延迟", fields: ["age_s", "threshold_s", "at"] },
@@ -25,7 +25,7 @@ export const NOTIFY_TEMPLATES: Readonly<Record<string, NotifyTemplate>> = Object
   a_unreachable: { id: "a_unreachable", title: "国内业务入口不可达", fields: ["observer", "consecutive_failures", "first_failed_at", "at"] },
   a_recovered: { id: "a_recovered", title: "国内业务入口恢复", fields: ["observer", "at"] },
   tls_expiry: { id: "tls_expiry", title: "TLS 证书即将到期", fields: ["target", "cert_serial", "days_left", "at"] },
-  clock_offset: { id: "clock_offset", title: "主机时钟偏移异常", fields: ["node", "offset_ms", "level", "at"] },
+  clock_offset: { id: "clock_offset", title: "主机时钟偏移异常", fields: ["node", "offset_ms", "level", "evidence_pending", "at"] },
 });
 
 export interface NotifyEnvelope {

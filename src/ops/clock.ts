@@ -26,21 +26,24 @@ export function parseChronycTracking(output: string): number | null {
 export function parseTimedatectl(output: string): number | null {
   const synced = /System clock synchronized:\s*yes/i.test(output) || /^NTPSynchronized=yes$/mi.test(output);
   if (!synced) return null;
-  return 0;
+  return null;
 }
 
 export type ExecFileText = (command: string, args: string[]) => Promise<string>;
 
-export async function collectClockOffset(exec: ExecFileText): Promise<{ offset_ms: number | null; source: "chronyc" | "timedatectl" | null }> {
+export async function collectClockOffset(exec: ExecFileText): Promise<{ synced: boolean; offset_ms: number | null; source: "chronyc" | "timedatectl" | null }> {
   try {
     const output = await exec("chronyc", ["tracking"]);
     const offset = parseChronycTracking(output);
-    if (offset !== null) return { offset_ms: offset, source: "chronyc" };
+    if (offset !== null) return { synced: true, offset_ms: offset, source: "chronyc" };
   } catch { /* fallback */ }
   try {
     const output = await exec("timedatectl", ["show"]);
-    const offset = parseTimedatectl(output);
-    if (offset !== null) return { offset_ms: offset, source: "timedatectl" };
+    const synced = /System clock synchronized:\s*yes/i.test(output) || /^NTPSynchronized=yes$/mi.test(output);
+    if (synced) {
+      return { synced: true, offset_ms: null, source: "timedatectl" };
+    }
+    return { synced: false, offset_ms: null, source: "timedatectl" };
   } catch { /* unavailable */ }
-  return { offset_ms: null, source: null };
+  return { synced: false, offset_ms: null, source: null };
 }

@@ -999,6 +999,35 @@ export class PostgresDocumentDb implements CloudBaseDb {
     return queue.run(work);
   }
 
+  async lockCanonicalMatches(
+    collection: string,
+    canonicalMatchId: string,
+  ): Promise<CloudBaseDocument[]> {
+    if (!this.inTransaction) {
+      throw new Error("lockCanonicalMatches requires an active transaction");
+    }
+    const table = qualifiedCollection(this.config.schema, collection);
+    const canonical = postgresDocumentFieldExpr(
+      this.config.schema,
+      "matches",
+      "canonical_match_id",
+      "m.document",
+    );
+    const sql = `SELECT m._id, m.document FROM ${table} m WHERE ${canonical} = $1 ORDER BY m._id ASC FOR UPDATE`;
+    const work = async (): Promise<CloudBaseDocument[]> => {
+      const result = await this.execTracked(this.rawQueryFn, sql, [canonicalMatchId]);
+      const docs: CloudBaseDocument[] = [];
+      for (const row of result.rows) {
+        const decoded = this.decodeRow(collection, String(row._id ?? ""), row.document);
+        if (decoded !== null) docs.push(decoded);
+      }
+      return docs;
+    };
+    const queue = this.scopeQueue;
+    if (queue === undefined) return work();
+    return queue.run(work);
+  }
+
   async add(collection: string, id: string, document: CloudBaseDocument): Promise<void> {
     const compiled = compilePostgresDocumentAdd(this.config, collection, id, document);
     try {
@@ -1279,6 +1308,12 @@ export class PostgresDocumentDb implements CloudBaseDb {
     const queue = this.scopeQueue;
     if (queue === undefined) return work();
     return queue.run(work);
+  }
+
+  /** 当前会话的查询器。只在事务内返回，供采集账本与业务写入共用同一连接。 */
+  transactionQuery(): PostgresQueryFn | null {
+    if (!this.inTransaction) return null;
+    return this.queryFn;
   }
 
   async transaction<T>(

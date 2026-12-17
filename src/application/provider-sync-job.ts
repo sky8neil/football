@@ -9,7 +9,14 @@ import {
   ProviderError,
 } from "../provider/http.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
+import { fixtureManifestTargetId, type CollectorLedger } from "../provider/collector-ledger.js";
 import type { ApiFootballFixture } from "../provider/types.js";
+import {
+  installedCollectedResultLedger,
+  readCollectorReceipt,
+  runWithCollectorContext,
+  type CollectorDispatchContext,
+} from "./collected-apply.js";
 import {
   applyJitter,
   isQuotaExceededError,
@@ -17,6 +24,7 @@ import {
   nextRetryDelayMinutes,
   SYNC_RETRY_V1,
 } from "../sync/config.js";
+export { jobLockKey };
 import type { AppRepository, SyncLogRepository } from "../infrastructure/repositories.js";
 import type {
   ProviderFixtureSyncOutcome,
@@ -238,10 +246,16 @@ function nextRetryAt(error: unknown, serverNow: Date, delayMs: number): Date {
   return resetAt.getTime() > backoffAt.getTime() ? resetAt : backoffAt;
 }
 
+/** R6-01：采集同步执行者租约 90 秒、每 30 秒续租，生产与重放共用。 */
+export const COLLECTOR_SYNC_LEASE_MS = 90_000;
+export const COLLECTOR_SYNC_RENEW_INTERVAL_MS = 30_000;
+
 export interface JobLockRenewalOptions {
   /** 墙钟，默认 Date.now；测试注入。 */
   now?: () => number;
   leaseMs?: number;
+  /** 续租间隔（毫秒）；不传时默认 leaseMs/2。 */
+  renewIntervalMs?: number;
   /**
    * 「所有权仍在」结论的复用窗口，默认 leaseMs/2。窗口内 assertHeld 只查内存标志，
    * 不回查 job_locks，避免逐条 fixture 多一次读；0 表示每次都回查（测试用）。
@@ -266,6 +280,7 @@ export function startJobLockRenewal(
   let stopped = false;
   const clock = options.now ?? Date.now;
   const leaseMs = options.leaseMs ?? FIXED_CONFIG_V1.JOB_LEASE_MINUTES * 60_000;
+  const renewIntervalMs = options.renewIntervalMs ?? Math.floor(leaseMs / 2);
   /**
    * 最近一次「所有权已证实」的时间点。acquire 成功即视为已证实；此后每次成功续租
    * 也是一次证实（renew 只对 owner 生效）。窗口内不必逐条回查数据库，避免为了围栏
@@ -277,13 +292,13 @@ export function startJobLockRenewal(
     if (stopped || inFlight) return;
     inFlight = true;
     void Promise.resolve()
-      .then(() =>
-        repo.jobLocks.renew(
-          lockKey,
-          ownerId,
-          new Date(clock() + leaseMs),
-        ),
-      )
+      .then(() => {
+        const nowMs = clock();
+        const leaseUntil = new Date(nowMs + leaseMs);
+        return options.now !== undefined
+          ? repo.jobLocks.renew(lockKey, ownerId, leaseUntil, new Date(nowMs))
+          : repo.jobLocks.renew(lockKey, ownerId, leaseUntil);
+      })
       .then((renewed) => {
         if (stopped) return;
         if (!renewed) {
@@ -300,7 +315,7 @@ export function startJobLockRenewal(
       .finally(() => {
         inFlight = false;
       });
-  }, leaseMs / 2);
+  }, renewIntervalMs);
 
   const assertHealthy = () => {
     if (renewalFailure !== undefined) {
@@ -341,7 +356,7 @@ export class ProviderFixtureSyncJobService {
     private readonly repo: Pick<AppRepository, "jobLocks" | "syncLogs"> &
       Partial<Pick<AppRepository, "matches" | "matchProviderMappings">>,
     private readonly fixtureSync: Pick<ProviderFixtureSyncService, "applyFixture"> &
-      Partial<Pick<ProviderFixtureSyncService, "applyFixtureForJob">>,
+      Partial<Pick<ProviderFixtureSyncService, "applyFixtureForJob" | "applyFixtureBatch">>,
     retryOptions: ProviderFixtureSyncRetryOptions = {},
     lockOptions: ProviderFixtureSyncLockOptions = {},
   ) {
@@ -375,9 +390,10 @@ export class ProviderFixtureSyncJobService {
       if (Number.isFinite(nextAtMs) && serverNow.getTime() < nextAtMs) return false;
       return true;
     }
+    const staleLeaseMs = this.lockOptions.renewal?.leaseMs ?? COLLECTOR_SYNC_LEASE_MS;
     const leaseExpired =
       latest.status === SyncJobStatus.Running &&
-      serverNow.getTime() - startedMs >= FIXED_CONFIG_V1.JOB_LEASE_MINUTES * 60_000;
+      serverNow.getTime() - startedMs >= staleLeaseMs;
     const effectiveStatus = leaseExpired ? SyncJobStatus.Failed : latest.status;
     // failed / 超租约僵死 running 不再被整个周期锁死：按 min(周期, exhaustedRetryMinutes) 重试。
     const effectiveDueIntervalMs = effectiveStatus === SyncJobStatus.Failed
@@ -410,9 +426,9 @@ export class ProviderFixtureSyncJobService {
     assertValidServerNow(serverNow);
     const lockKey = jobLockKey(jobType);
     const ownerId = newUuid();
-    const leaseUntil = new Date(
-      serverNow.getTime() + FIXED_CONFIG_V1.JOB_LEASE_MINUTES * 60 * 1000,
-    );
+    const leaseMs = this.lockOptions.renewal?.leaseMs ?? COLLECTOR_SYNC_LEASE_MS;
+    const leaseNow = this.lockOptions.renewal?.now ?? (() => Math.max(Date.now(), serverNow.getTime()));
+    const leaseUntil = new Date(leaseNow() + leaseMs);
     const acquired = await this.repo.jobLocks.acquire(lockKey, ownerId, leaseUntil);
     if (!acquired) {
       return { kind: "skipped", job_type: jobType, reason: "lock_held" };
@@ -463,69 +479,39 @@ export class ProviderFixtureSyncJobService {
       created_at: serverNow,
     };
 
-    const lockRenewal = startJobLockRenewal(this.repo, lockKey, ownerId, this.lockOptions.renewal);
+    const leaseMs = this.lockOptions.renewal?.leaseMs ?? COLLECTOR_SYNC_LEASE_MS;
+    const renewIntervalMs = this.lockOptions.renewal?.renewIntervalMs
+      ?? Math.min(COLLECTOR_SYNC_RENEW_INTERVAL_MS, Math.max(1, Math.floor(leaseMs / 2)));
+    const leaseNow = this.lockOptions.renewal?.now ?? (() => Math.max(Date.now(), serverNow.getTime()));
+    const leaseGeneration = `${ownerId}:${serverNow.getTime()}:${newUuid().slice(0, 8)}`;
+    const lockRenewal = startJobLockRenewal(this.repo, lockKey, ownerId, {
+      ...this.lockOptions.renewal,
+      leaseMs,
+      renewIntervalMs,
+      now: leaseNow,
+    });
     try {
       await lockRenewal.assertHeld();
       await syncLogs.insert(runningLog);
       let attemptCount = 0;
       try {
-        let iterator: AsyncIterator<readonly ProviderFixtureBatchItem[]>;
-        let batch: IteratorResult<readonly ProviderFixtureBatchItem[]>;
-        while (true) {
-          await lockRenewal.assertHeld();
-          attemptCount += 1;
-          try {
-            iterator = load(serverNow)[Symbol.asyncIterator]();
-            batch = await iterator.next();
-            break;
-          } catch (error) {
-            if (!isRetryableLoaderError(error)) throw error;
-            const retryAttempt = await this.priorRetryAttempt(jobType, runningLog.sync_job_id, leagueId);
-            const delayMinutes = nextRetryDelayMinutes(retryAttempt);
-            if (delayMinutes === null) {
-              // 本地额度拒绝不是业务失败：重试序号虽已耗尽，仍按额度重置时间写 deferred。
-              if (!(error instanceof ProviderBudgetDeferredError)) {
-                throw new DomainError(
-                  "PROVIDER_RETRY_EXHAUSTED",
-                  `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
-                );
-              }
-            }
-            const delayMs = delayMinutes === null
-              ? 60_000
-              : applyJitter(
-                  delayMinutes * 60_000,
-                  SYNC_RETRY_V1.jitterPercent,
-                  this.random,
-                );
-            const nextAttemptAt = nextRetryAt(error, serverNow, delayMs);
-            await lockRenewal.assertHeld();
-            await syncLogs.update({
-              ...runningLog,
-              status: SyncJobStatus.Deferred,
-              attempt_count: attemptCount,
-              finished_at: serverNow,
-              retry_attempt: retryAttempt,
-              next_attempt_at: nextAttemptAt,
-              last_error_code: errorCode(error),
-              last_error_message: errorMessage(error),
-            });
-            return {
-              kind: "deferred",
-              job_type: jobType,
-              next_attempt_at: nextAttemptAt,
-              retry_attempt: retryAttempt,
-              last_error_code: errorCode(error),
-            };
-          }
-        }
-
         let changed = 0;
         let failed = 0;
         let nonEntityFailed = 0;
         let itemsRead = 0;
         const failureDiagnostics: ProviderFixtureFailureDiagnostic[] = [];
         let failureDiagnosticsOmitted = 0;
+        const collectorCtx: CollectorDispatchContext = {
+          consumer: "fixture_sync",
+          jobType,
+          businessLockKey: lockKey,
+          producerLeaseOwner: ownerId,
+          producerLeaseGeneration: leaseGeneration,
+          emptyReceipts: [],
+          skippedTargets: [],
+          flushedSkippedKeys: new Set(),
+        };
+        const acceptedTargets = new Set<string>();
 
         const recordFailure = (diagnostic: ProviderFixtureFailureDiagnostic) => {
           if (failureDiagnostics.length < MAX_FAILURE_DIAGNOSTICS) {
@@ -535,43 +521,124 @@ export class ProviderFixtureSyncJobService {
           }
         };
 
-        while (!batch.done) {
-          itemsRead += batch.value.length;
-          for (const item of batch.value) {
+        const tally = (outcome: ProviderFixtureSyncOutcome) => {
+          if (isChanged(outcome)) changed += 1;
+          if (isFailed(outcome)) {
+            failed += 1;
+            if (outcome.match_id === null) nonEntityFailed += 1;
+          }
+        };
+
+        const earlyOutcome = await runWithCollectorContext(collectorCtx, async () => {
+          let iterator: AsyncIterator<readonly ProviderFixtureBatchItem[]>;
+          let batch: IteratorResult<readonly ProviderFixtureBatchItem[]>;
+          while (true) {
             await lockRenewal.assertHeld();
+            attemptCount += 1;
             try {
-              const outcome = typeof this.fixtureSync.applyFixtureForJob === "function"
-                ? await this.fixtureSync.applyFixtureForJob(item.fixture, item.payload, serverNow, item.seasonId, jobType)
-                : item.seasonId === undefined
-                  ? await this.fixtureSync.applyFixture(item.fixture, item.payload, serverNow)
-                  : await this.fixtureSync.applyFixture(item.fixture, item.payload, serverNow, item.seasonId);
-              if (isChanged(outcome)) {
-                changed += 1;
-              }
-              if (isFailed(outcome)) {
-                failed += 1;
-                if (outcome.match_id === null) {
-                  nonEntityFailed += 1;
-                }
-                const diagnostic = outcomeFailureDiagnostic(
-                  runningLog.sync_job_id,
-                  item,
-                  outcome,
-                );
-                if (diagnostic !== null) recordFailure(diagnostic);
-              }
+              iterator = load(serverNow)[Symbol.asyncIterator]();
+              batch = await iterator.next();
+              break;
             } catch (error) {
-              // 单个实体失败不影响同一批次其他实体；其事务已由 fixture service 回滚。
-              failed += 1;
-              nonEntityFailed += 1;
-              recordFailure(exceptionFailureDiagnostic(runningLog.sync_job_id, item, error));
+              if (!isRetryableLoaderError(error)) throw error;
+              const retryAttempt = await this.priorRetryAttempt(jobType, runningLog.sync_job_id, leagueId);
+              const delayMinutes = nextRetryDelayMinutes(retryAttempt);
+              if (delayMinutes === null) {
+                // 本地额度拒绝不是业务失败：重试序号虽已耗尽，仍按额度重置时间写 deferred。
+                if (!(error instanceof ProviderBudgetDeferredError)) {
+                  throw new DomainError(
+                    "PROVIDER_RETRY_EXHAUSTED",
+                    `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
+                  );
+                }
+              }
+              const delayMs = delayMinutes === null
+                ? 60_000
+                : applyJitter(
+                    delayMinutes * 60_000,
+                    SYNC_RETRY_V1.jitterPercent,
+                    this.random,
+                  );
+              const nextAttemptAt = nextRetryAt(error, serverNow, delayMs);
+              await lockRenewal.assertHeld();
+              await syncLogs.update({
+                ...runningLog,
+                status: SyncJobStatus.Deferred,
+                attempt_count: attemptCount,
+                finished_at: serverNow,
+                retry_attempt: retryAttempt,
+                next_attempt_at: nextAttemptAt,
+                last_error_code: errorCode(error),
+                last_error_message: errorMessage(error),
+              });
+              return {
+                kind: "deferred" as const,
+                job_type: jobType,
+                next_attempt_at: nextAttemptAt,
+                retry_attempt: retryAttempt,
+                last_error_code: errorCode(error),
+              };
             }
           }
-          await lockRenewal.assertHeld();
-          batch = await iterator.next();
-        }
 
-        await lockRenewal.assertHeld();
+          while (!batch.done) {
+            itemsRead += batch.value.length;
+            for (const item of batch.value) {
+              const receipt = readCollectorReceipt(item.fixture) ?? readCollectorReceipt(item.payload.fixture);
+              const targetId = fixtureManifestTargetId(item.fixture);
+              if (receipt !== undefined && targetId !== null) {
+                acceptedTargets.add(`${receipt.request_id}|${receipt.attempt_id}|${targetId}`);
+              }
+            }
+            if (typeof this.fixtureSync.applyFixtureBatch === "function") {
+              await this.fixtureSync.applyFixtureBatch(batch.value, serverNow, jobType, {
+                assertHeld: () => lockRenewal.assertHeld(),
+                onOutcome: (item, outcome) => {
+                  tally(outcome);
+                  if (isFailed(outcome)) {
+                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome);
+                    if (diagnostic !== null) recordFailure(diagnostic);
+                  }
+                },
+                onError: (item, error) => {
+                  failed += 1;
+                  nonEntityFailed += 1;
+                  recordFailure(exceptionFailureDiagnostic(runningLog.sync_job_id, item, error));
+                },
+              });
+            } else {
+              for (const item of batch.value) {
+                await lockRenewal.assertHeld();
+                try {
+                  const outcome = typeof this.fixtureSync.applyFixtureForJob === "function"
+                    ? await this.fixtureSync.applyFixtureForJob(item.fixture, item.payload, serverNow, item.seasonId, jobType)
+                    : item.seasonId === undefined
+                      ? await this.fixtureSync.applyFixture(item.fixture, item.payload, serverNow)
+                      : await this.fixtureSync.applyFixture(item.fixture, item.payload, serverNow, item.seasonId);
+                  tally(outcome);
+                  if (isFailed(outcome)) {
+                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome);
+                    if (diagnostic !== null) recordFailure(diagnostic);
+                  }
+                } catch (error) {
+                  failed += 1;
+                  nonEntityFailed += 1;
+                  recordFailure(exceptionFailureDiagnostic(runningLog.sync_job_id, item, error));
+                }
+              }
+            }
+            await lockRenewal.assertHeld();
+            batch = await iterator.next();
+          }
+
+          await lockRenewal.assertHeld();
+          await flushCollectorContextResults(collectorCtx, acceptedTargets, serverNow, () => lockRenewal.assertHeld());
+          return null;
+        });
+
+        if (earlyOutcome !== null) {
+          return earlyOutcome;
+        }
         const failureOutput = failureDiagnostics.length > 0 ? {
           failure_diagnostics: failureDiagnostics,
           failure_diagnostics_omitted: failureDiagnosticsOmitted,
@@ -678,6 +745,79 @@ export class ProviderFixtureSyncJobService {
       }
     } finally {
       lockRenewal.stop();
+    }
+  }
+}
+
+async function flushCollectorContextResults(
+  collectorCtx: CollectorDispatchContext,
+  acceptedTargets: ReadonlySet<string>,
+  serverNow: Date,
+  assertHeld: () => Promise<void>,
+): Promise<void> {
+  const ledger = installedCollectedResultLedger();
+  if (ledger === null) return;
+  const skippedTargets = collectorCtx.skippedTargets ?? [];
+  if (
+    typeof (ledger as Partial<CollectorLedger>).markConsumptionItemsSkipped === "function" &&
+    skippedTargets.length > 0
+  ) {
+    const skippedByReceipt = new Map<string, {
+      requestId: string;
+      attemptId: string;
+      items: Map<string, { targetId: string; skipReason: string }>;
+    }>();
+    for (const entry of skippedTargets) {
+      if (entry.receipt.cache_state !== undefined) continue;
+      const receiptKey = `${entry.receipt.request_id}|${entry.receipt.attempt_id}`;
+      const targetKey = `${receiptKey}|${entry.targetId}`;
+      if (acceptedTargets.has(targetKey) || collectorCtx.flushedSkippedKeys?.has(targetKey)) continue;
+      let group = skippedByReceipt.get(receiptKey);
+      if (group === undefined) {
+        group = {
+          requestId: entry.receipt.request_id,
+          attemptId: entry.receipt.attempt_id,
+          items: new Map(),
+        };
+        skippedByReceipt.set(receiptKey, group);
+      }
+      if (!group.items.has(entry.targetId)) {
+        group.items.set(entry.targetId, {
+          targetId: entry.targetId,
+          skipReason: entry.reason || "filtered_out_by_loader",
+        });
+      }
+    }
+    for (const [, group] of [...skippedByReceipt.entries()].sort((left, right) => left[0].localeCompare(right[0]))) {
+      if (group.items.size === 0) continue;
+      await assertHeld();
+      await ledger.markConsumptionItemsSkipped({
+        requestId: group.requestId,
+        attemptId: group.attemptId,
+        consumer: "fixture_sync",
+        items: [...group.items.values()],
+        now: serverNow,
+      });
+    }
+  }
+  const emptyReceipts = collectorCtx.emptyReceipts ?? [];
+  if (
+    typeof (ledger as Partial<CollectorLedger>).completeEmptyCollectedResult === "function" &&
+    emptyReceipts.length > 0
+  ) {
+    const seenEmpty = new Set<string>();
+    for (const receipt of emptyReceipts) {
+      if (receipt.cache_state === "applied") continue;
+      const key = `${receipt.request_id}|${receipt.attempt_id}`;
+      if (seenEmpty.has(key)) continue;
+      seenEmpty.add(key);
+      await assertHeld();
+      await ledger.completeEmptyCollectedResult(
+        receipt.request_id,
+        receipt.attempt_id,
+        "fixture_sync",
+        serverNow,
+      );
     }
   }
 }

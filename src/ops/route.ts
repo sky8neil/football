@@ -18,7 +18,11 @@ export type NodeHealthState =
 
 export interface NodeHealth {
   node: CollectorNode;
+  scope?: string;
   state: NodeHealthState;
+  seq?: number;
+  manual_state?: string | null;
+  manual_blocked_until?: Date | null;
   failure_count: number;
   healthy_since: Date | null;
   blocked_until: Date | null;
@@ -29,6 +33,18 @@ export interface NodeHealth {
   slow_mode?: boolean;
   slow_trial_ok?: boolean;
   consecutive_successes?: number;
+  slow_success_count?: number;
+  slow_task_verified?: boolean;
+  trial_lease_until?: Date | null;
+  trial_lease_owner?: string | null;
+  slow_lease_until?: Date | null;
+  slow_lease_owner?: string | null;
+  c_validation_due?: boolean;
+  c_validation_claimed_at?: Date | null;
+  c_validation_token?: string | null;
+  c_validation_lease_until?: Date | null;
+  last_isolated_at?: Date | null;
+  last_hang_attempt_id?: string | null;
 }
 
 export interface RouteState {
@@ -78,17 +94,28 @@ export interface RouteSelectionResult {
   ignored_drill: boolean;
 }
 
+export function isHealthManuallyDisabled(health: Pick<NodeHealth, "state" | "blocked_until" | "manual_state" | "manual_blocked_until">, now: Date): boolean {
+  if (health.manual_state === "disabled") {
+    return health.manual_blocked_until === undefined || health.manual_blocked_until === null || now < health.manual_blocked_until;
+  }
+  if (health.state === "disabled") {
+    return health.blocked_until === null || now < health.blocked_until;
+  }
+  return false;
+}
+
 function isUsable(node: NodeCandidate, now: Date, allowTrial: boolean): boolean {
   if (node.disabled === true || node.config_ok === false || node.quota_ok === false || node.capability_ok === false) {
     return false;
   }
-  if (node.cooldown_until && now < node.cooldown_until) return false;
-  if (node.health.blocked_until && now < node.health.blocked_until) return false;
-  if (node.health.slow_mode === true) {
-    if (node.health.slow_trial_ok !== true) return false;
-  }
+  if (isHealthManuallyDisabled(node.health, now)) return false;
+  if (node.cooldown_until instanceof Date && now < node.cooldown_until) return false;
+  if (node.health.blocked_until instanceof Date && now < node.health.blocked_until) return false;
+  if (node.health.slow_mode === true && node.health.slow_trial_ok !== true) return false;
   if (node.health.state === "healthy") return true;
-  if (node.health.state === "suspect") return false;
+  if (node.health.state === "suspect") {
+    return node.health.slow_mode === true && node.health.slow_trial_ok === true;
+  }
   if (node.health.state === "isolated" && allowTrial) return true;
   return false;
 }
@@ -119,9 +146,17 @@ export function selectRouteNode(input: RouteSelectionInput): RouteSelectionResul
     }
   }
 
-  const healthy = candidates.filter((node) => node.health.state !== "isolated");
+  const ready = candidates.filter((node) => node.health.state === "healthy");
+  const slowSuspects = candidates.filter((node) =>
+    node.health.state === "suspect" && node.health.slow_mode === true && node.health.slow_trial_ok === true);
   const isolatedTrials = candidates.filter((node) => node.health.state === "isolated" && node.health.trial_id !== null);
-  const pool = healthy.length > 0 ? healthy : allowTrial ? isolatedTrials : [];
+  // 健康节点仍优先；allow_trial 只额外放入一个试用节点，让这一次到期任务可以走试用。
+  const trialSlot = allowTrial ? isolatedTrials.slice(0, 1) : [];
+  const pool = ready.length > 0
+    ? [...trialSlot, ...ready]
+    : trialSlot.length > 0
+      ? trialSlot
+      : slowSuspects;
   if (pool.length === 0) {
     return { node: null, reason: "no_available_node", trial: false, ignored_drill: drillExpired };
   }
@@ -171,13 +206,29 @@ export interface ProbeOutcomeInput {
   config: OpsConfig;
 }
 
+/** 慢速只在常规探测已健康、累计至少 3 次且真实任务已验证时退出。 */
+export function shouldExitSlowMode(health: Pick<NodeHealth, "state" | "slow_success_count" | "slow_task_verified">): boolean {
+  return health.state === "healthy"
+    && (health.slow_success_count ?? 0) >= 3
+    && health.slow_task_verified === true;
+}
+
 /** 正向探测结果状态机：一次失败 suspect，连续 probe_failures 次 isolated。 */
 export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
   const { success, now, config } = input;
   let health = input.health;
-  if (health.state === "disabled") {
-    if (health.blocked_until !== null && now >= health.blocked_until) {
-      health = { ...health, state: "unknown", blocked_until: null };
+  if (health.manual_state === "disabled" || health.state === "disabled") {
+    const effectiveUntil = health.manual_state === "disabled"
+      ? (health.manual_blocked_until ?? null)
+      : health.blocked_until;
+    if (effectiveUntil !== null && now >= effectiveUntil) {
+      health = {
+        ...health,
+        state: "unknown",
+        blocked_until: null,
+        manual_state: null,
+        manual_blocked_until: null,
+      };
     } else {
       return { ...health, observed_at: now };
     }
@@ -186,14 +237,54 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
     return { ...health, observed_at: now };
   }
   if (success) {
+    // 12 秒慢探测成功不得写成 healthy，也不计入三次常规成功。
+    if (input.slow === true) {
+      return {
+        ...health,
+        last_success: now,
+        observed_at: now,
+      };
+    }
     const healthySince = health.healthy_since ?? now;
     const consecutive = (health.consecutive_successes ?? 0) + 1;
+    if (health.slow_mode === true) {
+      const slowSuccessCount = (health.slow_success_count ?? 0) + 1;
+      const state: NodeHealthState = health.state === "suspect" || health.state === "unknown" || health.state === "healthy"
+        ? "healthy"
+        : health.state;
+      const exitSlow = shouldExitSlowMode({
+        state,
+        slow_success_count: slowSuccessCount,
+        slow_task_verified: health.slow_task_verified === true,
+      });
+      return {
+        ...health,
+        state,
+        failure_count: 0,
+        healthy_since: healthySince,
+        consecutive_successes: consecutive,
+        slow_success_count: exitSlow ? 0 : slowSuccessCount,
+        slow_task_verified: exitSlow ? false : health.slow_task_verified === true,
+        slow_mode: exitSlow ? false : true,
+        last_success: now,
+        observed_at: now,
+      };
+    }
+    // P1-04: 隔离恢复不得在探测阶段直接转 healthy，需由 OpsDaemon 授予 trial_id 做真实任务试用。
+    if (health.state === "isolated") {
+      return {
+        ...health,
+        state: "isolated",
+        failure_count: 0,
+        healthy_since: healthySince,
+        consecutive_successes: consecutive,
+        last_success: now,
+        observed_at: now,
+      };
+    }
     const shouldRecover = health.state === "healthy"
       || health.state === "unknown"
-      || health.state === "suspect"
-      || (health.state === "isolated"
-        && consecutive >= 5
-        && now.getTime() - healthySince.getTime() >= config.stable_recovery_s * 1000);
+      || health.state === "suspect";
     return {
       ...health,
       state: shouldRecover ? "healthy" : health.state,
@@ -206,14 +297,6 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
       trial_id: shouldRecover ? null : health.trial_id,
     };
   }
-  if (health.slow_mode === true && health.state === "healthy") {
-    return {
-      ...health,
-      failure_count: health.failure_count,
-      observed_at: now,
-      trial_id: null,
-    };
-  }
   const failureCount = health.failure_count + 1;
   const state: NodeHealthState = failureCount >= config.probe_failures ? "isolated" : "suspect";
   return {
@@ -222,8 +305,12 @@ export function applyProbeOutcome(input: ProbeOutcomeInput): NodeHealth {
     failure_count: failureCount,
     healthy_since: null,
     consecutive_successes: 0,
+    ...(health.slow_mode === undefined ? {} : { slow_mode: health.slow_mode }),
+    slow_success_count: 0,
+    slow_task_verified: false,
     observed_at: now,
     trial_id: null,
+    ...(state === "isolated" ? { last_isolated_at: now } : {}),
   };
 }
 
@@ -257,6 +344,10 @@ export interface BusinessTimeoutEvent {
   source: string;
   at: Date;
   timeout: boolean;
+  attempt_id?: string | null;
+  result_class?: string | null;
+  end_reason?: string | null;
+  last_isolated_at?: Date | null;
 }
 
 export interface BusinessTimeoutDecision {
@@ -265,13 +356,30 @@ export interface BusinessTimeoutDecision {
 }
 
 /** 90 秒窗口内同节点同源两次业务超时暂停该源 60 秒；两个不同源达到条件隔离整机。 */
+const HANG_END_REASONS = new Set(["P_TIMEOUT", "COLLECTOR_TIMEOUT", "COLLECTOR_CLIENT_TIMEOUT"]);
+const HANG_RESULT_CLASSES = new Set(["unknown", "failed", "P_TIMEOUT", "COLLECTOR_TIMEOUT", "COLLECTOR_CLIENT_TIMEOUT"]);
+
+/** 参与业务假死归因的尝试：必须真实超时（排除非法信封/连接拒绝/重启未知），且晚于上次隔离时间。 */
+export function isHangAttempt(event: BusinessTimeoutEvent): boolean {
+  if (event.timeout !== true) return false;
+  if (event.end_reason !== undefined && event.end_reason !== null && event.end_reason !== "") {
+    if (!HANG_END_REASONS.has(event.end_reason)) return false;
+    if (event.result_class !== undefined && event.result_class !== null && event.result_class !== "") {
+      if (!HANG_RESULT_CLASSES.has(event.result_class)) return false;
+    }
+  } else if (!HANG_RESULT_CLASSES.has(String(event.result_class ?? ""))) {
+    return false;
+  }
+  if (event.last_isolated_at instanceof Date && event.at.getTime() <= event.last_isolated_at.getTime()) return false;
+  return true;
+}
+
 export function evaluateBusinessTimeouts(events: readonly BusinessTimeoutEvent[], now: Date): BusinessTimeoutDecision {
   const windowStart = now.getTime() - 90_000;
   const pauseSource: BusinessTimeoutDecision["pauseSource"] = [];
   const isolateNode: BusinessTimeoutDecision["isolateNode"] = [];
   const byNodeSource = new Map<string, BusinessTimeoutEvent[]>();
   for (const event of events) {
-    if (!event.timeout) continue;
     if (event.at.getTime() < windowStart || event.at.getTime() > now.getTime()) continue;
     const key = `${event.node}|${event.source}`;
     const list = byNodeSource.get(key) ?? [];
@@ -280,14 +388,17 @@ export function evaluateBusinessTimeouts(events: readonly BusinessTimeoutEvent[]
   }
   const pausedSourcesByNode = new Map<CollectorNode, Set<string>>();
   for (const [key, list] of byNodeSource) {
-    if (list.length >= 2) {
-      const [nodeRaw, source] = key.split("|") as [CollectorNode, string];
-      const until = new Date(now.getTime() + 60_000);
-      pauseSource.push({ node: nodeRaw, source, until });
-      const set = pausedSourcesByNode.get(nodeRaw) ?? new Set<string>();
-      set.add(source);
-      pausedSourcesByNode.set(nodeRaw, set);
-    }
+    // 完成时间相同时以 attempt_id 稳定排序，避免同一批超时被顺序抖动判成不连续。
+    const latest = [...list]
+      .sort((a, b) => b.at.getTime() - a.at.getTime() || String(b.attempt_id ?? "").localeCompare(String(a.attempt_id ?? "")))
+      .slice(0, 2);
+    if (latest.length !== 2 || !latest.every((event) => isHangAttempt(event))) continue;
+    const [nodeRaw, source] = key.split("|") as [CollectorNode, string];
+    const until = new Date(now.getTime() + 60_000);
+    pauseSource.push({ node: nodeRaw, source, until });
+    const set = pausedSourcesByNode.get(nodeRaw) ?? new Set<string>();
+    set.add(source);
+    pausedSourcesByNode.set(nodeRaw, set);
   }
   for (const [node, sources] of pausedSourcesByNode) {
     if (sources.size >= 2) isolateNode.push({ node, until: new Date(now.getTime() + 60_000) });

@@ -58,7 +58,7 @@ export function activeSourcesForLeague(
   leagueId: string,
 ): ProviderSource[] {
   return sourcesConfig.sources.filter((source) => {
-    const entry = source.leagues.find((league) => league.league_id === leagueId);
+    const entry = source.leagues?.find((league) => league.league_id === leagueId);
     if (entry === undefined) return false;
     return OBSERVATION_ROLES.some((role) => {
       const value = entry.roles[role];

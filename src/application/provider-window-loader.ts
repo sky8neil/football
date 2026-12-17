@@ -1,15 +1,17 @@
 import { SUPPORTED_LEAGUES, findSupportedLeagueById, type ProviderLeagueRefs } from "../domain/config.js";
-import { MatchStatus, type Provider, type SyncJobType } from "../domain/enums.js";
-import type { MatchProviderMapping } from "../domain/types.js";
+import { SyncJobType } from "../domain/enums.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import type { ApiFootballFixture } from "../provider/types.js";
-import { normalizeFixture } from "../provider/fixture-mapper.js";
-import { mapProviderStatus } from "../provider/status.js";
-import { resolveEffectiveMatchesByIds } from "./match-identity.js";
+import {
+  buildChildCollectorContext,
+  recordSkippedCollectorTarget,
+  runWithCollectorContext,
+  type CollectorSyncContext,
+} from "./collected-apply.js";
+import { filterAndClassifySyncFixtures } from "./provider-sync-filter.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
-import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import type { ProviderSourceId } from "../provider/sources.js";
 
 /**
@@ -31,29 +33,6 @@ export interface ProviderWindowFixtureClient {
   recordComparisonSkipped?(sourceId: ProviderSourceId, leagueId: string, error: unknown): void;
 }
 
-async function loadMappingsByExternalId(
-  mappings: NonNullable<AppRepository["matchProviderMappings"]>,
-  fixtures: readonly ApiFootballFixture[],
-): Promise<Map<string, MatchProviderMapping> | null> {
-  const findBatch = (mappings as Partial<typeof mappings>).findByProviderAndExternalIds;
-  if (findBatch === undefined) return null;
-  const byProvider = new Map<Provider, string[]>();
-  for (const fixture of fixtures) {
-    const fixtureId = fixture.fixture?.id;
-    if (fixtureId === undefined || String(fixtureId).length === 0) continue;
-    const provider = (fixture.provider ?? "api_football") as Provider;
-    const ids = byProvider.get(provider) ?? [];
-    ids.push(String(fixtureId));
-    byProvider.set(provider, ids);
-  }
-  const mappingByExternalId = new Map<string, MatchProviderMapping>();
-  for (const [provider, externalIds] of byProvider) {
-    const batch = await findBatch(provider, externalIds);
-    for (const [id, mapping] of batch) mappingByExternalId.set(id, mapping);
-  }
-  return mappingByExternalId;
-}
-
 export async function fixturesToItems(
   repo: AppRepository,
   fixtures: readonly ApiFootballFixture[],
@@ -61,57 +40,30 @@ export async function fixturesToItems(
   serverNow: Date,
   providerLeagueRefs?: ProviderLeagueRefs,
   seasonId?: string,
+  syncContextOverride?: CollectorSyncContext,
 ): Promise<ProviderFixtureBatchItem[]> {
-  const mappings = repo.matchProviderMappings;
-  if (!mappings) return [];
-  const result: ProviderFixtureBatchItem[] = [];
-  const mappingByExternalId = await loadMappingsByExternalId(mappings, fixtures);
-  const resolvedFixtures = new Array<MatchProviderMapping | null>(fixtures.length);
-  const unresolvedMatchIds: string[] = [];
-  for (let index = 0; index < fixtures.length; index += 1) {
-    const fixture = fixtures[index]!;
-    const fixtureId = fixture.fixture?.id;
-    if (fixtureId === undefined || String(fixtureId).length === 0) {
-      resolvedFixtures[index] = null;
-      continue;
-    }
-    const provider = (fixture.provider ?? "api_football") as Provider;
-    const mapping = mappingByExternalId === null
-      ? await mappings.findByProviderAndExternalId(provider, String(fixtureId))
-      : mappingByExternalId.get(String(fixtureId)) ?? null;
-    resolvedFixtures[index] = mapping;
-    if (mapping !== null && !ids.has(mapping.match_id)) {
-      unresolvedMatchIds.push(mapping.match_id);
-    }
+  const syncContext: CollectorSyncContext = syncContextOverride ?? {
+    season_id: seasonId ?? null,
+    window: null,
+    target_match_ids: [...ids].sort(),
+    filter_mode: "target_match_ids",
+    source_purpose: "primary_window",
+  };
+  const classified = await filterAndClassifySyncFixtures({
+    repo,
+    fixtures,
+    syncContext,
+    serverNow,
+    providerLeagueRefs,
+  });
+  for (const skipped of classified.skipped) {
+    recordSkippedCollectorTarget(skipped.fixture, skipped.skipReason, skipped.seasonId ?? seasonId);
   }
-  const effectiveMatches = unresolvedMatchIds.length > 0 && typeof repo.matches?.findById === "function"
-    ? await resolveEffectiveMatchesByIds(repo.matches, unresolvedMatchIds)
-    : new Map();
-  for (let index = 0; index < fixtures.length; index += 1) {
-    const fixture = fixtures[index]!;
-    const fixtureId = fixture.fixture?.id;
-    if (fixtureId === undefined || String(fixtureId).length === 0) {
-      result.push({ fixture, payload: { fixture }, ...(seasonId === undefined ? {} : { seasonId }) });
-      continue;
-    }
-    const provider = (fixture.provider ?? "api_football") as Provider;
-    const mapping = resolvedFixtures[index] ?? null;
-    if (mapping !== null) {
-      const targetMatchId = ids.has(mapping.match_id)
-        ? mapping.match_id
-        : effectiveMatches.get(mapping.match_id)?.match_id ?? null;
-      if (targetMatchId !== null && ids.has(targetMatchId)) {
-        result.push({ fixture, payload: { fixture }, ...(seasonId === undefined ? {} : { seasonId }) });
-      }
-      continue;
-    }
-    if (provider !== "5dollar" && provider !== "openfoot" && provider !== "sportapi") continue;
-    const normalized = normalizeFixture(fixture, providerLeagueRefs, serverNow, seasonId);
-    if (normalized.entityFailed) continue;
-    const crossMatch = await ensureCrossSourceMatchMapping(repo, normalized.fixture, serverNow, ids, providerLeagueRefs, seasonId);
-    if (crossMatch.match_id !== null && ids.has(crossMatch.match_id)) result.push({ fixture, payload: { fixture }, ...(seasonId === undefined ? {} : { seasonId }) });
-  }
-  return result;
+  return classified.accepted.map((item) => ({
+    fixture: item.fixture,
+    payload: item.payload,
+    ...(item.seasonId === undefined ? {} : { seasonId: item.seasonId }),
+  }));
 }
 
 export interface ActiveWindowLoadOptions {
@@ -177,17 +129,35 @@ export async function loadActiveWindowFixtures(
           (acc, match) => Math.max(acc, match.kickoff_at.getTime()),
           leagueMatches[0]!.kickoff_at.getTime(),
         );
-        const fixtures = await client.getFixtures({
-          dateFrom: new Date(earliestKickoffMs).toISOString().slice(0, 10),
-          dateTo: new Date(latestKickoffMs).toISOString().slice(0, 10),
-          leagueId: league.api_football_league_id,
-          leagueKey: league.league_id,
-          season: seasonId.split("_")[0]!,
-          seasonId,
-          jobType,
-          serverNow,
-        });
-        leagueItems.push(...await fixturesToItems(repo, fixtures, ids, serverNow, providerLeagueRefs, seasonId));
+        const dateFrom = new Date(earliestKickoffMs).toISOString().slice(0, 10);
+        const dateTo = new Date(latestKickoffMs).toISOString().slice(0, 10);
+        const syncContext: CollectorSyncContext = {
+          season_id: seasonId,
+          season_ids: [seasonId],
+          window: {
+            mode: "active_window",
+            league_id: league.league_id,
+            from: dateFrom,
+            to: dateTo,
+          },
+          target_match_ids: [...ids].sort(),
+          filter_mode: "target_match_ids",
+          source_purpose: "primary_window",
+        };
+        const fixtures = await runWithCollectorContext(
+          buildChildCollectorContext({ jobType, seasonId, syncContext }),
+          () => client.getFixtures({
+            dateFrom,
+            dateTo,
+            leagueId: league.api_football_league_id,
+            leagueKey: league.league_id,
+            season: seasonId.split("_")[0]!,
+            seasonId,
+            jobType,
+            serverNow,
+          }),
+        );
+        leagueItems.push(...await fixturesToItems(repo, fixtures, ids, serverNow, providerLeagueRefs, seasonId, syncContext));
       }
       result.push(...leagueItems);
       succeededLeagues += 1;
@@ -248,23 +218,47 @@ export async function* loadPostFinishBatches(
           const date = match.kickoff_at.toISOString().slice(0, 10);
           return [date, new Date(new Date(`${date}T00:00:00.000Z`).getTime() + DAY_MS).toISOString().slice(0, 10)];
         }))].sort();
-        const fixtures: ApiFootballFixture[] = [];
+        const targetIds = new Set(seasonMatches.map((match) => match.match_id));
+        const sortedTargetIds = [...targetIds].sort();
+        const sourcePurpose = source.role === "secondary" ? "comparison_secondary" : "comparison_fallback";
+        const batchItems: ProviderFixtureBatchItem[] = [];
         for (const date of dates) {
+          const syncContext: CollectorSyncContext = {
+            season_id: seasonId,
+            season_ids: [seasonId],
+            window: {
+              mode: "active_window",
+              league_id: league.league_id,
+              from: date,
+              to: date,
+              finished_only: true,
+            },
+            target_match_ids: sortedTargetIds,
+            filter_mode: "target_match_ids",
+            source_purpose: sourcePurpose,
+          };
           try {
-            const rows = await client.getFixturesFromSource(source.sourceId, {
-              dateFrom: date, dateTo: date, leagueId: league.api_football_league_id,
-              leagueKey: league.league_id,
-              season: seasonId.split("_")[0]!, seasonId,
-              jobType: "post_finish_verify", serverNow,
-            });
+            const rows = await runWithCollectorContext(
+              buildChildCollectorContext({
+                jobType: SyncJobType.PostFinishVerify,
+                seasonId,
+                syncContext,
+              }),
+              () => client.getFixturesFromSource!(source.sourceId, {
+                dateFrom: date, dateTo: date, leagueId: league.api_football_league_id,
+                leagueKey: league.league_id,
+                season: seasonId.split("_")[0]!, seasonId,
+                jobType: "post_finish_verify", serverNow,
+              }),
+            );
             if (source.role === "secondary") secondarySucceeded = true;
             // 副源对比只采集已明确终局（finished）的赛果，忽略滞后 LIVE/NS/取消观测。
-            fixtures.push(...rows.filter((fixture) => mapProviderStatus(fixture.fixture?.status?.short).kind === MatchStatus.Finished));
+            batchItems.push(...await fixturesToItems(repo, rows, targetIds, serverNow, providerLeagueRefs, seasonId, syncContext));
           } catch (error) {
             client.recordComparisonSkipped?.(source.sourceId, leagueId, error);
           }
         }
-        yield await fixturesToItems(repo, fixtures, new Set(seasonMatches.map((match) => match.match_id)), serverNow, providerLeagueRefs, seasonId);
+        yield batchItems;
       }
     }
   }

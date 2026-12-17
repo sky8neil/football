@@ -48,6 +48,9 @@ function finishedScoreSub(match, submitted) {
 
 function buildPredText(submitted, showPredict, pendingSync) {
   if (submitted && submitted.eligibility === "cancelled_early_start") {
+    if (hasPredScores(submitted)) {
+      return `我的预测 ${predPair(submitted)} · 已取消，提交时比赛已开赛`;
+    }
     return "已取消，提交时比赛已开赛";
   }
   if (hasPredScores(submitted)) {
@@ -74,8 +77,17 @@ function buildCardState(item, submitted) {
   let chipText = "";
   let chipClass = "";
   let showPredict = false;
+  const cancelledEarlyStart = Boolean(effectiveSubmitted && effectiveSubmitted.eligibility === "cancelled_early_start");
 
-  if (match.match_status === "live") {
+  if (cancelledEarlyStart) {
+    cardClass = "is-closed";
+    stateClass = "closed";
+    stateText = "已取消，提交时比赛已开赛";
+    scoreSub = "已取消";
+    chipText = "已取消";
+    chipClass = "closed";
+    showPredict = false;
+  } else if (match.match_status === "live") {
     cardClass = "is-live";
     stateClass = "live";
     stateText = "进行中";

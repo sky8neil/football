@@ -10,6 +10,7 @@ import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
 import { startJobLockRenewal, type JobLockRenewalOptions } from "./provider-sync-job.js";
+import { buildChildCollectorContext, runWithCollectorContext } from "./collected-apply.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { AnomalyType } from "../domain/enums.js";
 import { ProviderBudgetDeniedError } from "../provider/budget.js";
@@ -139,16 +140,35 @@ export class ProviderReconcileService {
       const season = first.season_id.split("_")[0]!;
       let fixtures: readonly ApiFootballFixture[];
       try {
-        fixtures = await this.client.getFixturesFromSource(first.source_id, {
-          dateFrom: day,
-          dateTo: day,
-          leagueId: league.api_football_league_id,
-          leagueKey: league.league_id,
-          season,
-          seasonId: first.season_id,
-          jobType: SyncJobType.ProviderReconcile,
-          serverNow,
-        });
+        fixtures = await runWithCollectorContext(
+          buildChildCollectorContext({
+            consumer: "query",
+            jobType: SyncJobType.ProviderReconcile,
+            seasonId: first.season_id,
+            syncContext: {
+              season_id: first.season_id,
+              window: {
+                mode: "date_range",
+                league_id: league.league_id,
+                from: day,
+                to: day,
+              },
+              target_match_ids: group.map((todo) => todo.match_id),
+              filter_mode: "non_replayable",
+              source_purpose: "reconcile",
+            },
+          }),
+          () => this.client.getFixturesFromSource(first.source_id, {
+            dateFrom: day,
+            dateTo: day,
+            leagueId: league.api_football_league_id,
+            leagueKey: league.league_id,
+            season,
+            seasonId: first.season_id,
+            jobType: SyncJobType.ProviderReconcile,
+            serverNow,
+          }),
+        );
       } catch (error) {
         const code = error instanceof ProviderError ? error.code : "PROVIDER_REQUEST_FAILED";
         for (const todo of group) await todoRepo.recordFailure(todo.todo_id, code, serverNow);

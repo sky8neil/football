@@ -3,11 +3,18 @@ import { createHash } from "node:crypto";
 import { newUuid } from "../domain/ids.js";
 import { OPS_CONFIG_DEFAULTS, opsConfigDigest, validateOpsConfigPatch, type OpsConfig } from "./config-defaults.js";
 import { OpsStore, type OpsCommandRow, type OpsDeliveryRow, type OpsEventRow } from "./store.js";
+import { LocalRouteSelector, OpsConfigSnapshotManager, type RouteDispatchSink } from "./route-selector.js";
 import {
   applyProbeOutcome,
+  claimRecoveryTrial,
+  evaluateBusinessTimeouts,
+  isHangAttempt,
+  isHealthManuallyDisabled,
+  selectCValidationTask,
   selectRouteNode,
   type NodeCandidate,
   type NodeHealth,
+  type RouteMode,
   type RouteState,
 } from "./route.js";
 import {
@@ -27,7 +34,11 @@ import { RebuildUserStatsService } from "../application/stats-rebuild-service.js
 import { RebuildPeriodRankingsService } from "../application/ranking-rebuild-service.js";
 import { PeriodType, SyncJobType } from "../domain/enums.js";
 import { CollectorLedger } from "../provider/collector-ledger.js";
-import { evaluateBusinessTimeouts, claimRecoveryTrial, selectCValidationTask } from "./route.js";
+import { installCollectedResultLedger } from "../application/collected-apply.js";
+import { replayApplicableCollectedResults } from "../application/collected-replay.js";
+import { createDueMatchFallbackObserver } from "../application/due-match-observer.js";
+import { createDueMatchPollFreeze } from "../application/due-match-poll-run.js";
+import { createActualStartOps, drainKickoffFollowupJobs, type ActualStartRuntime } from "../application/actual-start-ops.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { collectClockOffset, evaluateClockOffset } from "./clock.js";
@@ -46,9 +57,12 @@ export interface OpsDaemonOptions {
   now?: () => Date;
   sendEmail?: EmailSender;
   recheckMatch?: (matchId: string) => Promise<void>;
-  rebuildAfterKickoff?: (input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>;
-  settleRestoredPredictions?: (input: { match_id: string; prediction_ids: readonly string[]; now: Date }) => Promise<void>;
-  runCValidation?: (input: { provider: string; now: Date }) => Promise<boolean>;
+  rebuildAfterKickoff?: (input: { match_id: string; affected_user_ids: string[]; period_key: string | null; evidence_version?: number | null }) => Promise<void>;
+  settleRestoredPredictions?: (input: { match_id: string; prediction_ids: readonly string[]; now: Date; evidence_version?: number | null }) => Promise<void>;
+  reconcileCollector?: (now: Date) => Promise<void>;
+  replayCollected?: (now: Date) => Promise<void>;
+  drainKickoffFollowups?: (now: Date) => Promise<void>;
+  pruneTerminalCollectorRecords?: (now: Date) => Promise<number>;
   instanceId?: string;
   bootId?: string;
   build?: string;
@@ -64,14 +78,19 @@ export class OpsDaemon {
   private readonly env: Record<string, string | undefined>;
   private readonly sendEmail: EmailSender | null;
   private readonly recheckMatch: ((matchId: string) => Promise<void>) | null;
-  private readonly rebuildAfterKickoff: ((input: { match_id: string; affected_user_ids: string[]; period_key: string | null }) => Promise<void>) | null;
-  private readonly settleRestoredPredictions: ((input: { match_id: string; prediction_ids: readonly string[]; now: Date }) => Promise<void>) | null;
-  private readonly runCValidation: ((input: { provider: string; now: Date }) => Promise<boolean>) | null;
+  private readonly rebuildAfterKickoff: ((input: { match_id: string; affected_user_ids: string[]; period_key: string | null; evidence_version?: number | null }) => Promise<void>) | null;
+  private readonly settleRestoredPredictions: ((input: { match_id: string; prediction_ids: readonly string[]; now: Date; evidence_version?: number | null }) => Promise<void>) | null;
+  private readonly reconcileCollector: ((now: Date) => Promise<void>) | null;
+  private readonly replayCollected: ((now: Date) => Promise<void>) | null;
+  private readonly drainKickoffFollowups: ((now: Date) => Promise<void>) | null;
+  private readonly pruneTerminalCollectorRecords: ((now: Date) => Promise<number>) | null;
   private readonly build: string;
+  private readonly configManager: OpsConfigSnapshotManager;
   private config: OpsConfig = { ...OPS_CONFIG_DEFAULTS };
   private configVersion = 0;
   private timers: NodeJS.Timeout[] = [];
   private running = false;
+  readonly abort = new AbortController();
   private busy = new Set<string>();
   private healthSeq = 0;
   private lastProbeAt = 0;
@@ -81,8 +100,12 @@ export class OpsDaemon {
   private lastClockCheck = 0;
   private clockBadRounds = 0;
   private lastClockOffsetMs: number | null = null;
+  private clockAlertActive = false;
   private readonly tlsCheckedAt = new Map<string, number>();
   private expectedMappingDigest: string | null | undefined;
+  private lastProcessPruneDate: string | null = null;
+  private lastCollectorMaintenanceAt = 0;
+  private lastCollectorPruneDate: string | null = null;
 
   constructor(options: OpsDaemonOptions) {
     this.store = options.store;
@@ -111,17 +134,30 @@ export class OpsDaemon {
     this.recheckMatch = options.recheckMatch ?? null;
     this.rebuildAfterKickoff = options.rebuildAfterKickoff ?? null;
     this.settleRestoredPredictions = options.settleRestoredPredictions ?? null;
-    this.runCValidation = options.runCValidation ?? null;
+    this.reconcileCollector = options.reconcileCollector ?? null;
+    this.replayCollected = options.replayCollected ?? null;
+    this.drainKickoffFollowups = options.drainKickoffFollowups ?? null;
+    this.pruneTerminalCollectorRecords = options.pruneTerminalCollectorRecords ?? null;
+    this.configManager = new OpsConfigSnapshotManager({
+      loadLatestConfig: () => typeof this.store.getLatestRawConfig === "function"
+        ? this.store.getLatestRawConfig()
+        : this.store.getLatestConfig(),
+      refreshIntervalMs: 15_000,
+      now: this.now,
+      log: this.log,
+    });
   }
 
   async refreshConfig(): Promise<void> {
-    const row = await this.store.getLatestConfig();
-    const validated = validateOpsConfigPatch(row.body, { ...OPS_CONFIG_DEFAULTS });
-    this.config = validated.ok ? validated.value : { ...OPS_CONFIG_DEFAULTS };
-    this.configVersion = row.version;
+    const snap = await this.configManager.refresh(true);
+    this.config = { ...snap.body };
+    this.configVersion = snap.version;
   }
 
   async heartbeat(): Promise<void> {
+    const snap = await this.configManager.refresh();
+    this.config = { ...snap.body };
+    this.configVersion = snap.version;
     const now = this.now();
     if (this.env.FOOTBALL_CLOCK_CHECK === "true" && now.getTime() - this.lastClockCheck >= 60_000) {
       this.lastClockCheck = now.getTime();
@@ -131,22 +167,43 @@ export class OpsDaemon {
           const output = await exec(cmd, args, { timeout: 2000 });
           return String(output.stdout ?? "");
         });
-        if (result.offset_ms !== null) {
-          this.lastClockOffsetMs = result.offset_ms;
-          this.clockBadRounds = Math.abs(result.offset_ms) > 1000 ? this.clockBadRounds + 1 : 0;
-          const evaluation = evaluateClockOffset(result.offset_ms, this.clockBadRounds);
-          if (evaluation.alert) {
+        this.lastClockOffsetMs = result.offset_ms;
+        const bad = !result.synced || result.offset_ms === null || Math.abs(result.offset_ms) > 1000;
+        if (bad) {
+          this.clockBadRounds += 1;
+          const abs = result.offset_ms === null ? 1001 : Math.abs(result.offset_ms);
+          const evaluation = evaluateClockOffset(abs, this.clockBadRounds);
+          const level = abs > 5000 ? "critical" : "warning";
+          const alert = this.clockBadRounds >= 2 || level === "critical";
+          if (alert) {
+            this.clockAlertActive = true;
             await this.store.createEventWithDeliveries({
               kind: "clock_offset",
               target: "A",
-              phase: evaluation.level,
-              severity: evaluation.level === "critical" ? "critical" : "warning",
-              summary: { node: "A", offset_ms: this.lastClockOffsetMs, level: evaluation.level, at: now.toISOString() },
+              phase: level,
+              severity: level === "critical" ? "critical" : "warning",
+              summary: {
+                node: "A",
+                offset_ms: this.lastClockOffsetMs,
+                level,
+                synced: result.synced,
+                source: result.source,
+                ...(level === "critical" ? { evidence_pending: true } : {}),
+                at: now.toISOString(),
+              },
               channels: ["email", "telegram"],
               destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
               now,
             });
           }
+        } else if (result.synced && result.offset_ms !== null && Math.abs(result.offset_ms) <= 1000) {
+          this.clockBadRounds = 0;
+          this.clockAlertActive = false;
+          await this.store.resolveEvent("clock_offset", "A", {
+            node: "A",
+            offset_ms: this.lastClockOffsetMs,
+            at: now.toISOString(),
+          }, now);
         }
       } catch { /* keep last known offset */ }
     }
@@ -173,11 +230,12 @@ export class OpsDaemon {
       if (!rawUrl) continue;
       const target = urlHostPort(rawUrl);
       if (target === null) continue;
-      const last = this.tlsCheckedAt.get(target.host) ?? 0;
+      const tlsKey = `${target.host}:${target.port}`;
+      const last = this.tlsCheckedAt.get(tlsKey) ?? 0;
       if (now.getTime() - last < 86_400_000) continue;
-      this.tlsCheckedAt.set(target.host, now.getTime());
       try {
         const cert = await checkTlsCertificate(target.host, target.port, this.config.probe_timeout_s * 1000, now);
+        this.tlsCheckedAt.set(tlsKey, now.getTime());
         if (cert.severity !== null) {
           await this.store.createEventWithDeliveries({
             kind: "tls_expiry",
@@ -263,6 +321,12 @@ export class OpsDaemon {
       await this.probeNodes(now);
       this.lastProbeAt = now.getTime();
     }
+    if (typeof this.store.releaseExpiredSourceBlocks === "function") {
+      await this.store.releaseExpiredSourceBlocks(now).catch(() => []);
+    }
+    if (typeof this.store.releaseExpiredNodeBlocks === "function") {
+      await this.store.releaseExpiredNodeBlocks(now).catch(() => []);
+    }
     await this.maybeRunSlowProbe(now);
     let refreshed = await this.store.getRoute();
     if (refreshed.config_version !== this.configVersion) {
@@ -273,22 +337,29 @@ export class OpsDaemon {
       if (updatedConfig !== null) refreshed = updatedConfig;
     }
     const health = await this.store.getHealth();
-    const candidates: NodeCandidate[] = (["B", "C"] as const).map((node) => ({
-      node,
-      health: health.find((item) => item.node === node) ?? {
+    const candidates: NodeCandidate[] = (["B", "C"] as const).map((node) => {
+      const nodeHealth = health.find((item) => item.node === node) ?? {
         node,
-        state: "unknown",
+        state: "unknown" as const,
         failure_count: 0,
         healthy_since: null,
         blocked_until: null,
         trial_id: null,
         last_success: null,
         observed_at: null,
-      },
-    }));
+      };
+      return {
+        node,
+        health: nodeHealth,
+        disabled: isHealthManuallyDisabled(nodeHealth, now),
+      };
+    });
     if (refreshed.drill_state !== null) {
       const cState = health.find((item) => item.node === "C");
-      const drillTargetUnavailable = cState === undefined || cState.state !== "healthy" || cState.blocked_until !== null;
+      const drillTargetUnavailable = cState === undefined
+        || isHealthManuallyDisabled(cState, now)
+        || cState.state !== "healthy"
+        || cState.blocked_until !== null;
       if (now >= new Date(refreshed.drill_state.until) || drillTargetUnavailable) {
         await this.finishDrill(
           refreshed,
@@ -352,6 +423,11 @@ export class OpsDaemon {
         });
       }
     } else {
+      await this.store.resolveEvent("both_unavailable", "collectors", {
+        reason: selection.reason,
+        node: selection.node,
+        at: now.toISOString(),
+      }, now);
       const closedRisks = await this.store.closeRiskWindows(now);
       if (closedRisks.length > 0) {
         await this.store.createEventWithDeliveries({
@@ -371,6 +447,235 @@ export class OpsDaemon {
     await this.evaluateCValidation(now);
     await this.checkCollectorTls(now);
     await this.runAgeScan(now);
+    await this.evaluateBackupStatuses(now);
+    await this.runCollectorMaintenance(now);
+  }
+
+  async runCollectorMaintenance(now: Date = this.now()): Promise<void> {
+    if (now.getTime() - this.lastCollectorMaintenanceAt >= 15_000) {
+      this.lastCollectorMaintenanceAt = now.getTime();
+      if (this.reconcileCollector !== null) {
+        await this.reconcileCollector(now).catch((error) => {
+          this.log({
+            event: "collector_reconcile_failed",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+      if (this.drainKickoffFollowups !== null) {
+        await this.drainKickoffFollowups(now).catch((error) => {
+          this.log({
+            event: "kickoff_followup_drain_failed",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+      if (this.replayCollected !== null) {
+        await this.replayCollected(now).catch((error) => {
+          this.log({
+            event: "collected_result_replay_failed",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    }
+    const todayUtc = now.toISOString().slice(0, 10);
+    if (this.lastCollectorPruneDate !== todayUtc && this.pruneTerminalCollectorRecords !== null) {
+      this.lastCollectorPruneDate = todayUtc;
+      await this.pruneTerminalCollectorRecords(now).catch((error) => {
+        this.log({
+          event: "collector_retention_prune_failed",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  async evaluateBackupStatuses(now: Date): Promise<void> {
+    const desiredTargets: Array<{ target: "local" | "cn" | "overseas"; enabled: boolean }> = [
+      { target: "local", enabled: true },
+      { target: "cn", enabled: this.env.BACKUP_CN_ENABLED === "true" },
+      { target: "overseas", enabled: this.env.BACKUP_C_ENABLED === "true" },
+    ];
+    if (typeof this.store.syncBackupTargets === "function") {
+      await this.store.syncBackupTargets(desiredTargets, now);
+    }
+    const backups = await this.store.getBackupStatuses();
+    const evalNow = backups.find((item) => item.db_now instanceof Date)?.db_now ?? now;
+    const hasEnvSwitches = this.env.BACKUP_CN_ENABLED !== undefined || this.env.BACKUP_C_ENABLED !== undefined;
+    const byTarget = new Map(backups.map((item) => [item.target, item]));
+    const resolvedRows = desiredTargets.map(({ target, enabled: envEnabled }) => {
+      const existing = byTarget.get(target);
+      const effectiveEnabled = target === "local"
+        ? true
+        : (hasEnvSwitches ? envEnabled : (existing?.enabled === true));
+      if (existing !== undefined) {
+        return { ...existing, enabled: effectiveEnabled };
+      }
+      return {
+        target,
+        enabled: effectiveEnabled,
+        base_id: null,
+        timeline: null,
+        wal_end_lsn: null,
+        recoverable_at: null,
+        verified_at: null,
+        last_error: null,
+        stage_errors: {} as Record<string, unknown>,
+        bytes: null,
+        updated_at: evalNow,
+      };
+    });
+
+    const destinations = { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" };
+    const enabledRemote = resolvedRows.filter((item) => item.target !== "local" && item.enabled);
+    if (enabledRemote.length === 0) {
+      await this.store.createEventWithDeliveries({
+        kind: "backup_broken",
+        target: "remote-protection",
+        phase: "insufficient",
+        severity: "warning",
+        summary: { target: "remote-protection", reason: "remote_backup_disabled", at: evalNow.toISOString() },
+        channels: ["email", "telegram"],
+        destinations,
+        now: evalNow,
+      });
+    } else {
+      await this.store.resolveEvent("backup_broken", "remote-protection", { at: evalNow.toISOString() }, evalNow);
+    }
+
+    for (const item of resolvedRows) {
+      if (item.target !== "local" && !item.enabled) {
+        // 禁用目标不参与 RPO 判定，若先前存在告警则关闭。
+        await this.store.resolveEvent("backup_broken", item.target, {
+          target: item.target,
+          reason: "target_disabled",
+          at: evalNow.toISOString(),
+        }, evalNow);
+        continue;
+      }
+      const stageErrors = item.stage_errors !== undefined && item.stage_errors !== null && typeof item.stage_errors === "object" && !Array.isArray(item.stage_errors)
+        ? item.stage_errors
+        : {};
+      const activeStages = Object.keys(stageErrors).filter((key) => stageErrors[key] !== null && stageErrors[key] !== undefined);
+      const hasWalGap = stageErrors.wal_gap !== null && stageErrors.wal_gap !== undefined;
+      const hasError = item.last_error !== null || activeStages.length > 0;
+      const isInitializing = item.base_id === null && item.recoverable_at === null && !hasError;
+
+      if (isInitializing) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "initializing",
+          severity: "warning",
+          summary: { target: item.target, reason: "backup_initializing", compliant: false, at: evalNow.toISOString() },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+        continue;
+      }
+      if (hasWalGap) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "wal_gap",
+          severity: "critical",
+          summary: { target: item.target, reason: "wal_gap", detail: stageErrors.wal_gap, at: evalNow.toISOString() },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+        continue;
+      }
+      if (item.base_id === null) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "base_missing",
+          severity: "critical",
+          summary: { target: item.target, reason: item.last_error?.message ?? "base_missing", at: evalNow.toISOString() },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+        continue;
+      }
+      if (hasError) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "broken",
+          severity: item.target === "local" ? "error" : "critical",
+          summary: {
+            target: item.target,
+            reason: item.last_error?.message ?? "backup_error",
+            stages: activeStages,
+            at: evalNow.toISOString(),
+          },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+        continue;
+      }
+      if (item.recoverable_at === null) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "rpo_critical",
+          severity: "critical",
+          summary: { target: item.target, reason: "recoverable_at_missing", at: evalNow.toISOString() },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+        continue;
+      }
+      const ageS = Math.max(0, Math.floor((evalNow.getTime() - item.recoverable_at.getTime()) / 1000));
+      if (ageS > 900) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "rpo_critical",
+          severity: "critical",
+          summary: {
+            target: item.target,
+            reason: "rpo_exceeded_900s",
+            age_s: ageS,
+            recoverable_at: item.recoverable_at.toISOString(),
+            at: evalNow.toISOString(),
+          },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+      } else if (ageS > 300) {
+        await this.store.createEventWithDeliveries({
+          kind: "backup_broken",
+          target: item.target,
+          phase: "rpo_warning",
+          severity: "warning",
+          summary: {
+            target: item.target,
+            reason: "rpo_exceeded_300s",
+            age_s: ageS,
+            recoverable_at: item.recoverable_at.toISOString(),
+            at: evalNow.toISOString(),
+          },
+          channels: ["email", "telegram"],
+          destinations,
+          now: evalNow,
+        });
+      } else {
+        await this.store.resolveEvent("backup_broken", item.target, {
+          target: item.target,
+          age_s: ageS,
+          recoverable_at: item.recoverable_at.toISOString(),
+          at: evalNow.toISOString(),
+        }, evalNow);
+      }
+    }
   }
 
   private getExpectedMappingDigest(): string | null {
@@ -384,6 +689,14 @@ export class OpsDaemon {
     return this.expectedMappingDigest;
   }
 
+  private fetchSignal(timeoutMs: number): { signal: AbortSignal; cancel: () => void } {
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    const signal = AbortSignal.any([this.abort.signal, timeoutController.signal]);
+    return { signal, cancel: () => clearTimeout(timer) };
+  }
+
   private async nextHealthSeq(node: CollectorNode, scope = "node"): Promise<number> {
     const current = await this.store.getHealthSeq(node, scope);
     this.healthSeq = Math.max(this.healthSeq, current);
@@ -391,12 +704,27 @@ export class OpsDaemon {
   }
 
   private async probeNodes(now: Date): Promise<void> {
+    if (typeof this.store.releaseExpiredNodeBlocks === "function") {
+      await this.store.releaseExpiredNodeBlocks(now).catch(() => []);
+    }
     await Promise.all((["B", "C"] as const).map(async (node) => {
+      if (this.abort.signal.aborted) return;
       const token = node === "B"
         ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
         : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
       const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
-      const existing = (await this.store.getHealth(node))[0] ?? {
+      const allNodeHealth = typeof this.store.listHealthAll === "function"
+        ? await this.store.listHealthAll(node)
+        : await this.store.getHealth(node);
+      const existingRow = allNodeHealth.find((item) => item.scope === undefined || item.scope === "node");
+      const expectedNodeSeq = existingRow?.seq ?? 0;
+      const expectedKeySeqs = new Map<string, number>();
+      for (const item of allNodeHealth) {
+        if (item.scope !== undefined && item.scope.startsWith("key:")) {
+          expectedKeySeqs.set(item.scope, item.seq ?? 0);
+        }
+      }
+      const existing: NodeHealth = existingRow ?? {
         node,
         state: "unknown" as const,
         failure_count: 0,
@@ -410,36 +738,32 @@ export class OpsDaemon {
       let errorSummary: Record<string, unknown> | null = null;
       if (baseUrl && token) {
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), this.config.probe_timeout_s * 1000);
-          if (typeof timer.unref === "function") timer.unref();
+          const ready = this.fetchSignal(this.config.probe_timeout_s * 1000);
           try {
             const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
               method: "GET",
               headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-              signal: controller.signal,
+              signal: ready.signal,
               redirect: "error",
             });
             if (response.ok) {
               const body = await response.json() as { node?: string; protocol?: number; ready?: boolean };
               success = body.ready === true && body.node === node && body.protocol === 1;
               if (!success) errorSummary = { reason: "readyz_mismatch" };
-              if (success) {
-                const statusController = new AbortController();
-                const statusTimer = setTimeout(() => statusController.abort(), this.config.probe_timeout_s * 1000);
-                if (typeof statusTimer.unref === "function") statusTimer.unref();
+              if (success && !this.abort.signal.aborted) {
+                const statusSignal = this.fetchSignal(this.config.probe_timeout_s * 1000);
                 let statusResponse: Response | null = null;
                 try {
                   statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
                     method: "GET",
                     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-                    signal: statusController.signal,
+                    signal: statusSignal.signal,
                     redirect: "error",
                   });
                 } catch {
                   statusResponse = null;
                 } finally {
-                  clearTimeout(statusTimer);
+                  statusSignal.cancel();
                 }
                 if (statusResponse === null) {
                   success = false;
@@ -449,34 +773,78 @@ export class OpsDaemon {
                   errorSummary = { reason: "status_unavailable", status: statusResponse.status };
                 } else {
                   const status = await statusResponse.json() as {
+                    node?: string;
+                    protocol?: number;
+                    build?: string;
+                    config_digest?: string;
+                    instance_id?: string;
+                    boot_id?: string;
                     keys?: Array<{ key_ref?: string; fingerprint?: string }>;
                     league_mapping_digest?: string;
                     parser_version?: string;
                   };
-                  const expectedDigest = this.getExpectedMappingDigest();
-                  if (expectedDigest !== null && status.league_mapping_digest !== undefined && status.league_mapping_digest !== expectedDigest) {
+                  const validIdentity = status.node === node && status.protocol === 1;
+                  const hasMappingDigest = typeof status.league_mapping_digest === "string" && status.league_mapping_digest.trim().length > 0;
+                  const hasParserVersion = typeof status.parser_version === "string" && status.parser_version.trim().length > 0;
+                  if (!validIdentity) {
                     success = false;
-                    errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
-                  }
-                  if (status.parser_version !== undefined && status.parser_version !== COLLECTOR_PARSER_VERSION) {
+                    errorSummary = {
+                      reason: "status_identity_mismatch",
+                      expected_node: node,
+                      actual_node: status.node ?? null,
+                      actual_protocol: status.protocol ?? null,
+                    };
+                  } else if (!hasMappingDigest) {
                     success = false;
-                    errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
-                  }
-                  const bindings = await this.store.getKeyBindings();
-                  const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
-                  const reported = new Map<string, string>();
-                  for (const key of status.keys ?? []) {
-                    if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
-                      reported.set(key.key_ref, key.fingerprint);
-                    }
-                  }
-                  for (const [keyRef, expectedFp] of expected) {
-                    const actualFp = reported.get(keyRef);
-                    const matched = actualFp !== undefined && actualFp === expectedFp;
-                    await this.store.upsertHealth({
+                    errorSummary = { reason: "league_mapping_missing" };
+                  } else if (!hasParserVersion) {
+                    success = false;
+                    errorSummary = { reason: "parser_version_missing" };
+                  } else {
+                    const receiveAt = this.now();
+                    const instanceId = typeof status.instance_id === "string" && status.instance_id.trim().length > 0
+                      ? status.instance_id.trim()
+                      : `remote-${node.toLowerCase()}`;
+                    const rawBootId = typeof status.boot_id === "string" ? status.boot_id.trim() : "";
+                    const bootId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawBootId)
+                      ? rawBootId
+                      : (node === "B" ? "00000000-0000-4000-8000-00000000000b" : "00000000-0000-4000-8000-00000000000c");
+                    await this.store.upsertProcess({
                       node,
-                      scope: `key:${keyRef}`,
-                      health: {
+                      role: "collector",
+                      instance_id: instanceId,
+                      boot_id: bootId,
+                      heartbeat_at: receiveAt,
+                      applied_version: null,
+                      next_wake_at: null,
+                      tick_started_at: null,
+                      build: typeof status.build === "string" && status.build.trim().length > 0 ? status.build : null,
+                      protocol: status.protocol ?? 1,
+                      config_digest: typeof status.config_digest === "string" && status.config_digest.trim().length > 0 ? status.config_digest : null,
+                      clock_offset_ms: null,
+                    });
+                    const expectedDigest = this.getExpectedMappingDigest();
+                    if (expectedDigest !== null && status.league_mapping_digest !== expectedDigest) {
+                      success = false;
+                      errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
+                    }
+                    if (status.parser_version !== COLLECTOR_PARSER_VERSION) {
+                      success = false;
+                      errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
+                    }
+                    const bindings = await this.store.getKeyBindings();
+                    const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
+                    const reported = new Map<string, string>();
+                    for (const key of status.keys ?? []) {
+                      if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
+                        reported.set(key.key_ref, key.fingerprint);
+                      }
+                    }
+                    for (const [keyRef, expectedFp] of expected) {
+                      const actualFp = reported.get(keyRef);
+                      const matched = actualFp !== undefined && actualFp === expectedFp;
+                      const keyScope = `key:${keyRef}`;
+                      const keyHealth: NodeHealth = {
                         node,
                         state: matched ? "healthy" : "config_mismatch",
                         failure_count: matched ? 0 : 1,
@@ -485,24 +853,27 @@ export class OpsDaemon {
                         trial_id: null,
                         last_success: matched ? now : null,
                         observed_at: now,
-                      },
-                      seq: await this.nextHealthSeq(node, `key:${keyRef}`),
-                      last_error: matched ? null : {
+                      };
+                      const keyError = matched ? null : {
                         reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
                         key_ref: keyRef,
-                      },
-                    });
-                    if (!matched) {
-                      await this.store.createEventWithDeliveries({
-                        kind: "node_isolated",
-                        target: `${node}:${keyRef}`,
-                        phase: "key_mismatch",
-                        severity: "error",
-                        summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
-                        channels: ["email", "telegram"],
-                        destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
-                        now,
-                      });
+                      };
+                      const expectedKeySeq = expectedKeySeqs.get(keyScope) ?? 0;
+                      const keyWrite = typeof this.store.updateProbeHealth === "function"
+                        ? await this.store.updateProbeHealth({ node, scope: keyScope, expectedSeq: expectedKeySeq, health: keyHealth, now, last_error: keyError })
+                        : { updated: await this.store.upsertHealth({ node, scope: keyScope, health: keyHealth, seq: await this.nextHealthSeq(node, keyScope), last_error: keyError }), current: null };
+                      if (keyWrite.updated && !matched) {
+                        await this.store.createEventWithDeliveries({
+                          kind: "node_isolated",
+                          target: `${node}:${keyRef}`,
+                          phase: "key_mismatch",
+                          severity: "error",
+                          summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
+                          channels: ["email", "telegram"],
+                          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+                          now,
+                        });
+                      }
                     }
                   }
                 }
@@ -511,7 +882,7 @@ export class OpsDaemon {
               errorSummary = { status: response.status };
             }
           } finally {
-            clearTimeout(timer);
+            ready.cancel();
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -521,23 +892,38 @@ export class OpsDaemon {
       } else {
         errorSummary = { reason: "config_missing" };
       }
-      this.regularTimedOut[node] = !success && errorSummary !== null && (
-        String(errorSummary.reason ?? "").includes("timeout") || String(errorSummary.message ?? "").toLowerCase().includes("abort")
-      );
       const nextHealth = applyProbeOutcome({
-        health: { ...existing, slow_mode: success ? false : existing.slow_mode === true, slow_trial_ok: success ? false : existing.slow_trial_ok === true },
+        health: existing,
         success,
         now,
         config: this.config,
       });
+      const probeWrite = typeof this.store.updateProbeHealth === "function"
+        ? await this.store.updateProbeHealth({
+            node,
+            scope: "node",
+            expectedSeq: expectedNodeSeq,
+            health: nextHealth,
+            now,
+            last_error: success ? null : errorSummary,
+          })
+        : {
+            updated: await this.store.upsertHealth({
+              node,
+              health: nextHealth,
+              seq: await this.nextHealthSeq(node, "node"),
+              last_error: success ? null : errorSummary,
+            }),
+            current: null,
+          };
+      if (!probeWrite.updated) {
+        this.log({ event: "probe_cas_conflict_discarded", node, expected_seq: expectedNodeSeq });
+        return;
+      }
+      this.regularTimedOut[node] = !success && errorSummary !== null && (
+        String(errorSummary.reason ?? "").includes("timeout") || String(errorSummary.message ?? "").toLowerCase().includes("abort")
+      );
       if (success) this.slowMode = false;
-      const healthSeq = await this.nextHealthSeq(node, "node");
-      await this.store.upsertHealth({
-        node,
-        health: nextHealth,
-        seq: healthSeq,
-        last_error: success ? null : errorSummary,
-      });
       if (nextHealth.state === "isolated" && existing.state !== "isolated") {
         await this.store.createEventWithDeliveries({
           kind: "node_isolated",
@@ -560,89 +946,125 @@ export class OpsDaemon {
     const health = await this.store.getHealth();
     for (const node of ["B", "C"] as const) {
       const current = health.find((item) => item.node === node);
-      if (current === undefined || current.state !== "isolated" || current.trial_id !== null) continue;
+      if (current === undefined || isHealthManuallyDisabled(current, now) || current.state !== "isolated" || current.trial_id !== null) continue;
       const other = health.find((item) => item.node !== node);
-      const otherAvailable = other !== undefined && other.state === "healthy";
+      const otherAvailable = other !== undefined && !isHealthManuallyDisabled(other, now) && other.state === "healthy";
+      if (otherAvailable) {
+        const stable = current.healthy_since !== null
+          && now.getTime() - current.healthy_since.getTime() >= this.config.stable_recovery_s * 1000;
+        if ((current.consecutive_successes ?? 0) < 5 || !stable) continue;
+      }
       const trial = claimRecoveryTrial(current, newUuid(), otherAvailable, now);
-      if (!trial.granted) continue;
-      await this.store.upsertHealth({
-        node,
-        health: trial.health,
-        seq: await this.nextHealthSeq(node, "node"),
-        last_error: { reason: "recovery_trial_claimed" },
-      });
+      if (!trial.granted || trial.health.trial_id === null) continue;
+      if (typeof this.store.grantRecoveryTrial === "function") {
+        await this.store.grantRecoveryTrial(node, current.seq ?? 0, trial.health.trial_id, now);
+      } else {
+        await this.store.upsertHealth({
+          node,
+          health: trial.health,
+          seq: await this.nextHealthSeq(node, "node"),
+          last_error: { reason: "recovery_trial_claimed" },
+        });
+      }
     }
   }
 
   private async evaluateCValidation(now: Date): Promise<void> {
     const cHealth = (await this.store.getHealth("C"))[0];
-    if (cHealth === undefined || cHealth.state !== "healthy") return;
-    const allHealth = await this.store.listHealthAll();
-    const lastValidated: Record<string, Date | null> = {};
-    for (const item of allHealth) {
-      const scope = (item as NodeHealth & { scope?: string }).scope ?? "";
-      if (item.node !== "C" || !scope.startsWith("source:")) continue;
-      lastValidated[scope.slice("source:".length)] = item.last_success ?? null;
-    }
+    if (cHealth === undefined || isHealthManuallyDisabled(cHealth, now) || cHealth.state !== "healthy") return;
     const tasks = await this.store.listQueuedTasks(50);
-    const candidate = selectCValidationTask(
-      tasks.map((task) => ({ ...task, source: task.provider, due_at: task.due_at })),
-      lastValidated,
-      now,
+    const due = tasks.filter((task) => task.due_at.getTime() <= now.getTime());
+    const sources = loadProviderSources(this.env);
+    const allowed = new Set<string>(
+      sources.sources
+        .filter((source) => source.leagues.some((league) =>
+          Object.values(league.roles).some((role) => role !== "archive_only" && role !== "disabled")))
+        .map((source) => source.source_id),
     );
-    if (candidate === null || this.runCValidation === null) return;
-    this.log({ event: "c_validation_task_selected", task_id: candidate.request_id, provider: candidate.provider, node: "C" });
-    let ok = false;
-    try {
-      ok = await this.runCValidation({ provider: candidate.provider, now });
-    } catch (error) {
-      this.log({ event: "c_validation_failed", provider: candidate.provider, message: redactError(error) });
-      return;
+    const marked = new Set<string>();
+    for (const task of due) {
+      if (!allowed.has(task.provider) || marked.has(task.provider)) continue;
+      marked.add(task.provider);
+      await this.store.markCValidationDue(task.provider, now);
     }
-    if (!ok) return;
-    await this.store.upsertHealth({
-      node: "C",
-      scope: `source:${candidate.provider}`,
-      health: {
-        node: "C",
-        state: "healthy",
-        failure_count: 0,
-        healthy_since: now,
-        blocked_until: null,
-        trial_id: null,
-        last_success: now,
-        observed_at: now,
-      },
-      seq: await this.nextHealthSeq("C", `source:${candidate.provider}`),
-    });
   }
 
   private async evaluateBusinessTimeouts(now: Date): Promise<void> {
     const outcomes = await this.store.listRecentAttemptOutcomes(new Date(now.getTime() - 90_000));
-    const events = outcomes.map((row) => ({
-      node: row.node,
-      source: row.provider,
-      at: row.finished_at,
-      timeout: row.result_class === "unknown",
-    }));
+    const allHealth = await this.store.listHealthAll();
+    const nodeHealth = new Map<CollectorNode, NodeHealth>();
+    const sourceHealth = new Map<string, NodeHealth>();
+    for (const item of allHealth) {
+      const scope = (item as NodeHealth & { scope?: string }).scope ?? "node";
+      if (scope === "node") nodeHealth.set(item.node, item);
+      else if (scope.startsWith("source:")) sourceHealth.set(`${item.node}|${scope.slice("source:".length)}`, item);
+    }
+    const events = outcomes.map((row) => {
+      const source = sourceHealth.get(`${row.node}|${row.provider}`);
+      const node = nodeHealth.get(row.node);
+      const lastIsolated = source?.last_isolated_at ?? node?.last_isolated_at ?? null;
+      // 只有真实超时（上游超时或客户端定时器）进入假死统计；
+      // 连接拒绝、协议错误和进程重启未知一律不算。
+      const timeout = row.timed_out === true;
+      return {
+        node: row.node,
+        source: row.provider,
+        at: row.finished_at,
+        timeout,
+        attempt_id: row.attempt_id,
+        result_class: row.result_class,
+        end_reason: row.end_reason,
+        last_isolated_at: lastIsolated,
+      };
+    });
     const decision = evaluateBusinessTimeouts(events, now);
     for (const item of decision.pauseSource) {
-      await this.store.upsertHealth({
-        node: item.node,
-        scope: `source:${item.source}`,
-        health: {
-          node: item.node,
-          state: "cooldown",
-          failure_count: 1,
-          healthy_since: null,
-          blocked_until: item.until,
-          trial_id: null,
-          last_success: null,
-          observed_at: now,
-        },
-        seq: await this.nextHealthSeq(item.node, `source:${item.source}`),
-        last_error: { reason: "business_timeout_pause", source: item.source },
-      });
+      const key = `${item.node}|${item.source}`;
+      const existingSource = sourceHealth.get(key);
+      if (isHealthManuallyDisabled(existingSource ?? { state: "unknown", blocked_until: null }, now)) continue;
+      if (existingSource?.blocked_until !== null && existingSource?.blocked_until !== undefined && now < existingSource.blocked_until) continue;
+      // 只有真正参与假死判定的 timeout 尝试才可写入 last_hang_attempt_id；
+      // 非 timeout 尝试（同节点其它来源）不得覆盖或触发重复隔离。
+      const latest = [...events]
+        .filter((event) => event.node === item.node && event.source === item.source && isHangAttempt(event))
+        .sort((a, b) => b.at.getTime() - a.at.getTime() || String(b.attempt_id ?? "").localeCompare(String(a.attempt_id ?? "")))[0];
+      const prevHangId = existingSource?.last_hang_attempt_id ?? existingSource?.last_error?.last_hang_attempt_id;
+      if (prevHangId !== undefined
+        && prevHangId !== null
+        && latest?.attempt_id !== undefined
+        && String(prevHangId) === latest.attempt_id) continue;
+      const written = typeof this.store.applyBusinessTimeoutPause === "function"
+        ? await this.store.applyBusinessTimeoutPause({
+            node: item.node,
+            source: item.source,
+            until: item.until,
+            now,
+            lastHangAttemptId: latest?.attempt_id ?? null,
+          })
+        : await this.store.upsertHealth({
+            node: item.node,
+            scope: `source:${item.source}`,
+            health: {
+              node: item.node,
+              state: "cooldown",
+              failure_count: 1,
+              healthy_since: null,
+              blocked_until: item.until,
+              trial_id: null,
+              last_success: null,
+              observed_at: now,
+              last_isolated_at: now,
+              ...(latest?.attempt_id !== undefined ? { last_hang_attempt_id: latest.attempt_id } : {}),
+            },
+            seq: await this.nextHealthSeq(item.node, `source:${item.source}`),
+            last_error: {
+              reason: "business_timeout_pause",
+              source: item.source,
+              last_hang_attempt_id: latest?.attempt_id ?? null,
+              isolated_at: now.toISOString(),
+            },
+          });
+      if (!written) continue;
       await this.store.createEventWithDeliveries({
         kind: "node_isolated",
         target: `${item.node}:${item.source}`,
@@ -655,23 +1077,47 @@ export class OpsDaemon {
       });
     }
     for (const item of decision.isolateNode) {
-      const current = (await this.store.getHealth(item.node))[0];
-      await this.store.upsertHealth({
-        node: item.node,
-        health: {
-          node: item.node,
-          state: "isolated",
-          failure_count: 1,
-          healthy_since: null,
-          consecutive_successes: 0,
-          blocked_until: item.until,
-          trial_id: null,
-          last_success: current?.last_success ?? null,
-          observed_at: now,
-        },
-        seq: await this.nextHealthSeq(item.node, "node"),
-        last_error: { reason: "business_timeout_isolate" },
-      });
+      const current = nodeHealth.get(item.node);
+      if (isHealthManuallyDisabled(current ?? { state: "unknown", blocked_until: null }, now)) continue;
+      if (current?.state === "isolated" && current.blocked_until !== null && now < current.blocked_until) continue;
+      const latest = [...events]
+        .filter((event) => event.node === item.node && isHangAttempt(event))
+        .sort((a, b) => b.at.getTime() - a.at.getTime() || String(b.attempt_id ?? "").localeCompare(String(a.attempt_id ?? "")))[0];
+      const prevHangId = current?.last_hang_attempt_id ?? current?.last_error?.last_hang_attempt_id;
+      if (prevHangId !== undefined
+        && prevHangId !== null
+        && latest?.attempt_id !== undefined
+        && String(prevHangId) === latest.attempt_id) continue;
+      const written = typeof this.store.applyBusinessTimeoutIsolate === "function"
+        ? await this.store.applyBusinessTimeoutIsolate({
+            node: item.node,
+            until: item.until,
+            now,
+            lastHangAttemptId: latest?.attempt_id ?? null,
+          })
+        : await this.store.upsertHealth({
+            node: item.node,
+            health: {
+              node: item.node,
+              state: "isolated",
+              failure_count: 1,
+              healthy_since: null,
+              consecutive_successes: 0,
+              blocked_until: item.until,
+              trial_id: null,
+              last_success: current?.last_success ?? null,
+              observed_at: now,
+              last_isolated_at: now,
+              ...(latest?.attempt_id !== undefined ? { last_hang_attempt_id: latest.attempt_id } : {}),
+            },
+            seq: await this.nextHealthSeq(item.node, "node"),
+            last_error: {
+              reason: "business_timeout_isolate",
+              last_hang_attempt_id: latest?.attempt_id ?? null,
+              isolated_at: now.toISOString(),
+            },
+          });
+      if (!written) continue;
       await this.store.createEventWithDeliveries({
         kind: "node_isolated",
         target: item.node,
@@ -699,7 +1145,11 @@ export class OpsDaemon {
     this.lastSlowProbeAt = now.getTime();
     this.slowMode = true;
     for (const node of ["B", "C"] as const) {
+      if (this.abort.signal.aborted) return;
       if (!this.regularTimedOut[node]) continue;
+      const before = (await this.store.getHealth(node))[0];
+      if (before !== undefined && isHealthManuallyDisabled(before, now)) continue;
+      const expectedSeq = before?.seq ?? 0;
       const token = node === "B"
         ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
         : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
@@ -707,43 +1157,43 @@ export class OpsDaemon {
       if (!baseUrl || !token) continue;
       let ok = false;
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12_000);
-        if (typeof timer.unref === "function") timer.unref();
+        const ready = this.fetchSignal(12_000);
         try {
           const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
             method: "GET",
             headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-            signal: controller.signal,
+            signal: ready.signal,
           });
           if (response.ok) {
             const body = await response.json() as { ready?: boolean; node?: string };
             ok = body.ready === true && body.node === node;
           }
         } finally {
-          clearTimeout(timer);
+          ready.cancel();
         }
       } catch { ok = false; }
       if (ok) {
-        const current = (await this.store.getHealth(node))[0];
-        await this.store.upsertHealth({
-          node,
-          health: {
+        if (typeof this.store.updateSlowProbeHealth === "function") {
+          await this.store.updateSlowProbeHealth(node, expectedSeq, now);
+        } else {
+          const base = before ?? {
             node,
-            state: "healthy",
+            state: "unknown" as const,
             failure_count: 0,
-            healthy_since: now,
-            consecutive_successes: 1,
+            healthy_since: null,
+            consecutive_successes: 0,
             blocked_until: null,
-            trial_id: `slow-${node}-${now.getTime()}`,
-            last_success: now,
+            trial_id: null,
+            last_success: null,
             observed_at: now,
-            slow_mode: true,
-            slow_trial_ok: true,
-          },
-          seq: await this.nextHealthSeq(node, "node"),
-          last_error: { reason: "slow_probe_success" },
-        });
+          };
+          await this.store.upsertHealth({
+            node,
+            health: { ...base, slow_mode: true, slow_trial_ok: true, observed_at: now },
+            seq: expectedSeq + 1,
+            last_error: { reason: "slow_probe_success" },
+          });
+        }
         break;
       }
     }
@@ -753,29 +1203,45 @@ export class OpsDaemon {
     if (route.drill_state === null) return;
     const health = await this.store.getHealth(route.drill_state.prev_node);
     const prevHealth = health[0];
-    const canRestore = prevHealth !== undefined && prevHealth.state === "healthy" && prevHealth.blocked_until === null;
+    const canRestore = prevHealth !== undefined
+      && !isHealthManuallyDisabled(prevHealth, this.now())
+      && prevHealth.state === "healthy"
+      && prevHealth.blocked_until === null;
     const now = this.now();
-    const updated = await this.store.updateRoute(
-      { epoch: route.epoch, lease_owner: this.instanceId, now },
-      {
-        active_node: canRestore ? route.drill_state.prev_node : route.active_node,
-        mode: canRestore ? route.drill_state.prev_mode : route.mode,
-        drill_state: null,
-        bump_epoch: true,
-        switched_at: now,
-      },
-    );
-    if (updated !== null) {
-      await this.store.finishCommand(commandId, canRestore ? "succeeded" : "failed", {
-        reason: canRestore ? reason : "previous_node_unavailable",
-        epoch: updated.epoch,
-      });
-    }
+    await this.store.finishDrillAtomic({
+      commandId,
+      restoreActiveNode: canRestore ? route.drill_state.prev_node : route.active_node,
+      restoreMode: canRestore ? route.drill_state.prev_mode : route.mode,
+      leaseOwner: this.instanceId,
+      now,
+      reason,
+    });
   }
 
   private async runAgeScan(now: Date): Promise<void> {
-    const stale = await this.store.listStaleLiveMatches(now);
-    for (const match of stale) {
+    const liveMatches: Array<{ match_id: string; last_valid_observed_at: Date | null; freshness_since: Date | null }> = [];
+    if (typeof this.store.listLiveMatchesPage === "function") {
+      let afterId: string | null = null;
+      const pageSize = 500;
+      for (;;) {
+        const page = await this.store.listLiveMatchesPage(afterId, pageSize);
+        for (const row of page) {
+          liveMatches.push({
+            match_id: row.match_id,
+            last_valid_observed_at: row.last_valid_observed_at,
+            freshness_since: row.freshness_since,
+          });
+        }
+        if (page.length < pageSize) break;
+        afterId = page[page.length - 1]!._id;
+      }
+    } else {
+      liveMatches.push(...await this.store.listStaleLiveMatches(now));
+    }
+
+    const liveMatchIds = new Set<string>();
+    for (const match of liveMatches) {
+      liveMatchIds.add(match.match_id);
       const observedAt = match.last_valid_observed_at;
       const ageS = observedAt !== null
         ? Math.max(0, Math.floor((now.getTime() - observedAt.getTime()) / 1000))
@@ -783,17 +1249,19 @@ export class OpsDaemon {
           ? Math.max(0, Math.floor((now.getTime() - match.freshness_since.getTime()) / 1000))
           : 0;
       if (observedAt !== null && ageS < this.config.freshness_t2_s) {
-        await this.store.resolveEvent("data_delayed", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
-        await this.store.resolveEvent("data_critical", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
+        await this.store.resolveEvent("data_delayed", match.match_id, { age_s: ageS, reason: "fresh", at: now.toISOString() }, now);
+        await this.store.resolveEvent("data_critical", match.match_id, { age_s: ageS, reason: "fresh", at: now.toISOString() }, now);
         continue;
       }
       if (observedAt === null && ageS < this.config.freshness_t2_s) {
         continue;
       }
       if (ageS >= this.config.freshness_t3_s) {
-        await this.store.resolveEvent("data_delayed", match.match_id, { age_s: ageS, at: now.toISOString() }, now);
+        if (typeof this.store.closeEvent === "function") {
+          await this.store.closeEvent("data_critical", match.match_id, "migrated", { reason: "consolidated_to_data_delayed", at: now.toISOString() }, now);
+        }
         await this.store.createEventWithDeliveries({
-          kind: "data_critical",
+          kind: "data_delayed",
           target: match.match_id,
           phase: "critical",
           severity: "critical",
@@ -815,16 +1283,50 @@ export class OpsDaemon {
         });
       }
     }
+
+    if (typeof this.store.listOpenEventsByKinds === "function" && typeof this.store.closeEvent === "function") {
+      const openFreshness = await this.store.listOpenEventsByKinds(["data_delayed", "data_critical"]);
+      const leftLive = openFreshness.filter((evt) => !liveMatchIds.has(evt.target));
+      if (leftLive.length > 0) {
+        const statuses = typeof this.store.getMatchStatusesByIds === "function"
+          ? await this.store.getMatchStatusesByIds(leftLive.map((evt) => evt.target))
+          : new Map<string, string>();
+        for (const evt of leftLive) {
+          const matchStatus = statuses.get(evt.target) ?? null;
+          const terminalReason = matchStatus === "finished"
+            ? "match_finished"
+            : matchStatus === "cancelled"
+              ? "match_cancelled"
+              : matchStatus === "postponed"
+                ? "match_postponed"
+                : matchStatus !== null
+                  ? "match_status_changed"
+                  : "match_not_found";
+          await this.store.closeEvent(evt.kind, evt.target, "closed", {
+            reason: terminalReason,
+            terminal_reason: terminalReason,
+            match_status: matchStatus,
+            at: now.toISOString(),
+          }, now);
+        }
+      }
+    }
   }
 
   async runCommandOnce(): Promise<void> {
     const now = this.now();
     const commands = await this.store.claimCommands(now, 5, this.instanceId);
     for (const command of commands) {
+      if (!command.claim_token) continue;
       try {
         await this.executeCommand(command, now);
       } catch (error) {
-        await this.store.finishCommand(command.command_id, "failed", { error: redactError(error) });
+        await this.store.finishCommand(
+          command.command_id,
+          "failed",
+          { code: "COMMAND_EXECUTION_ERROR", http_status: 500, error: redactError(error) },
+          { owner: this.instanceId, claimToken: command.claim_token },
+        );
       }
     }
   }
@@ -832,47 +1334,54 @@ export class OpsDaemon {
   private async executeCommand(command: OpsCommandRow, now: Date): Promise<void> {
     // before 保存配置版本、路由快照与 params；由 after/before 审计。
     const actionParams = this.paramsFromCommand(command);
+    const lease = { owner: this.instanceId, claimToken: command.claim_token ?? "" };
+    const expectedConfigVersion = typeof command.before?.expected_version === "number"
+      ? command.before.expected_version
+      : typeof command.before?.config_version === "number"
+        ? command.before.config_version
+        : null;
     switch (command.action) {
       case "set_mode": {
-        const route = await this.store.getRoute();
-        const updated = await this.store.updateRoute(
-          { epoch: route.epoch, lease_owner: this.instanceId, now },
-          { mode: actionParams.mode as "auto" | "prefer_b" | "prefer_c", bump_epoch: true, switched_at: now },
-        );
-        await this.store.finishCommand(command.command_id, updated === null ? "failed" : "succeeded", { epoch: updated?.epoch ?? route.epoch });
+        await this.store.executeSetModeCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
+          actor: command.actor,
+          reason: command.reason,
+          mode: actionParams.mode as RouteMode,
+        });
         return;
       }
       case "set_node": {
         const target = actionParams.target as CollectorNode;
         const enabled = actionParams.enabled === true;
         const until = typeof actionParams.until === "string" ? new Date(actionParams.until) : null;
-        const current = (await this.store.getHealth(target))[0];
-        await this.store.upsertHealth({
-          node: target,
-          health: {
-            node: target,
-            state: enabled ? "unknown" : "disabled",
-            failure_count: 0,
-            healthy_since: null,
-            blocked_until: enabled ? null : until,
-            trial_id: null,
-            last_success: current?.last_success ?? null,
-            observed_at: now,
-          },
-          seq: await this.nextHealthSeq(target, "node"),
-          last_error: { actor: command.actor, reason: command.reason },
+        await this.store.executeSetNodeCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
+          actor: command.actor,
+          reason: command.reason,
+          target,
+          enabled,
+          until,
         });
-        await this.store.finishCommand(command.command_id, "succeeded", { target, enabled });
         return;
       }
       case "set_source": {
         const target = String(actionParams.target);
         const enabled = actionParams.enabled === true;
         const until = typeof actionParams.until === "string" ? new Date(actionParams.until) : null;
-        for (const node of ["B", "C"] as const) {
-          await this.store.setSourceState(node, target, enabled, until, command.actor, command.reason);
-        }
-        await this.store.finishCommand(command.command_id, "succeeded", { target, enabled });
+        await this.store.executeSetSourceCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
+          actor: command.actor,
+          reason: command.reason,
+          source: target,
+          enabled,
+          until,
+        });
         return;
       }
       case "probe": {
@@ -884,18 +1393,16 @@ export class OpsDaemon {
           const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
           if (!baseUrl || !token) return false;
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), this.config.probe_timeout_s * 1000);
-            if (typeof timer.unref === "function") timer.unref();
+            const ready = this.fetchSignal(this.config.probe_timeout_s * 1000);
             try {
               const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
                 method: "GET",
                 headers: { Authorization: `Bearer ${token}` },
-                signal: controller.signal,
+                signal: ready.signal,
               });
               return response.ok;
             } finally {
-              clearTimeout(timer);
+              ready.cancel();
             }
           } catch {
             return false;
@@ -903,87 +1410,140 @@ export class OpsDaemon {
         };
         if (target === "all") {
           const [b, c] = await Promise.all([probeOne("B"), probeOne("C")]);
-          await this.store.finishCommand(command.command_id, b || c ? "succeeded" : "failed", { B: b, C: c, readonly: true });
+          const ok = b || c;
+          await this.store.finishCommand(
+            command.command_id,
+            ok ? "succeeded" : "failed",
+            ok ? { B: b, C: c, readonly: true } : { code: "PROBE_FAILED", http_status: 502, B: b, C: c, readonly: true },
+            lease,
+          );
           return;
         }
         const node = target as CollectorNode;
         const success = await probeOne(node);
-        await this.store.finishCommand(command.command_id, success ? "succeeded" : "failed", { node, ready: success, readonly: true });
+        await this.store.finishCommand(
+          command.command_id,
+          success ? "succeeded" : "failed",
+          success ? { node, ready: success, readonly: true } : { code: "PROBE_FAILED", http_status: 502, node, ready: success, readonly: true },
+          lease,
+        );
         return;
       }
       case "drill": {
         const route = await this.store.getRoute();
-        const cHealth = (await this.store.getHealth("C"))[0];
         if (route.drill_state !== null && now < new Date(route.drill_state.until)) {
           if (route.drill_state.command_id === command.command_id) {
-            await this.store.extendCommandLease(command.command_id, this.instanceId, new Date(new Date(route.drill_state.until).getTime() + 60_000));
+            await this.store.extendCommandLease(
+              command.command_id,
+              lease.owner,
+              new Date(new Date(route.drill_state.until).getTime() + 60_000),
+              lease.claimToken,
+            );
             return;
           }
-          await this.store.finishCommand(command.command_id, "failed", { error: "DRILL_ALREADY_ACTIVE" });
+          await this.store.finishCommand(
+            command.command_id,
+            "failed",
+            { code: "DRILL_ALREADY_ACTIVE", http_status: 409, error: "DRILL_ALREADY_ACTIVE" },
+            lease,
+          );
           return;
         }
-        if (route.active_node !== "B" || cHealth?.state !== "healthy") {
-          await this.store.finishCommand(command.command_id, "failed", { error: "DRILL_PRECONDITION_FAILED" });
-          return;
-        }
-        const drillEpoch = route.epoch + 1;
-        const drill = {
-          command_id: command.command_id,
+        // 事务外预检 C 的 readyz/status 配置摘要与认证；事务内复查状态与 epoch。
+        let precheckOk = false;
+        try {
+          const token = this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "";
+          const baseUrl = this.env.COLLECTOR_C_URL;
+          if (baseUrl && token && !this.abort.signal.aborted) {
+            const ready = this.fetchSignal(this.config.probe_timeout_s * 1000);
+            const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+              redirect: "error",
+              signal: ready.signal,
+            });
+            ready.cancel();
+            if (response.ok) {
+              const body = await response.json() as { ready?: boolean; node?: string };
+              precheckOk = body.ready === true && body.node === "C";
+            }
+            if (precheckOk && !this.abort.signal.aborted) {
+              const statusSignal = this.fetchSignal(this.config.probe_timeout_s * 1000);
+              const statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                redirect: "error",
+                signal: statusSignal.signal,
+              });
+              statusSignal.cancel();
+              if (!statusResponse.ok) precheckOk = false;
+              else {
+                const status = await statusResponse.json() as { league_mapping_digest?: string; parser_version?: string };
+                const expectedDigest = this.getExpectedMappingDigest();
+                if (expectedDigest === null || typeof status.league_mapping_digest !== "string" || status.league_mapping_digest !== expectedDigest) precheckOk = false;
+                if (status.parser_version !== COLLECTOR_PARSER_VERSION) precheckOk = false;
+              }
+            }
+          }
+        } catch { precheckOk = false; }
+        const telegramReady = Boolean((this.env.COLLECTOR_C_URL && this.env.RELAY_C_TOKEN) || (this.env.COLLECTOR_B_URL && this.env.RELAY_B_TOKEN));
+        const notifyReady = this.sendEmail !== null || telegramReady;
+        if (!precheckOk || !notifyReady) return;
+        await this.store.executeStartDrillCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
           actor: command.actor,
-          prev_mode: route.mode,
-          prev_node: route.active_node,
-          prev_epoch: route.epoch,
-          drill_epoch: drillEpoch,
-          started_at: now.toISOString(),
-          until: new Date(now.getTime() + 10 * 60_000).toISOString(),
-        };
-        const updated = await this.store.updateRoute(
-          { epoch: route.epoch, lease_owner: this.instanceId, now },
-          { active_node: "C", drill_state: drill, bump_epoch: true, switched_at: now },
-        );
-        if (updated === null) {
-          await this.store.finishCommand(command.command_id, "failed", { error: "ROUTE_LEASE_LOST" });
-          return;
-        }
-        await this.store.extendCommandLease(command.command_id, this.instanceId, new Date(new Date(drill.until).getTime() + 60_000));
+          expectedEpoch: route.epoch,
+        });
         // 保持 running，到期由 finishDrill 结束并写最终结果。
         return;
       }
       case "patch_config": {
         const patch = (actionParams.config ?? {}) as Record<string, unknown>;
-        const latest = await this.store.getLatestConfig();
-        const validated = validateOpsConfigPatch(patch, latest.body);
-        if (!validated.ok) {
-          await this.store.finishCommand(command.command_id, "failed", { errors: validated.errors });
-          return;
+        const res = await this.store.executePatchConfigCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
+          actor: command.actor,
+          reason: command.reason,
+          expectedVersion: expectedConfigVersion,
+          patch,
+        });
+        if (res.committed && res.status === "succeeded") {
+          await this.refreshConfig();
         }
-        const appended = await this.store.appendConfig(validated.value, command.actor, command.reason);
-        this.config = appended.body;
-        this.configVersion = appended.version;
-        await this.store.finishCommand(command.command_id, "succeeded", { version: appended.version });
         return;
       }
       case "rollback_config": {
         const version = Number(actionParams.version);
-        const row = await this.store.getConfigVersion(version);
-        if (row === null) {
-          await this.store.finishCommand(command.command_id, "failed", { error: "VERSION_NOT_FOUND" });
-          return;
+        const res = await this.store.executeRollbackConfigCommandAtomic({
+          commandId: command.command_id,
+          leaseOwner: lease.owner,
+          claimToken: lease.claimToken,
+          actor: command.actor,
+          reason: command.reason,
+          expectedVersion: expectedConfigVersion,
+          targetVersion: version,
+        });
+        if (res.committed && res.status === "succeeded") {
+          await this.refreshConfig();
         }
-        const appended = await this.store.appendConfig(row.body, command.actor, command.reason);
-        this.config = appended.body;
-        this.configVersion = appended.version;
-        await this.store.finishCommand(command.command_id, "succeeded", { version: appended.version, rolled_back_to: version });
         return;
       }
       case "recheck_match": {
         const matchId = String(actionParams.match_id);
         if (this.recheckMatch === null) {
-          await this.store.finishCommand(command.command_id, "failed", { error: "RECHECK_UNAVAILABLE" });
+          await this.store.finishCommand(
+            command.command_id,
+            "failed",
+            { code: "RECHECK_UNAVAILABLE", http_status: 503, error: "RECHECK_UNAVAILABLE" },
+            lease,
+          );
           return;
         }
         await this.recheckMatch(matchId);
-        await this.store.finishCommand(command.command_id, "succeeded", { match_id: matchId });
+        await this.store.finishCommand(command.command_id, "succeeded", { match_id: matchId }, lease);
         return;
       }
       case "confirm_kickoff": {
@@ -1000,24 +1560,68 @@ export class OpsDaemon {
           now,
         });
         if (!result.ok) {
-          await this.store.finishCommand(command.command_id, "failed", result as unknown as Record<string, unknown>);
+          await this.store.finishCommand(
+            command.command_id,
+            "failed",
+            { code: result.error ?? "CONFIRM_KICKOFF_FAILED", http_status: 409, ...(result as unknown as Record<string, unknown>) },
+            lease,
+          );
           return;
         }
         try {
           const supplemental = result.supplemental_prediction_ids ?? [];
+          const affected = result.affected_user_ids ?? [];
+          if (supplemental.length > 0 && this.settleRestoredPredictions === null) {
+            await this.store.finishCommand(
+              command.command_id,
+              "failed",
+              { code: "SUPPLEMENTAL_UNAVAILABLE", http_status: 503, error: "SUPPLEMENTAL_UNAVAILABLE", evidence_version: result.evidence_version },
+              lease,
+            );
+            return;
+          }
+          if (affected.length > 0 && this.rebuildAfterKickoff === null) {
+            await this.store.finishCommand(
+              command.command_id,
+              "failed",
+              { code: "REBUILD_UNAVAILABLE", http_status: 503, error: "REBUILD_UNAVAILABLE", evidence_version: result.evidence_version },
+              lease,
+            );
+            return;
+          }
           if (supplemental.length > 0 && this.settleRestoredPredictions !== null) {
-            await this.settleRestoredPredictions({ match_id: matchId, prediction_ids: supplemental, now });
+            await this.settleRestoredPredictions({
+              match_id: matchId,
+              prediction_ids: supplemental,
+              now,
+              ...(result.evidence_version !== undefined ? { evidence_version: result.evidence_version } : {}),
+            });
           }
           if (this.rebuildAfterKickoff !== null) {
             await this.rebuildAfterKickoff({
               match_id: matchId,
-              affected_user_ids: result.affected_user_ids ?? [],
+              affected_user_ids: affected,
               period_key: result.period_key ?? null,
+              evidence_version: result.evidence_version ?? null,
             });
           }
-          await this.store.setEligibilityState(matchId, "clear", result.evidence_version);
+          const cleared = await this.store.setEligibilityState(matchId, "clear", result.evidence_version);
+          if (cleared === false) {
+            await this.store.finishCommand(
+              command.command_id,
+              "failed",
+              { code: "EVIDENCE_VERSION_CONFLICT", http_status: 409, error: "EVIDENCE_VERSION_CONFLICT", evidence_version: result.evidence_version },
+              lease,
+            );
+            return;
+          }
         } catch (error) {
-          await this.store.finishCommand(command.command_id, "failed", { error: redactError(error), evidence_version: result.evidence_version });
+          await this.store.finishCommand(
+            command.command_id,
+            "failed",
+            { code: "CONFIRM_KICKOFF_FAILED", http_status: 500, error: redactError(error), evidence_version: result.evidence_version },
+            lease,
+          );
           return;
         }
         const event = await this.store.createEventWithDeliveries({
@@ -1039,7 +1643,7 @@ export class OpsDaemon {
           now,
         });
         void event;
-        await this.store.finishCommand(command.command_id, "succeeded", result as unknown as Record<string, unknown>);
+        await this.store.finishCommand(command.command_id, "succeeded", result as unknown as Record<string, unknown>, lease);
         return;
       }
       case "test_delivery": {
@@ -1067,11 +1671,21 @@ export class OpsDaemon {
             ok = false;
           }
         }
-        await this.store.finishCommand(command.command_id, ok ? "succeeded" : "failed", { channel, ok });
+        await this.store.finishCommand(
+          command.command_id,
+          ok ? "succeeded" : "failed",
+          ok ? { channel, ok } : { code: "TEST_DELIVERY_FAILED", http_status: 502, channel, ok },
+          lease,
+        );
         return;
       }
       default:
-        await this.store.finishCommand(command.command_id, "failed", { error: "UNKNOWN_ACTION" });
+        await this.store.finishCommand(
+          command.command_id,
+          "failed",
+          { code: "UNKNOWN_ACTION", http_status: 400, error: "UNKNOWN_ACTION" },
+          lease,
+        );
     }
   }
 
@@ -1083,26 +1697,77 @@ export class OpsDaemon {
   }
 
   async runDeliveryOnce(): Promise<void> {
-    const now = this.now();
-    const deliveries = await this.store.claimDeliveries(this.instanceId, now, 20);
-    for (const delivery of deliveries) {
-      await this.deliverOne(delivery, now);
+    const maxPerTick = 20;
+    for (let i = 0; i < maxPerTick; i += 1) {
+      if (this.abort.signal.aborted) break;
+      const claimNow = this.now();
+      const claimed = await this.store.claimDeliveries(this.instanceId, claimNow, 1);
+      const delivery = claimed[0];
+      if (delivery === undefined) break;
+      await this.deliverOne(delivery);
     }
   }
 
-  private async deliverOne(delivery: OpsDeliveryRow, now: Date): Promise<void> {
-    const event = await this.store.getEvent(delivery.event_id);
-    if (event === undefined || event === null) {
-      await this.store.finishDelivery({
+  private async deliverOne(delivery: OpsDeliveryRow): Promise<void> {
+    const leaseToken = delivery.lease_token ?? "";
+    if (!leaseToken) return;
+    let event: OpsEventRow | null = null;
+    if (typeof this.store.recheckDeliveryBeforeSend === "function") {
+      const check = await this.store.recheckDeliveryBeforeSend({
         event_id: delivery.event_id,
         phase_seq: delivery.phase_seq,
         channel: delivery.channel,
         owner: this.instanceId,
-        status: "exhausted",
-        error: { message: "event_missing" },
+        lease_token: leaseToken,
+        minSendBudgetMs: 9_000,
       });
-      return;
+      if (!check.ok) {
+        if (check.reason === "event_missing" || check.reason === "superseded_by_recovery") {
+          await this.store.finishDelivery({
+            event_id: delivery.event_id,
+            phase_seq: delivery.phase_seq,
+            channel: delivery.channel,
+            owner: this.instanceId,
+            lease_token: leaseToken,
+            expected_tries: delivery.tries,
+            status: "exhausted",
+            error: { message: check.reason },
+          });
+        }
+        return;
+      }
+      event = check.event;
+    } else {
+      event = await this.store.getEvent(delivery.event_id);
+      if (event === undefined || event === null) {
+        await this.store.finishDelivery({
+          event_id: delivery.event_id,
+          phase_seq: delivery.phase_seq,
+          channel: delivery.channel,
+          owner: this.instanceId,
+          lease_token: leaseToken,
+          expected_tries: delivery.tries,
+          status: "exhausted",
+          error: { message: "event_missing" },
+        });
+        return;
+      }
+      if (event.resolved_at !== null && delivery.phase_seq < event.phase_seq) {
+        await this.store.finishDelivery({
+          event_id: delivery.event_id,
+          phase_seq: delivery.phase_seq,
+          channel: delivery.channel,
+          owner: this.instanceId,
+          lease_token: leaseToken,
+          expected_tries: delivery.tries,
+          status: "exhausted",
+          error: { message: "superseded_by_recovery" },
+        });
+        return;
+      }
     }
+    if (event === null) return;
+    const sendNow = this.now();
     const recovered = event.resolved_at !== null;
     const template = recovered
       ? "recovery"
@@ -1114,7 +1779,7 @@ export class OpsDaemon {
     }
     if (template === "recovery") {
       params.target = event.target;
-      params.at = now.toISOString();
+      params.at = sendNow.toISOString();
       params.summary = event.summary;
     }
     const text = renderNotifyText(template, params);
@@ -1131,6 +1796,8 @@ export class OpsDaemon {
           phase_seq: delivery.phase_seq,
           channel: delivery.channel,
           owner: this.instanceId,
+          lease_token: leaseToken,
+          expected_tries: delivery.tries,
           status: "sent",
         });
       } else {
@@ -1138,17 +1805,34 @@ export class OpsDaemon {
           delivery_id: delivery.delivery_id,
           template,
           params,
-          expires_at: new Date(now.getTime() + 5 * 60_000).toISOString(),
+          expires_at: new Date(sendNow.getTime() + 5 * 60_000).toISOString(),
         });
         await this.store.finishDelivery({
           event_id: delivery.event_id,
           phase_seq: delivery.phase_seq,
           channel: delivery.channel,
           owner: this.instanceId,
+          lease_token: leaseToken,
+          expected_tries: delivery.tries,
           status: "accepted",
         });
       }
     } catch (error) {
+      const completedAt = this.now();
+      const latestEvent = await this.store.getEvent(delivery.event_id).catch(() => null);
+      if (latestEvent !== null && latestEvent.resolved_at !== null && delivery.phase_seq < latestEvent.phase_seq) {
+        await this.store.finishDelivery({
+          event_id: delivery.event_id,
+          phase_seq: delivery.phase_seq,
+          channel: delivery.channel,
+          owner: this.instanceId,
+          lease_token: leaseToken,
+          expected_tries: delivery.tries,
+          status: "exhausted",
+          error: { message: "superseded_by_recovery" },
+        });
+        return;
+      }
       const tries = delivery.tries + 1;
       const permanent = tries >= 4;
       if (permanent && delivery.channel === "telegram" && this.sendEmail !== null) {
@@ -1165,8 +1849,10 @@ export class OpsDaemon {
         phase_seq: delivery.phase_seq,
         channel: delivery.channel,
         owner: this.instanceId,
+        lease_token: leaseToken,
+        expected_tries: delivery.tries,
         status: permanent ? "exhausted" : "failed",
-        ...(permanent ? {} : { next_at: new Date(now.getTime() + retryDelayMs(tries)) }),
+        ...(permanent ? {} : { next_at: new Date(completedAt.getTime() + retryDelayMs(tries)) }),
         error: redactError(error),
       });
     }
@@ -1176,21 +1862,20 @@ export class OpsDaemon {
     const order: CollectorNode[] = ["C", "B"];
     let lastError: unknown = new Error("telegram relay unavailable");
     for (const node of order) {
+      if (this.abort.signal.aborted) break;
       const baseUrl = node === "C" ? this.env.COLLECTOR_C_URL : this.env.COLLECTOR_B_URL;
       const token = node === "C"
         ? (this.env.RELAY_C_TOKEN ?? "")
         : (this.env.RELAY_B_TOKEN ?? "");
       if (!baseUrl || !token) continue;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      if (typeof timer.unref === "function") timer.unref();
+      const ready = this.fetchSignal(8000);
       let response: Response;
       try {
         response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/notify`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify(envelope),
-          signal: controller.signal,
+          signal: ready.signal,
           redirect: "error",
         });
       } catch (error) {
@@ -1204,7 +1889,7 @@ export class OpsDaemon {
         if (connectionFailure && name !== "AbortError") continue;
         throw error;
       } finally {
-        clearTimeout(timer);
+        ready.cancel();
       }
       if (response.status === 200) return;
       let body: { execution?: string } | null = null;
@@ -1226,6 +1911,10 @@ export class OpsDaemon {
     if (hour < 9) return;
     const prev = new Date(beijing.getTime() - 86_400_000);
     const reportDate = prev.toISOString().slice(0, 10);
+    if (this.lastProcessPruneDate !== reportDate) {
+      this.lastProcessPruneDate = reportDate;
+      await this.store.pruneStaleProcesses(new Date(now.getTime() - 7 * 86_400_000)).catch(() => 0);
+    }
     if (await this.store.getDaily(reportDate) !== null) return;
     const dayStartBj = new Date(Date.UTC(prev.getUTCFullYear(), prev.getUTCMonth(), prev.getUTCDate()) - 8 * 3600_000);
     const dayEndBj = new Date(dayStartBj.getTime() + 86_400_000);
@@ -1280,7 +1969,43 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   const postgres = { database_url: databaseUrl, database_schema: schema, resource_namespace: namespace };
   const db = createPostgresDocumentDbFromPool(pool, postgres);
   const repo = createPostgresAppRepository(pool, postgres, db);
-  const provider = createProviderFactory({ env, db, namespace });
+  const runOpsLogger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
+  const opsConfigManager = new OpsConfigSnapshotManager({
+    loadLatestConfig: () => store.getLatestRawConfig(),
+    refreshIntervalMs: 15_000,
+    log: runOpsLogger,
+  });
+  await opsConfigManager.refresh(true);
+  let routeSelector!: LocalRouteSelector;
+  const approvedKeyFingerprints: Record<string, string> = {};
+  for (const binding of await store.getKeyBindings()) {
+    if (binding.active) approvedKeyFingerprints[binding.key_ref] = binding.expected_fingerprint;
+  }
+  const provider = createProviderFactory({
+    env,
+    db,
+    namespace,
+    log: runOpsLogger,
+    selectNode: (providerName?: string, job?: string, options?: { excludeNodes?: CollectorNode[]; taskRemainingMs?: number; dispatch?: RouteDispatchSink; forceConfigRefresh?: boolean }) =>
+      routeSelector.selectNode(providerName, job, options),
+    selectRoute: (providerName?: string, job?: string, options?: { excludeNodes?: CollectorNode[]; taskRemainingMs?: number; dispatch?: RouteDispatchSink; forceConfigRefresh?: boolean }) =>
+      routeSelector.selectRoute(providerName, job, options),
+    onDispatchSettled: (node, trialId, outcome) => routeSelector.releaseDispatch(node, outcome ?? "success", trialId),
+    ledger,
+    databaseSchema: schema,
+    configVersionProvider: () => opsConfigManager.current().version,
+    configSnapshotProvider: (force = false) => opsConfigManager.refresh(force),
+    approvedKeyFingerprints,
+  });
+  const keyRefsByProvider: Record<string, string[]> = {};
+  for (const src of provider.providerSources.sources) {
+    keyRefsByProvider[src.source_id] = src.api_keys.map((k) => k.key_id);
+  }
+  routeSelector = new LocalRouteSelector(store, env, {
+    configManager: opsConfigManager,
+    keyRefsByProvider,
+    log: runOpsLogger,
+  });
   const syncMatchNow = createImmediateMatchSync({
     repo,
     client: provider.providerClient,
@@ -1289,79 +2014,100 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   });
   const statsRebuild = new RebuildUserStatsService(repo, null);
   const rankingRebuild = new RebuildPeriodRankingsService(repo);
+  const rebuildAfterKickoff: ActualStartRuntime["rebuildAfterKickoff"] = async ({ match_id, affected_user_ids, period_key, evidence_version }) => {
+    const now = new Date();
+    const guard = evidence_version == null ? null : { match_id, evidence_version };
+    for (const userId of affected_user_ids) {
+      await statsRebuild.rebuildUserStats(userId, now, guard);
+    }
+    if (period_key !== null) {
+      await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now, guard);
+    }
+    for (const board of ["career", "strength", "season"] as const) {
+      await rankingRebuild.rebuildBoardSnapshot(board as never, now, guard);
+    }
+  };
+  const actualStartRuntime: ActualStartRuntime = {
+    store,
+    repo,
+    env,
+    rebuildAfterKickoff,
+  };
+  const actualStartOps = createActualStartOps(actualStartRuntime);
+  installCollectedResultLedger(ledger);
   await ledger.reconcileExpiredAttempts(new Date());
+  await ledger.reconcilePendingResults(new Date());
+  await drainKickoffFollowupJobs(actualStartRuntime, new Date()).catch((error: unknown) => {
+    console.warn(JSON.stringify({
+      event: "kickoff_followup_drain_failed",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  });
+  const replayFreeze = createDueMatchPollFreeze(repo);
+  const buildReplayObserveFallback = (replayNow: Date) =>
+    createDueMatchFallbackObserver({
+      repo: {
+        matches: repo.matches,
+        matchProviderMappings: repo.matchProviderMappings ?? {
+          findByMatchId: async () => [],
+          findByProviderAndExternalId: async () => null,
+        },
+      },
+      client: {
+        ...(provider.providerClient.getFixturesFromSource === undefined
+          ? {}
+          : { getFixturesFromSource: (sourceId, query) => provider.providerClient.getFixturesFromSource!(sourceId, query) }),
+        ...(provider.providerClient.getResultComparisonSources === undefined
+          ? {}
+          : { getResultComparisonSources: (leagueId) => provider.providerClient.getResultComparisonSources!(leagueId) }),
+        ...(provider.providerClient.getPrimaryResultSource === undefined
+          ? {}
+          : { getPrimaryResultSource: (leagueId) => provider.providerClient.getPrimaryResultSource!(leagueId) }),
+      },
+      serverNow: replayNow,
+    }) ?? undefined;
+  const replayStartNow = new Date();
+  await replayApplicableCollectedResults(repo, replayStartNow, ledger, {
+    actualStartOps,
+    freeze: replayFreeze,
+    observeFallback: buildReplayObserveFallback(replayStartNow),
+    ...(provider.providerSources.league_refs === undefined ? {} : { providerLeagueRefs: provider.providerSources.league_refs }),
+  }).catch((error: unknown) => {
+    console.warn(JSON.stringify({
+      event: "collected_result_replay_failed",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  });
+  await ledger.pruneTerminalRecords(new Date(), 30).catch((error: unknown) => {
+    console.warn(JSON.stringify({
+      event: "collector_retention_prune_failed",
+      message: error instanceof Error ? error.message : String(error),
+    }));
+  });
   const daemon = new OpsDaemon({
     store,
     env,
     recheckMatch: async (matchId) => { await syncMatchNow(matchId, new Date()); },
-    rebuildAfterKickoff: async ({ affected_user_ids, period_key }) => {
-      const now = new Date();
-      for (const userId of affected_user_ids) {
-        await statsRebuild.rebuildUserStats(userId, now);
-      }
-      if (period_key !== null) {
-        await rankingRebuild.rebuildPeriodRankings(PeriodType.Week, period_key, now);
-      }
-      for (const board of ["career", "strength", "season"] as const) {
-        await rankingRebuild.rebuildBoardSnapshot(board as never, now);
-      }
-    },
+    rebuildAfterKickoff,
     settleRestoredPredictions: (input) => settleRestoredUnbookedPredictions(repo, input),
-    runCValidation: async ({ provider: sourceId }) => {
-      const remote = provider.remoteClient;
-      if (remote === null || !remote.hasNode("C")) return false;
-      const sources = loadProviderSources(env);
-      const source = sources.sources.find((item) => item.source_id === sourceId);
-      const league = source?.leagues[0];
-      if (source === undefined || league === undefined) return false;
-      const keyRef = source.key_refs?.[0] ?? source.api_keys[0]?.key_id ?? null;
-      if (keyRef === null) return false;
-      const reservedAt = new Date();
-      const reservation = await provider.providerBudget.acquireRemote(
-        source.source_id,
-        SyncJobType.PostFinishVerify,
-        reservedAt,
-        keyRef,
-        league.league_id,
-        1,
-      );
-      if (!reservation.allowed) return false;
-      let execution: "none" | "started" | "complete" | "unknown" = "none";
-      let calls: number | null = 0;
-      try {
-        const request = buildCollectorRequest({
-          node: "C",
-          provider: sourceId as never,
-          keyRef,
-          job: "verify",
-          maxCalls: 1,
-          query: {
-            league: {
-              league_id: league.league_id,
-              source_league_ref: league.source_league_ref,
-              season_ref: league.season_ref,
-            },
-            mode: "season",
-          },
-        });
-        const response = await remote.collect("C", "/internal/v1/fixtures", request);
-        execution = response.execution;
-        calls = response.calls;
-        return response.ok === true && execution !== "none";
-      } catch (error) {
-        if (typeof error === "object" && error !== null && "collectorExecution" in error) {
-          const tagged = error as { collectorExecution?: "none" | "started" | "complete" | "unknown"; collectorCalls?: number | null };
-          execution = tagged.collectorExecution ?? "unknown";
-          calls = tagged.collectorCalls ?? null;
-        }
-        throw error;
-      } finally {
-        if (execution === "none") {
-          await provider.providerBudget.releaseRemote(reservation.buckets, reservation.reserved);
-        } else if (execution !== "unknown" && calls !== null) {
-          await provider.providerBudget.releaseRemote(reservation.buckets, Math.max(0, reservation.reserved - calls));
-        }
-      }
+    reconcileCollector: async (now) => {
+      await ledger.reconcileExpiredAttempts(now);
+      await ledger.reconcilePendingResults(now);
+    },
+    drainKickoffFollowups: async (now) => {
+      await drainKickoffFollowupJobs(actualStartRuntime, now);
+    },
+    replayCollected: async (now) => {
+      await replayApplicableCollectedResults(repo, now, ledger, {
+        actualStartOps,
+        freeze: replayFreeze,
+        observeFallback: buildReplayObserveFallback(now),
+        ...(provider.providerSources.league_refs === undefined ? {} : { providerLeagueRefs: provider.providerSources.league_refs }),
+      });
+    },
+    pruneTerminalCollectorRecords: async (now) => {
+      const pruned = await ledger.pruneTerminalRecords(now, 30);
+      return pruned.tasks + pruned.results + pruned.items + pruned.handles + pruned.pages;
     },
   });
   await daemon.prepare();
@@ -1371,6 +2117,14 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
     daemon,
     close: async () => {
       daemon.stop();
+      const deadline = Date.now() + 5000;
+      while (daemon["busy"].size > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      daemon.abort.abort();
+      store.closeWrites();
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await store.releaseRouteLease(daemon.instanceId).catch(() => undefined);
       await pool.end();
     },
   };

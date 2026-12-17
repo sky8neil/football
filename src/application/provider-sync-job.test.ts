@@ -927,7 +927,7 @@ describe("ProviderFixtureSyncJobService", () => {
     }
   });
 
-  it("按同类 job key 获取 lease，初次 lease 基于 server_now", async () => {
+  it("按同类 job key 获取 lease，初次 lease 基于获取时 wall-clock", async () => {
     vi.useFakeTimers({ now: new Date("2026-08-08T00:00:00.000Z") });
     try {
       const acquire = vi.fn(async (_lockKey: string, _ownerId: string, _leaseUntil: Date) => true);
@@ -957,8 +957,44 @@ describe("ProviderFixtureSyncJobService", () => {
 
       const acquireCall = acquire.mock.calls[0];
       expect(acquireCall?.[0]).toBe("sync:near_match");
-      expect(acquireCall?.[2]).toEqual(new Date(NOW.getTime() + 10 * 60_000));
+      expect(acquireCall?.[2]).toEqual(new Date(NOW.getTime() + 90_000));
       expect(release).toHaveBeenCalledWith("sync:near_match", acquireCall?.[1]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("队列延迟超过 90 秒后从实际获取时刻起算 lease，同时保留业务 server_now", async () => {
+    vi.useFakeTimers({ now: NOW });
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      const acquiredAt = new Date(NOW.getTime() + 120_000);
+      const acquire = vi.fn(async (_lockKey: string, _ownerId: string, _leaseUntil: Date) => true);
+      const syncLogs = recordingSyncLogs();
+      const service = new ProviderFixtureSyncJobService(
+        {
+          jobLocks: {
+            acquire,
+            isHeld: vi.fn(async () => false),
+            isHeldBy: vi.fn(async () => true),
+            renew: vi.fn(async () => true),
+            release: vi.fn(async () => undefined),
+          },
+          syncLogs,
+        },
+        { applyFixture: vi.fn(async () => ({
+          kind: "failed" as const,
+          match_id: null,
+          anomaly_types: [],
+        })) },
+      );
+
+      await expect(
+        service.run(SyncJobType.NearMatch, singleBatch(async () => []), NOW),
+      ).resolves.toMatchObject({ kind: "completed", job_type: SyncJobType.NearMatch });
+
+      expect(acquire.mock.calls[0]?.[2]).toEqual(new Date(acquiredAt.getTime() + 90_000));
+      expect(syncLogs.insert).toHaveBeenCalledWith(expect.objectContaining({ started_at: NOW, created_at: NOW }));
     } finally {
       vi.useRealTimers();
     }
@@ -995,12 +1031,12 @@ describe("ProviderFixtureSyncJobService", () => {
       );
 
       const runPromise = service.run(SyncJobType.LiveMatch, singleBatch(load), NOW);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(renew).toHaveBeenCalledTimes(1);
       const renewCall = renew.mock.calls[0];
       expect(renewCall?.[0]).toBe("sync:live_match");
       expect(renewCall?.[1]).toBe(acquire.mock.calls[0]?.[1]);
-      expect(renewCall?.[2]).toEqual(new Date(NOW.getTime() + 15 * 60_000));
+      expect(renewCall?.[2]).toEqual(new Date(NOW.getTime() + 120_000));
 
       releaseLoad?.([]);
       await expect(runPromise).resolves.toMatchObject({ kind: "completed" });

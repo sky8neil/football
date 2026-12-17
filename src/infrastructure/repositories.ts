@@ -462,6 +462,8 @@ export interface MatchRepository {
   update(match: Match): Promise<void>;
   /** 事务内按 match_id 行锁读取。事务外必须拒绝；缺失返回 null。 */
   findByIdForUpdate?(matchId: string): Promise<Match | null>;
+  /** 事务内按 canonical 归属锁定整组比赛（按 _id 升序 FOR UPDATE）。事务外必须拒绝。 */
+  lockByCanonicalMatchId?(canonicalMatchId: string): Promise<Match[]>;
   /** 只合并传入字段，不整文档覆写 settlement 等其它列。缺失抛 DocumentNotFoundError。 */
   patchFields?(matchId: string, fields: Partial<Match>): Promise<void>;
   updateSettlementProgress(matchId: string, resultVersion: number, settledAt: Date): Promise<void>;
@@ -525,12 +527,12 @@ export interface PredictionRepository {
 
 export interface JobLockRepository {
   /** 原子 compare-and-set：仅在空闲或 lease 过期时获得锁。 */
-  acquire(lockKey: string, ownerId: string, leaseUntil: Date): Promise<boolean>;
+  acquire(lockKey: string, ownerId: string, leaseUntil: Date, asOf?: Date): Promise<boolean>;
   isHeld(lockKey: string, asOf: Date): Promise<boolean>;
   /** 是否仍由该 owner 持有且未过期（围栏用：写入前确认自己还持有锁）。 */
   isHeldBy(lockKey: string, ownerId: string, asOf: Date): Promise<boolean>;
   /** 仅 owner 且未过期时可续租。 */
-  renew(lockKey: string, ownerId: string, leaseUntil: Date): Promise<boolean>;
+  renew(lockKey: string, ownerId: string, leaseUntil: Date, asOf?: Date): Promise<boolean>;
   /** 仅 owner 可释放；非 owner 调用为空操作。 */
   release(lockKey: string, ownerId: string): Promise<void>;
 }
@@ -1245,6 +1247,7 @@ export class InMemoryRepository implements AppRepository {
       insert: (match) => self.insertMatch(match),
       update: (match) => self.updateMatch(match),
       findByIdForUpdate: (matchId) => self.findMatchByIdForUpdate(matchId),
+      lockByCanonicalMatchId: (canonicalMatchId) => self.lockMatchesByCanonicalMatchId(canonicalMatchId),
       patchFields: (matchId, fields) => self.patchMatch(matchId, fields),
       updateSettlementProgress: async (matchId, resultVersion, settledAt) => {
         const match = await self.findMatchById(matchId);
@@ -1518,10 +1521,10 @@ export class InMemoryRepository implements AppRepository {
   get jobLocks(): JobLockRepository {
     const self = this;
     return {
-      acquire: (lockKey, ownerId, leaseUntil) => self.acquireLock(lockKey, ownerId, leaseUntil),
+      acquire: (lockKey, ownerId, leaseUntil, asOf) => self.acquireLock(lockKey, ownerId, leaseUntil, asOf),
       isHeld: (lockKey, asOf) => self.isLockHeld(lockKey, asOf),
       isHeldBy: (lockKey, ownerId, asOf) => self.isLockHeldBy(lockKey, ownerId, asOf),
-      renew: (lockKey, ownerId, leaseUntil) => self.renewLock(lockKey, ownerId, leaseUntil),
+      renew: (lockKey, ownerId, leaseUntil, asOf) => self.renewLock(lockKey, ownerId, leaseUntil, asOf),
       release: (lockKey, ownerId) => self.releaseLock(lockKey, ownerId),
     };
   }
@@ -2056,6 +2059,13 @@ export class InMemoryRepository implements AppRepository {
   private async findMatchByIdForUpdate(matchId: string): Promise<Match | null> {
     this.requireLockTransaction();
     return this.store.matchesById.get(matchId) ?? null;
+  }
+
+  private async lockMatchesByCanonicalMatchId(canonicalMatchId: string): Promise<Match[]> {
+    this.requireLockTransaction();
+    return [...this.store.matchesById.values()]
+      .filter((match) => (match.canonical_match_id ?? match.match_id) === canonicalMatchId)
+      .sort((a, b) => (a.match_id < b.match_id ? -1 : a.match_id > b.match_id ? 1 : 0));
   }
 
   private async updateMatch(match: Match): Promise<void> {
@@ -3397,8 +3407,9 @@ export class InMemoryRepository implements AppRepository {
     lockKey: string,
     ownerId: string,
     leaseUntil: Date,
+    asOf?: Date,
   ): Promise<boolean> {
-    const now = Date.now();
+    const now = asOf?.getTime() ?? Date.now();
     const existing = this.store.jobLocks.get(lockKey);
     if (existing !== undefined && existing.lease_until.getTime() > now) {
       return false;
@@ -3408,7 +3419,7 @@ export class InMemoryRepository implements AppRepository {
       lock_key: lockKey,
       owner_id: ownerId,
       lease_until: leaseUntil,
-      updated_at: new Date(),
+      updated_at: new Date(now),
     });
     this.logUndo(() => this.store.jobLocks.delete(lockKey));
     return true;
@@ -3432,8 +3443,9 @@ export class InMemoryRepository implements AppRepository {
     lockKey: string,
     ownerId: string,
     leaseUntil: Date,
+    asOf?: Date,
   ): Promise<boolean> {
-    const now = Date.now();
+    const now = asOf?.getTime() ?? Date.now();
     const existing = this.store.jobLocks.get(lockKey);
     if (
       existing === undefined ||
@@ -3445,7 +3457,7 @@ export class InMemoryRepository implements AppRepository {
     this.store.jobLocks.set(lockKey, {
       ...existing,
       lease_until: leaseUntil,
-      updated_at: new Date(),
+      updated_at: new Date(now),
     });
     this.logUndo(() => this.store.jobLocks.set(lockKey, existing));
     return true;

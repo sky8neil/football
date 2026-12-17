@@ -373,6 +373,7 @@ export const COLLECTION_DEFINITIONS: readonly CollectionDef[] = [
       last_valid_observed_at: { type: "date", required: false, nullable: true },
       last_data_changed_at: { type: "date", required: false, nullable: true },
       actual_kickoff_at: { type: "date", required: false, nullable: true },
+      live_observed_since: { type: "date", required: false, nullable: true },
       evidence_version: { type: "int", required: false, min: 0 },
       eligibility_state: { type: "string", required: false, enum: ["clear", "pending", "applying"] },
       result_version: { type: "int", required: true, min: 0, default: 0 },

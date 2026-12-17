@@ -286,6 +286,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       return await pending;
     } finally {
       if (active === pending) active = undefined;
+      heartbeatTickStartedAt = null;
     }
   };
 

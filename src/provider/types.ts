@@ -71,6 +71,12 @@ export interface ApiFootballFixture {
   stoppage_time?: number | null;
   /** 可选：已登记字段提供的实际开球证据；默认不信任未登记字段。 */
   actual_start?: ActualStartEvidence | null;
+  /** 远程采集回执。本地模式不带。同一批 fixture 共用一次采集的 request/attempt。 */
+  collector_receipt?: {
+    request_id: string;
+    attempt_id: string;
+    job: string;
+  };
 }
 
 export interface ApiFootballTeam {

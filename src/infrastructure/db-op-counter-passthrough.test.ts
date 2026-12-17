@@ -9,6 +9,7 @@ import type {
   CloudBaseRepositoryConfig,
 } from "./cloudbase-db.js";
 import { createCountingDb } from "./db-op-counter.js";
+import type { PostgresQueryFn } from "./postgres-schema.js";
 
 const NOW = new Date("2026-08-09T12:00:00.000Z");
 const MATCH_ID = "m-1";
@@ -36,6 +37,7 @@ class FakeDb implements CloudBaseDb {
   lteFilter?: (field: string, value: unknown) => Record<string, unknown> | undefined;
   gteFilter?: (field: string, value: unknown) => Record<string, unknown> | undefined;
   neFilter?: (field: string, value: unknown) => Record<string, unknown> | undefined;
+  transactionQuery?: () => PostgresQueryFn | null;
 
   constructor(enableIn: boolean, enableLte: boolean) {
     if (enableIn) {
@@ -482,5 +484,21 @@ describe("createCountingDb passthrough of patch", () => {
       undefined,
       { isolationLevel: "repeatable_read", readOnly: true },
     ]);
+  });
+
+  it("[14.3] 包装后仍在事务内透传 transactionQuery，采集回执才能与业务写入同事务", async () => {
+    const inner = new FakeDb(true, true);
+    const query = (() => Promise.resolve({ rows: [{ ok: 1 }] })) as unknown as PostgresQueryFn;
+    inner.transactionQuery = () => query;
+    inner.transaction = async <T>(work: (transactionDb: CloudBaseDb) => Promise<T>) => work(inner);
+    const { db } = createCountingDb(inner);
+    const repo = new CloudBaseAppRepository(CONFIG, db);
+
+    await expect(repo.withTransaction(async (tx) => {
+      const candidate = tx as { transactionQuery?: () => unknown };
+      expect(typeof candidate.transactionQuery).toBe("function");
+      return candidate.transactionQuery !== undefined ? candidate.transactionQuery() : null;
+    })).resolves.toBe(query);
+    expect(db.transactionQuery?.()).toBe(query);
   });
 });

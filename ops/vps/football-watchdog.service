@@ -7,6 +7,11 @@ Wants=network-online.target
 Type=oneshot
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
+# 默认明确启用 periodic 与 B/C 采集节点监控，并固化启动时间文件（可由 football.env 覆盖）。
+Environment=FOOTBALL_PERIODIC_ENABLED=true
+Environment=FOOTBALL_WATCHDOG_COLLECTOR_NODES=B,C
+Environment=WATCHDOG_STATE_FILE=/var/lib/football-watchdog/alert.json
+Environment=FOOTBALL_WATCHDOG_BOOT_FILE=/var/lib/football-watchdog/boot.json
 EnvironmentFile=/home/neilxu/football/shared/football.env
 ExecStart=/usr/bin/node /home/neilxu/football/current/scripts/ops-watchdog.mjs
 MemoryMax=64M
@@ -15,5 +20,4 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 StateDirectory=football-watchdog
-Environment=WATCHDOG_STATE_FILE=/var/lib/football-watchdog/alert.json
 ReadWritePaths=/var/lib/football-watchdog

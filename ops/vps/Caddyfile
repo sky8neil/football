@@ -18,7 +18,6 @@ api.example.com {
 	}
 	@blocked path /.env /.env.* /.git/* /phpinfo.php /*.php
 	# legacy matcher equivalent: @admin_tests path *.test.mjs
-	# legacy matcher equivalent: @admin_tests path *.test.mjs
 	@admin_tests path /admin/*.test.mjs
 
 	handle @health {

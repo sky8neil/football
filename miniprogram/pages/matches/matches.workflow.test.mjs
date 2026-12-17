@@ -41,6 +41,12 @@ function loadFreshness() {
   });
 }
 
+function loadLocalUtil(name) {
+  return loadCommonJs(join(HERE, "..", "..", "utils", name), () => {
+    throw new Error(`${name} has no dependencies`);
+  });
+}
+
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 
 function loadPage({
@@ -83,6 +89,7 @@ function loadPage({
   const nickname = { resolveNickname: () => "球友", truncateNickname: (value) => value };
   loadCommonJs(MATCHES_JS, (id) => {
     if (id === "../../utils/freshness.js") return loadFreshness();
+    if (id === "../../utils/match-snapshot.js") return loadLocalUtil("match-snapshot.js");
     if (id === "../../services/auth.js") {
       return { getLoginGeneration: getLoginGeneration || (() => loginGeneration) };
     }
@@ -849,6 +856,236 @@ describe("matches page gateway workflows", () => {
     expect(page.data.openCount).toBe(0);
   });
 
+  it("R4-23: 列表倒退响应保留整组比分/阶段/分钟/观测时间与时钟偏移，筛选和分页互不污染", () => {
+    vi.useFakeTimers();
+    const { page } = loadPage();
+    try {
+      page.setData({ selectedLeague: "premier_league", selectedDate: "2026-12-15" });
+      vi.setSystemTime(new Date("2026-12-15T12:00:00.000Z"));
+      const live = (patch = {}) => ({
+        ...match("match-1"),
+        match_status: "live",
+        live_phase: "second_half",
+        display_minute: 70,
+        live_home_score: 2,
+        live_away_score: 1,
+        can_predict: false,
+        can_predict_reason: "CLOSED",
+        live_score_updated_at: "2026-12-15T11:57:00.000Z",
+        last_valid_observed_at: "2026-12-15T11:58:00.000Z",
+        server_now: "2026-12-15T12:00:00.000Z",
+        ...patch,
+      });
+      const premierKey = "premier_league:2026-12-15";
+
+      page.applyListResult(listResult([live()]), true, undefined, { queryKey: premierKey, serial: 1 });
+      const firstOffset = page.data.items[0]._serverOffset;
+      expect(page.data.items[0].scoreText).toBe("2 : 1");
+      expect(page.data.items[0].freshnessText).toBe("最后更新于 120 秒前");
+
+      vi.setSystemTime(new Date("2026-12-15T12:00:30.000Z"));
+      page.applyListResult(listResult([live({
+        live_phase: "first_half",
+        display_minute: 65,
+        live_home_score: 1,
+        live_away_score: 1,
+        live_score_updated_at: "2026-12-15T11:40:00.000Z",
+        last_valid_observed_at: "2026-12-15T11:50:00.000Z",
+        server_now: "2026-12-15T11:55:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 2 });
+      expect(page.data.items[0].scoreText).toBe("2 : 1");
+      expect(page.data.items[0].live_phase).toBe("second_half");
+      expect(page.data.items[0].display_minute).toBe(70);
+      expect(page.data.items[0]._freshnessSource.server_now).toBe("2026-12-15T12:00:00.000Z");
+      expect(page.data.items[0]._serverOffset).toBe(firstOffset);
+      expect(page.data.items[0].freshnessText).toBe("最后更新于 150 秒前");
+
+      // 资格、取消提示与封盘字段独立按新响应更新
+      page.applyListResult(listResult([live({
+        live_home_score: 1,
+        live_away_score: 1,
+        last_valid_observed_at: "2026-12-15T11:50:00.000Z",
+        server_now: "2026-12-15T11:55:00.000Z",
+        can_predict: true,
+        can_predict_reason: null,
+        is_prediction_closed: false,
+      })]), true, undefined, { queryKey: premierKey, serial: 3 });
+      expect(page.data.items[0].scoreText).toBe("2 : 1");
+      expect(page.data.items[0].can_predict_reason).toBe(null);
+      expect(page.data.items[0].is_prediction_closed).toBe(false);
+
+      // 筛选切换隔离缓存：另一个查询条件使用自己的快照
+      page.setData({ selectedLeague: "la_liga" });
+      page.applyListResult(listResult([live({
+        league_id: "la_liga",
+        live_home_score: 0,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-15T10:58:00.000Z",
+        last_valid_observed_at: "2026-12-15T10:59:00.000Z",
+        server_now: "2026-12-15T11:00:00.000Z",
+      })]), true, undefined, { queryKey: "la_liga:2026-12-15", serial: 4 });
+      expect(page.data.items[0].scoreText).toBe("0 : 0");
+      page.setData({ selectedLeague: "premier_league" });
+      page.applyListResult(listResult([live({
+        live_home_score: 0,
+        live_away_score: 0,
+        last_valid_observed_at: "2026-12-15T10:50:00.000Z",
+        server_now: "2026-12-15T10:55:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 5 });
+      expect(page.data.items[0].scoreText).toBe("2 : 1");
+
+      // 明确更新的正式纠错按新版本处理
+      page.applyListResult(listResult([live({
+        live_home_score: 1,
+        live_away_score: 1,
+        live_score_updated_at: "2026-12-15T12:05:00.000Z",
+        last_valid_observed_at: "2026-12-15T11:50:00.000Z",
+        server_now: "2026-12-15T11:55:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 6 });
+      expect(page.data.items[0].scoreText).toBe("1 : 1");
+
+      // 不完整分页不覆盖已展示的有效比赛
+      page.setData({
+        selectedLeague: "serie_a",
+        items: [page.decorateItem(match("serie-1")), page.decorateItem(match("serie-2"))],
+        hasMore: false,
+        nextCursor: null,
+      });
+      // 模拟这些比赛就是当前筛选已展示的数据
+      page.itemsQueryKey = "serie_a:2026-12-15";
+      page.applyListResult(listResult([match("serie-1")], { has_more: true, next_cursor: "cursor-2" }), true, undefined, { queryKey: "serie_a:2026-12-15", serial: 7 });
+      expect(page.data.items.map((item) => item.match_id)).toEqual(["serie-1", "serie-2"]);
+      expect(page.data.hasMore).toBe(true);
+      page.applyListResult(listResult([match("serie-1")]), true, undefined, { queryKey: "serie_a:2026-12-15", serial: 8 });
+      expect(page.data.items.map((item) => item.match_id)).toEqual(["serie-1"]);
+
+      // 换日期后的空页按用户筛选结果正常清空，不被“保留已展示数据”逻辑拦住
+      page.setData({ selectedDate: "2026-12-16" });
+      page._explicitEmptyFilter = true;
+      page.applyListResult(listResult([]), true, undefined, { queryKey: "serie_a:2026-12-16", serial: 9 });
+      expect(page.data.items).toHaveLength(0);
+      expect(page.data.state).toBe("no-match");
+    } finally {
+      if (page.clearFreshnessTimer) page.clearFreshnessTimer();
+      vi.useRealTimers();
+    }
+  });
+
+  it("R5-10: 响应时间前进但同场非终态比分版本倒退时列表保留旧比分与原偏移，提示独立更新并支持纠错、终态与换场隔离", () => {
+    vi.useFakeTimers();
+    const { page } = loadPage();
+    try {
+      page.setData({ selectedLeague: "premier_league", selectedDate: "2026-12-15" });
+      const premierKey = "premier_league:2026-12-15";
+      vi.setSystemTime(new Date("2026-12-15T10:00:30.000Z"));
+      const live = (patch = {}) => ({
+        ...match("match-1"),
+        match_status: "live",
+        live_phase: "second_half",
+        display_minute: 68,
+        live_home_score: 2,
+        live_away_score: 0,
+        can_predict: true,
+        can_predict_reason: null,
+        is_prediction_closed: false,
+        live_score_updated_at: "2026-12-15T10:00:00.000Z",
+        last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+        server_now: "2026-12-15T10:01:00.000Z",
+        ...patch,
+      });
+
+      page.applyListResult(listResult([live()]), true, undefined, { queryKey: premierKey, serial: 1 });
+      const originalOffset = page.data.items[0]._serverOffset;
+      expect(originalOffset).toBe(30000);
+      expect(page.data.items[0].scoreText).toBe("2 : 0");
+      expect(page.data.items[0].freshness).toBe("fresh");
+      expect(page.data.items[0].freshnessText).toBe("");
+
+      // server_now 从 10:01 前进到 10:02，观测时间保持 10:00，live_score_updated_at 倒退到 09:59，主队比分从 2 变成 1
+      vi.setSystemTime(new Date("2026-12-15T10:01:10.000Z"));
+      page.applyListResult(listResult([live({
+        live_home_score: 1,
+        live_phase: "first_half",
+        display_minute: 60,
+        live_score_updated_at: "2026-12-15T09:59:00.000Z",
+        last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+        server_now: "2026-12-15T10:02:00.000Z",
+        can_predict: false,
+        can_predict_reason: "CLOSED",
+        is_prediction_closed: true,
+        my_prediction: {
+          pred_home_score: 2,
+          pred_away_score: 0,
+          eligibility: "cancelled_early_start",
+          match_score: null,
+        },
+      })]), true, undefined, { queryKey: premierKey, serial: 2 });
+      expect(page.data.items[0].scoreText).toBe("2 : 0");
+      expect(page.data.items[0].live_score_updated_at).toBe("2026-12-15T10:00:00.000Z");
+      expect(page.data.items[0]._freshnessSource.server_now).toBe("2026-12-15T10:01:00.000Z");
+      expect(page.data.items[0]._serverOffset).toBe(originalOffset);
+      expect(page.data.items[0].freshnessText).toBe("最后更新于 100 秒前");
+      expect(page.data.items[0].can_predict).toBe(false);
+      expect(page.data.items[0].can_predict_reason).toBe("CLOSED");
+      expect(page.data.items[0].is_prediction_closed).toBe(true);
+      expect(page.data.items[0].stateText).toBe("下半场 68'");
+      expect(page.data.items[0].chipText).toBe("已取消");
+      expect(page.data.items[0].predText).toContain("已取消，提交时比赛已开赛");
+
+      // 再传 10:03 版本的正式纠错为 1，应接受并更新偏移
+      vi.setSystemTime(new Date("2026-12-15T10:03:00.000Z"));
+      page.applyListResult(listResult([live({
+        live_home_score: 1,
+        live_score_updated_at: "2026-12-15T10:03:00.000Z",
+        last_valid_observed_at: "2026-12-15T10:00:00.000Z",
+        server_now: "2026-12-15T10:03:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 3 });
+      expect(page.data.items[0].scoreText).toBe("1 : 0");
+      expect(page.data.items[0]._serverOffset).toBe(0);
+
+      // 合法终态（cancelled / finished）即使版本更小或缺失也应接受
+      page.applyListResult(listResult([live({
+        match_status: "finished",
+        live_phase: "full_time",
+        regular_home_score: 1,
+        regular_away_score: 0,
+        live_score_updated_at: "2026-12-15T09:59:00.000Z",
+        last_valid_observed_at: null,
+        server_now: "2026-12-15T10:04:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 4 });
+      expect(page.data.items[0].match_status).toBe("finished");
+      expect(page.data.items[0].scoreText).toBe("1 : 0");
+
+      // 换场与切换筛选缓存隔离：match-2 与其他联赛互不污染
+      page.applyListResult(listResult([live({
+        match_id: "match-2",
+        match_status: "live",
+        live_home_score: 3,
+        live_away_score: 2,
+        live_score_updated_at: "2026-12-15T09:50:00.000Z",
+        last_valid_observed_at: "2026-12-15T09:50:00.000Z",
+        server_now: "2026-12-15T09:55:00.000Z",
+      })]), true, undefined, { queryKey: premierKey, serial: 5 });
+      expect(page.data.items[0].match_id).toBe("match-2");
+      expect(page.data.items[0].scoreText).toBe("3 : 2");
+
+      page.setData({ selectedLeague: "la_liga" });
+      page.applyListResult(listResult([live({
+        league_id: "la_liga",
+        match_id: "match-1",
+        live_home_score: 0,
+        live_away_score: 0,
+        live_score_updated_at: "2026-12-15T09:40:00.000Z",
+        last_valid_observed_at: "2026-12-15T09:40:00.000Z",
+        server_now: "2026-12-15T09:45:00.000Z",
+      })]), true, undefined, { queryKey: "la_liga:2026-12-15", serial: 6 });
+      expect(page.data.items[0].scoreText).toBe("0 : 0");
+    } finally {
+      if (page.clearFreshnessTimer) page.clearFreshnessTimer();
+      vi.useRealTimers();
+    }
+  });
+
   it("debounces rapid league and date switches so only the final selection triggers listMatches", async () => {
     vi.useFakeTimers();
     try {
@@ -916,6 +1153,7 @@ describe("matches page gateway workflows", () => {
       Object.defineProperty(globalThis, "Page", { value: (config) => Object.assign(pageConfig, config), configurable: true });
       loadCommonJs(MATCHES_JS, (id) => {
         if (id === "../../utils/freshness.js") return loadFreshness();
+        if (id === "../../utils/match-snapshot.js") return loadLocalUtil("match-snapshot.js");
         if (id === "../../services/auth.js") return { getLoginGeneration: () => 0 };
         if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
         if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };
@@ -1145,6 +1383,7 @@ describe("matches page gateway workflows", () => {
     });
     loadCommonJs(MATCHES_JS, (id) => {
       if (id === "../../utils/freshness.js") return loadFreshness();
+      if (id === "../../utils/match-snapshot.js") return loadLocalUtil("match-snapshot.js");
       if (id === "../../services/auth.js") return { getLoginGeneration: () => 0 };
       if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
       if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };
@@ -1437,6 +1676,7 @@ describe("matches page gateway workflows", () => {
     });
     loadCommonJs(MATCHES_JS, (id) => {
       if (id === "../../utils/freshness.js") return loadFreshness();
+      if (id === "../../utils/match-snapshot.js") return loadLocalUtil("match-snapshot.js");
       if (id === "../../services/auth.js") return auth;
       if (id === "../../utils/logo-registry.js") return { getTeamLogo: () => "team.png", getLeagueLogo: () => "league.png" };
       if (id === "../../utils/team-presentation.js") return { presentTeam: () => ({ nameZh: "Team", logo: "team.png", missing: false }) };

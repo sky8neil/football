@@ -18,6 +18,7 @@ import type { AppRepository, UnitOfWork } from "../infrastructure/repositories.j
 import { ProviderDataError } from "../provider/http.js";
 import type { NormalizedFixture as ProviderFixture } from "../provider/fixture-mapper.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { activeCollectedRepository } from "./collected-apply.js";
 import { filterByTeamPair, roundIdMatches } from "./match-identity.js";
 import { teamIdentityReviewAnomalyMatchId } from "./provider-team-sync.js";
 
@@ -282,9 +283,13 @@ export class ProviderScheduleSyncService {
   private readonly seasonMatches = new Map<string, Match[]>();
 
   constructor(
-    private readonly repo: AppRepository,
+    private readonly rootRepo: AppRepository,
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
   ) {}
+
+  private get repo(): AppRepository {
+    return activeCollectedRepository(this.rootRepo);
+  }
 
   async discover(
     fixture: ProviderFixture,

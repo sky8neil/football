@@ -17,6 +17,7 @@ import { sourceIdForProvider } from "../provider/sources.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { ProviderBudgetDeniedError } from "../provider/budget.js";
 import { ProviderDataError, ProviderHttpError } from "../provider/http.js";
+import { buildChildCollectorContext, runWithCollectorContext } from "./collected-apply.js";
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 import { createSecondaryScoreObserver } from "./secondary-score-observer.js";
 import {
@@ -276,16 +277,35 @@ function loadLeagueDayFixtures(
   }
 
   const [season = match.season_id] = match.season_id.split("_");
-  const pending = deps.client.getFixturesFromSource(sourceId, {
-    leagueId,
-    leagueKey: match.league_id,
-    season,
-    seasonId: match.season_id,
-    dateFrom: range.from,
-    dateTo: range.to,
-    jobType: SyncJobType.PostFinishVerify,
-    serverNow: deps.serverNow,
-  });
+  const pending = runWithCollectorContext(
+    buildChildCollectorContext({
+      consumer: "query",
+      jobType: SyncJobType.PostFinishVerify,
+      seasonId: match.season_id,
+      syncContext: {
+        season_id: match.season_id,
+        window: {
+          mode: "date_range",
+          league_id: match.league_id,
+          from: range.from,
+          to: range.to,
+        },
+        target_match_ids: [match.match_id],
+        filter_mode: "non_replayable",
+        source_purpose: "recheck",
+      },
+    }),
+    () => deps.client.getFixturesFromSource!(sourceId, {
+      leagueId,
+      leagueKey: match.league_id,
+      season,
+      seasonId: match.season_id,
+      dateFrom: range.from,
+      dateTo: range.to,
+      jobType: SyncJobType.PostFinishVerify,
+      serverNow: deps.serverNow,
+    }),
+  );
   fixturesByLeagueDay.set(cacheKey, pending);
   return pending;
 }
