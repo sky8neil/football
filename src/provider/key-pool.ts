@@ -237,6 +237,53 @@ export class KeyPool {
     return ordered.map((key) => key.key_id);
   }
 
+  /**
+   * R7-01：只读查询单个 Key 的当前可用性与冷却恢复时间。
+   * 禁用/失效/绑定未激活/持久化暂停返回可用性 false；冷却中返回 cooldown_until。
+   */
+  async keyAvailability(keyId: string, now: Date): Promise<{ usable: boolean; cooldownUntil: Date | null }> {
+    const key = this.keys.find((item) => item.key_id === keyId);
+    if (key === undefined) return { usable: false, cooldownUntil: null };
+    if ((key as ProviderSourceKey & { binding_active?: boolean }).binding_active === false) {
+      return { usable: false, cooldownUntil: null };
+    }
+    if (this.persistenceSourcePaused || this.persistencePausedKeys.has(keyId)) {
+      return { usable: false, cooldownUntil: null };
+    }
+    let state: ProviderKeyState | null;
+    try {
+      state = await this.store.get(keyId);
+    } catch (error) {
+      this.pauseKeyOnPersistenceFailure(keyId, null, null, error);
+      return { usable: false, cooldownUntil: null };
+    }
+    const effective = this.effectiveState(key, state ?? undefined);
+    if (
+      effective?.status === "invalid"
+      || effective?.status === "disabled"
+      || (effective !== undefined && isManualKeyDisabled(effective))
+    ) {
+      return { usable: false, cooldownUntil: null };
+    }
+    if (
+      effective?.status === "cooldown"
+      && effective.cooldown_until !== null
+      && now.getTime() < effective.cooldown_until.getTime()
+    ) {
+      return { usable: true, cooldownUntil: new Date(effective.cooldown_until) };
+    }
+    return { usable: true, cooldownUntil: null };
+  }
+
+  async isKeyUsable(keyId: string): Promise<boolean> {
+    return (await this.keyAvailability(keyId, new Date(0))).usable;
+  }
+
+  async keyCooldownUntil(keyId: string, now: Date): Promise<Date | null> {
+    const availability = await this.keyAvailability(keyId, now);
+    return availability.usable ? availability.cooldownUntil : null;
+  }
+
   async nextRecoveryAt(now: Date): Promise<Date | null> {
     let list: ProviderKeyState[];
     try {

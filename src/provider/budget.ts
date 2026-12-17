@@ -40,6 +40,30 @@ export interface ProviderUsageBucket {
   key_id?: string;
   league_id?: string;
   pool?: OpenFootPool;
+  /** 仅用于事务内上限校验；写入账本句柄时需剥离以保持旧格式兼容。 */
+  limit?: number | null;
+}
+
+export class ProviderQuotaConflictError extends Error {
+  constructor(
+    public readonly reason: string = "minute_limit",
+    public readonly retryAt?: Date,
+  ) {
+    super(`collector quota conflict: ${reason}`);
+    this.name = "ProviderQuotaConflictError";
+  }
+}
+
+export function stripBucketLimits(buckets: readonly ProviderUsageBucket[]): ProviderUsageBucket[] {
+  return buckets.map((bucket) => ({
+    source_id: bucket.source_id,
+    bucket_type: bucket.bucket_type,
+    bucket_key: bucket.bucket_key,
+    bucket_start: bucket.bucket_start instanceof Date ? bucket.bucket_start : new Date(bucket.bucket_start),
+    ...(bucket.key_id === undefined ? {} : { key_id: bucket.key_id }),
+    ...(bucket.league_id === undefined ? {} : { league_id: bucket.league_id }),
+    ...(bucket.pool === undefined ? {} : { pool: bucket.pool }),
+  }));
 }
 
 export interface ProviderUsageStore {
@@ -164,6 +188,23 @@ function providerStateKey(sourceId: ProviderSourceId, keyId?: string): string {
   return sourceId === "fd" && keyId ? `${sourceId}:${keyId}` : sourceId;
 }
 
+type BudgetBlockingReason = BudgetLimitReason | "minute_limit" | "provider_quota" | "provider_cooldown";
+
+function pickLatestBlocking<T extends string>(
+  blocks: ReadonlyArray<{ reason: T; retry_at: Date }>,
+): { reason: T; retry_at: Date } | undefined {
+  let best: { reason: T; retry_at: Date } | undefined;
+  for (const block of blocks) {
+    if (best === undefined) {
+      best = block;
+      continue;
+    }
+    const diff = block.retry_at.getTime() - best.retry_at.getTime();
+    if (diff > 0 || (diff === 0 && block.reason < best.reason)) best = block;
+  }
+  return best;
+}
+
 export class InMemoryProviderUsageStore implements ProviderUsageStore {
   private readonly counters = new Map<string, number>();
 
@@ -186,7 +227,16 @@ export class InMemoryProviderUsageStore implements ProviderUsageStore {
 
   async reserveBucketsInTx(_txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<boolean> {
     const count = Math.max(0, Math.floor(units));
-    for (const bucket of buckets) {
+    if (count === 0) return true;
+    const sorted = [...buckets].sort((a, b) => usageBucketId(a).localeCompare(usageBucketId(b)));
+    // 先全量校验受限桶余量，任一不足即拒绝，禁止部分递增。
+    for (const bucket of sorted) {
+      if (bucket.limit === null || bucket.limit === undefined) continue;
+      const key = usageBucketId(bucket);
+      const used = this.counters.get(key) ?? 0;
+      if (used + count > bucket.limit) return false;
+    }
+    for (const bucket of sorted) {
       const key = usageBucketId(bucket);
       this.counters.set(key, (this.counters.get(key) ?? 0) + count);
     }
@@ -195,7 +245,9 @@ export class InMemoryProviderUsageStore implements ProviderUsageStore {
 
   async releaseBucketsInTx(_txQuery: PostgresQueryFn, buckets: readonly ProviderUsageBucket[], units: number): Promise<void> {
     const count = Math.max(0, Math.floor(units));
-    for (const bucket of buckets) {
+    if (count === 0) return;
+    const sorted = [...buckets].sort((a, b) => usageBucketId(a).localeCompare(usageBucketId(b)));
+    for (const bucket of sorted) {
       const key = usageBucketId(bucket);
       this.counters.set(key, Math.max(0, (this.counters.get(key) ?? 0) - count));
     }
@@ -505,6 +557,58 @@ export class ProviderBudget {
     return this.store.read(minuteBucket(sourceId, now, sourceId === "fd" ? keyId : undefined));
   }
 
+  /** R7-01/R7-02：collector 与本地路径共用的单 Key 阻塞收集器；返回最晚恢复时间与原因。 */
+  private async collectKeyBlocking(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string | undefined,
+    leagueId: string | undefined,
+    keyCooldownUntil: Date | null,
+  ): Promise<{
+    blocking: Array<{ reason: BudgetBlockingReason; retry_at: Date }>;
+    checks: Array<{ available: number; reason: BudgetBlockingReason; retry_at: Date }>;
+  }> {
+    const source = this.sources.get(sourceId);
+    if (source === undefined) return { blocking: [], checks: [] };
+    const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
+    if (key === undefined) return { blocking: [], checks: [] };
+    const stateKey = providerStateKey(sourceId, keyId);
+    const blocking: Array<{ reason: BudgetBlockingReason; retry_at: Date }> = [];
+    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
+    if (blocked !== undefined && now.getTime() < blocked) {
+      blocking.push({ reason: "provider_cooldown", retry_at: new Date(blocked) });
+    }
+    if (keyCooldownUntil !== null && now.getTime() < keyCooldownUntil.getTime()) {
+      blocking.push({ reason: "provider_cooldown", retry_at: new Date(keyCooldownUntil) });
+    }
+    const observation = this.observedRemaining.get(stateKey);
+    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
+      blocking.push({ reason: "provider_quota", retry_at: new Date(observation.reset_at) });
+    }
+    const checks: Array<{ available: number; reason: BudgetBlockingReason; retry_at: Date }> = [];
+    for (const spec of this.buildRemoteBucketSpecs(sourceId, jobType, now, key.key_id, leagueId)) {
+      if (spec.bucket.limit === null || spec.bucket.limit === undefined) continue;
+      const used = await this.store.read(spec.bucket);
+      const available = spec.bucket.limit - used;
+      checks.push({ available, reason: spec.reason, retry_at: spec.retry_at });
+      if (available <= 0) blocking.push({ reason: spec.reason, retry_at: spec.retry_at });
+    }
+    return { blocking, checks };
+  }
+
+  async inspectKeyBlocking(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string,
+    leagueId: string | undefined,
+    keyCooldownUntil: Date | null,
+  ): Promise<{ reason: BudgetBlockingReason; retry_at: Date } | null> {
+    const inspection = await this.collectKeyBlocking(sourceId, jobType, now, keyId, leagueId, keyCooldownUntil);
+    return pickLatestBlocking(inspection.blocking) ?? null;
+  }
+
   async acquire(
     sourceId: ProviderSourceId,
     jobType: ProviderBudgetJob,
@@ -517,16 +621,10 @@ export class ProviderBudget {
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
     if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
-    if (blocked !== undefined && now.getTime() < blocked) {
-      return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
-    }
-    const observation = this.observedRemaining.get(stateKey);
-    if (observation !== undefined) {
-      if (now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
-        return { allowed: false, reason: "provider_quota", key_id: key.key_id, retry_at: new Date(observation.reset_at) };
-      }
-      if (now.getTime() >= observation.reset_at) this.observedRemaining.delete(stateKey);
+    const inspection = await this.collectKeyBlocking(sourceId, jobType, now, keyId, leagueId, null);
+    const latestBlock = pickLatestBlocking(inspection.blocking);
+    if (latestBlock !== undefined) {
+      return { allowed: false, reason: latestBlock.reason, key_id: key.key_id, retry_at: latestBlock.retry_at };
     }
 
     const minute = minuteBucket(sourceId, now);
@@ -606,11 +704,23 @@ export class ProviderBudget {
     await this.store.reserve(dayBucket(source, now, leagueId), Number.MAX_SAFE_INTEGER, now);
   }
 
-  observeRemoteQuota(sourceId: ProviderSourceId, remaining: number, resetAt: Date | null, now: Date, keyId?: string): void {
-    const reset = resetAt ?? new Date(now.getTime() + 60_000);
+  /** R7-02：统一入口，剩余余额可为 null（仅重置头），同窗口余额合并取最小并跨窗清空。 */
+  observeRemoteQuota(sourceId: ProviderSourceId, remaining: number | null, resetAt: Date | null, now: Date, keyId?: string): void {
+    const scope = keyId === undefined ? "source" : "key";
+    this.observeRemoteQuotaSnapshot(sourceId, keyId ?? null, {
+      remaining,
+      reset_at: resetAt === null ? null : resetAt.toISOString(),
+      scope,
+    }, now);
     const stateKey = providerStateKey(sourceId, keyId);
-    this.observedRemaining.set(stateKey, { count: remaining, reset_at: reset.getTime() });
-    this.log?.({ event: "provider_quota_observed", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), remaining_requests: remaining, resets_at: reset.toISOString() });
+    const stored = this.observedRemaining.get(stateKey);
+    this.log?.({
+      event: "provider_quota_observed",
+      source_id: sourceId,
+      ...(keyId ? { key_id: keyId } : {}),
+      remaining_requests: stored?.count ?? null,
+      resets_at: stored === undefined ? null : new Date(stored.reset_at).toISOString(),
+    });
   }
 
   observeRemoteQuotaSnapshot(
@@ -626,10 +736,12 @@ export class ProviderBudget {
     const resetMs = rateLimit.reset_at !== null && Number.isFinite(Date.parse(rateLimit.reset_at))
       ? Date.parse(rateLimit.reset_at)
       : validPrevious?.reset_at ?? now.getTime() + 60_000;
-    // 只有 reset_at 时保留“余额未知”，不能凭空记成 0 并封禁来源，且不跨重置窗口继承过期余额。
-    const count: number | null = rateLimit.remaining !== null
-      ? rateLimit.remaining
-      : validPrevious?.count ?? null;
+    // 只有 reset_at 时保留“余额未知”，不能凭空记成 0 并封禁来源；同窗口取最小已知余额，跨窗才接收新值。
+    const count: number | null = rateLimit.remaining === null
+      ? validPrevious?.count ?? null
+      : validPrevious !== undefined && validPrevious.count !== null
+        ? Math.min(validPrevious.count, rateLimit.remaining)
+        : rateLimit.remaining;
     this.observedRemaining.set(stateKey, { count, reset_at: resetMs });
   }
 
@@ -642,6 +754,25 @@ export class ProviderBudget {
     this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: new Date(kept).toISOString() });
   }
 
+  /** 05：统一只读诊断查询；过期返回 null，不修改预算状态。FD 逐 Key，共享来源只在来源级展示。 */
+  readRemoteQuota(
+    sourceId: ProviderSourceId,
+    keyId: string | null | undefined,
+    now: Date,
+  ): { remaining: number | null; reset_at: string | null } {
+    if (sourceId === "fd") {
+      if (keyId === null || keyId === undefined || keyId.length === 0) return { remaining: null, reset_at: null };
+    } else if (keyId !== null && keyId !== undefined && keyId.length > 0) {
+      return { remaining: null, reset_at: null };
+    }
+    const stateKey = sourceId === "fd" ? providerStateKey(sourceId, keyId ?? undefined) : sourceId;
+    const entry = this.observedRemaining.get(stateKey);
+    if (entry === undefined || now.getTime() >= entry.reset_at) {
+      return { remaining: null, reset_at: null };
+    }
+    return { remaining: entry.count, reset_at: new Date(entry.reset_at).toISOString() };
+  }
+
   async usageSnapshot(now: Date): Promise<Partial<Record<ProviderSourceId, { used: number; cap: number; warning: boolean; minute_used: number; hour_used: number; month_used: number; remote_remaining: number | null; remote_reset_at: string | null }>>> {
     const result: Partial<Record<ProviderSourceId, { used: number; cap: number; warning: boolean; minute_used: number; hour_used: number; month_used: number; remote_remaining: number | null; remote_reset_at: string | null }>> = {};
     for (const source of this.sources.values()) {
@@ -649,6 +780,7 @@ export class ProviderBudget {
       const minute = await this.store.read(minuteBucket(source.source_id, now));
       const hour = source.hourly_cap === null ? 0 : await this.store.read(hourBucket(source.source_id, now));
       const month = source.monthly_cap === null ? 0 : await this.store.read(monthBucket(source.source_id, now));
+      const remote = this.readRemoteQuota(source.source_id, undefined, now);
       result[source.source_id] = {
         used: day,
         cap: source.daily_cap,
@@ -656,10 +788,8 @@ export class ProviderBudget {
         minute_used: minute,
         hour_used: hour,
         month_used: month,
-        remote_remaining: this.observedRemaining.get(source.source_id)?.count ?? null,
-        remote_reset_at: this.observedRemaining.has(source.source_id)
-          ? new Date(this.observedRemaining.get(source.source_id)!.reset_at).toISOString()
-          : null,
+        remote_remaining: remote.remaining,
+        remote_reset_at: remote.reset_at,
       };
     }
     return result;
@@ -683,13 +813,10 @@ export class ProviderBudget {
     if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
     const n = Math.max(1, Math.min(10, Math.floor(units)));
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
-    if (blocked !== undefined && now.getTime() < blocked) {
-      return { allowed: false, reason: "provider_cooldown", key_id: key.key_id, retry_at: new Date(blocked) };
-    }
-    const observation = this.observedRemaining.get(stateKey);
-    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
-      return { allowed: false, reason: "provider_quota", key_id: key.key_id, retry_at: new Date(observation.reset_at) };
+    const inspection = await this.collectKeyBlocking(sourceId, jobType, now, keyId, leagueId, null);
+    const latestBlock = pickLatestBlocking(inspection.blocking);
+    if (latestBlock !== undefined) {
+      return { allowed: false, reason: latestBlock.reason, key_id: key.key_id, retry_at: latestBlock.retry_at };
     }
     const minute = minuteBucket(sourceId, now);
     const keyMinute = sourceId === "fd" ? minuteBucket(sourceId, now, key.key_id) : minute;
@@ -766,14 +893,14 @@ export class ProviderBudget {
     }
   }
 
-  /** 远程预留要写入的窗口。不改计数；真正增减走 reserveBucketsInTx。 */
-  bucketsForRemote(
+  /** 计划与账本写入共用的桶定义，每项携带原桶标识与本次适用的绝对上限（联赛统计桶为 null）。 */
+  private buildRemoteBucketSpecs(
     sourceId: ProviderSourceId,
     jobType: ProviderBudgetJob,
     now: Date,
     keyId: string,
     leagueId?: string,
-  ): ProviderUsageBucket[] {
+  ): Array<{ bucket: ProviderUsageBucket; reason: BudgetBlockingReason; retry_at: Date }> {
     const source = this.sources.get(sourceId);
     if (source === undefined) return [];
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
@@ -784,20 +911,53 @@ export class ProviderBudget {
     const share = PRIORITY_SHARE[jobType];
     const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
     const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
-    const buckets: ProviderUsageBucket[] = [minute];
-    if (keyMinute !== minute) buckets.push(keyMinute);
-    if (source.hourly_cap !== null) buckets.push(hourBucket(sourceId, now));
+    const specs: Array<{ bucket: ProviderUsageBucket; reason: BudgetBlockingReason; retry_at: Date }> = [
+      { bucket: { ...minute, limit: source.max_per_minute }, reason: "minute_limit", retry_at: nextMinuteStart(now) },
+    ];
+    if (keyMinute !== minute) {
+      specs.push({ bucket: { ...keyMinute, limit: key.max_per_minute }, reason: "minute_limit", retry_at: nextMinuteStart(now) });
+    }
+    if (source.hourly_cap !== null) {
+      specs.push({
+        bucket: { ...hourBucket(sourceId, now), limit: Math.floor(source.hourly_cap * share) },
+        reason: "hour_limit",
+        retry_at: nextHourStart(now),
+      });
+    }
     if (dailyLimit > 0 || (pool !== undefined && source.daily_cap > 0)) {
-      buckets.push(day);
-      if (pool !== undefined) buckets.push({ ...day, pool });
+      const totalDayLimit = pool ? source.daily_cap : dailyLimit;
+      specs.push({ bucket: { ...day, limit: totalDayLimit }, reason: "day_limit", retry_at: nextDayStart(source, now) });
+      if (pool !== undefined) {
+        specs.push({ bucket: { ...day, pool, limit: dailyLimit }, reason: "day_limit", retry_at: nextDayStart(source, now) });
+      }
     }
     if (source.monthly_cap !== null) {
       const month = monthBucket(sourceId, now);
-      buckets.push(month);
-      if (pool !== undefined) buckets.push({ ...month, pool });
+      const totalMonthLimit = pool ? source.monthly_cap : Math.floor(source.monthly_cap * share);
+      specs.push({ bucket: { ...month, limit: totalMonthLimit }, reason: "month_limit", retry_at: nextMonthStart(now) });
+      if (pool !== undefined) {
+        specs.push({
+          bucket: { ...month, pool, limit: openFootPoolLimit(source.monthly_cap, pool) },
+          reason: "month_limit",
+          retry_at: nextMonthStart(now),
+        });
+      }
     }
-    if (leagueId !== undefined) buckets.push(dayBucket(source, now, leagueId));
-    return buckets;
+    if (leagueId !== undefined) {
+      specs.push({ bucket: { ...dayBucket(source, now, leagueId), limit: null }, reason: "day_limit", retry_at: nextDayStart(source, now) });
+    }
+    return specs;
+  }
+
+  /** 远程预留要写入的窗口（携带绝对上限）。不改计数；真正增减走 reserveBucketsInTx。 */
+  bucketsForRemote(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    keyId: string,
+    leagueId?: string,
+  ): ProviderUsageBucket[] {
+    return this.buildRemoteBucketSpecs(sourceId, jobType, now, keyId, leagueId).map((spec) => spec.bucket);
   }
 
   /** 返回当前这组预算窗口中最早结束的边界时刻，跨界前禁止再发起新外呼。 */
@@ -849,60 +1009,18 @@ export class ProviderBudget {
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
     if (key === undefined) return { units: 0, reason: "source_unconfigured" };
     const stateKey = providerStateKey(sourceId, keyId);
-    const blocked = await this.effectiveBlockedUntil(sourceId, keyId, now);
-    if (blocked !== undefined && now.getTime() < blocked) return { units: 0, reason: "provider_cooldown", retry_at: new Date(blocked) };
-    const observation = this.observedRemaining.get(stateKey);
-    if (observation !== undefined && now.getTime() < observation.reset_at && observation.count !== null && observation.count <= 0) {
-      return { units: 0, reason: "provider_quota", retry_at: new Date(observation.reset_at) };
-    }
-    const minute = minuteBucket(sourceId, now);
-    const keyMinute = sourceId === "fd" ? minuteBucket(sourceId, now, key.key_id) : minute;
-    const share = PRIORITY_SHARE[jobType];
-    const pool = sourceId === "of" ? openFootPool(jobType) : undefined;
-    const dailyLimit = source.daily_cap > 0 ? pool ? openFootPoolLimit(source.daily_cap, pool) : Math.floor(source.daily_cap * share) : 0;
-    const checks: Array<{ available: number; reason: string; retry_at: Date }> = [];
-    const minuteUsed = await this.store.read(minute);
-    checks.push({ available: source.max_per_minute - minuteUsed, reason: "minute_limit", retry_at: nextMinuteStart(now) });
-    if (keyMinute !== minute) {
-      const keyMinuteUsed = await this.store.read(keyMinute);
-      checks.push({ available: key.max_per_minute - keyMinuteUsed, reason: "minute_limit", retry_at: nextMinuteStart(now) });
-    }
-    if (source.hourly_cap !== null) {
-      const used = await this.store.read(hourBucket(sourceId, now));
-      checks.push({ available: Math.floor(source.hourly_cap * share) - used, reason: "hour_limit", retry_at: nextHourStart(now) });
-    }
-    if (dailyLimit > 0 || (pool && source.daily_cap > 0)) {
-      const used = await this.store.read(dayBucket(source, now));
-      const totalLimit = pool ? source.daily_cap : dailyLimit;
-      checks.push({ available: totalLimit - used, reason: "day_limit", retry_at: nextDayStart(source, now) });
-      if (pool) {
-        const poolUsed = await this.store.read({ ...dayBucket(source, now), pool });
-        checks.push({ available: dailyLimit - poolUsed, reason: "day_limit", retry_at: nextDayStart(source, now) });
-      }
-    }
-    if (source.monthly_cap !== null) {
-      const used = await this.store.read(monthBucket(sourceId, now));
-      const totalLimit = pool ? source.monthly_cap : Math.floor(source.monthly_cap * share);
-      checks.push({ available: totalLimit - used, reason: "month_limit", retry_at: nextMonthStart(now) });
-      if (pool) {
-        const poolUsed = await this.store.read({ ...monthBucket(sourceId, now), pool });
-        checks.push({ available: openFootPoolLimit(source.monthly_cap, pool) - poolUsed, reason: "month_limit", retry_at: nextMonthStart(now) });
-      }
-    }
+    const inspection = await this.collectKeyBlocking(sourceId, jobType, now, keyId, leagueId, null);
+    const checks = inspection.checks;
     let minAvailable = maxUnits;
-    let blockedCheck: { reason: string; retry_at: Date } | null = null;
     for (const check of checks) {
-      if (check.available < minAvailable) {
-        minAvailable = check.available;
-        if (minAvailable <= 0) blockedCheck = check;
-      }
+      if (check.available < minAvailable) minAvailable = check.available;
+    }
+    const latestBlock = pickLatestBlocking(inspection.blocking);
+    if (latestBlock !== undefined) {
+      return { units: 0, reason: latestBlock.reason, retry_at: latestBlock.retry_at };
     }
     if (minAvailable <= 0) {
-      return {
-        units: 0,
-        reason: blockedCheck?.reason ?? "minute_limit",
-        ...(blockedCheck ? { retry_at: blockedCheck.retry_at } : {}),
-      };
+      return { units: 0, reason: "minute_limit", retry_at: nextMinuteStart(now) };
     }
     const observationNow = this.observedRemaining.get(stateKey);
     const observedRemaining = observationNow && now.getTime() < observationNow.reset_at ? observationNow.count : null;

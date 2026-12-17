@@ -11,7 +11,7 @@ import { OpenFootAdapter } from "./openfoot-adapter.js";
 import { SportApiAdapter } from "./sportapi-adapter.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
 import type { ProviderResponseMetadata } from "./transport.js";
-import { FetchProviderHttpClient, parseResetHeader } from "./transport.js";
+import { FetchProviderHttpClient, parseProviderQuotaHeaders, parseResetHeader } from "./transport.js";
 import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob, type ProviderUsageBucket } from "./budget.js";
 import { quotaSettlementPlan } from "./collector-ledger.js";
 import { KeyPool, InMemoryProviderKeyStateStore, ProviderStatePersistenceError, type ProviderKeyStateStore } from "./key-pool.js";
@@ -499,7 +499,7 @@ export class ProviderRegistry {
       key_id: key.key_id,
       minute_used: this.budget ? await this.budget.usageForKey(sourceId, now, key.key_id) : null,
       minute_limit: key.max_per_minute,
-      remote_remaining: parseNumber(this.keyResponseMetadata.get(`${sourceId}:${key.key_id}`)?.requests_available_minute ?? null),
+      remote_remaining: this.budget?.readRemoteQuota(sourceId, key.key_id, now).remaining ?? null,
       daily_used: null as number | null,
       daily_limit: source.daily_cap,
     }))), this.budget?.usageSnapshot(now)]);
@@ -1214,17 +1214,13 @@ export class ProviderRegistry {
       const preferred = this.budget
         ? await this.budget.candidateKeys(sourceId, now, excluded)
         : (this.sources.get(sourceId)?.api_keys.map((key) => key.key_id).filter((id) => !excluded.includes(id)) ?? []);
+      const eligibleKeys = await this.eligibleCandidateKeys(sourceId, excluded, allowedKeyRefs, pool);
+      const eligibleSet = new Set(eligibleKeys);
       const rawCandidates = (await pool.candidates(now, preferred)).filter((id) => !excluded.includes(id));
-      const candidates = allowedKeyRefs == null
+      const candidates = (allowedKeyRefs == null
         ? rawCandidates
-        : rawCandidates.filter((id) => allowedKeyRefs.includes(id));
-      if (candidates.length === 0) {
-        const recoveryAt = await pool.nextRecoveryAt(now);
-        if (recoveryAt !== null) throw new ProviderBudgetDeferredError("provider_cooldown", recoveryAt);
-        throw new ProviderBudgetDeferredError("provider_key_unavailable", new Date(now.getTime() + 60_000));
-      }
-      let lastReason = "provider_cooldown";
-      let lastRetryAt: Date | undefined;
+        : rawCandidates.filter((id) => allowedKeyRefs.includes(id))
+      ).filter((id) => eligibleSet.has(id));
       for (const keyId of candidates) {
         if (this.budget === undefined) {
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
@@ -1232,11 +1228,7 @@ export class ProviderRegistry {
           return keyId;
         }
         const plan = await this.budget.remoteReservationPlan(sourceId, jobType, now, keyId, leagueId, remoteMaxUnits);
-        if (plan.units <= 0) {
-          lastReason = plan.reason ?? "provider_cooldown";
-          lastRetryAt = plan.retry_at;
-          continue;
-        }
+        if (plan.units <= 0) continue;
         const windowEndsAt = this.budget.remoteWindowEndsAt(sourceId, jobType, now);
         const handleId = newUuid();
         if (this.remoteClient?.usesLedger() === true) {
@@ -1253,23 +1245,20 @@ export class ProviderRegistry {
           this.activeRequestContext.set(sourceId, { key_id: keyId, now: now.getTime() });
           return keyId;
         }
-        lastReason = decision.reason;
-        lastRetryAt = decision.retry_at;
       }
-      if (lastRetryAt !== undefined) throw new ProviderBudgetDeferredError(lastReason, lastRetryAt);
-      throw new ProviderBudgetDeferredError(lastReason, new Date(now.getTime() + 60_000));
+      const failures = await this.collectCandidateFailures(sourceId, jobType, now, eligibleKeys, leagueId, pool);
+      const bestFailure = pickEarliestCandidateFailure(failures);
+      if (bestFailure !== undefined) throw new ProviderBudgetDeferredError(bestFailure.reason, bestFailure.retryAt);
+      throw new ProviderBudgetDeferredError("provider_key_unavailable", new Date(now.getTime() + 60_000));
     }
     const preferred = this.budget
       ? await this.budget.candidateKeys(sourceId, now, excluded)
       : (this.source(sourceId)?.api_keys.map((key) => key.key_id).filter((id) => !excluded.includes(id)) ?? []);
-    const candidates = (await pool.candidates(now, preferred)).filter((id) => !excluded.includes(id));
-    if (candidates.length === 0) {
-      const recoveryAt = await pool.nextRecoveryAt(now);
-      if (recoveryAt !== null) throw new ProviderBudgetDeferredError("provider_cooldown", recoveryAt);
-      throw new ProviderBudgetDeniedError("provider_cooldown");
-    }
-    let lastReason = "provider_cooldown";
-    let lastRetryAt: Date | undefined;
+    const eligibleKeys = await this.eligibleCandidateKeys(sourceId, excluded, null, pool);
+    const eligibleSet = new Set(eligibleKeys);
+    const candidates = (await pool.candidates(now, preferred))
+      .filter((id) => !excluded.includes(id))
+      .filter((id) => eligibleSet.has(id));
     for (const keyId of candidates) {
       const decision = this.budget ? await this.budget.acquire(sourceId, jobType, now, keyId, leagueId) : { allowed: true as const, key_id: keyId, minute_used: 0, daily_used: 0, daily_limit: 0 };
       if (decision.allowed) {
@@ -1278,11 +1267,52 @@ export class ProviderRegistry {
         await this.noteDispatch(sourceId, keyId);
         return keyId;
       }
-      lastReason = decision.reason;
-      lastRetryAt = decision.retry_at;
     }
-    if (lastRetryAt !== undefined) throw new ProviderBudgetDeferredError(lastReason, lastRetryAt);
-    throw new ProviderBudgetDeniedError(lastReason);
+    const failures = await this.collectCandidateFailures(sourceId, jobType, now, eligibleKeys, leagueId, pool);
+    const bestFailure = pickEarliestCandidateFailure(failures);
+    if (bestFailure !== undefined) throw new ProviderBudgetDeferredError(bestFailure.reason, bestFailure.retryAt);
+    throw new ProviderBudgetDeferredError("provider_key_unavailable", new Date(now.getTime() + 60_000));
+  }
+
+  /** R7-01：路由允许、未被排除且未禁用/失效的候选 Key（包含仅处于冷却中的 Key）。 */
+  private async eligibleCandidateKeys(
+    sourceId: ProviderSourceId,
+    excluded: readonly string[],
+    allowedKeyRefs: readonly string[] | null | undefined,
+    pool: KeyPool,
+  ): Promise<string[]> {
+    const keys = this.source(sourceId)?.api_keys ?? [];
+    const allowed = allowedKeyRefs == null ? null : new Set(allowedKeyRefs);
+    const eligible: string[] = [];
+    for (const key of keys) {
+      if (excluded.includes(key.key_id)) continue;
+      if (allowed !== null && !allowed.has(key.key_id)) continue;
+      if (!(await pool.isKeyUsable(key.key_id))) continue;
+      eligible.push(key.key_id);
+    }
+    return eligible;
+  }
+
+  /** R7-01：对所有可参与路由的 Key 收集最晚阻塞条件，供候选间取最早恢复时间。 */
+  private async collectCandidateFailures(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    eligibleKeys: readonly string[],
+    leagueId: string | undefined,
+    pool: KeyPool,
+  ): Promise<Array<{ keyId: string; reason: string; retryAt: Date }>> {
+    const failures: Array<{ keyId: string; reason: string; retryAt: Date }> = [];
+    for (const keyId of eligibleKeys) {
+      const keyCooldownUntil = await pool.keyCooldownUntil(keyId, now);
+      if (this.budget === undefined) {
+        if (keyCooldownUntil !== null) failures.push({ keyId, reason: "provider_cooldown", retryAt: keyCooldownUntil });
+        continue;
+      }
+      const blocking = await this.budget.inspectKeyBlocking(sourceId, jobType, now, keyId, leagueId, keyCooldownUntil);
+      if (blocking !== null) failures.push({ keyId, reason: blocking.reason, retryAt: blocking.retry_at });
+    }
+    return failures;
   }
 
   private async chooseKey(sourceId: ProviderSourceId, jobType: ProviderBudgetJob, now: Date, excluded: readonly string[], leagueId?: string): Promise<string | null> {
@@ -1471,31 +1501,16 @@ export class ProviderRegistry {
     this.lastResponseMetadata.set(sourceId, metadata);
     this.keyResponseMetadata.set(`${sourceId}:${keyId}`, metadata);
     const now = this.nowOption?.() ?? new Date();
-    const remaining = sourceId === "fd"
-      ? parseNumber(metadata.requests_available_minute)
-      : sourceId === "bsd"
-        ? parseParameter(metadata.rate_limit, "r")
-        : parseNumber(metadata.rate_limit_remaining);
-    if (remaining === null) return;
-    const resetAt = sourceId === "fd"
-      ? secondsFromNow(metadata.request_counter_reset, now)
-      : sourceId === "bsd"
-        ? secondsFromNow(parseParameter(metadata.rate_limit, "t")?.toString() ?? null, now)
-        : sourceId === "5d" || sourceId === "of" || sourceId === "sp"
-          ? parseReset(metadata.rate_limit_reset, now)
-          : null;
-    this.budget?.observeRemoteQuota(sourceId, remaining, resetAt, now, sourceId === "fd" ? keyId : undefined);
+    const parsed = parseProviderQuotaHeaders(sourceId, metadata, now);
+    if (parsed.remaining === null && parsed.reset_at === null) return;
+    this.budget?.observeRemoteQuota(sourceId, parsed.remaining, parsed.reset_at, now, sourceId === "fd" ? keyId : undefined);
   }
 
   private requestInfo(sourceId: ProviderSourceId, status: number, durationMs: number, now: Date, providerCode?: string | null): ProviderLastRequest {
     const metadata = this.lastResponseMetadata.get(sourceId);
-    const remaining = metadata === undefined ? null : sourceId === "fd"
-      ? parseNumber(metadata.requests_available_minute)
-      : sourceId === "bsd" ? parseParameter(metadata.rate_limit, "r") : parseNumber(metadata.rate_limit_remaining);
-    const resetAt = metadata === undefined ? null : sourceId === "fd"
-      ? secondsFromNow(metadata.request_counter_reset, now)
-      : sourceId === "bsd" ? secondsFromNow(parseParameter(metadata.rate_limit, "t")?.toString() ?? null, now)
-      : parseReset(metadata.rate_limit_reset, now);
+    const parsed = metadata === undefined ? null : parseProviderQuotaHeaders(sourceId, metadata, now);
+    const remaining = parsed?.remaining ?? null;
+    const resetAt = parsed?.reset_at ?? null;
     return { status, duration_ms: durationMs, at: now.toISOString(), ...(providerCode ? { provider_code: providerCode } : {}), ...(remaining === null ? {} : { quota_remaining: remaining }), ...(resetAt === null ? {} : { quota_reset_at: resetAt.toISOString() }) };
   }
 }
@@ -1515,27 +1530,24 @@ function asBudgetJob(value: SyncJobType | undefined): ProviderBudgetJob {
     : SyncJobType.FutureSchedule;
 }
 
-function parseNumber(value: string | null): number | null {
-  if (value === null || !/^\d+$/.test(value.trim())) return null;
-  const parsed = Number(value.trim());
-  return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-function parseParameter(value: string | null, name: string): number | null {
-  if (value === null) return null;
-  return parseNumber(new RegExp(`(?:^|[;,\\s])${name}\\s*=\\s*([0-9]+)`, "i").exec(value)?.[1] ?? null);
-}
-
-function secondsFromNow(value: string | null, now: Date): Date | null {
-  const seconds = parseNumber(value);
-  return seconds === null ? null : new Date(now.getTime() + seconds * 1000);
-}
-
-function parseReset(value: string | null, now: Date): Date | null {
-  if (!value) return null;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return null;
-  return parsed > 1_000_000_000_000 ? new Date(parsed) : parsed > 1_000_000_000 ? new Date(parsed * 1000) : new Date(now.getTime() + parsed * 1000);
+function pickEarliestCandidateFailure(
+  failures: ReadonlyArray<{ keyId: string; reason: string; retryAt: Date }>,
+): { keyId: string; reason: string; retryAt: Date } | undefined {
+  let best: { keyId: string; reason: string; retryAt: Date } | undefined;
+  for (const failure of failures) {
+    if (best === undefined) {
+      best = failure;
+      continue;
+    }
+    const diff = failure.retryAt.getTime() - best.retryAt.getTime();
+    if (
+      diff < 0
+      || (diff === 0 && (failure.reason < best.reason || (failure.reason === best.reason && failure.keyId < best.keyId)))
+    ) {
+      best = failure;
+    }
+  }
+  return best;
 }
 
 function nextMinute(now: Date): Date {
