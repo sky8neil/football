@@ -1,6 +1,6 @@
 import type { ProviderHttpClient, ProviderHttpRequestOptions, ProviderHttpResponse } from "../provider/adapter.js";
 import type { ProviderResponseMetadata } from "../provider/transport.js";
-import { FetchProviderHttpClient } from "../provider/transport.js";
+import { FetchProviderHttpClient, parseProviderQuotaHeaders } from "../provider/transport.js";
 import type { ProviderSource } from "../provider/sources.js";
 import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "../provider/http.js";
 import type { CollectorRateLimit } from "../shared/collector-contract.js";
@@ -42,30 +42,48 @@ export class CollectorCallGate {
   }
 }
 
+export interface RateLimitTrackerOptions {
+  sourceId?: string;
+  now?: () => Date;
+}
+
 export class RateLimitTracker {
   private limit: number | null = null;
   private remaining: number | null = null;
-  private resetAt: string | null = null;
+  private resetAtMs: number | null = null;
   private scope: CollectorRateLimit["scope"] = null;
-  private sawUnknownAfterKnown = false;
+  private readonly sourceId: string | undefined;
+  private readonly now: () => Date;
+
+  constructor(options: RateLimitTrackerOptions = {}) {
+    this.sourceId = options.sourceId;
+    this.now = options.now ?? (() => new Date());
+  }
 
   observe(metadata: ProviderResponseMetadata): void {
+    const now = this.now();
+    // 跨过旧重置点后清空旧余额再接收新值。
+    if (this.resetAtMs !== null && now.getTime() >= this.resetAtMs) {
+      this.limit = null;
+      this.remaining = null;
+      this.resetAtMs = null;
+      this.scope = null;
+    }
     const limit = parseNonNegative(metadata.rate_limit_limit);
-    const remaining = parseNonNegative(metadata.rate_limit_remaining ?? metadata.requests_available_minute);
-    const resetAt = normalizeReset(metadata.rate_limit_reset ?? metadata.request_counter_reset ?? metadata.rate_limit_month_reset ?? metadata.retry_after);
+    const parsed = parseProviderQuotaHeaders(this.sourceId, metadata, now);
     if (limit !== null) this.limit = this.limit === null ? limit : Math.min(this.limit, limit);
-    if (remaining !== null) this.remaining = this.remaining === null ? remaining : Math.min(this.remaining, remaining);
-    else if (this.remaining !== null) this.sawUnknownAfterKnown = true;
-    if (resetAt !== null) this.resetAt = resetAt;
-    if (this.limit !== null || this.remaining !== null || this.resetAt !== null) this.scope = "key";
+    // 同窗口多页取最小已知余额；缺失字段不覆盖已有余额。
+    if (parsed.remaining !== null) this.remaining = this.remaining === null ? parsed.remaining : Math.min(this.remaining, parsed.remaining);
+    if (parsed.reset_at !== null) this.resetAtMs = parsed.reset_at.getTime();
+    if (this.limit !== null || this.remaining !== null || this.resetAtMs !== null) this.scope = "key";
   }
 
   snapshot(): CollectorRateLimit | null {
-    if (this.limit === null && this.remaining === null && this.resetAt === null) return null;
+    if (this.limit === null && this.remaining === null && this.resetAtMs === null) return null;
     return {
       limit: this.limit,
       remaining: this.remaining,
-      reset_at: this.resetAt,
+      reset_at: this.resetAtMs === null ? null : new Date(this.resetAtMs).toISOString(),
       scope: this.scope,
     };
   }
@@ -76,22 +94,6 @@ function parseNonNegative(value: string | null | undefined): number | null {
   if (!/^\d+$/.test(value.trim())) return null;
   const parsed = Number(value.trim());
   return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-function normalizeReset(value: string | null | undefined, nowMs = Date.now()): string | null {
-  if (value === null || value === undefined || value.trim() === "") return null;
-  const raw = value.trim();
-  if (/^\d+$/.test(raw)) {
-    const numeric = Number(raw);
-    if (!Number.isSafeInteger(numeric)) return null;
-    if (numeric < 1_000_000_000) {
-      return new Date(nowMs + numeric * 1000).toISOString();
-    }
-    const ms = numeric > 10_000_000_000 ? numeric : numeric * 1000;
-    return new Date(ms).toISOString();
-  }
-  const date = new Date(raw);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
 export interface CountingHttpClientOptions {

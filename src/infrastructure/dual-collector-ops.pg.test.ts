@@ -43,7 +43,9 @@ import { OpsStore } from "../ops/store.js";
 import { AdminOpsService } from "../application/admin-ops.js";
 import { CloudBaseProviderUsageStore } from "./cloudbase-provider-usage.js";
 import { cloudBaseCollectionName, type CloudBaseDb } from "./cloudbase-db.js";
-import { usageBucketId, type ProviderUsageBucket } from "../provider/budget.js";
+import { ProviderBudget, usageBucketId, type ProviderUsageBucket } from "../provider/budget.js";
+import { ProviderRegistry } from "../provider/registry.js";
+import { loadProviderSources } from "../provider/sources.js";
 
 const DATABASE_URL = process.env.FOOTBALL_TEST_DATABASE_URL ?? "";
 const ENABLED = DATABASE_URL.length > 0;
@@ -3560,4 +3562,388 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
       conn2.release();
     }
   }, 20_000);
+
+  it("[P0-01 PG] 真实 PG 两连接并发在账本事务内强制执行额度上限、重算新 N 与防超额", async () => {
+    const pgCounterDb = {
+      getCounter: async (col: string, id: string, field: string) => {
+        const t = qualifiedTable(SCHEMA, col);
+        const res = await pool.query(`SELECT COALESCE((document->>$2)::bigint, 0)::bigint AS v FROM ${t} WHERE _id = $1`, [id, field]);
+        return Number(res.rows[0]?.v ?? 0);
+      },
+      reserveCounter: async () => true,
+      adjustCounter: async () => 0,
+    } as unknown as CloudBaseDb;
+    const usageStore = new CloudBaseProviderUsageStore(pgCounterDb, NAMESPACE, SCHEMA);
+    const now = new Date("2026-12-17T10:00:00.000Z");
+    const baseBsd = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "test-key",
+    }).sources[0]!;
+    const makeBsdSource = (maxPerMinute: number, dailyCap = 100): ProviderSource => ({
+      ...baseBsd,
+      remote: true,
+      max_per_minute: maxPerMinute,
+      hourly_cap: null,
+      daily_cap: dailyCap,
+      monthly_cap: null,
+      api_keys: [{ ...baseBsd.api_keys[0]!, key_id: "bsd#1", max_per_minute: maxPerMinute }],
+    });
+
+    const createBarrier = (parties: number) => {
+      let count = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      return async () => {
+        count += 1;
+        if (count >= parties) release();
+        await gate;
+      };
+    };
+
+    const runTx = async <T>(targetPool: pg.Pool, fn: (q: ReturnType<typeof createPostgresQueryFn>) => Promise<T>): Promise<T> => {
+      const client = await targetPool.connect();
+      const q = createPostgresQueryFn({
+        query: (text: string, params?: readonly unknown[]) => client.query(text, params as unknown[]),
+      } as unknown as pg.Pool);
+      try {
+        await client.query("BEGIN");
+        const out = await fn(q);
+        await client.query("COMMIT");
+        return out;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    };
+
+    const makeRegConfig = (src: ProviderSource) => ({
+      sync_profile: "prod" as const,
+      sources: [src],
+      leagues: [],
+    }) as never;
+
+    const makeRemoteRunner = (opts: {
+      source: ProviderSource;
+      ledger: CollectorLedger;
+      onHttp: (body: CollectorRequest) => void;
+      onPlanDone?: () => Promise<void>;
+      onNodeOutcome?: (outcome: string) => void;
+    }) => {
+      const budget = new ProviderBudget([opts.source], usageStore);
+      const client = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector.example.test", token: "tok" }],
+        ledger: opts.ledger,
+        now: () => now,
+        selectRoute: async () => ({ node: "B", allowed_key_refs: ["bsd#1"], token: "tok-b", route_epoch: 1, config_version: 1, trial_id: null }),
+        onDispatchSettled: async (_node, _token, outcome) => {
+          opts.onNodeOutcome?.(outcome ?? "unknown");
+        },
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as CollectorRequest;
+          opts.onHttp(body);
+          return new Response(JSON.stringify({
+            protocol: body.protocol,
+            request_id: body.request_id,
+            attempt_id: body.attempt_id,
+            node: "B",
+            provider: body.provider,
+            ok: true,
+            execution: "complete",
+            calls: 1,
+            observed_at: now.toISOString(),
+            elapsed_ms: 5,
+            upstream_ms: 3,
+            complete: true,
+            data: [],
+            error: null,
+            next_cursor: null,
+            rate_limit: null,
+            cache_status: "miss",
+          }), { status: 200 });
+        }) as typeof fetch,
+      });
+      const registry = new ProviderRegistry({ config: makeRegConfig(opts.source), budget, remoteClient: client, now: () => now, minimumGapMs: 0 });
+      type ChooseKeyFn = (
+        sourceId: string,
+        jobType: SyncJobType,
+        at: Date,
+        excluded?: readonly string[],
+        leagueId?: string,
+        onRemoteReservation?: (info: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date }) => void,
+        remoteMaxUnits?: number,
+        allowedKeyRefs?: readonly string[] | null,
+      ) => Promise<string>;
+      const selectKey = (registry as unknown as { prepareRequest: ChooseKeyFn }).prepareRequest.bind(registry);
+      return {
+        budget,
+        runTask: async (leagueKey: string) => {
+          let reservedCount = 0;
+          let capturedHandle: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date } | null = null;
+          const selectedKey = await selectKey(
+            "bsd",
+            SyncJobType.LiveMatch,
+            now,
+            [],
+            "premier_league",
+            (info) => {
+              capturedHandle = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+              reservedCount = info.reserved;
+            },
+            1,
+            ["bsd#1"],
+          );
+          if (opts.onPlanDone !== undefined) await opts.onPlanDone();
+          const req = buildCollectorRequest({
+            node: "B",
+            provider: "bsd",
+            keyRef: selectedKey,
+            job: "live",
+            query: { league: { league_id: "premier_league", source_league_ref: leagueKey, season_ref: "2026" }, mode: "range", from: "2026-12-17", to: "2026-12-17" },
+            maxCalls: reservedCount,
+          });
+          return client.collect("B", "/internal/v1/live", req, 20_000, {
+            startedAtMs: now.getTime(),
+            deadlineMs: now.getTime() + 20_000,
+            dispatchToken: "tok-b",
+            allowedKeyRefs: ["bsd#1"],
+            initialAttempt: capturedHandle!,
+            reserveAttempt: async (maxUnits, allowed, at) => {
+              let next: typeof capturedHandle = null;
+              await selectKey("bsd", SyncJobType.LiveMatch, at ?? now, [], "premier_league", (info) => {
+                next = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+              }, maxUnits, allowed ?? ["bsd#1"]);
+              return next;
+            },
+            reserveBucketsInTx: (tx, buckets, units) => budget.reserveBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+            releaseBucketsInTx: (tx, buckets, units) => budget.releaseBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+          });
+        },
+      };
+    };
+
+    const pool1 = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+    const pool2 = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+    try {
+      const ledger1 = new CollectorLedger(createPostgresQueryFn(pool1), SCHEMA);
+      const ledger2 = new CollectorLedger(createPostgresQueryFn(pool2), SCHEMA);
+
+      // 1) 9/10 两连接同时计划完成后并发放行：仅一次外呼，最终 10，失败方零增量且不记节点失败
+      const bsd10 = makeBsdSource(10, 100);
+      const seedBudget = new ProviderBudget([bsd10], usageStore);
+      const seedBuckets = seedBudget.bucketsForRemote("bsd", SyncJobType.LiveMatch, now, "bsd#1", "premier_league");
+      await runTx(pool1, async (q) => {
+        expect(await usageStore.reserveBucketsInTx(q, seedBuckets, 9)).toBe(true);
+      });
+      const waitBoth = createBarrier(2);
+      const httpBodies: CollectorRequest[] = [];
+      const outcomes: string[] = [];
+      const r1 = makeRemoteRunner({
+        source: bsd10,
+        ledger: ledger1,
+        onHttp: (b) => httpBodies.push(b),
+        onPlanDone: waitBoth,
+        onNodeOutcome: (o) => outcomes.push(o),
+      });
+      const r2 = makeRemoteRunner({
+        source: bsd10,
+        ledger: ledger2,
+        onHttp: (b) => httpBodies.push(b),
+        onPlanDone: waitBoth,
+        onNodeOutcome: (o) => outcomes.push(o),
+      });
+      const settled = await Promise.allSettled([r1.runTask("101"), r2.runTask("102")]);
+      if (settled.filter((s) => s.status === "fulfilled").length !== 1) {
+        throw new Error(`unexpected settled: ${settled.map((s) => s.status === "rejected" ? (s.reason as Error).stack : "ok").join("\n---\n")}`);
+      }
+      expect(settled.filter((s) => s.status === "fulfilled")).toHaveLength(1);
+      const rejected = settled.filter((s): s is PromiseRejectedResult => s.status === "rejected");
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0]!.reason as Error).name).toBe("ProviderBudgetDeferredError");
+      expect(httpBodies).toHaveLength(1);
+      expect(outcomes).toContain("success");
+      expect(outcomes).not.toContain("failure");
+
+      const usageTable = qualifiedTable(SCHEMA, cloudBaseCollectionName(NAMESPACE, "provider_usage"));
+      for (const b of seedBuckets) {
+        const res = await pool.query(`SELECT (document->>'request_count')::int AS cnt FROM ${usageTable} WHERE _id = $1`, [usageBucketId(b)]);
+        expect(res.rows[0]?.cnt).toBe(10);
+      }
+      const attempts = await pool.query(`SELECT attempt_id, reserved, known_used, result_class FROM ${qualifiedTable(SCHEMA, "collector_attempt")}`);
+      const handles = await pool.query(`SELECT handle_id, reserved, known_used, settled, settlement_state, buckets FROM ${qualifiedTable(SCHEMA, "collector_quota_handle")}`);
+      expect(attempts.rows).toHaveLength(1);
+      expect(handles.rows).toHaveLength(1);
+      expect(handles.rows[0]?.settled).toBe(true);
+      expect(handles.rows[0]?.known_used).toBe(1);
+      const savedBuckets = handles.rows[0]?.buckets as Array<Record<string, unknown>>;
+      expect(savedBuckets.every((item) => !("limit" in item))).toBe(true);
+
+      // 成功后重复结算保持幂等，计数仍为 10
+      const dupSettle = await ledger1.settleQuotaHandle(
+        String(handles.rows[0]!.handle_id),
+        { execution: "complete", calls: 1 },
+        async (tx, buckets, units) => usageStore.releaseBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+      );
+      expect(dupSettle).toMatchObject({ already: true, missing: false, releaseUnits: 0 });
+      for (const b of seedBuckets) {
+        const res = await pool.query(`SELECT (document->>'request_count')::int AS cnt FROM ${usageTable} WHERE _id = $1`, [usageBucketId(b)]);
+        expect(res.rows[0]?.cnt).toBe(10);
+      }
+
+      // 2) 空桶上限 1 两连接并发
+      const t2 = new Date("2026-12-17T10:05:00.000Z");
+      const bsd1 = makeBsdSource(1, 100);
+      const waitEmpty = createBarrier(2);
+      let emptyHttp = 0;
+      const runEmpty = (ledger: CollectorLedger, key: string) =>
+        new Promise<string>((resolve) => {
+          const b = new ProviderBudget([bsd1], usageStore);
+          const c = new RemoteCollectorClient({
+            nodes: [{ node: "B", baseUrl: "https://collector.example.test", token: "tok" }],
+            ledger,
+            now: () => t2,
+            fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+              emptyHttp += 1;
+              const body = JSON.parse(String(init?.body ?? "{}")) as CollectorRequest;
+              return new Response(JSON.stringify({
+                protocol: 1, request_id: body.request_id, attempt_id: body.attempt_id, node: "B", provider: "bsd",
+                ok: true, execution: "complete", calls: 1, observed_at: t2.toISOString(), elapsed_ms: 1, upstream_ms: 1,
+                complete: true, data: [], error: null, next_cursor: null, rate_limit: null, cache_status: "miss",
+              }), { status: 200 });
+            }) as typeof fetch,
+          });
+          const reg = new ProviderRegistry({ config: makeRegConfig(bsd1), budget: b, remoteClient: c, now: () => t2, minimumGapMs: 0 });
+          const choose2 = (reg as unknown as { prepareRequest: (...args: unknown[]) => Promise<string> }).prepareRequest.bind(reg);
+          void (async () => {
+            let h: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date } | null = null;
+            await choose2("bsd", SyncJobType.LiveMatch, t2, [], undefined, (info: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date }) => {
+              h = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+            }, 1, ["bsd#1"]);
+            await waitEmpty();
+            const req = buildCollectorRequest({
+              node: "B", provider: "bsd", keyRef: "bsd#1", job: "live",
+              query: { league: { league_id: "premier_league", source_league_ref: key, season_ref: "2026" }, mode: "range", from: "2026-12-17", to: "2026-12-17" },
+              maxCalls: 1,
+            });
+            try {
+              await c.collect("B", "/internal/v1/live", req, 20_000, {
+                startedAtMs: t2.getTime(), deadlineMs: t2.getTime() + 20_000,
+                initialAttempt: h!,
+                reserveAttempt: async (m, a, at) => {
+                  let n: typeof h = null;
+                  await choose2("bsd", SyncJobType.LiveMatch, at, [], undefined, (info: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date }) => {
+                    n = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+                  }, m, a ?? ["bsd#1"]);
+                  return n;
+                },
+                reserveBucketsInTx: (tx, buckets, units) => b.reserveBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+                releaseBucketsInTx: (tx, buckets, units) => b.releaseBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+              });
+              resolve("ok");
+            } catch (e) {
+              resolve((e as Error).name);
+            }
+          })();
+        });
+      const emptyResults = await Promise.all([runEmpty(ledger1, "e1"), runEmpty(ledger2, "e2")]);
+      expect(emptyResults.sort()).toEqual(["ProviderBudgetDeferredError", "ok"]);
+      expect(emptyHttp).toBe(1);
+
+      // 3) OF 分池先满：总日桶仍有余量，但 Reconcile 分池先满，失败方其他桶零增量
+      const ofSource: ProviderSource = {
+        ...baseBsd,
+        source_id: "of",
+        provider: Provider.OpenFoot,
+        remote: true,
+        max_per_minute: 100,
+        hourly_cap: null,
+        daily_cap: 120,
+        monthly_cap: null,
+        api_keys: [{ key_id: "of#1", api_key: "", env_name: "FOOTBALL_PROVIDER_KEY_REFS_OF", max_per_minute: 100 }],
+        leagues: [],
+      };
+      const ofBudget = new ProviderBudget([ofSource], usageStore);
+      const ofBuckets = ofBudget.bucketsForRemote("of", SyncJobType.ProviderReconcile, t2, "of#1", "premier_league");
+      const ofPoolBucket = ofBuckets.find((b) => b.pool !== undefined)!;
+      const ofPoolLimit = ofPoolBucket.limit!;
+      await runTx(pool1, async (q) => {
+        expect(await usageStore.reserveBucketsInTx(q, ofBuckets, ofPoolLimit)).toBe(true);
+      });
+      await runTx(pool1, async (q) => {
+        expect(await usageStore.reserveBucketsInTx(q, ofBuckets, 1)).toBe(false);
+      });
+      const ofDayBucket = ofBuckets.find((b) => b.bucket_type === "day" && b.pool === undefined && b.league_id === undefined)!;
+      const ofDayRow = await pool.query(`SELECT (document->>'request_count')::int AS cnt FROM ${usageTable} WHERE _id = $1`, [usageBucketId(ofDayBucket)]);
+      expect(ofDayRow.rows[0]?.cnt).toBe(ofPoolLimit);
+
+      // 4) 预留 3 后只剩 1：事务外重算一次按新 N=1 重建尝试并同步更新 max_calls 与 reserved
+      const t3 = new Date("2026-12-17T10:10:00.000Z");
+      const bsd3 = makeBsdSource(10, 100);
+      const budget3 = new ProviderBudget([bsd3], usageStore);
+      const buckets3 = budget3.bucketsForRemote("bsd", SyncJobType.LiveMatch, t3, "bsd#1");
+      await runTx(pool1, async (q) => {
+        expect(await usageStore.reserveBucketsInTx(q, buckets3, 7)).toBe(true);
+      });
+      let sentMaxCalls: number | null = null;
+      const client3 = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector.example.test", token: "tok" }],
+        ledger: ledger1,
+        now: () => t3,
+        fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as CollectorRequest;
+          sentMaxCalls = body.max_calls;
+          return new Response(JSON.stringify({
+            protocol: 1, request_id: body.request_id, attempt_id: body.attempt_id, node: "B", provider: "bsd",
+            ok: true, execution: "complete", calls: 1, observed_at: t3.toISOString(), elapsed_ms: 1, upstream_ms: 1,
+            complete: true, data: [], error: null, next_cursor: null, rate_limit: null, cache_status: "miss",
+          }), { status: 200 });
+        }) as typeof fetch,
+      });
+      const reg3 = new ProviderRegistry({ config: makeRegConfig(bsd3), budget: budget3, remoteClient: client3, now: () => t3, minimumGapMs: 0 });
+      const choose3 = (reg3 as unknown as { prepareRequest: (...args: unknown[]) => Promise<string> }).prepareRequest.bind(reg3);
+      let h3: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date } | null = null;
+      await choose3("bsd", SyncJobType.LiveMatch, t3, [], undefined, (info: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date }) => {
+        h3 = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+      }, 3, ["bsd#1"]);
+      expect(h3!.reserved).toBe(3);
+      // 模拟并发任务在事务外抢先用掉 2，此时分钟桶变为 9/10，仅剩 1
+      await runTx(pool2, async (q) => {
+        expect(await usageStore.reserveBucketsInTx(q, buckets3, 2)).toBe(true);
+      });
+      const req3 = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "live",
+        query: { league: { league_id: "premier_league", source_league_ref: "301", season_ref: "2026" }, mode: "range", from: "2026-12-17", to: "2026-12-17" },
+        maxCalls: 3,
+      });
+      await client3.collect("B", "/internal/v1/live", req3, 20_000, {
+        startedAtMs: t3.getTime(), deadlineMs: t3.getTime() + 20_000,
+        initialAttempt: h3!,
+        reserveAttempt: async (m, a, at) => {
+          let n: typeof h3 = null;
+          await choose3("bsd", SyncJobType.LiveMatch, at, [], undefined, (info: { handleId: string; keyId: string; reserved: number; buckets: ProviderUsageBucket[]; windowEndsAt?: Date }) => {
+            n = { ...info, buckets: info.buckets as ProviderUsageBucket[] };
+          }, m, a ?? ["bsd#1"]);
+          return n;
+        },
+        reserveBucketsInTx: (tx, buckets, units) => budget3.reserveBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+        releaseBucketsInTx: (tx, buckets, units) => budget3.releaseBucketsInTx(tx, buckets as ProviderUsageBucket[], units),
+      });
+      expect(sentMaxCalls).toBe(1);
+      const min3 = await pool.query(`SELECT (document->>'request_count')::int AS cnt FROM ${usageTable} WHERE _id = $1`, [usageBucketId(buckets3[0]!)]);
+      expect(min3.rows[0]?.cnt).toBe(10);
+      const req3Attempt = await pool.query(
+        `SELECT a.reserved, a.known_used, h.reserved AS h_reserved, h.known_used AS h_used
+         FROM ${qualifiedTable(SCHEMA, "collector_attempt")} a
+         JOIN ${qualifiedTable(SCHEMA, "collector_quota_handle")} h ON h.attempt_id = a.attempt_id`,
+      );
+      expect(req3Attempt.rows).toHaveLength(3);
+      for (const row of req3Attempt.rows) {
+        expect(row).toMatchObject({ reserved: 1, known_used: 1, h_reserved: 1, h_used: 1 });
+      }
+    } finally {
+      await pool1.end();
+      await pool2.end();
+    }
+  }, 30_000);
 });

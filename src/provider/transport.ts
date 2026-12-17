@@ -71,6 +71,77 @@ export interface ProviderResponseMetadata {
   etag: string | null;
 }
 
+export interface ProviderQuotaObservation {
+  remaining: number | null;
+  reset_at: Date | null;
+}
+
+function parseQuotaInteger(value: string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parseRateLimitParam(value: string | null | undefined, name: string): number | null {
+  if (value === null || value === undefined) return null;
+  const match = new RegExp(`(?:^|[;,\\s])${name}\\s*=\\s*([0-9]+)`, "i").exec(value);
+  return match === null ? null : parseQuotaInteger(match[1] ?? null);
+}
+
+function parseQuotaResetAt(value: string | null | undefined, now: Date): Date | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (!Number.isSafeInteger(numeric) || numeric < 0) return null;
+    if (numeric >= 1e12) return new Date(numeric);
+    if (numeric >= 1e9) return new Date(numeric * 1000);
+    return new Date(now.getTime() + numeric * 1000);
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? new Date(parsed) : null;
+}
+
+/**
+ * 02：统一本地与 collector 两端的配额响应头解析。
+ * BSD 优先读取组合头的 r/t，缺失字段分别回退到独立头；保留有效的 0；
+ * 按接收时间 now 计算 UTC reset_at。其他来源保持各自的独立头语义。
+ */
+export function parseProviderQuotaHeaders(
+  sourceId: string | null | undefined,
+  metadata: ProviderResponseMetadata,
+  now: Date,
+): ProviderQuotaObservation {
+  const remainingFallback = parseQuotaInteger(metadata.rate_limit_remaining)
+    ?? parseQuotaInteger(metadata.requests_available_minute);
+  const resetFallback = parseQuotaResetAt(metadata.rate_limit_reset, now)
+    ?? parseQuotaResetAt(metadata.request_counter_reset, now)
+    ?? parseQuotaResetAt(metadata.retry_after, now)
+    ?? parseQuotaResetAt(metadata.rate_limit_month_reset, now);
+  if (sourceId === "fd") {
+    return {
+      remaining: parseQuotaInteger(metadata.requests_available_minute) ?? parseQuotaInteger(metadata.rate_limit_remaining),
+      reset_at: parseQuotaResetAt(metadata.request_counter_reset, now)
+        ?? parseQuotaResetAt(metadata.retry_after, now)
+        ?? parseQuotaResetAt(metadata.rate_limit_reset, now),
+    };
+  }
+  if (sourceId === "bsd") {
+    const combinedRemaining = parseRateLimitParam(metadata.rate_limit, "r");
+    const combinedResetSeconds = parseRateLimitParam(metadata.rate_limit, "t");
+    return {
+      remaining: combinedRemaining ?? remainingFallback,
+      reset_at: combinedResetSeconds !== null
+        ? new Date(now.getTime() + combinedResetSeconds * 1000)
+        : resetFallback,
+    };
+  }
+  return { remaining: remainingFallback, reset_at: resetFallback };
+}
+
 export class FetchProviderHttpClient implements ProviderHttpClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;

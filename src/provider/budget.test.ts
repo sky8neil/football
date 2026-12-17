@@ -117,6 +117,152 @@ describe("ProviderBudget", () => {
     await expect(budget.usageSnapshot(now)).resolves.toMatchObject({ bsd: { used: 5, cap: 10 } });
   });
 
+  it("[P1-03] 分钟与日同时耗尽时返回较晚的日重置点", async () => {
+    const configured = { ...source, max_per_minute: 1, daily_cap: 2 };
+    const budget = new ProviderBudget([configured], new InMemoryProviderUsageStore());
+    const now = new Date("2026-10-11T12:00:00.000Z");
+
+    await expect(budget.acquire("bsd", SyncJobType.FutureSchedule, now)).resolves.toMatchObject({ allowed: true });
+    await expect(budget.acquire("bsd", SyncJobType.FutureSchedule, now)).resolves.toMatchObject({
+      allowed: false,
+      reason: "day_limit",
+      key_id: "bsd#1",
+      retry_at: new Date("2026-10-12T00:00:00.000Z"),
+    });
+    await expect(
+      budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#1", undefined, 10),
+    ).resolves.toMatchObject({
+      units: 0,
+      reason: "day_limit",
+      retry_at: new Date("2026-10-12T00:00:00.000Z"),
+    });
+
+    budget.pauseSource("bsd", new Date(now.getTime() + 120_000), "test");
+    await expect(
+      budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#1", undefined, 10),
+    ).resolves.toMatchObject({
+      units: 0,
+      reason: "day_limit",
+      retry_at: new Date("2026-10-12T00:00:00.000Z"),
+    });
+  });
+
+  it("[P1-02] FD 两 Key 余额互不影响，BSD 按来源共享余额且过期观测自动失效", async () => {
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const fdConfig = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_PROVIDER_KEY_FD_1: "k1",
+      FOOTBALL_PROVIDER_KEY_FD_2: "k2",
+      FOOTBALL_PROVIDER_PERMIN_FD_1: "30",
+      FOOTBALL_PROVIDER_PERMIN_FD_2: "30",
+    }).sources[0]!;
+    const fd = new ProviderBudget([fdConfig], new InMemoryProviderUsageStore());
+    fd.observeRemoteQuotaSnapshot("fd", "fd#1", {
+      remaining: 0,
+      reset_at: new Date(now.getTime() + 60_000).toISOString(),
+      scope: "key",
+    }, now);
+    fd.observeRemoteQuotaSnapshot("fd", "fd#2", {
+      remaining: 7,
+      reset_at: new Date(now.getTime() + 120_000).toISOString(),
+      scope: "key",
+    }, now);
+    await expect(fd.remoteReservationPlan("fd", SyncJobType.FutureSchedule, now, "fd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 0, reason: "provider_quota" });
+    await expect(fd.remoteReservationPlan("fd", SyncJobType.FutureSchedule, now, "fd#2", undefined, 10))
+      .resolves.toMatchObject({ units: 7 });
+    const after60 = new Date(now.getTime() + 60_000);
+    await expect(fd.remoteReservationPlan("fd", SyncJobType.FutureSchedule, after60, "fd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 10 });
+    await expect(fd.remoteReservationPlan("fd", SyncJobType.FutureSchedule, after60, "fd#2", undefined, 10))
+      .resolves.toMatchObject({ units: 7 });
+
+    const bsdConfig = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "kb",
+    }).sources[0]!;
+    const bsdMulti = {
+      ...bsdConfig,
+      api_keys: [
+        bsdConfig.api_keys[0]!,
+        { ...bsdConfig.api_keys[0]!, key_id: "bsd#2" },
+      ],
+    };
+    const bsd = new ProviderBudget([bsdMulti], new InMemoryProviderUsageStore());
+    bsd.observeRemoteQuotaSnapshot("bsd", "bsd#1", {
+      remaining: 0,
+      reset_at: new Date(now.getTime() + 60_000).toISOString(),
+      scope: "key",
+    }, now);
+    await expect(bsd.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#2", undefined, 10))
+      .resolves.toMatchObject({ units: 0, reason: "provider_quota" });
+    await expect(bsd.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, after60, "bsd#2", undefined, 10))
+      .resolves.toMatchObject({ units: 10 });
+  });
+
+  it("[R7-02] 本地路径纯重置头保留未知余额，同窗口取最小余额、跨窗恢复新值", async () => {
+    const configured = { ...source };
+    const budget = new ProviderBudget([configured], new InMemoryProviderUsageStore());
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const resetAt = new Date(now.getTime() + 120_000);
+
+    budget.observeRemoteQuota("bsd", null, resetAt, now);
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 10 });
+
+    budget.observeRemoteQuota("bsd", 0, resetAt, now);
+    budget.observeRemoteQuota("bsd", 5, resetAt, new Date(now.getTime() + 10_000));
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, new Date(now.getTime() + 119_000), "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 0, reason: "provider_quota", retry_at: resetAt });
+
+    const nextReset = new Date(now.getTime() + 240_000);
+    budget.observeRemoteQuota("bsd", 5, nextReset, resetAt);
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, resetAt, "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 5 });
+  });
+
+  it("[P2-05] 诊断查询按 now 过滤过期余额，FD 逐 Key、共享来源只看来源级且只读", async () => {
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const plus60 = new Date(now.getTime() + 60_000);
+    const plus120 = new Date(now.getTime() + 120_000);
+    const fdConfig = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_PROVIDER_KEY_FD_1: "k1",
+      FOOTBALL_PROVIDER_KEY_FD_2: "k2",
+    }).sources[0]!;
+    const fd = new ProviderBudget([fdConfig], new InMemoryProviderUsageStore());
+    fd.observeRemoteQuotaSnapshot("fd", "fd#1", { remaining: 0, reset_at: plus60.toISOString(), scope: "key" }, now);
+    fd.observeRemoteQuotaSnapshot("fd", "fd#2", { remaining: 7, reset_at: plus120.toISOString(), scope: "key" }, now);
+    expect(fd.readRemoteQuota("fd", "fd#1", now)).toEqual({ remaining: 0, reset_at: plus60.toISOString() });
+    expect(fd.readRemoteQuota("fd", "fd#2", now)).toEqual({ remaining: 7, reset_at: plus120.toISOString() });
+    expect(fd.readRemoteQuota("fd", "fd#1", plus60)).toEqual({ remaining: null, reset_at: null });
+    expect(fd.readRemoteQuota("fd", "fd#2", plus60)).toEqual({ remaining: 7, reset_at: plus120.toISOString() });
+    expect(fd.readRemoteQuota("fd", undefined, now)).toEqual({ remaining: null, reset_at: null });
+    await expect(fd.usageSnapshot(now)).resolves.toMatchObject({
+      fd: { remote_remaining: null, remote_reset_at: null },
+    });
+
+    const bsdConfig = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "kb",
+    }).sources[0]!;
+    const bsd = new ProviderBudget([bsdConfig], new InMemoryProviderUsageStore());
+    bsd.observeRemoteQuotaSnapshot("bsd", null, { remaining: 0, reset_at: plus60.toISOString(), scope: "source" }, now);
+    expect(bsd.readRemoteQuota("bsd", undefined, now)).toEqual({ remaining: 0, reset_at: plus60.toISOString() });
+    expect(bsd.readRemoteQuota("bsd", "bsd#1", now)).toEqual({ remaining: null, reset_at: null });
+    await expect(bsd.usageSnapshot(now)).resolves.toMatchObject({
+      bsd: { remote_remaining: 0, remote_reset_at: plus60.toISOString() },
+    });
+    expect(bsd.readRemoteQuota("bsd", undefined, plus60)).toEqual({ remaining: null, reset_at: null });
+    await expect(bsd.usageSnapshot(plus60)).resolves.toMatchObject({
+      bsd: { remote_remaining: null, remote_reset_at: null },
+    });
+    const store = (bsd as unknown as {
+      observedRemaining: Map<string, { count: number | null; reset_at: number }>;
+    }).observedRemaining;
+    expect(store.get("bsd")).toEqual({ count: 0, reset_at: plus60.getTime() });
+  });
+
   it("shares atomic reservations across concurrent acquisitions and emits the 80% warning", async () => {
     const configured = { ...source, max_per_minute: 3, daily_cap: 10 };
     const log = vi.fn();
@@ -266,5 +412,30 @@ describe("ProviderBudget", () => {
     const w1 = new Date(w0.getTime() + 65_000);
     winBudget.observeRemoteQuotaSnapshot("bsd", null, { remaining: null, reset_at: new Date(w1.getTime() + 60_000).toISOString(), scope: "source" }, w1);
     await expect(winBudget.acquire("bsd", SyncJobType.LiveMatch, w1)).resolves.toMatchObject({ allowed: true });
+  });
+
+  it("[P0-01] reserveBucketsInTx enforces bucket limits atomically without partial increment", async () => {
+    const store = new InMemoryProviderUsageStore();
+    const bsd: typeof source = {
+      ...source,
+      source_id: "bsd",
+      provider: "bsd",
+      max_per_minute: 10,
+      hourly_cap: null,
+      daily_cap: 100,
+      monthly_cap: null,
+      api_keys: [{ ...source.api_keys[0]!, key_id: "bsd#1", max_per_minute: 10 }],
+    };
+    const budget = new ProviderBudget([bsd], store);
+    const now = new Date("2026-10-11T15:00:00.000Z");
+    const buckets = budget.bucketsForRemote("bsd", SyncJobType.LiveMatch, now, "bsd#1", "premier_league");
+    const fakeTx = (async () => ({ rows: [], rowCount: 0 })) as unknown as import("../infrastructure/postgres-schema.js").PostgresQueryFn;
+    expect(await budget.reserveBucketsInTx(fakeTx, buckets, 9)).toBe(true);
+    // 再尝试预留 2（分钟桶 9+2=11 > 10）：必须返回 false 且日桶/联赛桶不得部分递增。
+    expect(await budget.reserveBucketsInTx(fakeTx, buckets, 2)).toBe(false);
+    expect(await store.read(buckets[0]!)).toBe(9);
+    for (const bucket of buckets) {
+      expect(await store.read(bucket)).toBe(9);
+    }
   });
 });

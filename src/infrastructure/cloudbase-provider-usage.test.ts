@@ -44,6 +44,7 @@ describe("CloudBaseProviderUsageStore jsonb compatibility", () => {
     await store.releaseBucketsInTx(query, [bucket(start)], 1);
     const inserted = JSON.parse(String(calls[0]?.params[1])) as Record<string, unknown>;
     expect(inserted.bucket_start).toBe(start.toISOString());
-    expect(calls[1]?.params).toEqual([usageBucketId(bucket(start)), -1, expect.any(String)]);
+    expect(calls[1]?.params).toEqual([[usageBucketId(bucket(start))]]);
+    expect(calls[2]?.params).toEqual([usageBucketId(bucket(start)), 0, expect.any(String)]);
   });
 });

@@ -554,7 +554,7 @@ export class CollectorService {
     const now = this.now();
     const deadlineMs = startedAt + Math.max(1, request.budget_ms);
     const gate = new CollectorCallGate({ maxCalls: request.max_calls, deadlineMs, now: () => this.now().getTime() });
-    const tracker = new RateLimitTracker();
+    const tracker = new RateLimitTracker({ sourceId: request.provider, now: () => this.now() });
     const keyId = request.key_ref ?? (request.provider === "wikidata" ? null : this.sources.get(request.provider)?.api_keys[0]?.key_id ?? null);
     const statusKey = `${request.provider}|${keyId ?? ""}`;
     const statusEntry = this.providerStatus.get(statusKey);

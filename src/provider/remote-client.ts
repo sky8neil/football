@@ -12,7 +12,7 @@ import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, RemoteAttemptReservation, RemoteResponseObservation } from "./adapter.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
 import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
-import { ProviderBudgetDeferredError } from "./budget.js";
+import { ProviderBudgetDeferredError, ProviderQuotaConflictError } from "./budget.js";
 import {
   ALLOWED_REMOTE_ERROR_BY_STATUS,
   COLLECTOR_MAX_RESPONSE_BYTES,
@@ -711,17 +711,7 @@ export class RemoteCollectorClient {
   }
 
   async collect(node: CollectorNode, path: string, request: CollectorRequest, timeoutMs?: number, callOptions?: RemoteCollectCallOptions): Promise<CollectorResponse> {
-    const configSnapshot = callOptions?.configSnapshot ?? await this.resolveConfigSnapshot();
-    const timeouts = this.effectiveTimeoutMs(configSnapshot, request.provider);
     const startedAtMs = callOptions?.startedAtMs ?? this.now().getTime();
-    const parentEnd = startedAtMs + (timeoutMs ?? timeouts.taskMs);
-    const deadlineMs = callOptions?.deadlineMs ?? Math.min(startedAtMs + timeouts.taskMs, parentEnd);
-    const fixed: RemoteCollectCallOptions = {
-      ...(callOptions ?? {}),
-      startedAtMs,
-      deadlineMs,
-      configSnapshot,
-    };
     const selectionState: { current: DispatchSelection } = {
       current: {
         node,
@@ -742,8 +732,21 @@ export class RemoteCollectorClient {
     };
     let ok = false;
     let releaseSlot: (() => void) | null = null;
+    // 取得并发槽位并进入 collectUnlocked 之前，初始预留句柄尚未被接管，失败时必须在这里结清一次。
+    let handleTakenOver = false;
+    let initialHandleSettled = false;
     try {
-      releaseSlot = await this.acquireConcurrencySlot(timeouts.concurrency, deadlineMs);
+      const configSnapshot = callOptions?.configSnapshot ?? await this.resolveConfigSnapshot();
+      const timeouts = this.effectiveTimeoutMs(configSnapshot, request.provider);
+      const parentEnd = startedAtMs + (timeoutMs ?? timeouts.taskMs);
+      const fixed: RemoteCollectCallOptions = {
+        ...(callOptions ?? {}),
+        startedAtMs,
+        deadlineMs: callOptions?.deadlineMs ?? Math.min(startedAtMs + timeouts.taskMs, parentEnd),
+        configSnapshot,
+      };
+      releaseSlot = await this.acquireConcurrencySlot(timeouts.concurrency, fixed.deadlineMs ?? parentEnd);
+      handleTakenOver = true;
       const response = await this.collectUnlocked(
         node,
         path,
@@ -756,6 +759,17 @@ export class RemoteCollectorClient {
       );
       ok = true;
       return response;
+    } catch (error) {
+      const initialAttempt = callOptions?.initialAttempt;
+      if (!handleTakenOver && initialAttempt !== undefined && !initialHandleSettled && callOptions?.settleAttempt !== undefined) {
+        initialHandleSettled = true;
+        try {
+          await callOptions.settleAttempt(initialAttempt.handleId, { execution: "none", calls: 0 });
+        } catch {
+          // 幂等结清失败不能掩盖原始错误。
+        }
+      }
+      throw error;
     } finally {
       releaseSlot?.();
       const sel = selectionState.current;
@@ -1084,7 +1098,12 @@ export class RemoteCollectorClient {
           ...(callOptions.reserveBucketsInTx === undefined || currentHandle === null ? {} : {
             reserveInTx: async (txQuery: PostgresQueryFn) => {
               const ok = await callOptions.reserveBucketsInTx!(txQuery, currentHandle?.buckets ?? [], currentHandle?.reserved ?? 0);
-              if (!ok) throw new Error("collector budget unavailable");
+              if (!ok) {
+                throw new ProviderQuotaConflictError(
+                  "minute_limit",
+                  currentHandle?.windowEndsAt ?? new Date(Math.floor(this.now().getTime() / 60_000) * 60_000 + 60_000),
+                );
+              }
             },
           }),
           ...(supersedeAttemptId === null ? {} : {
@@ -1312,6 +1331,25 @@ export class RemoteCollectorClient {
       && typeof ledgerForClaim.classifyClaim === "function"
       && typeof ledgerForClaim.recordStartIn === "function";
 
+    let quotaRecalculated = false;
+    const handleQuotaConflict = async (error: ProviderQuotaConflictError): Promise<"retry" | "throw"> => {
+      currentHandle = null;
+      attemptSettled = false;
+      ledgerHandle = null;
+      activeBatch = null;
+      if (!quotaRecalculated && callOptions.reserveAttempt !== undefined) {
+        quotaRecalculated = true;
+        segmentRequest = {
+          ...segmentRequest,
+          request_id: request.cursor === null ? newUuid() : segmentRequest.request_id,
+          attempt_id: newUuid(),
+        };
+        return "retry";
+      }
+      const nextMinute = new Date(Math.floor(this.now().getTime() / 60_000) * 60_000 + 60_000);
+      throw new ProviderBudgetDeferredError(error.reason, error.retryAt ?? nextMinute);
+    };
+
     for (let reselectAttempt = 0; ; reselectAttempt += 1) {
       if (deadlineMs - this.now().getTime() <= 0) {
         if (currentHandle !== null) await settleCurrent("none", 0);
@@ -1355,6 +1393,10 @@ export class RemoteCollectorClient {
             await reselectRouteForInTxChange(reselectAttempt, error.reason);
             continue;
           }
+          if (error instanceof ProviderQuotaConflictError) {
+            await handleQuotaConflict(error);
+            continue;
+          }
           if (error instanceof ProviderHttpError && error.message === "COLLECTOR_TASK_IN_FLIGHT") {
             if (currentHandle !== null && recordedPageCalls === 0) await settleCurrent("none", 0);
           }
@@ -1394,8 +1436,16 @@ export class RemoteCollectorClient {
       }
       if (batchIsCompleteCache()) return finishCached();
       adoptOpenBatch();
-      await reserveFreshAttempt();
-      await startLedgerSegment();
+      try {
+        await reserveFreshAttempt();
+        await startLedgerSegment();
+      } catch (error) {
+        if (error instanceof ProviderQuotaConflictError) {
+          await handleQuotaConflict(error);
+          continue;
+        }
+        throw error;
+      }
       const reselectHandle = ledgerHandle as CollectorTaskHandle | null;
       if (reselectHandle?.reselect_required === true) {
         await reselectRouteForInTxChange(reselectAttempt, reselectHandle.reselect_reason);
@@ -1529,7 +1579,15 @@ export class RemoteCollectorClient {
           cursor,
           max_calls: attemptReserved,
         };
-        await startLedgerSegment();
+        try {
+          await startLedgerSegment();
+        } catch (error) {
+          if (error instanceof ProviderQuotaConflictError) {
+            const nextMinute = new Date(Math.floor(this.now().getTime() / 60_000) * 60_000 + 60_000);
+            throw new ProviderBudgetDeferredError(error.reason, error.retryAt ?? nextMinute);
+          }
+          throw error;
+        }
         const switchHandle = ledgerHandle as CollectorTaskHandle | null;
         if (switchHandle?.reselect_required === true) {
           pendingReselectReason = switchHandle.reselect_reason;

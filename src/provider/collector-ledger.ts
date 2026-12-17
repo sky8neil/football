@@ -4,6 +4,7 @@ import { newUuid } from "../domain/ids.js";
 import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import { qualifiedTable } from "../infrastructure/postgres-schema.js";
 import { emptyQueryFromRequest, type CollectorRequest } from "../shared/collector-contract.js";
+import { stripBucketLimits, type ProviderUsageBucket } from "./budget.js";
 
 export class CollectorResultExpiredError extends Error {
   readonly receipts: ReadonlyArray<{ requestId: string; attemptId: string }>;
@@ -1147,12 +1148,13 @@ export class CollectorLedger {
   private async insertOpenQuotaHandle(q: PostgresQueryFn, input: CollectorLedgerStartInput, attemptId: string): Promise<void> {
     const quota = input.quota;
     if (quota === undefined) return;
+    const persistableBuckets = stripBucketLimits((quota.buckets ?? []) as readonly ProviderUsageBucket[]);
     await q(
       `INSERT INTO ${this.table("collector_quota_handle")}
          (handle_id, attempt_id, source_id, key_ref, job, buckets, reserved, known_used, settled, settlement_state, created_at)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NULL, false, NULL, now())
        ON CONFLICT (handle_id) DO NOTHING`,
-      [quota.handle_id, attemptId, quota.source_id, quota.key_ref, quota.job, JSON.stringify(quota.buckets ?? []), quota.reserved],
+      [quota.handle_id, attemptId, quota.source_id, quota.key_ref, quota.job, JSON.stringify(persistableBuckets), quota.reserved],
     );
   }
 

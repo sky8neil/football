@@ -503,6 +503,41 @@ describe("ProviderFixtureSyncJobService", () => {
     expect(latest?.next_attempt_at?.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
   });
 
+  it("[P1-03] 任务退避 5 分钟时最终重试时间取 max(退避, 额度恢复)", async () => {
+    const repo = new InMemoryRepository();
+    await repo.syncLogs.insert(makeDeferredLog({
+      job_type: SyncJobType.FullScheduleVerify,
+      league_id: "serie_a",
+      retry_attempt: 1,
+      started_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const quotaResetAt = new Date(NOW.getTime() + 2 * 60_000);
+    const load = vi.fn(async () => {
+      throw new ProviderBudgetDeferredError("minute_limit", quotaResetAt);
+    });
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    const outcome = await service.run(
+      SyncJobType.FullScheduleVerify,
+      singleBatch(load),
+      NOW,
+      "serie_a",
+    );
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      job_type: SyncJobType.FullScheduleVerify,
+      retry_attempt: 2,
+    });
+    if (outcome.kind !== "deferred") {
+      throw new Error("expected deferred for budget denial");
+    }
+    expect(outcome.next_attempt_at.toISOString()).toBe(new Date(NOW.getTime() + 5 * 60_000).toISOString());
+  });
+
   it("重试耗尽时普通网络错误仍抛 PROVIDER_RETRY_EXHAUSTED", async () => {
     const repo = new InMemoryRepository();
     await repo.syncLogs.insert(makeDeferredLog({

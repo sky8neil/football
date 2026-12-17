@@ -8,6 +8,7 @@ import { InMemoryProviderLeagueStateStore } from "./league-state.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
 import { ProviderHttpError } from "./http.js";
+import { RemoteCollectorClient } from "./remote-client.js";
 import { loadProviderSources as loadProviderSourcesBase, type ProviderSourcesConfig } from "./sources.js";
 
 function loadProviderSources(env: Record<string, string | undefined>): ProviderSourcesConfig {
@@ -1224,7 +1225,346 @@ describe("ProviderRegistry 同轮预算拒绝熔断", () => {
   });
 });
 
-describe("ProviderRegistry 5d LiveMatch 预算拒绝熔断", () => {
+describe("[P1-03] 候选 Key 重试时间取最早恢复", () => {
+  const now = new Date("2026-10-11T12:00:00.000Z");
+
+  function remoteConfig(order: readonly string[]): ProviderSourcesConfig {
+    const base = loadProviderSources({
+      FOOTBALL_COLLECTOR_MODE: "remote",
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_PROVIDER_KEY_REFS_FD: "fd#1,fd#2",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+    });
+    const source = base.sources[0]!;
+    const byId = new Map(source.api_keys.map((key) => [key.key_id, key]));
+    return {
+      ...base,
+      sources: [{ ...source, api_keys: order.map((keyId) => byId.get(keyId)!) }],
+    };
+  }
+
+  async function failureFor(
+    order: readonly string[],
+    allowedKeyRefs: readonly string[] | null,
+  ): Promise<ProviderBudgetDeferredError> {
+    const config = remoteConfig(order);
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    budget.observeRemoteQuotaSnapshot("fd", "fd#1", {
+      remaining: 0,
+      reset_at: new Date(now.getTime() + 2 * 60_000).toISOString(),
+      scope: "key",
+    }, now);
+    budget.observeRemoteQuotaSnapshot("fd", "fd#2", {
+      remaining: 0,
+      reset_at: new Date(now.getTime() + 30 * 60_000).toISOString(),
+      scope: "key",
+    }, now);
+    const fetchImpl = vi.fn<typeof fetch>();
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      selectRoute: async () => ({
+        node: "B",
+        allowed_key_refs: allowedKeyRefs === null ? null : [...allowedKeyRefs],
+        route_epoch: 1,
+        config_version: 1,
+        token: "tok-route",
+        trial_id: null,
+      }),
+      fetchImpl,
+      now: () => now,
+    });
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      remoteClient,
+      now: () => now,
+      minimumGapMs: 0,
+    });
+    const error = await registry.asClient().getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-11",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderBudgetDeferredError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    return error as ProviderBudgetDeferredError;
+  }
+
+  it("两 Key 交换顺序均返回 T+2 分钟，路由只允许第二把时返回 T+30 分钟", async () => {
+    for (const order of [["fd#1", "fd#2"], ["fd#2", "fd#1"]] as const) {
+      const error = await failureFor(order, null);
+      expect(error.retry_at.toISOString()).toBe(new Date(now.getTime() + 2 * 60_000).toISOString());
+    }
+    const restricted = await failureFor(["fd#1", "fd#2"], ["fd#2"]);
+    expect(restricted.retry_at.toISOString()).toBe(new Date(now.getTime() + 30 * 60_000).toISOString());
+  });
+});
+
+describe("[R7-01] KeyPool 冷却候选 Key 的最早恢复时间", () => {
+  const now = new Date("2026-10-11T12:00:00.000Z");
+
+  function remoteConfig(
+    order: readonly string[],
+    options: { dailyCap?: string; dayBoundaryUtc?: boolean } = {},
+  ): ProviderSourcesConfig {
+    const base = loadProviderSources({
+      FOOTBALL_COLLECTOR_MODE: "remote",
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_PROVIDER_KEY_REFS_FD: "fd#1,fd#2",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+      ...(options.dailyCap === undefined ? {} : { FOOTBALL_PROVIDER_DAILY_FD: options.dailyCap }),
+    });
+    const source = base.sources[0]!;
+    const byId = new Map(source.api_keys.map((key) => [key.key_id, key]));
+    return {
+      ...base,
+      sources: [{
+        ...source,
+        ...(options.dayBoundaryUtc ? { day_boundary: "utc" as const } : {}),
+        api_keys: order.map((keyId) => byId.get(keyId)!),
+      }],
+    };
+  }
+
+  async function cooldown(
+    store: InMemoryProviderKeyStateStore,
+    keyId: string,
+    until: Date,
+    at: Date,
+  ): Promise<void> {
+    await store.save({
+      key_id: keyId,
+      status: "cooldown",
+      cooldown_until: until,
+      network_errors: 0,
+      last_error_code: "429",
+      updated_at: at,
+    });
+  }
+
+  async function failureFor(input: {
+    order: readonly string[];
+    allowedKeyRefs: readonly string[] | null;
+    now?: Date;
+    keyCooldowns?: Record<string, Date>;
+    observedQuota?: Record<string, { remaining: number; reset_at: Date }>;
+    exhaustDaily?: boolean;
+    dailyCap?: string;
+    dayBoundaryUtc?: boolean;
+  }): Promise<ProviderBudgetDeferredError> {
+    const at = input.now ?? now;
+    const config = remoteConfig(input.order, {
+      ...(input.dailyCap === undefined ? {} : { dailyCap: input.dailyCap }),
+      ...(input.dayBoundaryUtc === undefined ? {} : { dayBoundaryUtc: input.dayBoundaryUtc }),
+    });
+    const store = new InMemoryProviderUsageStore();
+    const budget = new ProviderBudget(config.sources, store);
+    if (input.exhaustDaily) {
+      await store.reserve({
+        source_id: "fd",
+        bucket_type: "day",
+        bucket_key: at.toISOString().slice(0, 10),
+        bucket_start: new Date(`${at.toISOString().slice(0, 10)}T00:00:00.000Z`),
+      }, 1);
+    }
+    for (const [keyId, quota] of Object.entries(input.observedQuota ?? {})) {
+      budget.observeRemoteQuotaSnapshot("fd", keyId, {
+        remaining: quota.remaining,
+        reset_at: quota.reset_at.toISOString(),
+        scope: "key",
+      }, at);
+    }
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    for (const [keyId, until] of Object.entries(input.keyCooldowns ?? {})) {
+      await cooldown(keyStateStore, keyId, until, at);
+    }
+    const fetchImpl = vi.fn<typeof fetch>();
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      selectRoute: async () => ({
+        node: "B",
+        allowed_key_refs: input.allowedKeyRefs === null ? null : [...input.allowedKeyRefs],
+        route_epoch: 1,
+        config_version: 1,
+        token: "tok-route",
+        trial_id: null,
+      }),
+      fetchImpl,
+      now: () => at,
+    });
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      keyStateStore,
+      remoteClient,
+      now: () => at,
+      minimumGapMs: 0,
+    });
+    const error = await registry.asClient().getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: at.toISOString().slice(0, 10),
+      dateTo: at.toISOString().slice(0, 10),
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: at,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderBudgetDeferredError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    return error as ProviderBudgetDeferredError;
+  }
+
+  it("Key 冷却 Key 与远端余额耗尽 Key 交换顺序均返回最早恢复时间 T+2 分钟", async () => {
+    for (const order of [["fd#1", "fd#2"], ["fd#2", "fd#1"]] as const) {
+      const error = await failureFor({
+        order,
+        allowedKeyRefs: null,
+        keyCooldowns: { "fd#1": new Date(now.getTime() + 2 * 60_000) },
+        observedQuota: { "fd#2": { remaining: 0, reset_at: new Date(now.getTime() + 30 * 60_000) } },
+      });
+      expect(error.retry_at.toISOString()).toBe(new Date(now.getTime() + 2 * 60_000).toISOString());
+    }
+  });
+
+  it("Key 冷却与日桶同时阻塞且路由只允许该 Key 时返回更晚的日重置时间", async () => {
+    const at = new Date("2026-10-11T23:30:00.000Z");
+    const dayReset = new Date("2026-10-12T00:00:00.000Z");
+    const error = await failureFor({
+      order: ["fd#1", "fd#2"],
+      allowedKeyRefs: ["fd#1"],
+      now: at,
+      dailyCap: "2",
+      dayBoundaryUtc: true,
+      exhaustDaily: true,
+      keyCooldowns: { "fd#1": new Date(at.getTime() + 2 * 60_000) },
+    });
+    expect(error.retry_at.toISOString()).toBe(dayReset.toISOString());
+    expect(error.reason).toBe("day_limit");
+  });
+
+  it("路由只允许第二把且两把均冷却时返回第二把的 T+30 分钟", async () => {
+    const error = await failureFor({
+      order: ["fd#1", "fd#2"],
+      allowedKeyRefs: ["fd#2"],
+      keyCooldowns: {
+        "fd#1": new Date(now.getTime() + 2 * 60_000),
+        "fd#2": new Date(now.getTime() + 30 * 60_000),
+      },
+    });
+    expect(error.retry_at.toISOString()).toBe(new Date(now.getTime() + 30 * 60_000).toISOString());
+  });
+});
+
+describe("[R7-02] 本地直连 BSD 纯重置头不误封禁并记录窗口", () => {
+  it("RateLimit 仅含 t=120 时记录 count=null 与 reset_at 且计划仍可用", async () => {
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json", RateLimit: "requests; t=120" },
+    });
+    const registry = new ProviderRegistry({
+      config,
+      fetchImpl,
+      budget,
+      now: () => now,
+      minimumGapMs: 0,
+    });
+    await registry.asClient().getFixtures({
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    });
+    const observed = (budget as unknown as {
+      observedRemaining: Map<string, { count: number | null; reset_at: number }>;
+    }).observedRemaining.get("bsd");
+    expect(observed).toEqual({
+      count: null,
+      reset_at: now.getTime() + 120_000,
+    });
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 10 });
+  });
+});
+
+describe("[P2-05] 诊断读取当前有效余额", () => {
+  it("FD 两 Key 过期后逐 Key 返回 null/7；本地直连响应走同一有效期", async () => {
+    const now = new Date("2026-10-11T12:00:00.000Z");
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "fd",
+      FOOTBALL_PROVIDER_KEY_FD_1: "k1",
+      FOOTBALL_PROVIDER_KEY_FD_2: "k2",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    budget.observeRemoteQuotaSnapshot("fd", "fd#1", {
+      remaining: 0,
+      reset_at: new Date(now.getTime() + 60_000).toISOString(),
+      scope: "key",
+    }, now);
+    budget.observeRemoteQuotaSnapshot("fd", "fd#2", {
+      remaining: 7,
+      reset_at: new Date(now.getTime() + 120_000).toISOString(),
+      scope: "key",
+    }, now);
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      fetchImpl: vi.fn<typeof fetch>(),
+      minimumGapMs: 0,
+    });
+    await expect(registry.keyDiagnostics("fd", now)).resolves.toEqual([
+      expect.objectContaining({ key_id: "fd#1", remote_remaining: 0 }),
+      expect.objectContaining({ key_id: "fd#2", remote_remaining: 7 }),
+    ]);
+    await expect(registry.keyDiagnostics("fd", new Date(now.getTime() + 60_000))).resolves.toEqual([
+      expect.objectContaining({ key_id: "fd#1", remote_remaining: null }),
+      expect.objectContaining({ key_id: "fd#2", remote_remaining: 7 }),
+    ]);
+
+    let nowMs = now.getTime();
+    const localBudget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({ matches: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-requests-available-minute": "0", "x-requestcounter-reset": "60" },
+    });
+    const localRegistry = new ProviderRegistry({
+      config,
+      budget: localBudget,
+      fetchImpl,
+      minimumGapMs: 0,
+      now: () => new Date(nowMs),
+    });
+    await localRegistry.asClient().getFixtures({
+      leagueId: "39",
+      season: "2026",
+      dateFrom: "2026-10-11",
+      dateTo: "2026-10-12",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: new Date(nowMs),
+    });
+    await expect(localRegistry.keyDiagnostics("fd", new Date(nowMs))).resolves.toEqual([
+      expect.objectContaining({ key_id: "fd#1", remote_remaining: 0 }),
+      expect.objectContaining({ key_id: "fd#2", remote_remaining: null }),
+    ]);
+    await expect(localRegistry.keyDiagnostics("fd", new Date(nowMs + 60_000))).resolves.toEqual([
+      expect.objectContaining({ key_id: "fd#1", remote_remaining: null }),
+      expect.objectContaining({ key_id: "fd#2", remote_remaining: null }),
+    ]);
+  });
+});
+
+describe("[P1-03] ProviderRegistry 5d LiveMatch 预算拒绝熔断", () => {
   it("同 tick 第一个联赛被预算拒绝后，后续联赛复用拒绝结果而不重复申请额度", async () => {
     const config = loadProviderSources({
       FOOTBALL_PROVIDER_SOURCES: "5d",
