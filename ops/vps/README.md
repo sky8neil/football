@@ -146,6 +146,6 @@ npm run cloudbase:deploy
 
 - A 新增 `football-ops.service`（入口 `dist/ops/main.js`，`FOOTBALL_PG_POOL_MAX=3`、`MemoryMax=128M`）和 `football-watchdog.timer`（每 15 秒检查心跳）。
 - A 显式配置 `FOOTBALL_COLLECTOR_MODE=remote`，使用 `COLLECTOR_B_URL`、`COLLECTOR_C_URL` 和分节点 Bearer 凭据；只保存 `FOOTBALL_PROVIDER_KEY_REFS_<SOURCE>`，不保存真实数据源密钥。
-- B/C 模板见 `ops/collector/`：`football-collector.service`（`dist/collector/http.js`，320M）、`football-relay.service`（`dist/ops/relay.js`，128M），不安装 PG、不运行 sync job。
+- B/C 模板见 `ops/collector/`：统一入口 `football.target` 纳管 `football-collector.service`（`dist/collector/http.js`，320M）与 `football-relay.service`（`dist/ops/relay.js`，128M），共享 `/etc/football/logging.env`，程序独占日志切分压缩并用 `football-log-cleanup.timer` 清理过期归档；不安装 PG、不运行 sync job。A 的同名 `football.target` 与主机日志策略保持不变。
 - Caddy 新增 `/internal/v1/business-ready` 仅允许 B/C 固定出口 IP，应用内再校验按节点分配的 Bearer 凭据。
 - 备份模板与恢复手册见 `ops/backup/README.md`；部署顺序与回滚见 `docs/DUAL_COLLECTOR_DEPLOY_RUNBOOK__v1.0.md`。

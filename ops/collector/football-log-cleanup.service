@@ -1,0 +1,17 @@
+[Unit]
+Description=Clean expired football collector/relay log archives
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=football
+WorkingDirectory=/opt/football/current
+ExecStart=/usr/bin/node /opt/football/current/dist/ops/log-cleanup.js
+MemoryMax=64M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LogsDirectory=collector relay
+LogsDirectoryMode=0750
+UMask=0027

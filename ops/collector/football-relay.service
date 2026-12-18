@@ -2,6 +2,7 @@
 Description=Football overseas reverse monitor and notify relay (B/C)
 After=network-online.target
 Wants=network-online.target
+PartOf=football.target
 StartLimitIntervalSec=300
 StartLimitBurst=3
 OnFailure=football-failure@%n.service
@@ -10,6 +11,7 @@ OnFailure=football-failure@%n.service
 Type=simple
 User=football
 WorkingDirectory=/opt/football/current
+EnvironmentFile=/etc/football/logging.env
 EnvironmentFile=/etc/football/relay.env
 ExecStart=/usr/bin/node /opt/football/current/dist/ops/relay.js
 Restart=on-failure
@@ -22,6 +24,6 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/football-relay
-
-[Install]
-WantedBy=multi-user.target
+LogsDirectory=relay
+LogsDirectoryMode=0750
+UMask=0027

@@ -116,6 +116,8 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
   private readonly baseFetch: typeof fetch;
   private readonly outerSignal: AbortSignal | undefined;
   private activeSignal: AbortSignal | undefined;
+  private readonly log: ((entry: Record<string, unknown>) => void) | undefined;
+  private readonly now: () => Date;
 
   constructor(options: CountingHttpClientOptions) {
     this.gate = options.gate;
@@ -123,6 +125,8 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
     this.source = options.source;
     this.outerSignal = options.signal;
     this.baseFetch = options.fetchImpl ?? fetch;
+    this.log = options.log;
+    this.now = options.now ?? (() => new Date());
     const fetchImpl: typeof fetch = (input, init) => {
       const outer = init?.signal;
       const deadline = this.activeSignal;
@@ -181,16 +185,46 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
     this.activeSignal = controller.signal;
     const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
     if (typeof timer.unref === "function") timer.unref();
+    const startedAt = this.now().getTime();
     try {
       const response = await this.inner.getJsonResponse(path, query, headers ?? {}, { disableTransientRetry: true });
       this.gate.lastStatus = response.status;
       if (response.status === 304) this.gate.saw304 = true;
+      this.log?.({
+        level: "debug",
+        event: "provider_http_attempt",
+        source_id: this.source.source_id,
+        provider: this.source.source_id,
+        phase: "response",
+        status: response.status,
+        result: "ok",
+        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        calls: this.gate.calls,
+      });
       return response;
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = error instanceof ProviderQuotaExceededError
+        ? "P_RATE_LIMIT"
+        : error instanceof ProviderHttpError
+          ? (error.status === 401 || error.status === 403
+            ? "P_UNAUTHORIZED"
+            : error.status >= 500 ? "P_SERVER_ERROR" : "P_INVALID_DATA")
+          : /timeout|abort/i.test(message) ? "P_TIMEOUT" : "P_NETWORK";
+      this.log?.({
+        level: "debug",
+        event: "provider_http_attempt",
+        source_id: this.source.source_id,
+        provider: this.source.source_id,
+        phase: "response",
+        result: "error",
+        error_code: code,
+        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        calls: this.gate.calls,
+      });
       if (error instanceof ProviderQuotaExceededError || error instanceof ProviderHttpError || error instanceof ProviderDataError) {
         throw error;
       }
-      const message = error instanceof Error ? error.message : String(error);
       if (/timeout|abort/i.test(message)) throw new CollectorCallLimitError("timeout");
       throw error;
     } finally {
