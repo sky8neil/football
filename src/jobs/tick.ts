@@ -1,5 +1,3 @@
-import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
 import { CloudBaseAppRepository } from "../infrastructure/cloudbase-app-repository.js";
 import { createCountingDb, type DbOpCounter } from "../infrastructure/db-op-counter.js";
 import { loadGatewayRuntimeConfig, type GatewayRuntimeConfig } from "../gateway/config.js";
@@ -24,6 +22,8 @@ import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-ta
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 import { createDedupLog } from "./log-dedup.js";
 import { randomUUID } from "node:crypto";
+import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export interface JobsTickHandle {
   application: ApplicationRuntime;
@@ -52,6 +52,7 @@ export interface JobsTickOptions {
   argv?: string[];
   now?: () => Date;
   log?: (entry: Record<string, unknown>) => void;
+  logger?: MainLogger;
   assemble?: (config: GatewayRuntimeConfig) => Promise<JobsTickHandle>;
 }
 
@@ -164,8 +165,8 @@ export function createJobsTickHandle(
     throw new Error("jobs:tick requires FOOTBALL_REPOSITORY_BACKEND=postgres");
   }
   const postgres = config.postgres_repository;
-  const vps = createVpsRuntime({ postgres, env });
-  const periodicInstanceId = randomUUID();
+  const vps = createVpsRuntime({ postgres, env, log });
+  const periodicInstanceId = env.INVOCATION_ID?.trim() || randomUUID();
   const periodicBootId = randomUUID();
   const counted = createCountingDb(vps.db);
   const repo = new CloudBaseAppRepository(
@@ -378,40 +379,173 @@ export async function executeJobsTick(
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
   const env = options.env ?? process.env;
   const argv = options.argv ?? process.argv.slice(2);
-  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
-  const log = options.log ?? dedupLog!;
+  const logger = options.logger;
+  const dedupLog = createDedupLog(options.log ?? (logger !== undefined ? logger.log : stdoutLog));
+  const log = dedupLog;
+  const tickTaskId = randomUUID();
+  const startedAtMs = Date.now();
   const dryRun = hasFlag(argv, "--dry-run");
   const serverNow = (options.now ?? (() => new Date()))();
   let handle: JobsTickHandle | undefined;
+  let result: JobsTickResult = { exitCode: 1 };
+  let failureCode: string | null = null;
+  let mode: TickMode = "all";
+  if (logger !== undefined) {
+    logger.log({ level: "info", event: "periodic_started", task_id: tickTaskId, instance_id: env.INVOCATION_ID?.trim() || tickTaskId });
+    log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "start" });
+  }
   try {
-    const mode = parseTickMode(argv);
+    mode = parseTickMode(argv);
     const config = loadGatewayRuntimeConfig(env);
     handle = options.assemble === undefined
       ? createJobsTickHandle(config, env, log)
       : await options.assemble(config);
     const policy = schedulerPolicy(config, handle.application.providerSources.sync_profile);
     log({ ...policy, mode });
-    return await executeJobsTick(handle, { mode, serverNow, log, dryRun });
+    if (logger !== undefined) {
+      log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "execute", status: mode });
+    }
+    result = await executeJobsTick(handle, { mode, serverNow, log, dryRun });
+    if (logger !== undefined) {
+      log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "complete", status: result.exitCode === 0 ? "ok" : "failed" });
+    }
+    return result;
   } catch (error) {
+    failureCode = typeof error === "object" && error !== null && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "PERIODIC_FAILED";
     log({
+      level: "error",
       event: "jobs_tick_error",
+      task_id: tickTaskId,
+      error_code: failureCode,
       message: error instanceof Error ? error.message : String(error),
     });
-    return { exitCode: 1 };
+    result = { exitCode: 1 };
+    return result;
   } finally {
-    if (handle !== undefined) await handle.close();
-    dedupLog?.flush();
+    let closeFailure: unknown = null;
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch (error) {
+        closeFailure = error;
+      }
+    }
+    dedupLog.flush();
+    if (logger !== undefined) {
+      if (failureCode !== null || closeFailure !== null) {
+        logger.log({
+          level: "error",
+          event: "periodic_failed",
+          task_id: tickTaskId,
+          error_code: failureCode ?? "CLOSE_FAILED",
+          duration_ms: Math.max(0, Date.now() - startedAtMs),
+        });
+      } else {
+        logger.log({
+          level: result.exitCode === 0 ? "info" : "error",
+          event: "periodic_completed",
+          task_id: tickTaskId,
+          exit_code: result.exitCode,
+          duration_ms: Math.max(0, Date.now() - startedAtMs),
+        });
+      }
+      await logger.flush().catch(() => undefined);
+      await logger.close().catch(() => undefined);
+    }
+    if (closeFailure !== null) {
+      throw closeFailure instanceof Error ? closeFailure : new Error("jobs tick close failed");
+    }
   }
 }
 
+export interface JobsTickEntrypoint {
+  start: () => Promise<JobsTickResult>;
+  onceSignal: (signal: NodeJS.Signals, listener: () => void) => void;
+  exit: (code: number) => void;
+  logError: (message: string) => void;
+  shutdownTimeoutMs?: number;
+}
+
+export function runJobsTickEntrypoint(deps: JobsTickEntrypoint): void {
+  let stopRequested = false;
+  let finished = false;
+  let exitStarted = false;
+  let forceTimer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (code: number): void => {
+    if (exitStarted) return;
+    exitStarted = true;
+    if (forceTimer !== undefined) clearTimeout(forceTimer);
+    deps.exit(code);
+  };
+  deps.onceSignal("SIGTERM", () => {
+    if (stopRequested) return;
+    stopRequested = true;
+    const timeoutMs = deps.shutdownTimeoutMs ?? 114_000;
+    forceTimer = setTimeout(() => {
+      if (finished) return;
+      deps.logError("periodic shutdown timed out");
+      finish(1);
+    }, timeoutMs);
+    if (typeof forceTimer.unref === "function") forceTimer.unref();
+  });
+  deps.onceSignal("SIGINT", () => {
+    if (stopRequested) return;
+    stopRequested = true;
+    const timeoutMs = deps.shutdownTimeoutMs ?? 114_000;
+    forceTimer = setTimeout(() => {
+      if (finished) return;
+      deps.logError("periodic shutdown timed out");
+      finish(1);
+    }, timeoutMs);
+    if (typeof forceTimer.unref === "function") forceTimer.unref();
+  });
+  void deps.start().then((result) => {
+    finished = true;
+    finish(result.exitCode);
+  }, (error: unknown) => {
+    finished = true;
+    deps.logError(error instanceof Error ? error.message : String(error));
+    finish(1);
+  });
+}
+
 function isDirectRun(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined) return false;
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
+  try {
+    return isMainModule(import.meta.url);
+  } catch {
+    return false;
+  }
 }
 
 if (isDirectRun()) {
-  void runJobsTick().then((result) => {
-    process.exitCode = result.exitCode;
-  });
+  const env = process.env;
+  let logger: MainLogger | null = null;
+  try {
+    const configured = resolveConfiguredMainLogService("periodic", env);
+    if (configured !== null) {
+      logger = await createMainLogger({ role: "periodic", env });
+    }
+  } catch (error) {
+    process.stderr.write(`${formatMainLogConfigError("periodic", error, env)}\n`);
+    process.exitCode = 1;
+  }
+  if (process.exitCode !== 1) {
+    runJobsTickEntrypoint({
+      start: () => runJobsTick({
+        env,
+        ...(logger === null ? {} : { logger }),
+      }),
+      onceSignal: (signal, listener) => {
+        process.once(signal, listener);
+      },
+      exit: (code) => {
+        process.exit(code);
+      },
+      logError: (message) => {
+        writeSafeStartupFailure("periodic", env, new Error(message), process.stderr, new Date());
+      },
+    });
+  }
 }

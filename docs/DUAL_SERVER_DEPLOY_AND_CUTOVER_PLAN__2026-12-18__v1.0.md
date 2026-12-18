@@ -134,13 +134,12 @@ A 的内存很紧。接口上限 512MB，实时任务 256MB，运维进程 128MB
    - 打开时钟检查和证书检查
    - 接口的数据库连接池调到小于默认的 20，给 2GB 内存留余量
    - 生产配置里不放测试假用户、种子数据、云开发密钥
-3. 安装 systemd，并设置开机自启：
-   - 业务 API
-   - 常驻实时 Worker
-   - 每 15 分钟周期任务定时器
-   - ops 运维进程
-   - 每 15 秒 watchdog 定时器
-   - 统一目标单元可以一起拉起以上五项。旧的每分钟任务定时器保持关闭。云开发旧定时器继续只留在老生产，切流时再停
+   - 预上线写 `FOOTBALL_MAIN_MODE=rehearsal`、固定 `FOOTBALL_BUILD`；不写 `FOOTBALL_LOG_LEVEL`
+3. 安装 systemd 与共享日志，并按预上线规则设置自启：
+   - 业务 API、常驻实时 Worker、每 15 分钟周期任务定时器、ops 运维进程、每 15 秒 watchdog 定时器统一由 `football.target` 的静态 `Wants=` 纳管，子项不再保留独立自启链接；旧的每分钟任务定时器保持关闭并取消自启
+   - `/etc/football/logging.env` 只放 `FOOTBALL_LOG_LEVEL=info`（root:运行组 `0640`），五个单元设置对应 `FOOTBALL_LOG_SERVICE` 和 `LogsDirectory=football/<role>`
+   - 预上线只启用独立 `football-log-cleanup.timer` 并手工执行一次 `dist/ops/log-cleanup.js --scope=main`；`football.target` 与两个业务 timer 保持 disabled+inactive，仅按需单独启动 API/ops
+   - 取消旧独立自启：`systemctl disable --now football-jobs.timer`，并移除 API/worker/ops/两个业务 timer 的历史独立自启链接；云开发旧定时器继续只留在老生产，切流时再停
 4. 安装 A 的 Caddy：
    - 业务域名，白名单只留 B 的实测出口 IP
    - 公网 `/health` 返回 404；管理后台 `/admin/` 指向发布包里的后台静态目录；API 反向代理到本机网关端口
@@ -149,7 +148,7 @@ A 的内存很紧。接口上限 512MB，实时任务 256MB，运维进程 128MB
 5. 启动顺序：迁移完成 → Caddy → API。先做一次任务干跑，确认没有缺配置。干跑通过后，临时把同步联赛收成一个，再开 Worker 和周期定时器，做很小量的真实拉取。看 B 的日志和 A 的入库记录能用同一个请求编号对上，并记下这次额度消耗。A 的日志和配置里没有真实数据源密钥。
 6. 确认 B 中继已随统一入口 `football.target` 运行；若此前未启用统一入口，先备齐 A 就绪地址与令牌，再执行 `systemctl enable --now football.target` 一次启动采集与中继两项。确认 A 能经 B 发到 Telegram，B 自己能发邮件，A 自己也能发邮件。
 7. 管理后台：能登录，能打开“采集与运维”，能看到 A 和 B。C 显示不可用，并有一次隔离告警，这是只上 B 的正常结果。
-8. 上述验收完成后，停掉 A 的 Worker 和周期定时器，直到切流窗口。预上线期间保持关闭。
+8. 上述验收完成后，停掉 A 的 Worker 和周期定时器，直到切流窗口。预上线期间保持关闭，执行 `scripts/main-release-check.mjs --mode=rehearsal` 核对（误启总入口也会失败）；正式接管并核对旧生产停写与正式库后，才把 `FOOTBALL_MAIN_MODE=production` 并 `systemctl enable --now football.target`，再用默认 production 模式发布检查确认。
 
 ### 第 4 步：在演练库上验证备份
 

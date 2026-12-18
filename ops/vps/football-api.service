@@ -9,9 +9,12 @@ PartOf=football.target
 
 [Service]
 Type=simple
+StandardOutput=null
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
+Environment=FOOTBALL_LOG_SERVICE=api
 EnvironmentFile=/home/neilxu/football/shared/football.env
+EnvironmentFile=-/etc/football/logging.env
 Environment=FOOTBALL_PG_APPLICATION_NAME=football-gateway
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/gateway/http.js
 Restart=on-failure
@@ -21,6 +24,6 @@ MemoryMax=512M
 TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target football.target
+LogsDirectory=football/api
+LogsDirectoryMode=0750
+UMask=0027

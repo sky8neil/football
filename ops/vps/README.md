@@ -16,6 +16,8 @@
 
 API 默认监听 `127.0.0.1:8787`（`GATEWAY_LISTEN_HOST` / `GATEWAY_LISTEN_PORT`），可通过可选环境变量 `FOOTBALL_GATEWAY_HOST` 覆盖监听地址（如 Docker 网桥 `172.18.0.1` 供容器化 Caddy 直连，免去 `socat` 桥接），并配合 `FOOTBALL_TRUSTED_PROXIES`（如 `172.18.0.0/16`）采信反代转发头 `X-Real-Ip` / `X-Forwarded-For`。进程不读 `PORT`。SIGTERM 时 `server.close()`，`close` 事件里关闭 PostgreSQL 连接池。
 
+A 的启动模式由 `football.env` 的 `FOOTBALL_MAIN_MODE` 控制：`rehearsal`（预上线示例默认，worker/periodic/watchdog 的 `ExecCondition` 返回 1 跳过任务）或 `production`（正式接管后才可切换）。缺省或非法值一律禁止调度。五个入口仅在 systemd 设置对应 `FOOTBALL_LOG_SERVICE` 时写文件日志；手工 CLI、预演和诊断保持原标准输出与退出码。
+
 CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/cloud-function/runtime.js`（`npm run cloudfunction:build`）。Timer 声明在 `cloudfunctions/api/config.json`：名称 `everyMinuteProviderSync`，cron `0 */10 * * * * *`。
 
 ## 本目录文件
@@ -27,9 +29,13 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 | `football-jobs.timer` | 每分钟（VPS 实时档，`*:*:00`），`Persistent=true`；启用 worker 后可停用 |
 | `football-worker.service` | 常驻实时 worker，`Type=simple`（`Restart=on-failure`，`RestartSec=5`，`MemoryMax=256M`，`FOOTBALL_PG_POOL_MAX=2`） |
 | `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=2`，`MemoryMax=256M`，`NoNewPrivileges=true`，`PrivateTmp=true`） |
-| `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true` |
-| `football.target` | 统一管理单元（`Wants=` + `PartOf=` 纳管 API、worker 与 periodic timer，保持故障隔离） |
-| `football.logrotate` | 落盘日志切割配置（`/var/log/football/*.log`，单文件达 `20M` 或按日切割并带日期后缀） |
+| `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true`，仅随 `football.target` 启动（无独立 `[Install]`） |
+| `football-ops.service` | 运维监控进程，`Type=simple`，`TimeoutStopSec=30`，角色日志 `football/ops` |
+| `football-watchdog.service` / `.timer` | 本机看门狗，15 秒周期，`TimeoutStartSec=12` / `TimeoutStopSec=10`，保留独立邮件兜底；预上线/正式模式由 `main-mode-check.mjs` 控制 |
+| `football-log-cleanup.service` / `.timer` | A 独立小时清理（`--scope=main`），清理五个角色目录 240 小时前归档；仅此 timer 挂 `timers.target` |
+| `logging.env.example` | A 共享日志配置占位，仅 `FOOTBALL_LOG_LEVEL=info`；部署到 `/etc/football/logging.env`，root 持有、运行组可读 `0640` |
+| `football.target` | 唯一业务总入口：静态 `Wants=` 纳管 API、worker、ops、periodic timer、watchdog timer；`PropagatesStopTo=` 只向运行中的两个单次服务传播停止；子项无独立 `[Install]`，单次服务 `Requisite=football.target` + 模式检查 |
+| `football.logrotate` | 仅保留给历史顶层 `/var/log/football/*.log` 的旧规则；新的五个角色目录日志由程序内轮转、压缩和 `football-log-cleanup.timer` 管理，不交给旧 logrotate |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
 | `football.env.example` | VPS EnvironmentFile 占位，无真实凭据 |
 | `cloudbase.env.example` | 云函数环境变量占位，无腾讯云密钥 |
@@ -90,19 +96,55 @@ node scripts/vps-db.mjs --apply
 node scripts/vps-admin.mjs --apply --openid <wechat-openid>
 node dist/jobs/tick.js --dry-run
 
-# 4. 启用 API、常驻实时 worker 与 periodic 定时器
-sudo cp ops/vps/football-api.service ops/vps/football-worker.service ops/vps/football-jobs.* ops/vps/football-periodic.* /etc/systemd/system/
+# 4. 安装共享日志配置与全部 A 单元（预上线示例：FOOTBALL_MAIN_MODE=rehearsal）
+sudo install -o root -g neilxu -m 640 ops/vps/logging.env.example /etc/football/logging.env
+sudo cp ops/vps/football.target ops/vps/football-api.service ops/vps/football-worker.service \
+  ops/vps/football-ops.service ops/vps/football-periodic.service ops/vps/football-periodic.timer \
+  ops/vps/football-watchdog.service ops/vps/football-watchdog.timer \
+  ops/vps/football-log-cleanup.service ops/vps/football-log-cleanup.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl disable --now football-jobs.timer  # 已启用旧实时 timer 时先停用，避免双跑
-sudo systemctl enable --now football-api.service football-worker.service football-periodic.timer
+sudo systemctl disable --now football-jobs.timer  # 停用旧每分钟调度并移除旧独立自启链接
+sudo systemctl disable football-api.service football-worker.service football-ops.service \
+  football-periodic.timer football-watchdog.timer 2>/dev/null || true
+systemd-analyze verify /etc/systemd/system/football.target /etc/systemd/system/football-*.{service,timer}
+# 预上线只启用独立清理；先手工执行一次清理作为初验
+sudo systemctl enable --now football-log-cleanup.timer
+node /home/neilxu/football/current/dist/ops/log-cleanup.js --scope=main
+# 预上线只按需单独启动 API 与 ops；禁止启用或启动 football.target（Worker/periodic/watchdog 保持关闭）
+sudo systemctl start football-api.service football-ops.service
+node /home/neilxu/football/current/scripts/main-release-check.mjs --mode=rehearsal
 ```
 
-worker 异常退出由 systemd 自动拉起。需要回滚到 oneshot 模式时：
+预上线固定使用 `FOOTBALL_MAIN_MODE=rehearsal`，`football.target` 与两个业务 timer 必须 disabled 且 inactive；误启总入口即使未执行任务也会使发布检查失败。演练窗口真实拉取只在隔离演练库临时切换到 `production` 并手动 `start football.target`，结束立即停止、恢复 `rehearsal` 并按需重新启动 API/ops。正式接管核对旧生产停写与正式库对账后，才把模式改为 `production` 并执行 `systemctl enable --now football.target`。worker 异常退出由 systemd 自动拉起。
+
+### A 主业务统一启停、日志与回退（MA-01～MA-06）
+
+|场景|命令/步骤|
+|---|---|
+|预上线检查|`node /home/neilxu/football/current/scripts/main-release-check.mjs --mode=rehearsal`，要求最后一行 `RESULT PASS` 且退出 0；`PENDING` 只允许继续观察，不算最终验收|
+|正式接管检查|确认 `FOOTBALL_MAIN_MODE=production`、`FOOTBALL_BUILD` 非占位后 `node /home/neilxu/football/current/scripts/main-release-check.mjs`（缺省 production）；任一项 FAIL 打印组件原因并非零退出|
+|正式启用|`sudo systemctl enable --now football.target`（唯一业务开机挂载）；`football-log-cleanup.timer` 独立 enabled，不随业务停止|
+|停止|先由运维切维护页，`sudo systemctl stop football.target`；总入口向运行中的 periodic/watchdog 单次服务传播停止，收尾超时按单元保留证据|
+|重启|`sudo systemctl restart football.target`；只允许到期或 Persistent 合法补跑，核对同一业务键仅结算一次|
+|查看状态|`systemctl status football.target football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer football-log-cleanup.timer`；旧 `football-jobs.timer` 必须 inactive+disabled|
+|故障恢复|先看 `main-release-check` 输出的故障单元与日志文件；单组件失败按原策略 `Restart=on-failure`/`OnFailure=football-failure@%n.service` 恢复并复查；总入口 active 但子项失败时发布检查必须 FAIL，修复后重跑。看门狗兜底邮件继续独立工作|
+|切换日志等级|编辑 `/etc/football/logging.env` 中 `FOOTBALL_LOG_LEVEL=debug`（或 `info`，非法值回退 info 并告警一次）；正式 A 重启总入口生效：`sudo systemctl restart football.target`；预上线仅重启已允许进程。不得在 `football.env` 写 `FOOTBALL_LOG_LEVEL`|
+|日志位置与规则|`/var/log/football/{api,worker,ops,periodic,watchdog}/football-<role>_<UTC时间戳>_<6位序号>.log`，每行 JSON，`0640`，目录 `0750`；10 MiB 按字节切分，封存后 gzip，成品按封存时间满 240 小时由独立清理 timer 扫描删除；单个角色一个写入者，隐藏状态文件 `.football-log-state.json` 记录活动文件与待压缩清单|
+|取消旧自启链接|`sudo systemctl disable --now football-jobs.timer`；`sudo systemctl disable football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer 2>/dev/null || true`；核对 `ls -l /etc/systemd/system/multi-user.target.wants/ /etc/systemd/system/timers.target.wants/` 无上述子项残留，只有 `football.target` 与 `football-log-cleanup.timer` 应有自启链接|
+|回退|保持维护并 `sudo systemctl stop football.target`，确认无在途任务；恢复旧发布包、旧 systemd 单元与自启链接、`football.env`/旧日志规则（含 `football.logrotate`）和原 `FOOTBALL_MAIN_MODE`/日志配置；`sudo systemctl daemon-reload` 后按原运行模式启动，保留新旧日志；不需要迁移业务数据库。恢复旧独立自启链接前确认目标 systemd 与旧模板一致|
+
+测试与验收入口：
 
 ```bash
-sudo systemctl disable --now football-worker.service
-sudo systemctl enable --now football-jobs.timer
+npm run typecheck
+npm run build
+npm test
+npm run test:integration
+# 模板/release-check 单测之外的隔离 systemd 主机验收（停机、重启、整机重启、日志边界）需在目标机执行并记录结果；
+# 未在真实隔离机执行的环境项不得以模板字符串检查代替。
 ```
+
+自动化与未验收项清单见 `docs/MAIN_BACKEND_UNIFIED_CONTROL_AND_LOGGING_TEST_REPORT__2026-12-18__v1.0.md`。
 
 ### 独立 Web 管理端（`/admin/`）与一次性登录令牌
 
@@ -146,6 +188,6 @@ npm run cloudbase:deploy
 
 - A 新增 `football-ops.service`（入口 `dist/ops/main.js`，`FOOTBALL_PG_POOL_MAX=3`、`MemoryMax=128M`）和 `football-watchdog.timer`（每 15 秒检查心跳）。
 - A 显式配置 `FOOTBALL_COLLECTOR_MODE=remote`，使用 `COLLECTOR_B_URL`、`COLLECTOR_C_URL` 和分节点 Bearer 凭据；只保存 `FOOTBALL_PROVIDER_KEY_REFS_<SOURCE>`，不保存真实数据源密钥。
-- B/C 模板见 `ops/collector/`：统一入口 `football.target` 纳管 `football-collector.service`（`dist/collector/http.js`，320M）与 `football-relay.service`（`dist/ops/relay.js`，128M），共享 `/etc/football/logging.env`，程序独占日志切分压缩并用 `football-log-cleanup.timer` 清理过期归档；不安装 PG、不运行 sync job。A 的同名 `football.target` 与主机日志策略保持不变。
+- B/C 模板见 `ops/collector/`：统一入口 `football.target` 纳管 `football-collector.service`（`dist/collector/http.js`，320M）与 `football-relay.service`（`dist/ops/relay.js`，128M），共享 `/etc/football/logging.env`，程序独占日志切分压缩并用 `football-log-cleanup.timer` 清理过期归档；不安装 PG、不运行 sync job。A 的同名 `football.target` 现同样作为唯一业务入口，日志使用 `ops/vps` 的五角色目录与 `--scope=main` 独立清理，B 的清理范围保持 collector/relay 不变。
 - Caddy 新增 `/internal/v1/business-ready` 仅允许 B/C 固定出口 IP，应用内再校验按节点分配的 Bearer 凭据。
 - 备份模板与恢复手册见 `ops/backup/README.md`；部署顺序与回滚见 `docs/DUAL_COLLECTOR_DEPLOY_RUNBOOK__v1.0.md`。

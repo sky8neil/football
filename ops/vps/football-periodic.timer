@@ -7,6 +7,3 @@ OnCalendar=*-*-* *:01/15:00
 Persistent=true
 AccuracySec=10s
 Unit=football-periodic.service
-
-[Install]
-WantedBy=timers.target football.target

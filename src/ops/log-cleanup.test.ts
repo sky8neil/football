@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { main, runLogCleanup } from "./log-cleanup.js";
+import { MAIN_LOG_CLEANUP_ROOTS, main, parseLogCleanupScope, runLogCleanup } from "./log-cleanup.js";
+import { LOG_SERVICE_DIR } from "../shared/service-logging.js";
 
 const DIRS: string[] = [];
 function tempDir(): string {
@@ -45,6 +46,7 @@ describe("log cleanup CLI", () => {
       level: "error",
       service: "football-relay",
       event: "log_cleanup_error",
+      dir: badRoot,
     });
   });
 
@@ -69,5 +71,28 @@ describe("log cleanup CLI", () => {
   it("rejects unexpected CLI arguments in unit mode without touching dist", async () => {
     const dir = tempDir();
     await expect(main(["--bogus"], { roots: [{ service: "collector", dir }] })).rejects.toThrow("unexpected arguments: --bogus");
+  });
+
+  it("supports explicit --scope=main for A five role directories and rejects unknown scopes", async () => {
+    expect(parseLogCleanupScope([])).toBe("collector_relay");
+    expect(parseLogCleanupScope(["--scope=main"])).toBe("main");
+    expect(() => parseLogCleanupScope(["--scope=all"])).toThrow("unexpected arguments");
+    expect(() => parseLogCleanupScope(["--scope=main", "extra"])).toThrow("unexpected arguments");
+    expect(MAIN_LOG_CLEANUP_ROOTS).toEqual([
+      { service: "api", dir: LOG_SERVICE_DIR.api },
+      { service: "worker", dir: LOG_SERVICE_DIR.worker },
+      { service: "ops", dir: LOG_SERVICE_DIR.ops },
+      { service: "periodic", dir: LOG_SERVICE_DIR.periodic },
+      { service: "watchdog", dir: LOG_SERVICE_DIR.watchdog },
+    ]);
+    const dir = tempDir();
+    const chunks: string[] = [];
+    const code = await main(["--scope=main"], {
+      roots: [{ service: "api", dir }],
+      now: new Date("2026-12-28T08:30:45.123Z"),
+      stderr: { write: (chunk) => chunks.push(chunk) },
+    });
+    expect(code).toBe(0);
+    expect(chunks).toEqual([]);
   });
 });

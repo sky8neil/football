@@ -3,17 +3,21 @@ StartLimitIntervalSec=300
 StartLimitBurst=3
 OnFailure=football-failure@%n.service
 Description=Football resident jobs worker (VPS realtime profile)
-After=network-online.target
+After=network-online.target football.target
 Wants=network-online.target
 PartOf=football.target
 
 [Service]
 Type=simple
+StandardOutput=null
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
+Environment=FOOTBALL_LOG_SERVICE=worker
 EnvironmentFile=/home/neilxu/football/shared/football.env
+EnvironmentFile=-/etc/football/logging.env
 Environment=FOOTBALL_PG_POOL_MAX=2
 Environment=FOOTBALL_PG_APPLICATION_NAME=football-worker
+ExecCondition=/usr/bin/node /home/neilxu/football/current/scripts/main-mode-check.mjs
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/worker.js
 TimeoutStopSec=20
 Restart=on-failure
@@ -21,6 +25,6 @@ RestartSec=5
 MemoryMax=256M
 NoNewPrivileges=true
 PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target football.target
+LogsDirectory=football/worker
+LogsDirectoryMode=0750
+UMask=0027

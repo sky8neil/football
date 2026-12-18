@@ -1,7 +1,7 @@
 import { constants, createWriteStream, realpathSync, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -21,18 +21,31 @@ export function isMainModule(metaUrl: string, argv1: string | undefined = proces
   return modulePath === entryPath;
 }
 
-export type LogServiceKey = "collector" | "relay";
+export const LOG_SERVICE_KEYS = ["collector", "relay", "api", "worker", "ops", "periodic", "watchdog"] as const;
+export type LogServiceKey = (typeof LOG_SERVICE_KEYS)[number];
+export type MainLogServiceKey = "api" | "worker" | "ops" | "periodic" | "watchdog";
+export const MAIN_LOG_SERVICE_KEYS: readonly MainLogServiceKey[] = ["api", "worker", "ops", "periodic", "watchdog"];
 export type LogMode = "info" | "debug";
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 export const LOG_SERVICE_PREFIX: Readonly<Record<LogServiceKey, string>> = {
   collector: "football-collector",
   relay: "football-relay",
+  api: "football-api",
+  worker: "football-worker",
+  ops: "football-ops",
+  periodic: "football-periodic",
+  watchdog: "football-watchdog",
 };
 
 export const LOG_SERVICE_DIR: Readonly<Record<LogServiceKey, string>> = {
   collector: "/var/log/football/collector",
   relay: "/var/log/football/relay",
+  api: "/var/log/football/api",
+  worker: "/var/log/football/worker",
+  ops: "/var/log/football/ops",
+  periodic: "/var/log/football/periodic",
+  watchdog: "/var/log/football/watchdog",
 };
 
 export const LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -51,10 +64,24 @@ const LEVEL_PRIORITY: Readonly<Record<LogLevel, number>> = {
 };
 
 const TIMESTAMP_RE = /^(\d{8})T(\d{9})Z$/;
-const ACTIVE_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})\.log$/;
-const PENDING_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log$/;
-const ARCHIVE_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log\.gz$/;
-const ARCHIVE_TEMP_FILE_RE = /^\.(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log\.gz\.([1-9]\d*)\.([0-9a-f]{8})\.tmp$/;
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+const LOG_PREFIX_ALTERNATION = [...new Set(Object.values(LOG_SERVICE_PREFIX))]
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegExp)
+  .join("|");
+const ACTIVE_FILE_RE = new RegExp(`^(${LOG_PREFIX_ALTERNATION})_(\\d{8}T\\d{9}Z)_(\\d{6})\\.log$`);
+const PENDING_FILE_RE = new RegExp(`^(${LOG_PREFIX_ALTERNATION})_(\\d{8}T\\d{9}Z)_(\\d{6})_end-(\\d{8}T\\d{9}Z)\\.log$`);
+const ARCHIVE_FILE_RE = new RegExp(`^(${LOG_PREFIX_ALTERNATION})_(\\d{8}T\\d{9}Z)_(\\d{6})_end-(\\d{8}T\\d{9}Z)\\.log\\.gz$`);
+const ARCHIVE_TEMP_FILE_RE = new RegExp(`^\\.(${LOG_PREFIX_ALTERNATION})_(\\d{8}T\\d{9}Z)_(\\d{6})_end-(\\d{8}T\\d{9}Z)\\.log\\.gz\\.([1-9]\\d*)\\.([0-9a-f]{8})\\.tmp$`);
+
+export function isLogServiceKey(value: unknown): value is LogServiceKey {
+  return typeof value === "string" && (LOG_SERVICE_KEYS as readonly string[]).includes(value);
+}
+export function isMainLogServiceKey(value: unknown): value is MainLogServiceKey {
+  return typeof value === "string" && (MAIN_LOG_SERVICE_KEYS as readonly string[]).includes(value);
+}
 
 export interface ParsedArchiveTempFilename {
   prefix: string;
@@ -124,6 +151,9 @@ const ERROR_EVENTS = new Set([
   "remote_response_observe_failed",
   "collector_finish_ledger_failed",
   "provider_source_month_exhausted",
+  "periodic_failed",
+  "log_state_failed",
+  "main_release_check_error",
 ]);
 
 const WARN_EVENTS = new Set([
@@ -147,6 +177,13 @@ const WARN_EVENTS = new Set([
   "DIAG_PROVIDER_KEY_INVALID",
   "DIAG_PROVIDER_NO_DATA",
   "DIAG_PROVIDER_QUOTA",
+  "watchdog_stale",
+  "worker_shutdown_timeout",
+  "ops_shutdown_timeout",
+  "api_shutdown_timeout",
+  "periodic_shutdown_timeout",
+  "watchdog_shutdown_timeout",
+  "logging_level_missing",
 ]);
 
 const DEBUG_EVENTS = new Set([
@@ -161,6 +198,11 @@ const DEBUG_EVENTS = new Set([
   "provider_comparison_skipped",
   "relay_probe",
   "log_archived",
+  "api_request_stage",
+  "worker_schedule_decision",
+  "ops_probe_summary",
+  "periodic_task_stage",
+  "watchdog_checked",
 ]);
 
 const ALLOWED_FIELDS = new Set([
@@ -275,6 +317,80 @@ const ALLOWED_FIELDS = new Set([
   "recovered",
   "at",
   "observed_at",
+  "task_id",
+  "instance_id",
+  "dropped_count",
+  "dropped_info",
+  "dropped_warn",
+  "dropped_error",
+  "checked",
+  "noted",
+  "stale",
+  "recovered_count",
+  "loop",
+  "epoch",
+  "from",
+  "to",
+  "mode",
+  "worked",
+  "db_ops",
+  "next_wake_in_ms",
+  "next_wake_at",
+  "tick_started_at",
+  "deploy_target",
+  "sync_profile",
+  "tick_minutes",
+  "live_match_configured_minutes",
+  "live_match_effective_minutes",
+  "degraded_to_tick",
+  "note",
+  "outcome",
+  "ran",
+  "failed",
+  "task",
+  "dry_run",
+  "server_now",
+  "wired_periodic_tasks",
+  "unwired_periodic_tasks",
+  "settlement_orchestration_tasks",
+  "fifteen_items_complete",
+  "settlement_todo_count",
+  "due_match_poll_errors",
+  "due_match_recheck_errors",
+  "due_match_second_confirm_errors",
+  "failure",
+  "roles",
+  "pending",
+  "completed",
+  "recovered_alerts",
+  "new_alerts",
+  "offline",
+  "online",
+  "last_summary_at",
+  "next_summary_at",
+  "ports",
+  "connections",
+  "pid",
+  "version",
+  "sources",
+  "provider_requests",
+  "providers",
+  "targets",
+  "target_count",
+  "checked_count",
+  "stale_count",
+  "noted_count",
+  "missing_count",
+  "summary",
+  "fallback_email_sent",
+  "expected_seq",
+  "actual_bytes",
+  "original_bytes",
+  "quarantined",
+  "run_id",
+  "roles",
+  "failed_roles",
+  "unknown_fields",
 ]);
 
 const PROTECTED_FIELDS = new Set([
@@ -347,7 +463,7 @@ function collectEnvSecrets(env: Record<string, string | undefined>): string[] {
   for (const [key, value] of Object.entries(env)) {
     if (typeof value !== "string" || value.length < 4) continue;
     if (/KEY_REF/i.test(key) || /LOG_LEVEL/i.test(key)) continue;
-    if (/(TOKEN|SECRET|PASSWORD|PASS$|_PASS|API_KEY|PROVIDER_KEY)/i.test(key)) {
+    if (/(TOKEN|SECRET|PASSWORD|PASS$|_PASS|API_KEY|PROVIDER_KEY|DATABASE_URL|CONNECTION_STRING)/i.test(key)) {
       secrets.add(value);
       const trimmed = value.trim();
       if (trimmed.length >= 4) secrets.add(trimmed);
@@ -369,7 +485,9 @@ function redactString(value: string, secrets: readonly string[], maxLength: numb
       return "[URL_REDACTED]";
     }
   });
-  out = out.replace(/\b(Bearer|Token)\s+[A-Za-z0-9._~+\-/=]+/gi, "$1 [REDACTED]");
+  out = out.replace(/\b(postgres(?:ql)?:\/\/)[^\s"'<>]+/gi, "$1[REDACTED]");
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+\-/=]+/gi, "Bearer [REDACTED]");
+  out = out.replace(/\bToken\s+[A-Za-z0-9._~+\-/=]+/gi, "Token [REDACTED]");
   out = out.replace(/\bbot\d+:[A-Za-z0-9_-]+\b/gi, "bot[REDACTED]");
   out = out.replace(
     /("?(?:token|secret|password|pass|api[_-]?key|authorization|cookie|session)[^"=:\s]*"?\s*[:=]\s*"?)([^"\s,;}]+)/gi,
@@ -699,6 +817,9 @@ export interface ServiceLoggerStats {
   dropped_total: number;
   dropped_debug: number;
   dropped_other: number;
+  dropped_info: number;
+  dropped_warn: number;
+  dropped_error: number;
   dropped_bytes: number;
   archived_total: number;
   archive_failures_total: number;
@@ -722,6 +843,9 @@ export interface ServiceLoggerOptions {
   stderr?: { write(chunk: string): unknown };
   compressionBackoffMs?: number;
   stderrIntervalMs?: number;
+  stateFile?: string;
+  inlineCleanup?: boolean;
+  warnMissingLevel?: boolean;
 }
 
 export interface ServiceLogger {
@@ -732,6 +856,20 @@ export interface ServiceLogger {
   flush(): Promise<void>;
   close(): Promise<void>;
   getStats(): ServiceLoggerStats;
+}
+
+interface PendingLogStateEntry {
+  name: string;
+  attempts: number;
+  next_retry_at_ms: number;
+}
+
+interface ServiceLogState {
+  version: 1;
+  status: "clean" | "dirty";
+  active: string | null;
+  pending: PendingLogStateEntry[];
+  updated_at: string;
 }
 
 class FileServiceLogger implements ServiceLogger {
@@ -751,7 +889,13 @@ class FileServiceLogger implements ServiceLogger {
   private readonly node: string;
   private readonly build: string;
   private readonly invalidLevelRaw: string | null;
+  private readonly missingLevelWarn: boolean;
   private readonly prefix: string;
+  private readonly roleStateFile: string | null;
+  private readonly inlineCleanup: boolean;
+  private readonly knownPendingNames = new Set<string>();
+  private stateWriteChain: Promise<void> = Promise.resolve();
+  private lastStateSignature: string | null = null;
 
   private activeHandle: FileHandle | null = null;
   private activePath: string | null = null;
@@ -766,10 +910,16 @@ class FileServiceLogger implements ServiceLogger {
   private droppedTotal = 0;
   private droppedDebug = 0;
   private droppedOther = 0;
+  private droppedInfo = 0;
+  private droppedWarn = 0;
+  private droppedError = 0;
   private droppedBytes = 0;
   private unreportedDropTotal = 0;
   private unreportedDropDebug = 0;
   private unreportedDropOther = 0;
+  private unreportedDropInfo = 0;
+  private unreportedDropWarn = 0;
+  private unreportedDropError = 0;
   private unreportedDropBytes = 0;
   private gapReportPending = false;
   private lastStderrAt = -Infinity;
@@ -804,6 +954,8 @@ class FileServiceLogger implements ServiceLogger {
     const parsedMode = options.mode === undefined ? parseLogMode(env) : { mode: options.mode, invalidRaw: null };
     this.mode = parsedMode.mode;
     this.invalidLevelRaw = parsedMode.invalidRaw;
+    const rawLevel = typeof env.FOOTBALL_LOG_LEVEL === "string" ? env.FOOTBALL_LOG_LEVEL.trim() : "";
+    this.missingLevelWarn = options.warnMissingLevel === true && options.mode === undefined && rawLevel.length === 0;
     this.node = options.node?.trim() || env.NODE_ID?.trim() || env.COLLECTOR_NODE_ID?.trim() || "unknown";
     this.build = options.build?.trim() || env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev";
     this.maxBytes = options.maxBytes ?? LOG_MAX_BYTES;
@@ -815,6 +967,8 @@ class FileServiceLogger implements ServiceLogger {
     this.stderr = options.stderr ?? process.stderr;
     this.compressionBackoffMs = options.compressionBackoffMs ?? 1000;
     this.stderrIntervalMs = options.stderrIntervalMs ?? 10_000;
+    this.roleStateFile = options.stateFile ?? null;
+    this.inlineCleanup = options.inlineCleanup ?? true;
   }
 
   async init(): Promise<void> {
@@ -831,11 +985,19 @@ class FileServiceLogger implements ServiceLogger {
       return;
     }
     try {
-      await this.recoverPendingOnStartup();
-      await this.openOrResumeActive(false);
+      const fastState = this.roleStateFile === null ? null : await this.tryLoadCleanState();
+      if (fastState !== null) {
+        await this.fastRecoverFromState(fastState);
+      } else {
+        await this.recoverPendingOnStartup();
+        await this.openOrResumeActive(false);
+        await this.persistState("clean");
+      }
       this.startupRecoveryDone = true;
-      const cleanupError = await this.runCleanupDuringStartup();
-      if (cleanupError !== null) this.cleanupErrors.push({ error: cleanupError });
+      if (this.inlineCleanup) {
+        const cleanupError = await this.runCleanupDuringStartup();
+        if (cleanupError !== null) this.cleanupErrors.push({ error: cleanupError });
+      }
     } catch (error) {
       this.warningsToEmit.push({
         level: "error",
@@ -853,6 +1015,8 @@ class FileServiceLogger implements ServiceLogger {
     this.ready = true;
     if (this.invalidLevelRaw !== null) {
       this.log({ level: "warn", event: "logging_level_invalid", configured: this.invalidLevelRaw });
+    } else if (this.missingLevelWarn) {
+      this.log({ level: "warn", event: "logging_level_missing", reason: "missing" });
     }
     for (const warning of this.warningsToEmit) this.log(warning);
     this.warningsToEmit.length = 0;
@@ -910,6 +1074,7 @@ class FileServiceLogger implements ServiceLogger {
     if (this.compressionRunning !== null) {
       await this.compressionRunning.catch(() => undefined);
     }
+    await this.persistState("clean");
     if (this.activeHandle !== null) {
       const handle = this.activeHandle;
       this.activeHandle = null;
@@ -928,11 +1093,190 @@ class FileServiceLogger implements ServiceLogger {
       dropped_total: this.droppedTotal,
       dropped_debug: this.droppedDebug,
       dropped_other: this.droppedOther,
+      dropped_info: this.droppedInfo,
+      dropped_warn: this.droppedWarn,
+      dropped_error: this.droppedError,
       dropped_bytes: this.droppedBytes,
       archived_total: this.archivedTotal,
       archive_failures_total: this.archiveFailuresTotal,
       write_failures_total: this.writeFailures,
     };
+  }
+
+  private isOwnActiveName(name: string): boolean {
+    if (!name || name.includes("/") || name.includes("\\") || basename(name) !== name) return false;
+    const match = ACTIVE_FILE_RE.exec(name);
+    return match !== null
+      && match[1] === this.prefix
+      && parseCompactLogTimestamp(match[2]!) !== null;
+  }
+
+  private isOwnPendingName(name: string): boolean {
+    if (!name || name.includes("/") || name.includes("\\") || basename(name) !== name) return false;
+    const match = PENDING_FILE_RE.exec(name);
+    return match !== null
+      && match[1] === this.prefix
+      && parseCompactLogTimestamp(match[2]!) !== null
+      && parseCompactLogTimestamp(match[4]!) !== null;
+  }
+
+  private parseLogState(raw: string): ServiceLogState | null {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (record.version !== 1) return null;
+    if (record.status !== "clean" && record.status !== "dirty") return null;
+    const active = record.active === null ? null : typeof record.active === "string" && this.isOwnActiveName(record.active) ? record.active : undefined;
+    if (active === undefined) return null;
+    if (!Array.isArray(record.pending)) return null;
+    const pending: PendingLogStateEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of record.pending) {
+      if (typeof item !== "object" || item === null) return null;
+      const row = item as Record<string, unknown>;
+      if (typeof row.name !== "string" || !this.isOwnPendingName(row.name) || seen.has(row.name)) return null;
+      if (typeof row.attempts !== "number" || !Number.isSafeInteger(row.attempts) || row.attempts < 0) return null;
+      if (typeof row.next_retry_at_ms !== "number" || !Number.isFinite(row.next_retry_at_ms) || row.next_retry_at_ms < 0) return null;
+      seen.add(row.name);
+      pending.push({ name: row.name, attempts: row.attempts, next_retry_at_ms: row.next_retry_at_ms });
+    }
+    const updatedAt = typeof record.updated_at === "string" ? record.updated_at : new Date(0).toISOString();
+    return { version: 1, status: record.status, active, pending, updated_at: updatedAt };
+  }
+
+  private async tryLoadCleanState(): Promise<ServiceLogState | null> {
+    if (this.roleStateFile === null) return null;
+    let raw: string;
+    try {
+      raw = await readFile(this.roleStateFile, "utf8");
+    } catch {
+      return null;
+    }
+    const state = this.parseLogState(raw);
+    if (state === null || state.status !== "clean") return null;
+    this.lastStateSignature = JSON.stringify({
+      status: "clean",
+      active: state.active,
+      pending: [...state.pending].sort((a, b) => a.name.localeCompare(b.name)),
+    });
+    return state;
+  }
+
+  private async fastRecoverFromState(state: ServiceLogState): Promise<void> {
+    for (const entry of state.pending) {
+      const sourcePath = join(this.dir, entry.name);
+      this.knownPendingNames.add(entry.name);
+      if (!this.compressionRetryState.has(sourcePath)) {
+        this.compressionRetryState.set(sourcePath, {
+          attempts: entry.attempts,
+          nextRetryAtMs: entry.next_retry_at_ms,
+        });
+      }
+      try {
+        await lstat(sourcePath);
+        this.queueCompression(sourcePath);
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+          this.knownPendingNames.delete(entry.name);
+          this.compressionRetryState.delete(sourcePath);
+        } else {
+          this.queueCompression(sourcePath);
+        }
+      }
+    }
+    if (state.active !== null) {
+      const activePath = join(this.dir, state.active);
+      try {
+        const info = await lstat(activePath);
+        if (!info.isSymbolicLink() && info.isFile()) {
+          const prepared = await this.prepareActiveFile(activePath);
+          if (prepared.status === "ready") {
+            if (prepared.bytes >= this.maxBytes) {
+              await this.persistState("dirty");
+              await this.sealSpecificActive(activePath);
+            } else if (prepared.bytes > 0 || prepared.bytes === 0) {
+              const opened = await openRegularFileNoFollow(activePath, "readwrite");
+              try {
+                await opened.handle.chmod(LOG_FILE_MODE);
+              } catch {
+                // best-effort
+              }
+              this.activeHandle = opened.handle;
+              this.activePath = activePath;
+              this.activeBytes = prepared.bytes;
+            }
+          }
+        }
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error;
+      }
+    }
+    await this.persistState("clean");
+  }
+
+  private buildStateObject(status: "clean" | "dirty"): ServiceLogState {
+    const pending = [...this.knownPendingNames]
+      .map((name) => {
+        const retry = this.compressionRetryState.get(join(this.dir, name));
+        return {
+          name,
+          attempts: retry?.attempts ?? 0,
+          next_retry_at_ms: retry?.nextRetryAtMs ?? 0,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const active = status === "clean" && this.activePath !== null && this.isOwnActiveName(basename(this.activePath))
+      ? basename(this.activePath)
+      : null;
+    return {
+      version: 1,
+      status,
+      active,
+      pending,
+      updated_at: this.now().toISOString(),
+    };
+  }
+
+  private persistState(status: "clean" | "dirty"): Promise<void> {
+    if (this.roleStateFile === null) return Promise.resolve();
+    const stateFile = this.roleStateFile;
+    this.stateWriteChain = this.stateWriteChain.then(async () => {
+      const state = this.buildStateObject(status);
+      const signature = JSON.stringify({ status: state.status, active: state.active, pending: state.pending });
+      if (this.lastStateSignature === signature) return;
+      const dir = dirname(stateFile);
+      await mkdir(dir, { recursive: true, mode: LOG_DIR_MODE });
+      const tempPath = join(dir, `.${basename(stateFile)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+      let handle: FileHandle | null = null;
+      try {
+        handle = await open(tempPath, "wx", LOG_FILE_MODE);
+        const buffer = Buffer.from(JSON.stringify(state), "utf8");
+        await writeAll(handle, buffer, 0);
+        await handle.sync();
+        await handle.close();
+        handle = null;
+        await chmod(tempPath, LOG_FILE_MODE).catch(() => undefined);
+        await rename(tempPath, stateFile);
+        this.lastStateSignature = signature;
+      } catch (error) {
+        if (handle !== null) await handle.close().catch(() => undefined);
+        await unlink(tempPath).catch(() => undefined);
+        throw error;
+      }
+    }).catch((error) => {
+      this.emitStderr({
+        level: "error",
+        event: "log_state_failed",
+        message: error instanceof Error ? error.message : String(error),
+        error_code: errorCode(error),
+      }, false, 60_000);
+    });
+    return this.stateWriteChain;
   }
 
   private async ensureDir(): Promise<void> {
@@ -944,13 +1288,13 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
-  private emitStderr(entry: Record<string, unknown>, force = false): void {
+  private emitStderr(entry: Record<string, unknown>, force = false, intervalMs = this.stderrIntervalMs): void {
     const now = this.now();
     const nowMs = now.getTime();
     const record = makeRecord(this.service, this.node, this.build, entry, now, this.secrets);
     const key = String(record.event);
-    if (!force && nowMs - this.lastStderrAt < this.stderrIntervalMs && key === this.lastStderrKey) return;
-    if (!force && nowMs - this.lastStderrAt < this.stderrIntervalMs) return;
+    if (!force && nowMs - this.lastStderrAt < intervalMs && key === this.lastStderrKey) return;
+    if (!force && nowMs - this.lastStderrAt < intervalMs) return;
     this.lastStderrAt = nowMs;
     this.lastStderrKey = key;
     try {
@@ -994,18 +1338,30 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
+  private countDroppedLevel(level: LogLevel, unreported: boolean): void {
+    if (level === "debug") {
+      this.droppedDebug += 1;
+      if (unreported) this.unreportedDropDebug += 1;
+    } else {
+      this.droppedOther += 1;
+      if (level === "info") this.droppedInfo += 1;
+      else if (level === "warn") this.droppedWarn += 1;
+      else this.droppedError += 1;
+      if (unreported) {
+        this.unreportedDropOther += 1;
+        if (level === "info") this.unreportedDropInfo += 1;
+        else if (level === "warn") this.unreportedDropWarn += 1;
+        else this.unreportedDropError += 1;
+      }
+    }
+  }
+
   private recordDrop(item: QueuedRecord): void {
     this.droppedTotal += 1;
     this.unreportedDropTotal += 1;
     this.droppedBytes += item.bytes;
     this.unreportedDropBytes += item.bytes;
-    if (item.level === "debug") {
-      this.droppedDebug += 1;
-      this.unreportedDropDebug += 1;
-    } else {
-      this.droppedOther += 1;
-      this.unreportedDropOther += 1;
-    }
+    this.countDroppedLevel(item.level, true);
     this.gapReportPending = true;
     this.emitStderr({
       level: "warn",
@@ -1013,6 +1369,9 @@ class FileServiceLogger implements ServiceLogger {
       dropped_total: this.droppedTotal,
       dropped_debug: this.droppedDebug,
       dropped_other: this.droppedOther,
+      dropped_info: this.droppedInfo,
+      dropped_warn: this.droppedWarn,
+      dropped_error: this.droppedError,
       dropped_bytes: this.droppedBytes,
       queue_bytes: this.queueBytes,
       queue_records: this.queue.length,
@@ -1029,6 +1388,9 @@ class FileServiceLogger implements ServiceLogger {
       dropped_total: this.unreportedDropTotal,
       dropped_debug: this.unreportedDropDebug,
       dropped_other: this.unreportedDropOther,
+      dropped_info: this.unreportedDropInfo,
+      dropped_warn: this.unreportedDropWarn,
+      dropped_error: this.unreportedDropError,
       dropped_bytes: this.unreportedDropBytes,
       queue_bytes: this.queueBytes,
       queue_records: this.queue.length,
@@ -1036,6 +1398,9 @@ class FileServiceLogger implements ServiceLogger {
     this.unreportedDropTotal = 0;
     this.unreportedDropDebug = 0;
     this.unreportedDropOther = 0;
+    this.unreportedDropInfo = 0;
+    this.unreportedDropWarn = 0;
+    this.unreportedDropError = 0;
     this.unreportedDropBytes = 0;
     const normalized = makeRecord(this.service, this.node, this.build, record, this.now(), this.secrets);
     const line = fitRecordLine(normalized, this.maxRecordBytes);
@@ -1075,6 +1440,13 @@ class FileServiceLogger implements ServiceLogger {
             level: "info",
             event: "log_write_recovered",
             write_failures: this.writeFailures,
+            dropped_total: this.unreportedDropTotal,
+            dropped_debug: this.unreportedDropDebug,
+            dropped_other: this.unreportedDropOther,
+            dropped_info: this.unreportedDropInfo,
+            dropped_warn: this.unreportedDropWarn,
+            dropped_error: this.unreportedDropError,
+            dropped_bytes: this.unreportedDropBytes,
           }, this.now(), this.secrets);
           const line = fitRecordLine(record, this.maxRecordBytes);
           const bytes = Buffer.byteLength(line, "utf8") + 1;
@@ -1096,17 +1468,12 @@ class FileServiceLogger implements ServiceLogger {
     this.unreportedDropTotal += 1;
     this.droppedBytes += item.bytes;
     this.unreportedDropBytes += item.bytes;
-    if (item.level === "debug") {
-      this.droppedDebug += 1;
-      this.unreportedDropDebug += 1;
-    } else {
-      this.droppedOther += 1;
-      this.unreportedDropOther += 1;
-    }
+    this.countDroppedLevel(item.level, true);
     this.gapReportPending = true;
   }
 
   private handleWriteFailure(error: unknown): void {
+    const firstFailure = !this.writeFailureActive;
     this.writeFailures += 1;
     this.writeFailureActive = true;
     const nowMs = this.now().getTime();
@@ -1120,10 +1487,13 @@ class FileServiceLogger implements ServiceLogger {
       dropped_total: this.droppedTotal,
       dropped_debug: this.droppedDebug,
       dropped_other: this.droppedOther,
+      dropped_info: this.droppedInfo,
+      dropped_warn: this.droppedWarn,
+      dropped_error: this.droppedError,
       dropped_bytes: this.droppedBytes,
       queue_bytes: this.queueBytes,
       queue_records: this.queue.length,
-    });
+    }, firstFailure, 60_000);
   }
 
   private async resetActiveAfterFailure(): Promise<void> {
@@ -1206,6 +1576,7 @@ class FileServiceLogger implements ServiceLogger {
         parseCompactLogTimestamp(pendingMatch[4]!) !== null
       ) {
         pending.set(name, join(this.dir, name));
+        this.knownPendingNames.add(name);
         continue;
       }
       const archiveMatch = ARCHIVE_FILE_RE.exec(name);
@@ -1434,6 +1805,7 @@ class FileServiceLogger implements ServiceLogger {
   }
 
   private async openNewActive(): Promise<void> {
+    await this.persistState("dirty");
     const created = compactLogTimestamp(this.now());
     let names: string[] = [];
     try {
@@ -1462,6 +1834,7 @@ class FileServiceLogger implements ServiceLogger {
         this.activeHandle = handle;
         this.activePath = path;
         this.activeBytes = 0;
+        await this.persistState("clean");
         return;
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
@@ -1491,6 +1864,7 @@ class FileServiceLogger implements ServiceLogger {
       return;
     }
     const pendingPath = path.replace(/\.log$/, `_end-${compactLogTimestamp(this.now())}.log`);
+    await this.persistState("dirty");
     try {
       await rename(path, pendingPath);
     } catch (error) {
@@ -1500,9 +1874,12 @@ class FileServiceLogger implements ServiceLogger {
         this.activePath = path;
         this.activeBytes = bytes;
       }
+      await this.persistState("clean");
       throw error;
     }
+    this.knownPendingNames.add(basename(pendingPath));
     this.queueCompression(pendingPath);
+    await this.persistState("clean");
   }
 
   private async sealSpecificActive(path: string): Promise<void> {
@@ -1516,12 +1893,16 @@ class FileServiceLogger implements ServiceLogger {
       return;
     }
     const pendingPath = path.replace(/\.log$/, `_end-${compactLogTimestamp(this.now())}.log`);
+    await this.persistState("dirty");
     await rename(path, pendingPath);
+    this.knownPendingNames.add(basename(pendingPath));
     this.queueCompression(pendingPath);
+    await this.persistState("clean");
   }
 
   private queueCompression(sourcePath: string): void {
     if (this.closing || this.skippedArchivePaths.has(sourcePath)) return;
+    if (this.isOwnPendingName(basename(sourcePath))) this.knownPendingNames.add(basename(sourcePath));
     if (!this.compressionQueue.includes(sourcePath)) this.compressionQueue.push(sourcePath);
     if (this.ready) this.scheduleCompression();
   }
@@ -1578,6 +1959,7 @@ class FileServiceLogger implements ServiceLogger {
   private emitSkippedArchiveAlert(filePath: string, reason: string, duringStartup: boolean): void {
     this.skippedArchivePaths.add(filePath);
     this.compressionRetryState.delete(filePath);
+    if (this.isOwnPendingName(basename(filePath))) this.knownPendingNames.delete(basename(filePath));
     const nowMs = this.now().getTime();
     if (nowMs - this.lastSkipWarningAt < 60_000) return;
     this.lastSkipWarningAt = nowMs;
@@ -1714,8 +2096,9 @@ class FileServiceLogger implements ServiceLogger {
         return "backoff";
       }
       this.compressionRetryState.delete(sourcePath);
+      this.knownPendingNames.delete(basename(sourcePath));
       this.archivedTotal += 1;
-      if (!duringStartup) await this.cleanupAfterArchive();
+      if (!duringStartup && this.inlineCleanup) await this.cleanupAfterArchive();
       return "resolved";
     }
     if (outcome.status === "read_error") {
@@ -1769,7 +2152,11 @@ class FileServiceLogger implements ServiceLogger {
   }
 
   private async runNextCompression(sourcePath: string): Promise<void> {
-    if (this.skippedArchivePaths.has(sourcePath)) return;
+    if (this.skippedArchivePaths.has(sourcePath)) {
+      this.knownPendingNames.delete(basename(sourcePath));
+      await this.persistState("clean");
+      return;
+    }
     const archivePath = `${sourcePath}.gz`;
     let opened: { handle: FileHandle; lstatInfo: Stats; fdStat: Stats };
     try {
@@ -1777,23 +2164,32 @@ class FileServiceLogger implements ServiceLogger {
     } catch (error) {
       if (errorCode(error) === "ENOENT") {
         this.compressionRetryState.delete(sourcePath);
+        this.knownPendingNames.delete(basename(sourcePath));
+        await this.persistState("clean");
         return;
       }
       if (isNonRegularError(error)) {
         this.emitSkippedArchiveAlert(sourcePath, "non_regular_source", false);
+        await this.persistState("clean");
         return;
       }
       this.recordCompressionFailure(sourcePath, error, false);
+      await this.persistState("clean");
       return;
     }
 
     try {
+      await this.persistState("dirty");
       const sourceDigest = await computeHandleDigest(opened.handle);
       const resolution = await this.reconcileExistingArchive(sourcePath, archivePath, false, {
         digest: sourceDigest,
         fdStat: opened.fdStat,
       });
-      if (resolution === "resolved" || resolution === "backoff" || resolution === "skip_non_regular") {
+      if (resolution === "resolved" || resolution === "backoff") {
+        return;
+      }
+      if (resolution === "skip_non_regular") {
+        this.knownPendingNames.delete(basename(sourcePath));
         return;
       }
       const tempPath = join(this.dir, buildArchiveTempFilename(basename(archivePath)));
@@ -1819,6 +2215,7 @@ class FileServiceLogger implements ServiceLogger {
           if (rechecked === "recompress") {
             throw new Error("archive appeared concurrently with conflict");
           }
+          if (rechecked === "resolved") this.knownPendingNames.delete(basename(sourcePath));
           return;
         }
         await chmod(archivePath, LOG_FILE_MODE).catch(() => undefined);
@@ -1834,6 +2231,7 @@ class FileServiceLogger implements ServiceLogger {
         ACTIVE_ARCHIVE_TEMP_PATHS.delete(tempPath);
       }
       this.compressionRetryState.delete(sourcePath);
+      this.knownPendingNames.delete(basename(sourcePath));
       this.archivedTotal += 1;
       this.log({
         level: "debug",
@@ -1841,16 +2239,18 @@ class FileServiceLogger implements ServiceLogger {
         file: basename(archivePath),
         size: sourceDigest.bytes,
       });
-      await this.cleanupAfterArchive();
+      if (this.inlineCleanup) await this.cleanupAfterArchive();
     } catch (error) {
       this.recordCompressionFailure(sourcePath, error, false);
     } finally {
       await opened.handle.close().catch(() => undefined);
+      await this.persistState("clean");
     }
   }
 
   private recordCompressionFailure(sourcePath: string, error: unknown, duringStartup: boolean): void {
     this.archiveFailuresTotal += 1;
+    if (this.isOwnPendingName(basename(sourcePath))) this.knownPendingNames.add(basename(sourcePath));
     const prev = this.compressionRetryState.get(sourcePath);
     const attempts = (prev?.attempts ?? 0) + 1;
     const delay = Math.min(60_000, this.compressionBackoffMs * 2 ** Math.min(6, attempts - 1));
@@ -1939,7 +2339,9 @@ export function formatSafeStartupFailure(
 ): string {
   const secrets = collectEnvSecrets(env);
   const message = redactString(error instanceof Error ? error.message : String(error), secrets, 512);
-  const node = env.NODE_ID?.trim() || env.COLLECTOR_NODE_ID?.trim() || "unknown";
+  const node = isMainLogServiceKey(service)
+    ? "A"
+    : env.NODE_ID?.trim() || env.COLLECTOR_NODE_ID?.trim() || "unknown";
   const build = env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev";
   const record = {
     timestamp: formatLogTimestamp(now),

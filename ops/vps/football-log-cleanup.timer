@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly cleanup of expired Football main-host log archives
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+Unit=football-log-cleanup.service
+
+[Install]
+WantedBy=timers.target

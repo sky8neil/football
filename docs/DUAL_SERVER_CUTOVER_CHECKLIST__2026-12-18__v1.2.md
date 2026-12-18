@@ -83,9 +83,26 @@
 - [ ] 等缓存和旧入口访问消退后恢复正常域名缓存时间。确认不再需要回退，移除旧生产数据源授权，撤销临时访问、测试账号和旧凭据，按约定期限保留加密导出、旧版本和隔离旧机，到期安全清理。记录上线版本、时间、差异和遗留风险。
 - [ ] 小程序有新改动时另走体验版、真机验证、提审、发布和观察。补第二台海外采集机之前，明确 B 是单点。
 
+## 八、A 主业务统一启停与日志（MA-01～MA-06 执行单）
+
+本段只作用于主业务 A，不改变 B 的 `football.target`、collector/relay 日志目录和清理范围。操作前核对主机；正式接管前保持 `FOOTBALL_MAIN_MODE=rehearsal`，不得因部署或重启机器提前拉起 Worker、周期任务和看门狗。
+
+- [ ] 1. 预上线配置与自启：`football.env` 写入 `FOOTBALL_MAIN_MODE=rehearsal`、`FOOTBALL_BUILD=<发布构建号>`（与发布包一致、不能留占位）、`FOOTBALL_WATCHDOG_COLLECTOR_NODES=B`；安装 `/etc/football/logging.env` 仅含 `FOOTBALL_LOG_LEVEL=info`（`sudo install -o root -g neilxu -m 640 ops/vps/logging.env.example /etc/football/logging.env`），禁止在 `football.env` 写 `FOOTBALL_LOG_LEVEL`。安装 `ops/vps/` 下 target、三个常驻服务、两组单次服务/timer、独立清理 service/timer 与 `scripts/main-mode-check.mjs`、`scripts/main-release-check.mjs`、`scripts/ops-watchdog.mjs`。
+- [ ] 2. 取消旧自启链接：`sudo systemctl disable --now football-jobs.timer`；`sudo systemctl disable football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer 2>/dev/null || true`；`sudo systemctl daemon-reload`；核对 `/etc/systemd/system/multi-user.target.wants/` 与 `/etc/systemd/system/timers.target.wants/` 中上述子项无残留链接，A 只有 `football.target`（正式接管时启用）和 `football-log-cleanup.timer` 应有自启链接。`football-periodic.service` / `football-watchdog.service` 保持 `Requisite=football.target`、`After=football.target` 且无 `[Install]`。
+- [ ] 3. 目标机 systemd 验证：`systemd-analyze verify /etc/systemd/system/football.target /etc/systemd/system/football-*.{service,timer}`，确认支持 `PropagatesStopTo=`（不支持时安装检查必须失败，不静默降级）、无依赖环/未知指令/无效引用；`systemctl show football.target football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer football-log-cleanup.timer -p Id -p ActiveState -p UnitFileState -p FragmentPath` 路径与预期发布目录一致。
+- [ ] 4. 预上线启用与初验：`sudo systemctl enable --now football-log-cleanup.timer`；手工执行一次 `node <发布目录>/current/dist/ops/log-cleanup.js --scope=main` 作为清理初验；只按需 `sudo systemctl start football-api.service football-ops.service`。确认 `football.target`、`football-worker.service`、`football-periodic.timer`、`football-watchdog.timer`、两个单次 task 与旧调度均 inactive/未自启；误启总入口即使未执行任务也算失败。
+- [ ] 5. 预上线检查：`node <发布目录>/current/scripts/main-release-check.mjs --mode=rehearsal`（可加 `--json`），核对 API/ops、隔离演练库、清理和日志目录权限；要求最后一行 `RESULT PASS` 且退出码 0。`PENDING` 仅表示继续观察，不得标为最终验收。真实采集演练仅在隔离演练库和明确窗口临时改 `FOOTBALL_MAIN_MODE=production`、手动 `start football.target`，结束立即 `stop football.target`、恢复 `rehearsal`、按需启动 API/ops 并重跑预上线检查。
+- [ ] 6. 正式接管：完成旧生产停写与正式库对账后，把 `FOOTBALL_MAIN_MODE=production`、`FOOTBALL_BUILD` 固定为发布包构建号，`sudo systemctl enable --now football.target`；`node <发布目录>/current/scripts/main-release-check.mjs` 确认 `RESULT PASS`、旧 `football-jobs.timer` inactive+disabled、B 监控只核对配置节点。不要再启用任何子项独立自启链接。
+- [ ] 7. 停止：运维先切维护页，`sudo systemctl stop football.target`；核对 API/worker/ops/periodic/watchdog 及在途单次任务全部停止（包括正在运行的 tick/watchdog），超过一个周期无新业务写入；数据库、Caddy、备份、系统对时与 `football-log-cleanup.timer` 保持可用。失败记录仍由 `football-failure@.service` 写系统日志。
+- [ ] 8. 重启：`sudo systemctl restart football.target`；确认旧进程收尾后换新、周期任务不重复执行、同一业务键只结算一次；单组件失败只按原策略恢复自身，总入口 active 但子项失败时发布检查仍须失败并打印故障单元，修复后复查。
+- [ ] 9. 故障恢复：按检查输出定位故障单元，查看 `/var/log/football/{api,worker,ops,periodic,watchdog}/` 当前构建日志（每条一行 JSON，`timestamp/level/service/node/build/event` 必填；API 只有路由模板，无参数/查询串/请求头/请求体/令牌/连接串）；验证看门狗兜底邮件、告警和心跳不受日志异常影响；修复后重跑检查，不手工伪造通过。
+- [ ] 10. 切换日志等级：修改 `/etc/football/logging.env` 的 `FOOTBALL_LOG_LEVEL=debug`（排障）或 `info`（默认；非法值回退 info 并告警一次），正式 A 用 `sudo systemctl restart football.target` 生效；预上线仅重启已允许进程，B 不受影响。`debug` 才输出分阶段耗时/调度原因/看门狗正常心跳/探测汇总，两档同样脱敏。
+- [ ] 11. 日志与清理验收：核对活动文件命名 `football-<role>_<UTC时间戳>_<6位序号>.log`、封存 `_end-<UTC时间戳>.log.gz`、单行不超过 64 KiB、10 MiB 按 UTF-8 字节边界切分、重启续写未满文件、未满 240 小时不删、满 240 小时（文件名封存时间 `now - end >= 864000000` 毫秒）由独立清理器删除；短任务保留待压缩清单与退避状态，压缩中断后下一轮恢复；确认正常日志不再全量复制到 journal。
+- [ ] 12. 回退：保持维护并 `sudo systemctl stop football.target`，确认无在途任务；保存新旧日志。恢复旧发布包、旧 systemd 单元与旧自启链接、原 `football.env`（含模式/构建/监控节点）、原 `/etc/football/logging.env` 与旧日志轮转规则（`football.logrotate` 等），`sudo systemctl daemon-reload` 后按原运行模式启动，复查任务唯一性、心跳、API、备份、通知和日志；此变更不需要迁移业务数据库。恢复旧独立自启链接前确认旧服务模板可被当前 systemd 加载。
+
 ## 仓库核查入口
 
-- [A 统一启动项](../ops/vps/football.target)、[周期补跑](../ops/vps/football-periodic.timer)、[看门狗检查对象](../scripts/ops-watchdog.mjs)
+- [A 统一启动项](../ops/vps/football.target)、[周期补跑](../ops/vps/football-periodic.timer)、[看门狗检查对象](../scripts/ops-watchdog.mjs)、[A 发布检查](../scripts/main-release-check.mjs)、[A 启动模式检查](../scripts/main-mode-check.mjs)、[A 共享日志模板](../ops/vps/logging.env.example)
 - [A 代理](../ops/vps/Caddyfile)、[B 代理](../ops/collector/Caddyfile)、[B 统一启动项](../ops/collector/football.target)
 - [构建与快捷命令](../package.json)、[迁移工具](../scripts/vps-db.mjs)、[任务预演](../src/jobs/tick.ts)
 - [备份手册](../ops/backup/README.md)、[完整备份](../ops/backup/football-backup-base.sh)、[连续日志与恢复标记](../ops/backup/football-backup-wal.sh)

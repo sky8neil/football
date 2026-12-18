@@ -1,0 +1,17 @@
+[Unit]
+Description=Clean expired Football main-host application log archives
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=neilxu
+WorkingDirectory=/home/neilxu/football/current
+ExecStart=/usr/bin/node /home/neilxu/football/current/dist/ops/log-cleanup.js --scope=main
+MemoryMax=64M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LogsDirectory=football/api football/worker football/ops football/periodic football/watchdog
+LogsDirectoryMode=0750
+UMask=0027

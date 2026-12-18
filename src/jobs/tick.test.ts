@@ -3,7 +3,7 @@ import { SyncJobType } from "../domain/enums.js";
 import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import { UNWIRED_PERIODIC_TASKS, WIRED_PERIODIC_TASKS } from "../runtime/scheduled-jobs.js";
-import { executeJobsTick, parseTickMode, runJobsTick, type JobsTickHandle } from "./tick.js";
+import { executeJobsTick, parseTickMode, runJobsTick, runJobsTickEntrypoint, type JobsTickHandle } from "./tick.js";
 import { createCountingDb } from "../infrastructure/db-op-counter.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 
@@ -708,4 +708,51 @@ describe("runJobsTick", () => {
     }
   });
 
+});
+
+describe("jobs tick entrypoint shutdown semantics", () => {
+  it("registers SIGTERM/SIGINT once, preserves business exit code and exits non-zero on stop timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals = new Map();
+      const exit = vi.fn();
+      const logError = vi.fn();
+      let resolveRun: ((value: { exitCode: number }) => void) | undefined;
+      const pending = new Promise<{ exitCode: number }>((resolve) => { resolveRun = resolve; });
+      runJobsTickEntrypoint({
+        start: () => pending,
+        onceSignal: (signal, listener) => signals.set(signal, listener),
+        exit,
+        logError,
+        shutdownTimeoutMs: 100,
+      });
+      expect([...signals.keys()]).toEqual(["SIGTERM", "SIGINT"]);
+      signals.get("SIGTERM")?.();
+      signals.get("SIGTERM")?.();
+      signals.get("SIGINT")?.();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(exit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(logError).toHaveBeenCalledWith("periodic shutdown timed out");
+      expect(exit).toHaveBeenCalledTimes(1);
+      expect(exit).toHaveBeenCalledWith(1);
+      resolveRun?.({ exitCode: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("exits with the business result code when the short task finishes normally", async () => {
+    const exit = vi.fn();
+    const signals = new Map();
+    runJobsTickEntrypoint({
+      start: async () => ({ exitCode: 1 }),
+      onceSignal: (signal, listener) => signals.set(signal, listener),
+      exit,
+      logError: vi.fn(),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(exit).toHaveBeenCalledWith(1);
+  });
 });

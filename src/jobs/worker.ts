@@ -1,5 +1,3 @@
-import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
 import { loadGatewayRuntimeConfig, type GatewayRuntimeConfig } from "../gateway/config.js";
 import {
   createJobsTickHandle,
@@ -9,6 +7,8 @@ import {
 } from "./tick.js";
 import { createDedupLog } from "./log-dedup.js";
 import { randomUUID } from "node:crypto";
+import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import { formatSafeStartupFailure, isMainModule } from "../shared/service-logging.js";
 
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
@@ -48,6 +48,7 @@ export interface JobsWorkerOptions {
   setTickTimeout?: (callback: () => void, delayMs: number) => unknown;
   clearTickTimeout?: (timer: unknown) => void;
   onFatal?: JobsWorkerFatal;
+  stopTimeoutMs?: number;
 }
 
 export interface JobsWorkerHandle {
@@ -176,13 +177,14 @@ function summaryDbOps(summary: Record<string, unknown> | undefined): number {
 export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<JobsWorkerHandle> {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
-  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
-  const log = options.log ?? dedupLog!;
+  const dedupLog = createDedupLog(options.log ?? stdoutLog);
+  const log = dedupLog;
   const setTimer = options.setTimer
     ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
   const clearTimer = options.clearTimer
     ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
   const tickTimeoutMs = options.tickTimeoutMs ?? JOBS_WORKER_TICK_TIMEOUT_MS;
+  const stopTimeoutMs = options.stopTimeoutMs ?? 16_000;
   const setTickTimeout = options.setTickTimeout
     ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
   const clearTickTimeout = options.clearTickTimeout
@@ -203,7 +205,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   let heartbeatActive = false;
   let heartbeatTickStartedAt: Date | null = null;
   let heartbeatNextWakeAt: Date | null = null;
-  const instanceId = randomUUID();
+  const instanceId = env.INVOCATION_ID?.trim() || randomUUID();
   const bootId = randomUUID();
 
   const runTick = options.runTick
@@ -282,8 +284,19 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       ? withTickTimeout(execute, () => ({ exitCode: 1 } satisfies JobsTickResult))
       : execute();
     active = pending;
+    const taskId = randomUUID();
+    const startedAtMs = Date.now();
     try {
-      return await pending;
+      const result = await pending;
+      log({
+        level: "info",
+        event: "worker_tick_summary",
+        task_id: taskId,
+        status: result.exitCode === 0 ? "ok" : "failed",
+        exit_code: result.exitCode,
+        duration_ms: Math.max(0, Date.now() - startedAtMs),
+      });
+      return result;
     } finally {
       if (active === pending) active = undefined;
       heartbeatTickStartedAt = null;
@@ -357,6 +370,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     });
     heartbeatNextWakeAt = new Date(plan.wakeAtMs);
     log({
+      level: "debug",
+      event: "worker_schedule_decision",
+      mode: plan.mode,
+      delay_ms: plan.delayMs,
+      next_wake_at: heartbeatNextWakeAt.toISOString(),
+      worked: resultDidWork(result),
+      reason: queryFailed ? "wake_query_failed" : settlementPending ? "settlement_pending" : "scheduled",
+    });
+    log({
       event: "jobs_worker_heartbeat",
       at: wakeNow.toISOString(),
       mode: plan.mode,
@@ -409,12 +431,50 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         clearTimer(heartbeatTimer);
         heartbeatTimer = undefined;
       }
+      let timedOut = false;
       if (active !== undefined) {
-        await active.catch(() => undefined);
+        const waitResult = await new Promise<"done" | "timeout">((resolve) => {
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve("timeout");
+          }, stopTimeoutMs);
+          if (typeof timeout.unref === "function") timeout.unref();
+          void active!.then(
+            () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              resolve("done");
+            },
+            () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              resolve("done");
+            },
+          );
+        });
+        if (waitResult === "timeout") {
+          timedOut = true;
+          log({
+            level: "warn",
+            event: "worker_shutdown_timeout",
+            timeout_ms: stopTimeoutMs,
+          });
+        }
       }
-      await closeHandle();
-      dedupLog?.flush();
+      let closeError: unknown = null;
+      try {
+        await closeHandle();
+      } catch (error) {
+        closeError = error;
+      }
+      dedupLog.flush();
       log({ event: "jobs_worker_stopped" });
+      if (timedOut) throw new Error(`worker shutdown timed out after ${stopTimeoutMs}ms`);
+      if (closeError !== null) throw closeError instanceof Error ? closeError : new Error("worker close failed");
     })();
     return stopPromise;
   };
@@ -496,22 +556,55 @@ export function runJobsWorkerEntrypoint(deps: JobsWorkerEntrypoint): void {
 }
 
 function isDirectRun(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined) return false;
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
+  try {
+    return isMainModule(import.meta.url);
+  } catch {
+    return false;
+  }
 }
 
 if (isDirectRun()) {
-  runJobsWorkerEntrypoint({
-    start: () => startJobsWorker(),
-    onceSignal: (signal, listener) => {
-      process.once(signal, listener);
-    },
-    exit: (code) => {
-      process.exit(code);
-    },
-    logError: (message) => {
-      console.error(message);
-    },
-  });
+  const env = process.env;
+  let logger: MainLogger | null = null;
+  let configError = false;
+  try {
+    if (resolveConfiguredMainLogService("worker", env) !== null) {
+      logger = await createMainLogger({ role: "worker", env });
+    }
+  } catch (error) {
+    configError = true;
+    process.stderr.write(`${formatMainLogConfigError("worker", error, env)}\n`);
+    process.exitCode = 1;
+  }
+  if (!configError) {
+    runJobsWorkerEntrypoint({
+      start: async () => {
+        const worker = logger === null
+          ? await startJobsWorker({ env })
+          : await startJobsWorker({ env, log: logger.log });
+        return {
+          runOnce: worker.runOnce,
+          stop: async () => {
+            try {
+              await worker.stop();
+            } finally {
+              if (logger !== null) {
+                await logger.flush().catch(() => undefined);
+                await logger.close().catch(() => undefined);
+              }
+            }
+          },
+        };
+      },
+      onceSignal: (signal, listener) => {
+        process.once(signal, listener);
+      },
+      exit: (code) => {
+        process.exit(code);
+      },
+      logError: (message) => {
+        process.stderr.write(`${formatSafeStartupFailure("worker", env, new Error(message), new Date())}\n`);
+      },
+    });
+  }
 }

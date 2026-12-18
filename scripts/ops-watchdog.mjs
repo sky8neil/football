@@ -3,14 +3,17 @@
  * 本机 watchdog：每 15 秒检查 ops_process 心跳；超过 45 秒缺失输出告警。
  * 不调用外部数据源，不修改路由，只报告；ops 失联时直接发兜底邮件。
  */
-import { pathToFileURL } from "node:url";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { readFile, writeFile, mkdir, rename, chmod, unlink } from "node:fs/promises";
+import { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const HEARTBEAT_STALE_MS = 45_000;
 export const STARTUP_GRACE_MS = 120_000;
+export const WATCHDOG_RUN_BUDGET_MS = 12_000;
+export const WATCHDOG_SUMMARY_INTERVAL_MS = 60 * 60_000;
+export const WATCHDOG_LOG_STATE_FILENAME = "logging-state.json";
 
 function readLinuxBootId() {
   try {
@@ -127,6 +130,152 @@ export function evaluateWatchdog(rows, nowMs, env = process.env, options = {}) {
   return { alerts, notes };
 }
 
+export function redactLogMessage(env, message) {
+  let output = String(message ?? "");
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (typeof value !== "string" || value.length < 4) continue;
+    if (!/(TOKEN|SECRET|PASSWORD|PASS$|_PASS|API_KEY|PROVIDER_KEY|DATABASE_URL)/i.test(key)) continue;
+    output = output.split(value).join("[REDACTED]");
+  }
+  output = output.replace(/\b(postgres(?:ql)?:\/\/)[^\s"'<>]+/gi, "$1[REDACTED]");
+  output = output.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (raw) => {
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      return "[URL_REDACTED]";
+    }
+  });
+  output = output.replace(/\bBearer\s+[A-Za-z0-9._~+\-/=]+/gi, "Bearer [REDACTED]");
+  output = output.replace(/\bToken\s+[A-Za-z0-9._~+\-/=]+/gi, "Token [REDACTED]");
+  output = output.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[EMAIL_REDACTED]");
+  return output.length > 256 ? `${output.slice(0, 256)}...[truncated]` : output;
+}
+
+export function watchdogLoggingStatePath(env = process.env) {
+  const stateFile = typeof env.WATCHDOG_STATE_FILE === "string" && env.WATCHDOG_STATE_FILE.trim().length > 0
+    ? env.WATCHDOG_STATE_FILE.trim()
+    : "/var/lib/football-watchdog/alert.json";
+  return join(dirname(stateFile), WATCHDOG_LOG_STATE_FILENAME);
+}
+
+export async function loadWatchdogLoggingState(path) {
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8"));
+    const lastStale = Array.isArray(parsed?.last_stale)
+      ? parsed.last_stale.filter((item) => typeof item === "string" && item.length > 0)
+      : [];
+    const lastSummary = typeof parsed?.last_summary_at === "string" && Number.isFinite(Date.parse(parsed.last_summary_at))
+      ? parsed.last_summary_at
+      : null;
+    return { last_stale: [...new Set(lastStale)], last_summary_at: lastSummary };
+  } catch {
+    return { last_stale: [], last_summary_at: null };
+  }
+}
+
+export async function saveWatchdogLoggingState(path, state) {
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true });
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(temp, JSON.stringify({
+      last_stale: [...new Set(state.last_stale)].sort(),
+      last_summary_at: state.last_summary_at,
+    }), { mode: 0o600 });
+    await chmod(temp, 0o600).catch(() => undefined);
+    await rename(temp, path);
+  } catch (error) {
+    await unlink(temp).catch(() => undefined);
+    throw error;
+  }
+}
+
+export function computeWatchdogLogTransitions(previousKeys, staleRows) {
+  const current = staleRows.map((row) => `${row.node}:${row.role}`);
+  const currentSet = new Set(current);
+  const previousSet = new Set(previousKeys);
+  return {
+    currentKeys: [...currentSet].sort(),
+    newAlerts: [...currentSet].filter((key) => !previousSet.has(key)).sort(),
+    recovered: [...previousSet].filter((key) => !currentSet.has(key)).sort(),
+  };
+}
+
+export async function logWatchdogTransition(env, logger, stale, now, options = {}) {
+  if (logger === null || logger === undefined) return;
+  const statePath = options.loggingStatePath ?? watchdogLoggingStatePath(env);
+  const state = await loadWatchdogLoggingState(statePath);
+  const transition = computeWatchdogLogTransitions(state.last_stale, stale);
+  if (transition.newAlerts.length > 0) {
+    logger.log({
+      level: "warn",
+      event: "watchdog_stale",
+      count: transition.newAlerts.length,
+      stale: transition.newAlerts,
+      reason: "heartbeat_stale",
+    });
+  }
+  if (transition.recovered.length > 0) {
+    logger.log({
+      level: "info",
+      event: "watchdog_recovered",
+      count: transition.recovered.length,
+      recovered_alerts: transition.recovered,
+      reason: "heartbeat_recovered",
+    });
+  }
+  const nowMs = now.getTime();
+  const lastSummaryMs = state.last_summary_at === null ? null : Date.parse(state.last_summary_at);
+  let nextSummaryAt = state.last_summary_at;
+  if (lastSummaryMs === null || nowMs - lastSummaryMs >= WATCHDOG_SUMMARY_INTERVAL_MS) {
+    logger.log({
+      level: "info",
+      event: "watchdog_summary",
+      checked: typeof options.checked === "number" ? options.checked : 0,
+      count: stale.length,
+      noted: typeof options.noted === "number" ? options.noted : 0,
+      fallback_email_sent: options.fallbackEmailSent === true,
+    });
+    nextSummaryAt = now.toISOString();
+  }
+  const signatureChanged = transition.currentKeys.join(",") !== [...state.last_stale].sort().join(",")
+    || nextSummaryAt !== state.last_summary_at;
+  if (signatureChanged) {
+    try {
+      await saveWatchdogLoggingState(statePath, {
+        last_stale: transition.currentKeys,
+        last_summary_at: nextSummaryAt,
+      });
+    } catch (error) {
+      if (!options.stateWriteFailureReported) {
+        options.stateWriteFailureReported = true;
+        logger.log({
+          level: "warn",
+          event: "log_state_failed",
+          error_code: "STATE_WRITE_FAILED",
+          message: redactLogMessage(env, error instanceof Error ? error.message : String(error)),
+        });
+      }
+    }
+  }
+}
+
+export function writeSafeWatchdogStderr(env, entry) {
+  try {
+    process.stderr.write(`${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: entry.level ?? "error",
+      service: "football-watchdog",
+      event: entry.event,
+      ...(entry.error_code === undefined ? {} : { error_code: entry.error_code }),
+      ...(entry.message === undefined ? {} : { message: redactLogMessage(env, entry.message) }),
+    })}\n`);
+  } catch {
+    // ignore stderr failure
+  }
+}
+
 async function sendFallbackEmail(env, stale) {
   const host = env.FOOTBALL_SMTP_HOST;
   const from = env.FOOTBALL_MAIL_FROM;
@@ -155,48 +304,190 @@ async function sendFallbackEmail(env, stale) {
     await writeFile(stateFile, JSON.stringify({ sent_at: nowMs }), { mode: 0o600 });
     return true;
   } catch (error) {
-    console.error(JSON.stringify({ event: "ops_watchdog_smtp_error", message: error instanceof Error ? error.message : String(error) }));
+    console.error(JSON.stringify({
+      event: "ops_watchdog_smtp_error",
+      error_code: "SMTP_FAILED",
+      message: redactLogMessage(env, error instanceof Error ? error.message : String(error)),
+    }));
     return false;
   }
 }
 
-export async function main(env = process.env, now = new Date()) {
+export async function main(env = process.env, now = new Date(), options = {}) {
   const url = env.FOOTBALL_DATABASE_URL;
   const schema = env.FOOTBALL_DATABASE_SCHEMA;
   if (!url || !schema) throw new Error("database env missing");
+  const logger = options.logger ?? null;
+  const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0
+    ? options.timeoutMs
+    : WATCHDOG_RUN_BUDGET_MS - 1000;
   const pg = (await import("pg")).default;
   const client = new pg.Client({ connectionString: url });
-  await client.connect();
+  let timer;
+  let timedOut = false;
+  const budget = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      void client.end().catch(() => undefined);
+      reject(new Error(`watchdog run exceeded ${timeoutMs}ms`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  budget.catch(() => undefined);
   try {
-    const result = await client.query(
-      `SELECT DISTINCT ON (node, role) node, role, instance_id, heartbeat_at, next_wake_at, tick_started_at
-       FROM "${schema.replaceAll('"', '""')}"."ops_process"
-       ORDER BY node, role, heartbeat_at DESC`,
-    );
-    const bootAtMs = await resolveBootAtMs(env, now.getTime());
-    const evaluated = evaluateWatchdog(result.rows, now.getTime(), env, {
-      bootAtMs,
-    });
-    const stale = evaluated.alerts;
-    const fallbackEmailSent = stale.some((row) => row.role === "ops") ? await sendFallbackEmail(env, stale) : false;
-    console.log(JSON.stringify({
-      event: "ops_watchdog",
-      checked: result.rows.length,
-      stale: stale.length,
-      noted: evaluated.notes.length,
-      stale_processes: stale,
-      noted_processes: evaluated.notes,
-      fallback_email_sent: fallbackEmailSent,
-    }));
-    if (stale.length > 0) process.exitCode = 1;
+    await Promise.race([(async () => {
+      await client.connect();
+      const result = await client.query(
+        `SELECT DISTINCT ON (node, role) node, role, instance_id, heartbeat_at, next_wake_at, tick_started_at
+         FROM "${schema.replaceAll('"', '""')}"."ops_process"
+         ORDER BY node, role, heartbeat_at DESC`,
+      );
+      const bootAtMs = await resolveBootAtMs(env, now.getTime());
+      const evaluated = evaluateWatchdog(result.rows, now.getTime(), env, {
+        bootAtMs,
+      });
+      const stale = evaluated.alerts;
+      const fallbackEmailSent = stale.some((row) => row.role === "ops") ? await sendFallbackEmail(env, stale) : false;
+      if (logger !== null) {
+        logger.log({
+          level: "debug",
+          event: "watchdog_checked",
+          checked: result.rows.length,
+          count: stale.length,
+          noted: evaluated.notes.length,
+          status: stale.length > 0 ? "stale" : "healthy",
+        });
+        await logWatchdogTransition(env, logger, stale, now, {
+          checked: result.rows.length,
+          noted: evaluated.notes.length,
+          fallbackEmailSent,
+          ...(options.loggingStatePath === undefined ? {} : { loggingStatePath: options.loggingStatePath }),
+        });
+      } else {
+        console.log(JSON.stringify({
+          event: "ops_watchdog",
+          checked: result.rows.length,
+          stale: stale.length,
+          noted: evaluated.notes.length,
+          stale_processes: stale,
+          noted_processes: evaluated.notes,
+          fallback_email_sent: fallbackEmailSent,
+        }));
+      }
+      if (stale.length > 0) process.exitCode = 1;
+      return { checked: result.rows.length, stale: stale.length, noted: evaluated.notes.length, fallback_email_sent: fallbackEmailSent };
+    })(), budget]);
   } finally {
-    await client.end();
+    clearTimeout(timer);
+    if (!timedOut) await client.end().catch(() => undefined);
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error) => {
-    console.error(JSON.stringify({ event: "ops_watchdog_error", message: error instanceof Error ? error.message : String(error) }));
-    process.exitCode = 1;
-  });
+export async function loadWatchdogMainLogger(env) {
+  const raw = typeof env.FOOTBALL_LOG_SERVICE === "string" ? env.FOOTBALL_LOG_SERVICE.trim() : "";
+  if (raw.length === 0) return { logger: null, configError: null };
+  if (raw !== "watchdog") {
+    return {
+      logger: null,
+      configError: {
+        event: "watchdog_startup_error",
+        error_code: "INVALID_LOG_SERVICE",
+        message: "FOOTBALL_LOG_SERVICE does not match entry role watchdog",
+      },
+    };
+  }
+  try {
+    const modulePath = resolve(dirname(fileURLToPath(import.meta.url)), "../dist/shared/main-logging.js");
+    const mod = await import(pathToFileURL(modulePath).href);
+    const logger = await mod.createMainLogger({ role: "watchdog", env });
+    return { logger, configError: null };
+  } catch (error) {
+    return {
+      logger: null,
+      configError: null,
+      importFailed: true,
+      importError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry.trim().length === 0) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(entry));
+  } catch {
+    return false;
+  }
+}
+
+export async function runWatchdogEntrypoint(deps = {}) {
+  const env = deps.env ?? process.env;
+  const exit = deps.exit ?? ((code) => { process.exitCode = code; });
+  const now = deps.now ?? (() => new Date());
+  const loaded = await loadWatchdogMainLogger(env);
+  if (loaded.configError !== null) {
+    writeSafeWatchdogStderr(env, loaded.configError);
+    exit(1);
+    return;
+  }
+  if (loaded.importFailed === true) {
+    writeSafeWatchdogStderr(env, {
+      event: "watchdog_logging_init_failed",
+      error_code: "LOGGING_IMPORT_FAILED",
+      message: loaded.importError,
+    });
+  }
+  const logger = loaded.logger;
+  let finalized = false;
+  let signalReceived = false;
+  let forceTimer;
+  const finish = async (code, error) => {
+    if (finalized) return;
+    finalized = true;
+    clearTimeout(forceTimer);
+    if (error !== undefined) {
+      writeSafeWatchdogStderr(env, {
+        event: "watchdog_run_error",
+        error_code: "RUN_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (logger !== null) {
+      await logger.flush().catch(() => undefined);
+      await logger.close().catch(() => undefined);
+    }
+    exit(code);
+  };
+  const onSignal = () => {
+    if (signalReceived || finalized) return;
+    signalReceived = true;
+    writeSafeWatchdogStderr(env, {
+      level: "info",
+      event: "watchdog_stopping",
+      error_code: "SIGNAL_RECEIVED",
+    });
+    clearTimeout(forceTimer);
+    forceTimer = setTimeout(() => {
+      void finish(1, new Error("watchdog stop timed out"));
+    }, 9_000);
+    if (typeof forceTimer.unref === "function") forceTimer.unref();
+  };
+  (deps.onSignal ?? ((signal, listener) => process.once(signal, listener)))("SIGTERM", onSignal);
+  (deps.onSignal ?? ((signal, listener) => process.once(signal, listener)))("SIGINT", onSignal);
+  forceTimer = setTimeout(() => {
+    void finish(1, new Error("watchdog execution budget exceeded"));
+  }, WATCHDOG_RUN_BUDGET_MS);
+  if (typeof forceTimer.unref === "function") forceTimer.unref();
+  try {
+    process.exitCode = 0;
+    await main(env, now(), { logger });
+    await finish(process.exitCode ?? 0);
+  } catch (error) {
+    await finish(1, error);
+  }
+}
+
+if (isDirectRun()) {
+  runWatchdogEntrypoint();
 }

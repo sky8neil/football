@@ -9,9 +9,12 @@ OnFailure=football-failure@%n.service
 
 [Service]
 Type=simple
+StandardOutput=null
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
+Environment=FOOTBALL_LOG_SERVICE=ops
 EnvironmentFile=/home/neilxu/football/shared/football.env
+EnvironmentFile=-/etc/football/logging.env
 Environment=FOOTBALL_PG_POOL_MAX=3
 Environment=FOOTBALL_PG_APPLICATION_NAME=football-ops
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/ops/main.js
@@ -22,6 +25,6 @@ LimitNOFILE=32768
 TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target football.target
+LogsDirectory=football/ops
+LogsDirectoryMode=0750
+UMask=0027

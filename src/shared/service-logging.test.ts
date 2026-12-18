@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LOG_FILE_MODE,
+  LOG_MAX_BYTES,
   compactLogTimestamp,
   createServiceLogger,
   formatSafeStartupFailure,
@@ -38,11 +39,11 @@ function readLines(path: string): Array<Record<string, unknown>> {
 }
 
 function activeFiles(dir: string): string[] {
-  return readdirSync(dir).filter((name) => /^football-(?:collector|relay)_\d{8}T\d{9}Z_\d{6}\.log$/.test(name));
+  return readdirSync(dir).filter((name) => /^football-(?:collector|relay|api|worker|ops|periodic|watchdog)_\d{8}T\d{9}Z_\d{6}\.log$/.test(name));
 }
 
 function archiveFiles(dir: string): string[] {
-  return readdirSync(dir).filter((name) => /^football-(?:collector|relay)_\d{8}T\d{9}Z_\d{6}_end-\d{8}T\d{9}Z\.log\.gz$/.test(name));
+  return readdirSync(dir).filter((name) => /^football-(?:collector|relay|api|worker|ops|periodic|watchdog)_\d{8}T\d{9}Z_\d{6}_end-\d{8}T\d{9}Z\.log\.gz$/.test(name));
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -993,5 +994,98 @@ describe("archive cleanup", () => {
     const isolated = readdirSync(dir).filter((name) => name.includes(".corrupt-"));
     expect(isolated).toHaveLength(1);
     expect(readFileSync(join(dir, isolated[0]!), "utf8")).toBe("fragment");
+  });
+
+  it("alerts first write failure immediately, throttles same failure for 60s, and reports recovery gap once", async () => {
+    const dir = tempDir();
+    const blocked = join(dir, "blocked");
+    writeFileSync(blocked, "x");
+    let now = new Date("2026-12-18T08:30:45.123Z");
+    const chunks: string[] = [];
+    const logger = await createServiceLogger({
+      service: "api",
+      dir: blocked,
+      node: "A",
+      build: "b",
+      now: () => now,
+      stderr: { write: (chunk: string) => chunks.push(chunk) },
+    });
+    LOGGERS.push(logger);
+    logger.log({ level: "info", event: "api_started" });
+    await logger.flush();
+    expect(chunks.filter((chunk) => chunk.includes("log_write_failed"))).toHaveLength(1);
+
+    now = new Date("2026-12-18T08:30:55.123Z");
+    logger.log({ level: "info", event: "api_request_completed", route: "/v1/matches", status: 200 });
+    await logger.flush();
+    expect(chunks.filter((chunk) => chunk.includes("log_write_failed"))).toHaveLength(1);
+
+    now = new Date("2026-12-18T08:31:46.123Z");
+    logger.log({ level: "info", event: "api_request_completed", route: "/v1/matches", status: 200 });
+    await logger.flush();
+    expect(chunks.filter((chunk) => chunk.includes("log_write_failed"))).toHaveLength(2);
+
+    now = new Date("2026-12-18T08:32:10.000Z");
+    rmSync(blocked);
+    mkdirSync(blocked, { mode: 0o750 });
+    logger.log({ level: "info", event: "api_started" });
+    await logger.flush();
+    const active = readdirSync(blocked).find((name) => name.endsWith(".log"))!;
+    const lines = readLines(join(blocked, active));
+    const recovered = lines.find((line) => line.event === "log_write_recovered");
+    expect(recovered).toBeDefined();
+    expect(Number(recovered?.dropped_total)).toBeGreaterThan(0);
+    expect(Number(recovered?.write_failures)).toBeGreaterThanOrEqual(2);
+  });
+
+  it("can disable inline cleanup for short tasks so only the independent cleaner removes archives", async () => {
+    const dir = tempDir();
+    const oldArchive = "football-api_20261218T083045123Z_000001_end-20261218T090001456Z.log.gz";
+    writeFileSync(join(dir, oldArchive), "x");
+    const logger = await createServiceLogger({
+      service: "api",
+      dir,
+      node: "A",
+      build: "b",
+      now: () => new Date("2026-12-29T09:00:00.000Z"),
+      inlineCleanup: false,
+    });
+    LOGGERS.push(logger);
+    await logger.close();
+    expect(existsSync(join(dir, oldArchive))).toBe(true);
+  });
+
+  it("seals at exact 10MiB byte boundaries 10485759/10485760/10485761 without dropping or duplicating lines", async () => {
+    expect(LOG_MAX_BYTES).toBe(10_485_760);
+    for (const size of [10_485_759, 10_485_760, 10_485_761]) {
+      const dir = tempDir();
+      const activeName = "football-api_20261218T080000000Z_000001.log";
+      const buffer = Buffer.alloc(size, 0x61);
+      buffer[size - 1] = 0x0a;
+      writeFileSync(join(dir, activeName), buffer, { mode: LOG_FILE_MODE });
+      const logger = await createServiceLogger({
+        service: "api",
+        dir,
+        node: "A",
+        build: "b",
+        now: () => new Date("2026-12-18T09:00:00.000Z"),
+        stderr: { write: () => undefined },
+      });
+      LOGGERS.push(logger);
+      logger.log({ level: "info", event: "api_request_completed", request_id: `boundary-${size}`, route: "/health", status: 200 });
+      await logger.close();
+      for (let i = 0; i < 100 && !readdirSync(dir).some((name) => name.endsWith(".gz")); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const archiveName = readdirSync(dir).find((name) => name.startsWith("football-api_20261218T080000000Z_000001_end-") && name.endsWith(".gz"));
+      expect(archiveName, `size ${size}`).toBeDefined();
+      const archived = gunzipSync(readFileSync(join(dir, archiveName!)));
+      expect(archived.length).toBe(size);
+      expect(activeFiles(dir), `size ${size} files=${readdirSync(dir).join(",")}`).toHaveLength(1);
+      const newActive = join(dir, activeFiles(dir)[0]!);
+      const lines = readLines(newActive);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]?.request_id).toBe(`boundary-${size}`);
+    }
   });
 });

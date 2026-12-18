@@ -1,4 +1,4 @@
-import { pathToFileURL } from "node:url";
+
 import { createHash } from "node:crypto";
 import { newUuid } from "../domain/ids.js";
 import { OPS_CONFIG_DEFAULTS, opsConfigDigest, validateOpsConfigPatch, type OpsConfig } from "./config-defaults.js";
@@ -48,6 +48,8 @@ import { settleRestoredUnbookedPredictions } from "../application/kickoff-supple
 import { buildCollectorRequest } from "../provider/remote-client.js";
 import { collectorLeagueMappingDigest, COLLECTOR_PARSER_VERSION } from "../collector/config.js";
 import { OPS_CONFIG_DEFAULTS as DEFAULTS } from "./config-defaults.js";
+import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export interface OpsDaemonOptions {
   store: OpsStore;
@@ -113,7 +115,7 @@ export class OpsDaemon {
     this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => new Date());
-    this.instanceId = options.instanceId ?? newUuid();
+    this.instanceId = options.instanceId ?? (options.env.INVOCATION_ID?.trim() || newUuid());
     this.bootId = options.bootId ?? newUuid();
     this.build = options.build ?? options.env.FOOTBALL_BUILD ?? "dev";
     if (options.sendEmail !== undefined) {
@@ -940,6 +942,7 @@ export class OpsDaemon {
         await this.store.resolveEvent("node_isolated", node, { node, at: now.toISOString() }, now);
       }
     }));
+    this.log({ level: "debug", event: "ops_probe_summary", count: 2, status: "complete", duration_ms: 0 });
   }
 
   private async evaluateRecoveryTrials(now: Date): Promise<void> {
@@ -1951,10 +1954,18 @@ export class OpsDaemon {
 
 export interface OpsDaemonHandle {
   daemon: OpsDaemon;
+  logger?: MainLogger | null;
   close(): Promise<void>;
 }
 
-export async function startOpsDaemon(env: Record<string, string | undefined> = process.env): Promise<OpsDaemonHandle> {
+export async function startOpsDaemon(
+  env: Record<string, string | undefined> = process.env,
+  options: { logger?: MainLogger | null } = {},
+): Promise<OpsDaemonHandle> {
+  let mainLogger: MainLogger | null = options.logger ?? null;
+  if (options.logger === undefined && resolveConfiguredMainLogService("ops", env) !== null) {
+    mainLogger = await createMainLogger({ role: "ops", env });
+  }
   const databaseUrl = env.FOOTBALL_DATABASE_URL;
   const schema = env.FOOTBALL_DATABASE_SCHEMA;
   const namespace = env.FOOTBALL_RESOURCE_NAMESPACE;
@@ -1969,7 +1980,9 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   const postgres = { database_url: databaseUrl, database_schema: schema, resource_namespace: namespace };
   const db = createPostgresDocumentDbFromPool(pool, postgres);
   const repo = createPostgresAppRepository(pool, postgres, db);
-  const runOpsLogger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
+  const runOpsLogger = mainLogger !== null
+    ? mainLogger.log
+    : (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
   const opsConfigManager = new OpsConfigSnapshotManager({
     loadLatestConfig: () => store.getLatestRawConfig(),
     refreshIntervalMs: 15_000,
@@ -2010,7 +2023,7 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
     repo,
     client: provider.providerClient,
     providerLeagueRefs: provider.providerSources.league_refs,
-    log: (entry) => console.log(JSON.stringify(entry)),
+    log: runOpsLogger,
   });
   const statsRebuild = new RebuildUserStatsService(repo, null);
   const rankingRebuild = new RebuildPeriodRankingsService(repo);
@@ -2038,10 +2051,11 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   await ledger.reconcileExpiredAttempts(new Date());
   await ledger.reconcilePendingResults(new Date());
   await drainKickoffFollowupJobs(actualStartRuntime, new Date()).catch((error: unknown) => {
-    console.warn(JSON.stringify({
+    runOpsLogger({
+      level: "warn",
       event: "kickoff_followup_drain_failed",
       message: error instanceof Error ? error.message : String(error),
-    }));
+    });
   });
   const replayFreeze = createDueMatchPollFreeze(repo);
   const buildReplayObserveFallback = (replayNow: Date) =>
@@ -2073,20 +2087,23 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
     observeFallback: buildReplayObserveFallback(replayStartNow),
     ...(provider.providerSources.league_refs === undefined ? {} : { providerLeagueRefs: provider.providerSources.league_refs }),
   }).catch((error: unknown) => {
-    console.warn(JSON.stringify({
+    runOpsLogger({
+      level: "warn",
       event: "collected_result_replay_failed",
       message: error instanceof Error ? error.message : String(error),
-    }));
+    });
   });
   await ledger.pruneTerminalRecords(new Date(), 30).catch((error: unknown) => {
-    console.warn(JSON.stringify({
+    runOpsLogger({
+      level: "warn",
       event: "collector_retention_prune_failed",
       message: error instanceof Error ? error.message : String(error),
-    }));
+    });
   });
   const daemon = new OpsDaemon({
     store,
     env,
+    log: runOpsLogger,
     recheckMatch: async (matchId) => { await syncMatchNow(matchId, new Date()); },
     rebuildAfterKickoff,
     settleRestoredPredictions: (input) => settleRestoredUnbookedPredictions(repo, input),
@@ -2112,34 +2129,88 @@ export async function startOpsDaemon(env: Record<string, string | undefined> = p
   });
   await daemon.prepare();
   daemon.start();
-  console.log(JSON.stringify({ event: "ops_started", instance_id: daemon.instanceId, build: daemon["build"] }));
+  runOpsLogger({ level: "info", event: "ops_started", instance_id: daemon.instanceId, build: daemon["build"] });
   return {
     daemon,
+    logger: mainLogger,
     close: async () => {
-      daemon.stop();
-      const deadline = Date.now() + 5000;
-      while (daemon["busy"].size > 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      let failed = false;
+      try {
+        daemon.stop();
+        const deadline = Date.now() + 5000;
+        while (daemon["busy"].size > 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        daemon.abort.abort();
+        store.closeWrites();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await store.releaseRouteLease(daemon.instanceId).catch(() => undefined);
+        await pool.end();
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        runOpsLogger({
+          level: failed ? "error" : "info",
+          event: "ops_stopped",
+          exit_code: failed ? 1 : 0,
+          ...(failed ? { error_code: "SHUTDOWN_FAILED" } : {}),
+        });
+        if (mainLogger !== null) {
+          await mainLogger.flush().catch(() => undefined);
+          await mainLogger.close().catch(() => undefined);
+        }
       }
-      daemon.abort.abort();
-      store.closeWrites();
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      await store.releaseRouteLease(daemon.instanceId).catch(() => undefined);
-      await pool.end();
     },
   };
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch {
+  invoked = false;
+}
 if (invoked) {
-  startOpsDaemon().then((handle) => {
-    const shutdown = () => {
-      void handle.close().finally(() => process.exit(0));
-    };
-    process.once("SIGTERM", shutdown);
-    process.once("SIGINT", shutdown);
-  }).catch((error) => {
-    console.error(JSON.stringify({ event: "ops_startup_error", message: error instanceof Error ? error.message : String(error) }));
+  let logConfigError = false;
+  try {
+    resolveConfiguredMainLogService("ops", process.env);
+  } catch (error) {
+    logConfigError = true;
+    process.stderr.write(`${formatMainLogConfigError("ops", error, process.env)}\n`);
     process.exitCode = 1;
-  });
+  }
+  if (!logConfigError) {
+    startOpsDaemon(process.env).then((handle) => {
+      let shuttingDown = false;
+      let exitStarted = false;
+      const finish = (code: number, error?: unknown): void => {
+        if (exitStarted) return;
+        exitStarted = true;
+        clearTimeout(forceTimer);
+        if (error !== undefined) {
+          writeSafeStartupFailure("ops", process.env, error instanceof Error ? error : new Error("shutdown failed"), process.stderr, new Date());
+        }
+        process.exit(code);
+      };
+      let forceTimer: ReturnType<typeof setTimeout> | undefined;
+      const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        forceTimer = setTimeout(() => {
+          finish(1, new Error("ops shutdown timed out"));
+        }, 25_000);
+        if (typeof forceTimer.unref === "function") forceTimer.unref();
+        void handle.close().then(
+          () => finish(0),
+          (error: unknown) => finish(1, error),
+        );
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    }).catch((error) => {
+      writeSafeStartupFailure("ops", process.env, error, process.stderr, new Date());
+      process.exitCode = 1;
+    });
+  }
 }

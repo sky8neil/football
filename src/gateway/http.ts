@@ -39,10 +39,13 @@ import type { WechatCode2SessionHttp } from "./wechat-login.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
 import type { ProviderRegistry } from "../provider/registry.js";
 import type { AdminOpsService } from "../application/admin-ops.js";
+import { matchRouteTemplate } from "./route-template.js";
+import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export const GATEWAY_LISTEN_HOST = "127.0.0.1";
 export const GATEWAY_LISTEN_PORT = 8787;
-const GATEWAY_SHUTDOWN_TIMEOUT_MS = 10_000;
+const GATEWAY_SHUTDOWN_TIMEOUT_MS = 25_000;
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const ADMIN_STATIC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../admin");
 const ADMIN_MIME_TYPES: Readonly<Record<string, string>> = {
@@ -54,6 +57,7 @@ const ADMIN_MIME_TYPES: Readonly<Record<string, string>> = {
 };
 const gatewayResourceClosers = new WeakMap<http.Server, () => Promise<void>>();
 const gatewayShutdowns = new WeakMap<http.Server, Promise<void>>();
+const gatewayLoggers = new WeakMap<http.Server, MainLogger>();
 
 class GatewayHttpError extends Error {
   readonly status: number;
@@ -284,8 +288,22 @@ export async function startGatewayServer(options: {
   host?: string;
   port?: number;
   wechat_http?: WechatCode2SessionHttp;
+  logger?: MainLogger | null;
 } = {}): Promise<http.Server> {
   const env = options.env ?? process.env;
+  let logger: MainLogger | null = options.logger ?? null;
+  if (options.logger === undefined && resolveConfiguredMainLogService("api", env) !== null) {
+    logger = await createMainLogger({ role: "api", env });
+  }
+  const logStartupError = async (stage: string, err: unknown, event = "gateway_startup_error"): Promise<void> => {
+    const message = err instanceof Error ? err.message : String(err);
+    if (logger !== null) {
+      logger.log({ level: "error", event, stage, error_code: "STARTUP_FAILED", message });
+      await logger.close().catch(() => undefined);
+    } else {
+      console.error(JSON.stringify({ event, stage, message }));
+    }
+  };
   let config: GatewayRuntimeConfig;
   let listenHost: string;
   let trustedProxies: TrustedProxyRule[];
@@ -294,13 +312,12 @@ export async function startGatewayServer(options: {
     listenHost = options.host ?? parseGatewayListenHost(env);
     trustedProxies = parseTrustedProxies(env);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "invalid gateway config";
-    console.error(JSON.stringify({ event: "gateway_startup_error", stage: "config", message }));
+    await logStartupError("config", err instanceof Error ? err : new Error("invalid gateway config"));
     process.exit(1);
   }
 
   if (config.public_source !== LOCAL_PUBLIC_SOURCE) {
-    console.error(JSON.stringify({ event: "gateway_startup_error", stage: "public_source", message: "invalid public_source" }));
+    await logStartupError("public_source", new Error("invalid public_source"));
     process.exit(1);
   }
 
@@ -318,13 +335,14 @@ export async function startGatewayServer(options: {
 
   if (config.repository_backend === "postgres") {
     if (config.postgres_repository === null) {
-      console.error(JSON.stringify({ event: "gateway_startup_error", stage: "postgres_config", message: "PostgreSQL repository configuration is required" }));
+      await logStartupError("postgres_config", new Error("PostgreSQL repository configuration is required"));
       process.exit(1);
     }
     const runtime = createVpsRuntime({
       postgres: config.postgres_repository,
       env: options.env ?? process.env,
       ...(options.wechat_http !== undefined ? { wechatHttp: options.wechat_http } : {}),
+      ...(logger === null ? {} : { log: logger.log }),
     });
     repo = runtime.repo;
     sessions = runtime.sessions;
@@ -336,7 +354,7 @@ export async function startGatewayServer(options: {
     ops = runtime.ops;
     businessReady = () => runtime.businessReady();
     healthCheck = () => runtime.healthCheck();
-    const apiInstanceId = randomUUID();
+    const apiInstanceId = (options.env ?? process.env).INVOCATION_ID?.trim() || randomUUID();
     const apiBootId = randomUUID();
     const apiHeartbeat = () => {
       void runtime.heartbeatProcess({
@@ -361,11 +379,7 @@ export async function startGatewayServer(options: {
     try {
       handle = createGatewayRepositoryHandle(config, options.cloudbase_db);
     } catch (err) {
-      console.error(JSON.stringify({
-        event: "gateway_startup_error",
-        stage: "repository",
-        message: err instanceof Error ? err.message : "repository configuration failed",
-      }));
+      await logStartupError("repository", err instanceof Error ? err : new Error("repository configuration failed"));
       process.exit(1);
     }
     repo = handle.repo;
@@ -399,9 +413,34 @@ export async function startGatewayServer(options: {
   const rateLimiter = new InMemoryRateLimiter();
 
   const server = http.createServer((req, res) => {
+    const requestStartedNs = process.hrtime.bigint();
+    const requestId = makeRequestId();
+    let matchedRoute = "unmatched";
+    let accessLogged = false;
+    const logAccessOnce = (aborted: boolean): void => {
+      if (accessLogged || logger === null) return;
+      accessLogged = true;
+      const durationMs = Math.max(0, Number(process.hrtime.bigint() - requestStartedNs) / 1_000_000);
+      const status = aborted ? 499 : res.statusCode;
+      logger.log({
+        level: aborted ? "warn" : status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+        event: aborted ? "api_request_aborted" : "api_request_completed",
+        request_id: requestId,
+        method: (req.method ?? "").toUpperCase(),
+        route: matchedRoute,
+        status,
+        duration_ms: Math.round(durationMs * 1000) / 1000,
+        ...(aborted ? { reason: "client_disconnected" } : {}),
+      });
+    };
+    res.once("finish", () => logAccessOnce(false));
+    res.once("close", () => {
+      if (!res.writableFinished) logAccessOnce(true);
+    });
     void (async () => {
       try {
         const requestUrl = parseRequestUrl(req.url);
+        matchedRoute = matchRouteTemplate(requestUrl.pathname);
         const query = parseQuery(requestUrl.searchParams);
         const method = (req.method ?? "").toUpperCase();
         if (method === "GET" && requestUrl.pathname === "/health") {
@@ -462,6 +501,8 @@ export async function startGatewayServer(options: {
           query,
           body,
           server_now: new Date(),
+          request_id: requestId,
+          ...(logger === null ? {} : { log: () => undefined }),
           config,
           services: {
             session,
@@ -501,12 +542,17 @@ export async function startGatewayServer(options: {
       .then(() => closeHandle())
       .then(() => undefined, (err: unknown) => {
         const message = err instanceof Error ? err.message : "failed to close gateway resources";
-        console.error(JSON.stringify({ event: "gateway_close_error", message }));
+        if (logger !== null) {
+          logger.log({ level: "error", event: "gateway_close_error", error_code: "CLOSE_FAILED", message });
+        } else {
+          console.error(JSON.stringify({ event: "gateway_close_error", message }));
+        }
         throw err instanceof Error ? err : new Error(message);
       });
     return closePromise;
   };
   gatewayResourceClosers.set(server, closeResources);
+  if (logger !== null) gatewayLoggers.set(server, logger);
   server.on("close", () => {
     void closeResources().catch(() => undefined);
   });
@@ -517,11 +563,16 @@ export async function startGatewayServer(options: {
       server.listen(options.port ?? GATEWAY_LISTEN_PORT, listenHost, () => {
         server.off("error", rejectListen);
         const address = server.address();
-        console.log(JSON.stringify({
-          event: "gateway_listening",
-          host: listenHost,
-          port: address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT,
-        }));
+        const port = address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT;
+        if (logger !== null) {
+          logger.log({ level: "info", event: "api_started", host: listenHost, port });
+        } else {
+          console.log(JSON.stringify({
+            event: "gateway_listening",
+            host: listenHost,
+            port,
+          }));
+        }
         resolveListen();
       });
     });
@@ -542,19 +593,37 @@ export function shutdownGatewayServer(server: http.Server): Promise<void> {
 }
 
 async function performGatewayShutdown(server: http.Server): Promise<void> {
-  server.closeIdleConnections();
+  const logger = gatewayLoggers.get(server);
+  let failed = false;
   try {
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
+    server.closeIdleConnections();
+    try {
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
         });
-      });
+      }
+    } finally {
+      const closeResources = gatewayResourceClosers.get(server);
+      if (closeResources !== undefined) await closeResources();
     }
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
-    const closeResources = gatewayResourceClosers.get(server);
-    if (closeResources !== undefined) await closeResources();
+    if (logger !== undefined) {
+      logger.log({
+        level: failed ? "error" : "info",
+        event: "api_stopped",
+        exit_code: failed ? 1 : 0,
+        ...(failed ? { error_code: "SHUTDOWN_FAILED" } : {}),
+      });
+      await logger.flush().catch(() => undefined);
+      await logger.close().catch(() => undefined);
+    }
   }
 }
 
@@ -611,26 +680,36 @@ export function runGatewayEntrypoint(deps: GatewayEntrypoint): void {
 }
 
 function isDirectRun(): boolean {
-  const entry = process.argv[1];
-  if (entry === undefined) {
+  try {
+    return isMainModule(import.meta.url);
+  } catch {
     return false;
   }
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
 }
 
 if (isDirectRun()) {
-  runGatewayEntrypoint({
-    start: () => startGatewayServer(),
-    shutdown: shutdownGatewayServer,
-    exit: (code) => {
-      process.exit(code);
-    },
-    onceSignal: (signal, listener) => {
-      process.once(signal, listener);
-    },
-    logError: (message) => {
-      console.error(JSON.stringify({ event: "gateway_entrypoint_error", message }));
-    },
-    shutdownTimeoutMs: GATEWAY_SHUTDOWN_TIMEOUT_MS,
-  });
+  let logConfigError = false;
+  try {
+    resolveConfiguredMainLogService("api", process.env);
+  } catch (error) {
+    logConfigError = true;
+    process.stderr.write(`${formatMainLogConfigError("api", error, process.env)}\n`);
+    process.exitCode = 1;
+  }
+  if (!logConfigError) {
+    runGatewayEntrypoint({
+      start: () => startGatewayServer(),
+      shutdown: shutdownGatewayServer,
+      exit: (code) => {
+        process.exit(code);
+      },
+      onceSignal: (signal, listener) => {
+        process.once(signal, listener);
+      },
+      logError: (message) => {
+        writeSafeStartupFailure("api", process.env, new Error(message), process.stderr, new Date());
+      },
+      shutdownTimeoutMs: GATEWAY_SHUTDOWN_TIMEOUT_MS,
+    });
+  }
 }

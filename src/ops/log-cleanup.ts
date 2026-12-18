@@ -24,6 +24,20 @@ export const DEFAULT_LOG_CLEANUP_ROOTS: readonly LogCleanupRoot[] = [
   { service: "relay", dir: LOG_SERVICE_DIR.relay },
 ];
 
+export const MAIN_LOG_CLEANUP_ROOTS: readonly LogCleanupRoot[] = [
+  { service: "api", dir: LOG_SERVICE_DIR.api },
+  { service: "worker", dir: LOG_SERVICE_DIR.worker },
+  { service: "ops", dir: LOG_SERVICE_DIR.ops },
+  { service: "periodic", dir: LOG_SERVICE_DIR.periodic },
+  { service: "watchdog", dir: LOG_SERVICE_DIR.watchdog },
+];
+
+export function parseLogCleanupScope(argv: readonly string[]): "collector_relay" | "main" {
+  if (argv.length === 0) return "collector_relay";
+  if (argv.length === 1 && argv[0] === "--scope=main") return "main";
+  throw new Error(`unexpected arguments: ${argv.join(" ")}`);
+}
+
 export async function runLogCleanup(options: {
   roots?: readonly LogCleanupRoot[];
   now?: Date;
@@ -57,11 +71,10 @@ export async function main(
   argv: string[] = process.argv.slice(2),
   options: { now?: Date; retentionHours?: number; stderr?: { write(chunk: string): unknown }; roots?: readonly LogCleanupRoot[] } = {},
 ): Promise<number> {
-  if (argv.length > 0) {
-    throw new Error(`unexpected arguments: ${argv.join(" ")}`);
-  }
+  const scope = parseLogCleanupScope(argv);
+  const roots = options.roots ?? (scope === "main" ? MAIN_LOG_CLEANUP_ROOTS : DEFAULT_LOG_CLEANUP_ROOTS);
   const summary = await runLogCleanup({
-    ...(options.roots === undefined ? {} : { roots: options.roots }),
+    roots,
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.retentionHours === undefined ? {} : { retentionHours: options.retentionHours }),
   });
@@ -75,6 +88,7 @@ export async function main(
         service: LOG_SERVICE_PREFIX[error.service],
         event: "log_cleanup_error",
         error_code: error.error_code,
+        dir: error.dir,
         file: error.file,
       })}\n`);
     } catch {

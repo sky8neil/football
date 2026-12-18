@@ -1104,4 +1104,49 @@ describe("jobs worker heartbeat", () => {
   });
 });
 
+
+  it("fails stop with non-zero semantics when active tick exceeds the stop budget and still closes resources", async () => {
+    const runTick = vi.fn(() => new Promise<JobsTickResult>(() => undefined));
+    const stub = handleStub();
+    const timers = timerHarness();
+    const log = vi.fn();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log,
+      assemble: async () => stub.handle,
+      runTick,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      stopTimeoutMs: 30,
+    });
+    timers.fire();
+    await flush();
+    await expect(worker.stop()).rejects.toThrow("worker shutdown timed out");
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: "worker_shutdown_timeout", timeout_ms: 30 }));
+    expect(stub.close).toHaveBeenCalledTimes(1);
+    await expect(worker.stop()).rejects.toThrow("worker shutdown timed out");
+    expect(log.mock.calls.filter(([entry]) => (entry as Record<string, unknown>).event === "jobs_worker_stopped")).toHaveLength(1);
+  });
+
+  it("emits worker_tick_summary and debug schedule decisions through the dedup downstream", async () => {
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => ({ exitCode: 0 })),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    timers.fire();
+    await flush();
+    const events = log.mock.calls.map(([entry]) => (entry as Record<string, unknown>).event);
+    expect(events).toContain("worker_tick_summary");
+    expect(events).toContain("worker_schedule_decision");
+    await worker.stop();
+  });
 });
