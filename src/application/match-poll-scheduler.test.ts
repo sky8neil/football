@@ -616,4 +616,51 @@ describe("computeNextPollAt", () => {
       expect("finish_first_snapshot" in change).toBe(false);
     });
   });
+
+  describe("finished-without-score fallback & budget deferral backoff", () => {
+    const baseNow = new Date("2026-12-18T18:00:00.000Z");
+
+    it("backs off 5m on finished match when fallback returns not_found or missing score", () => {
+      const finishedWaiting = scheduledMatch({
+        match_status: MatchStatus.Finished,
+        finish_first_seen_at: null,
+        finish_first_snapshot: null,
+        next_poll_at: new Date("2026-12-18T17:59:00.000Z"),
+      });
+      expect(computeNextPollAt(finishedWaiting, {
+        primary_failure: "not_found",
+        fallback_source: true,
+      }, baseNow)).toEqual({
+        next_poll_at: new Date("2026-12-18T18:05:00.000Z"),
+      });
+      expect(computeNextPollAt(finishedWaiting, {
+        provider: "sportapi",
+        fallback_source: true,
+        match_status: MatchStatus.Finished,
+        regular_home_score: null,
+        regular_away_score: null,
+      }, baseNow)).toEqual({
+        next_poll_at: new Date("2026-12-18T18:05:00.000Z"),
+      });
+    });
+
+    it("backs off up to 15m on budget_retry_at without clearing finish_first_snapshot", () => {
+      const liveWaiting = scheduledMatch({
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: baseNow,
+        finish_first_snapshot: snapshot(1, 0, "5dollar", baseNow),
+      });
+      const midnight = new Date("2026-12-19T00:00:00.000Z");
+      const change = computeNextPollAt(liveWaiting, {
+        primary_failure: "rate_limited",
+        fallback_source: true,
+        budget_retry_at: midnight,
+        budget_reason: "day_limit",
+      }, baseNow);
+      expect(change).toEqual({
+        next_poll_at: new Date("2026-12-18T18:15:00.000Z"),
+      });
+      expect("finish_first_snapshot" in change).toBe(false);
+    });
+  });
 });

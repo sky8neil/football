@@ -4,6 +4,7 @@ import type { Match, MatchProviderMapping } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { makeApiFixture } from "../provider/fixture-factory.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
+import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { createDueMatchFallbackObserver, createDueMatchObserver } from "./due-match-observer.js";
 import { computeNextPollAt } from "./match-poll-scheduler.js";
@@ -819,5 +820,62 @@ describe("createDueMatchFallbackObserver", () => {
       regular_away_score: 0,
     });
     expect(callFallbackSp.mock.calls.map(([s]) => s)).toEqual(["5d", "sp"]);
+  });
+
+  it("captures ProviderBudgetDeferredError into budget_retry_at and structured log fields", async () => {
+    const retryAt = new Date("2026-08-10T00:00:00.000Z");
+    const primaryLogs: Array<Record<string, unknown>> = [];
+    const observePrimary = createDueMatchObserver({
+      repo: { matchProviderMappings: { findByMatchId: async () => [mapping("m-budget", "1001")] } },
+      client: {
+        getFixtures: async () => {
+          throw new ProviderBudgetDeferredError("day_limit", retryAt);
+        },
+      },
+      serverNow: NOW,
+      log: (entry) => primaryLogs.push(entry),
+    });
+
+    await expect(observePrimary(makeMatch("m-budget"))).resolves.toEqual({
+      primary_failure: "rate_limited",
+      budget_retry_at: retryAt,
+      budget_reason: "day_limit",
+    });
+    expect(primaryLogs[0]).toMatchObject({
+      event: "due_match_poll_observe_failed",
+      match_id: "m-budget",
+      league_id: "premier_league",
+      error_code: "PROVIDER_BUDGET_DENIED",
+      reason: "day_limit",
+      retry_at: retryAt.toISOString(),
+    });
+
+    const fallbackLogs: Array<Record<string, unknown>> = [];
+    const observeFallback = createDueMatchFallbackObserver({
+      repo: { matchProviderMappings: { findByMatchId: async () => [] } },
+      client: {
+        getFixturesFromSource: async () => {
+          throw new ProviderBudgetDeferredError("day_limit", retryAt);
+        },
+        getPrimaryResultSource: () => "5d",
+        getResultComparisonSources: () => [{ sourceId: "bsd", role: "secondary" }],
+      },
+      serverNow: NOW,
+      log: (entry) => fallbackLogs.push(entry),
+    });
+    await expect(observeFallback!(makeMatch("m-budget"))).resolves.toEqual({
+      primary_failure: "rate_limited",
+      fallback_source: true,
+      budget_retry_at: retryAt,
+      budget_reason: "day_limit",
+    });
+    expect(fallbackLogs[0]).toMatchObject({
+      event: "due_match_poll_fallback_observe_failed",
+      match_id: "m-budget",
+      league_id: "premier_league",
+      error_code: "PROVIDER_BUDGET_DENIED",
+      reason: "day_limit",
+      retry_at: retryAt.toISOString(),
+    });
   });
 });

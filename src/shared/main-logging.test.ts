@@ -518,4 +518,125 @@ describe("short task state fast path and recovery (MA-04)", () => {
     const bLines = linesOf(join(bDir, activeFiles(bDir)[0]!));
     expect(bLines[0]).toMatchObject({ event: "collector_probe", message: "provider retry diagnostic", path: "/collect/matches" });
   });
+
+  it("preserves safe worker/periodic diagnostic fields while still stripping forbidden fields", async () => {
+    const dir = tempDir();
+    const logger = await createServiceLogger({
+      service: "worker",
+      dir,
+      node: "A",
+      build: "20261218-test",
+      env: { FOOTBALL_LOG_LEVEL: "debug" },
+      now: () => new Date("2026-12-18T18:00:00.000Z"),
+    });
+    logger.log({
+      event: "due_match_poll_observe_failed",
+      match_id: "m-1",
+      league_id: "fa_cup",
+      source_id: "bsd",
+      error_code: "PROVIDER_BUDGET_DENIED",
+      reason: "day_limit",
+      retry_at: "2026-12-19T00:00:00.000Z",
+      error: "secret-message-must-drop",
+    });
+    logger.log({
+      event: "provider_fixture_failure",
+      job_type: "post_finish_verify",
+      sync_job_id: "sync-1",
+      provider: "bsd",
+      provider_fixture_id: "12345",
+      stage: "apply_fixture",
+      outcome: "failed",
+      error_code: "INVALID_FINAL_SCORE",
+      error_name: "DomainError",
+      error_message: "must-drop",
+    });
+    logger.log({
+      event: "provider_request",
+      source_id: "bsd",
+      status: 200,
+      duration_ms: 120,
+      provider_code: "ok",
+      quota_remaining: 42,
+      quota_reset_at: "2026-12-19T00:00:00.000Z",
+    });
+    logger.log({
+      event: "settlement_health_alert",
+      severity: "error",
+      finished_waiting: 2,
+      waiting_over_30m: 1,
+      oldest_waiting_minutes: 45,
+      open_blocking_anomalies: 2,
+      alert_reasons: ["waiting_over_30m"],
+    });
+    logger.log({
+      event: "timer_summary",
+      mode: "periodic",
+      outcome: "failed",
+      ran: ["period_finalize"],
+      skipped: [],
+      deferred: [{ task: "stale_recovery", next_attempt_at: "2026-12-18T19:00:00.000Z", last_error_code: "P_TIMEOUT" }],
+      failed: [{ task: "post_finish_verify", reason: "items_failed", items_failed: 1 }],
+      settlements: { attempted: 0, settled: 0, failed: 0 },
+      error_categories: { transient: 1 },
+      duration_ms: 1500,
+    });
+    logger.log({
+      event: "log_suppressed",
+      suppressed_count: 10,
+      window_ms: 600_000,
+      last_at: "2026-12-18T18:05:00.000Z",
+      sample: {
+        event: "due_match_poll_observe_failed",
+        match_id: "m-1",
+        source_id: "bsd",
+        error_code: "PROVIDER_BUDGET_DENIED",
+        error: "sample-secret-must-drop",
+      },
+    });
+    await logger.close();
+
+    const lines = linesOf(join(dir, activeFiles(dir)[0]!));
+    expect(lines.find((l) => l.event === "due_match_poll_observe_failed")).toMatchObject({
+      match_id: "m-1",
+      league_id: "fa_cup",
+      source_id: "bsd",
+      error_code: "PROVIDER_BUDGET_DENIED",
+      reason: "day_limit",
+      retry_at: "2026-12-19T00:00:00.000Z",
+    });
+    expect(lines.find((l) => l.event === "due_match_poll_observe_failed")).not.toHaveProperty("error");
+    expect(lines.find((l) => l.event === "provider_fixture_failure")).toMatchObject({
+      provider: "bsd",
+      provider_fixture_id: "12345",
+      stage: "apply_fixture",
+      error_code: "INVALID_FINAL_SCORE",
+    });
+    expect(lines.find((l) => l.event === "provider_fixture_failure")).not.toHaveProperty("error_message");
+    expect(lines.find((l) => l.event === "provider_request")).toMatchObject({
+      source_id: "bsd",
+      status: 200,
+      quota_remaining: 42,
+    });
+    expect(lines.find((l) => l.event === "settlement_health_alert")).toMatchObject({
+      severity: "error",
+      finished_waiting: 2,
+      waiting_over_30m: 1,
+      open_blocking_anomalies: 2,
+      alert_reasons: ["waiting_over_30m"],
+    });
+    expect(lines.find((l) => l.event === "timer_summary")).toMatchObject({
+      mode: "periodic",
+      outcome: "failed",
+      duration_ms: 1500,
+      error_categories: { transient: 1 },
+    });
+    expect(lines.find((l) => l.event === "log_suppressed")).toMatchObject({
+      suppressed_count: 10,
+      window_ms: 600_000,
+      last_at: "2026-12-18T18:05:00.000Z",
+      sample: { event: "due_match_poll_observe_failed", match_id: "m-1", source_id: "bsd", error_code: "PROVIDER_BUDGET_DENIED" },
+    });
+    expect(lines.find((l) => l.event === "log_suppressed")?.sample).not.toHaveProperty("error");
+  });
 });

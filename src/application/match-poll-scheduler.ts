@@ -24,6 +24,20 @@ export const FINISH_CONFIRM_FALLBACK_MS = 5 * MINUTE_MS;
 const MAIN_FINISH_PROVIDERS: ReadonlySet<string> = new Set(["bsd", "5dollar"]);
 const REGULAR_SCORE_MIN = 0;
 const REGULAR_SCORE_MAX = 99;
+export const BUDGET_BACKOFF_MIN_MS = MINUTE_MS;
+export const BUDGET_BACKOFF_MAX_MS = 15 * MINUTE_MS;
+
+export function computeBudgetBackoffNextPollAt(
+  now: Date,
+  retryAt: Date | null | undefined,
+): Date {
+  const minAt = now.getTime() + BUDGET_BACKOFF_MIN_MS;
+  const maxAt = now.getTime() + BUDGET_BACKOFF_MAX_MS;
+  const target = retryAt instanceof Date && Number.isFinite(retryAt.getTime())
+    ? retryAt.getTime()
+    : maxAt;
+  return new Date(Math.max(minAt, Math.min(maxAt, target)));
+}
 
 export type MatchFinishConfirmation = "waiting" | "ready_to_freeze";
 
@@ -64,6 +78,8 @@ export interface MatchPollObservation {
   penalty_away_score?: number | null;
   primary_failure?: MatchPrimarySourceFailure | null;
   fallback_source?: boolean | null;
+  budget_retry_at?: Date | null;
+  budget_reason?: string | null;
   actual_start_evidence?: import("../provider/types.js").ActualStartEvidence | null;
   provider_match_id?: string | null;
   raw?: unknown;
@@ -129,6 +145,9 @@ export function computeNextPollAt(
 ): MatchPollScheduleChange {
   const failure = finishFallbackFailure(match, observed);
   if (failure !== null) return { needs_bsd_fallback: failure };
+  if (observed?.budget_retry_at != null) {
+    return { next_poll_at: computeBudgetBackoffNextPollAt(now, observed.budget_retry_at) };
+  }
   const kind = resolveKind(match, observed);
   if (kind === "finished") return scheduleFinishConfirmation(match, observed, now);
   return withClearedFinishSnapshot(match, computeNonFinishedPollAt(match, observed, kind, now));
@@ -214,7 +233,19 @@ function scheduleFinishConfirmation(
   const provider = normalizeProvider(observed?.provider);
   const home = observed?.regular_home_score;
   const away = observed?.regular_away_score;
-  if (provider === null || !isValidRegularScore(home) || !isValidRegularScore(away)) return {};
+  if (provider === null || !isValidRegularScore(home) || !isValidRegularScore(away)) {
+    if (observed?.budget_retry_at != null) {
+      return { next_poll_at: computeBudgetBackoffNextPollAt(now, observed.budget_retry_at) };
+    }
+    const existing = readFinishSnapshot(match);
+    if (existing !== null && now.getTime() < existing.anchor_ms + existing.confirm_ms) {
+      return { next_poll_at: new Date(existing.anchor_ms + existing.confirm_ms), finish_confirmation: "waiting" };
+    }
+    if (observed !== null && (observed.fallback_source === true || match.match_status === MatchStatus.Finished)) {
+      return { next_poll_at: addMs(now, FINISH_CONFIRM_FALLBACK_MS) };
+    }
+    return {};
+  }
 
   const current = readFinishSnapshot(match);
   if (current !== null && provider !== current.provider) {

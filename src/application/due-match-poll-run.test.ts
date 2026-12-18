@@ -9,6 +9,7 @@ import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { runScheduledJobs } from "../runtime/scheduled-jobs.js";
 import { DUE_MATCH_POLL_LOCK_KEY } from "./due-match-poll.js";
 import { pollDueMatches } from "./due-match-poll-run.js";
+import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import {
   attachObservedReceiptMeta,
   installCollectedResultLedger,
@@ -2325,5 +2326,55 @@ describe("R4-01 / R4-02 due match poll 事务与观测边界", () => {
     const r5 = await pollDueMatches({ repo, freeze, observe, serverNow: new Date(afterR4.next_poll_at!.getTime() - 1_000) });
     expect(r5.due).toBe(0);
     expect(freezeCount).toBe(1);
+  });
+
+  it("备源触发 ProviderBudgetDeferredError 时同源短路并推迟 next_poll_at（不每 60s 空转）", async () => {
+    const repo = new InMemoryRepository();
+    const m1 = makeMatch("00000000-0000-4000-8000-000000000971", new Date(NOW.getTime() - 60_000));
+    const m2 = makeMatch("00000000-0000-4000-8000-000000000972", new Date(NOW.getTime() - 60_000));
+    m1.match_status = "finished" as Match["match_status"];
+    m2.match_status = "finished" as Match["match_status"];
+    await repo.matches.insert(m1);
+    await repo.matches.insert(m2);
+
+    const retryAt = new Date(NOW.getTime() + 4 * 60 * 60_000);
+    const logs: Array<Record<string, unknown>> = [];
+    const fallbackCalls: string[] = [];
+    const observeFallback = Object.assign(
+      async () => null,
+      {
+        listFallbackSources: () => ["bsd"] as const,
+        observeFromSource: async (_sourceId: "bsd", match: Match) => {
+          fallbackCalls.push(match.match_id);
+          throw new ProviderBudgetDeferredError("day_limit", retryAt);
+        },
+      },
+    );
+
+    const res = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "not_found" }),
+      observeFallback,
+      log: (entry) => logs.push(entry),
+      serverNow: NOW,
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(fallbackCalls).toEqual([m1.match_id]);
+    expect(logs.filter((entry) => entry.event === "due_match_poll_fallback_observe_failed")).toEqual([
+      expect.objectContaining({
+        match_id: m1.match_id,
+        league_id: m1.league_id,
+        source_id: "bsd",
+        error_code: "PROVIDER_BUDGET_DENIED",
+        reason: "day_limit",
+        retry_at: retryAt.toISOString(),
+      }),
+    ]);
+
+    const expectedBackoff = new Date(NOW.getTime() + 15 * 60_000);
+    expect((await repo.matches.findById(m1.match_id))?.next_poll_at).toEqual(expectedBackoff);
+    expect((await repo.matches.findById(m2.match_id))?.next_poll_at).toEqual(expectedBackoff);
   });
 });

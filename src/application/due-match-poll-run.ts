@@ -39,6 +39,8 @@ import {
   type DueMatchFallbackObserverFn,
 } from "./due-match-observer.js";
 import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
+import { ProviderBudgetDeferredError } from "../provider/budget.js";
+import { ProviderError } from "../provider/http.js";
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 import {
   applyMatchPollSchedule,
@@ -48,6 +50,14 @@ import {
   type MatchPollFreeze,
 } from "./match-poll-apply.js";
 import type { ActualStartOps } from "./actual-start-gate.js";
+
+function extractDuePollErrorCode(error: unknown): string {
+  if (error instanceof ProviderError) return error.code;
+  if (typeof error === "object" && error !== null && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+    return (error as { code: string }).code;
+  }
+  return error instanceof Error ? error.name : "UNKNOWN_ERROR";
+}
 import { bindActualStartRuntime } from "./actual-start-ops.js";
 import { isManualControlActive } from "./manual-match-control.js";
 import {
@@ -374,6 +384,9 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
             }
             let remaining = [...leagueCandidates];
             let anySourceError = false;
+            let nonBudgetSourceError = false;
+            let budgetDeferredRetryAt: Date | null = null;
+            let budgetDeferredReason: string | null = null;
             for (let sourceIdx = 0; sourceIdx < candidateSources.length && remaining.length > 0; sourceIdx += 1) {
               await assertLeaseHeld(lease);
               if (clockMs() >= deadlineMs) {
@@ -412,7 +425,8 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
               let sourceEmptyPayload = false;
               let sourceFailed = false;
 
-              for (const entry of remaining) {
+              for (let entryIdx = 0; entryIdx < remaining.length; entryIdx += 1) {
+                const entry = remaining[entryIdx]!;
                 await assertLeaseHeld(lease);
                 try {
                   const res = await runWithCollectorContext(
@@ -458,10 +472,39 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
                   if (isLeaseLostError(error)) throw error;
                   sourceFailed = true;
                   anySourceError = true;
+                  if (error instanceof ProviderBudgetDeferredError) {
+                    const retryAt = error.retry_at;
+                    if (budgetDeferredRetryAt === null || retryAt.getTime() < budgetDeferredRetryAt.getTime()) {
+                      budgetDeferredRetryAt = retryAt;
+                      budgetDeferredReason = error.reason;
+                    }
+                    deps.log?.({
+                      event: "due_match_poll_fallback_observe_failed",
+                      match_id: entry.match.match_id,
+                      league_id: entry.match.league_id,
+                      source_id: sourceId,
+                      error_code: error.code,
+                      reason: error.reason,
+                      retry_at: retryAt.toISOString(),
+                    });
+                    // 同备源已触发配额延迟时，直接短路本批剩余场次，避免重复打同源配额判断与日志风暴。
+                    for (let restIdx = entryIdx; restIdx < remaining.length; restIdx += 1) {
+                      const skippedEntry = remaining[restIdx]!;
+                      misses.push({
+                        ...toDuePollGroupTarget(skippedEntry.match),
+                        skipReason: restIdx === entryIdx ? "fallback_source_failed" : "fallback_budget_deferred",
+                      });
+                      nextRemaining.push(skippedEntry);
+                    }
+                    break;
+                  }
+                  nonBudgetSourceError = true;
                   deps.log?.({
                     event: "due_match_poll_fallback_observe_failed",
                     match_id: entry.match.match_id,
+                    league_id: entry.match.league_id,
                     source_id: sourceId,
+                    error_code: extractDuePollErrorCode(error),
                     error: error instanceof Error ? error.message : String(error),
                   });
                   misses.push({
@@ -497,10 +540,21 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
               remaining = nextRemaining;
             }
 
-            if (remaining.length > 0 && !anySourceError) {
+            if (remaining.length > 0 && (!anySourceError || !nonBudgetSourceError)) {
               for (const entry of remaining) {
-                if (entry.fallbackObservation === null) {
+                if (entry.fallbackObservation !== null) continue;
+                if (!anySourceError) {
                   entry.fallbackObservation = { primary_failure: "not_found", fallback_source: true };
+                } else {
+                  const effectiveRetryAt = budgetDeferredRetryAt ?? entry.observation?.budget_retry_at ?? null;
+                  if (effectiveRetryAt !== null) {
+                    entry.fallbackObservation = {
+                      primary_failure: "rate_limited",
+                      fallback_source: true,
+                      budget_retry_at: effectiveRetryAt,
+                      budget_reason: budgetDeferredReason ?? entry.observation?.budget_reason ?? null,
+                    };
+                  }
                 }
               }
             }
@@ -1165,6 +1219,21 @@ async function executePrimaryAndFallbackApply(params: {
             applyRepo,
             latestMatch,
             { primary_failure: stillNeeds, fallback_source: true },
+            primaryNow,
+            freeze,
+            deps.log,
+            pollHooks,
+          );
+        } else if (fallbackObservation === null && !hasFallbackReceipt && observation?.budget_retry_at != null) {
+          change = await applyMatchPollSchedule(
+            applyRepo,
+            latestMatch,
+            {
+              primary_failure: "rate_limited",
+              fallback_source: true,
+              budget_retry_at: observation.budget_retry_at,
+              budget_reason: observation.budget_reason ?? null,
+            },
             primaryNow,
             freeze,
             deps.log,

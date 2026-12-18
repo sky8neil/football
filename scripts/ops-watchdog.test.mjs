@@ -180,4 +180,45 @@ describe("ops watchdog unified logging (MA-02/MA-03/MA-04)", () => {
     expect(Date.now() - started).toBeLessThan(500);
     expect(res.ok).toBe(false);
   });
+
+  it("preserves actual stale alert reason (exec_nonzero / periodic_tick_stale / multiple) in watchdog_stale logs", async () => {
+    const dir = tempDir();
+    const statePath = join(dir, "logging-reason-state.json");
+    const logs = [];
+    const logger = { log: (entry) => logs.push(entry), flush: async () => {}, close: async () => {}, getStats: () => ({}) };
+
+    await logWatchdogTransition(
+      {},
+      logger,
+      [{ node: "A", role: "periodic", reason: "exec_nonzero" }],
+      new Date("2026-12-18T16:01:30.000Z"),
+      { loggingStatePath: statePath, checked: 5, noted: 0 },
+    );
+    expect(logs[0]).toMatchObject({
+      level: "warn",
+      event: "watchdog_stale",
+      stale: ["A:periodic"],
+      reason: "exec_nonzero",
+      reasons: ["exec_nonzero"],
+    });
+
+    logs.length = 0;
+    await logWatchdogTransition(
+      {},
+      logger,
+      [
+        { node: "A", role: "periodic", reason: "periodic_tick_stale" },
+        { node: "A", role: "worker", reason: "heartbeat_stale" },
+      ],
+      new Date("2026-12-18T16:02:00.000Z"),
+      { loggingStatePath: statePath, checked: 5, noted: 0 },
+    );
+    expect(logs[0]).toMatchObject({
+      level: "warn",
+      event: "watchdog_stale",
+      stale: ["A:worker"],
+      reason: "heartbeat_stale",
+      reasons: ["heartbeat_stale"],
+    });
+  });
 });

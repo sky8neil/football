@@ -2,6 +2,8 @@ import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { AnomalyType, SyncJobType, type MatchStatus, type Provider } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
+import { ProviderError } from "../provider/http.js";
+import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { ApiFootballFixture } from "../provider/types.js";
@@ -28,6 +30,14 @@ export interface DueMatchObserverDeps {
   log?: (entry: Record<string, unknown>) => void;
 }
 
+function extractObserverErrorCode(error: unknown): string {
+  if (error instanceof ProviderError) return error.code;
+  if (typeof error === "object" && error !== null && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+    return (error as { code: string }).code;
+  }
+  return error instanceof Error ? error.name : "UNKNOWN_ERROR";
+}
+
 export function createDueMatchObserver(
   deps: DueMatchObserverDeps,
 ): (match: Match) => Promise<MatchPollObservation | null> {
@@ -37,9 +47,26 @@ export function createDueMatchObserver(
     try {
       return await observeDueMatch(deps, fixturesByLeagueDay, match);
     } catch (error) {
+      if (error instanceof ProviderBudgetDeferredError) {
+        deps.log?.({
+          event: "due_match_poll_observe_failed",
+          match_id: match.match_id,
+          league_id: match.league_id,
+          error_code: error.code,
+          reason: error.reason,
+          retry_at: error.retry_at.toISOString(),
+        });
+        return {
+          primary_failure: "rate_limited",
+          budget_retry_at: error.retry_at,
+          budget_reason: error.reason,
+        };
+      }
       deps.log?.({
         event: "due_match_poll_observe_failed",
         match_id: match.match_id,
+        league_id: match.league_id,
+        error_code: extractObserverErrorCode(error),
         error: error instanceof Error ? error.message : String(error),
       });
       return { primary_failure: "http_error" };
@@ -286,9 +313,27 @@ export function createDueMatchFallbackObserver(
     try {
       return await observeFallbackMatch(deps, fixturesByLeagueDay, getFixturesFromSource, match);
     } catch (error) {
+      if (error instanceof ProviderBudgetDeferredError) {
+        deps.log?.({
+          event: "due_match_poll_fallback_observe_failed",
+          match_id: match.match_id,
+          league_id: match.league_id,
+          error_code: error.code,
+          reason: error.reason,
+          retry_at: error.retry_at.toISOString(),
+        });
+        return {
+          primary_failure: "rate_limited",
+          fallback_source: true,
+          budget_retry_at: error.retry_at,
+          budget_reason: error.reason,
+        };
+      }
       deps.log?.({
         event: "due_match_poll_fallback_observe_failed",
         match_id: match.match_id,
+        league_id: match.league_id,
+        error_code: extractObserverErrorCode(error),
         error: error instanceof Error ? error.message : String(error),
       });
       return null;

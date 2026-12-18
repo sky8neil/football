@@ -6,7 +6,14 @@ import { SyncJobType } from "../domain/enums.js";
 import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import { UNWIRED_PERIODIC_TASKS, WIRED_PERIODIC_TASKS } from "../runtime/scheduled-jobs.js";
-import { executeJobsTick, parseTickMode, runJobsTick, runJobsTickEntrypoint, type JobsTickHandle } from "./tick.js";
+import {
+  PERIODIC_IN_TICK_HEARTBEAT_INTERVAL_MS,
+  executeJobsTick,
+  parseTickMode,
+  runJobsTick,
+  runJobsTickEntrypoint,
+  type JobsTickHandle,
+} from "./tick.js";
 import { createCountingDb } from "../infrastructure/db-op-counter.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 
@@ -1082,5 +1089,79 @@ describe("jobs tick entrypoint shutdown semantics", () => {
       assemble: async () => failHandle,
     });
     expect(failTick.exitCode).toBe(1);
+  });
+
+  it("periodic 模式跳过 replayCollectedResults 锁竞争，并在长耗时 tick 期间定期续约心跳", async () => {
+    vi.useFakeTimers();
+    const startAt = new Date("2026-12-18T00:05:00.000Z");
+    vi.setSystemTime(startAt);
+    try {
+      const replayPeriodic = vi.fn(async () => undefined);
+      const replayRealtime = vi.fn(async () => undefined);
+      const heartbeatProcess = vi.fn(async (_input: { tick_started_at?: Date | null }) => undefined);
+      let finishLongRun!: () => void;
+      const longGate = new Promise<void>((resolve) => {
+        finishLongRun = resolve;
+      });
+      let notifyLongStarted!: () => void;
+      const longStarted = new Promise<void>((resolve) => {
+        notifyLongStarted = resolve;
+      });
+      const basePeriodic = handleStub({
+        dailyConsistency: {
+          run: vi.fn(async () => {
+            notifyLongStarted();
+            await longGate;
+            return {
+              kind: "completed" as const,
+              checked_at: startAt,
+              differences: [],
+              skipped_active_settlement: [],
+            };
+          }),
+        },
+      });
+      const periodicHandle: JobsTickHandle = {
+        ...basePeriodic,
+        periodic_instance_id: "inv-long-per",
+        replayCollectedResults: replayPeriodic,
+        heartbeatProcess,
+      };
+      const tickPromise = executeJobsTick(periodicHandle, {
+        mode: "periodic",
+        serverNow: startAt,
+        log: vi.fn(),
+        build: "20261218-test",
+      });
+
+      await longStarted;
+      await vi.advanceTimersByTimeAsync(PERIODIC_IN_TICK_HEARTBEAT_INTERVAL_MS * 2 + 100);
+      expect(replayPeriodic).not.toHaveBeenCalled();
+      expect(heartbeatProcess.mock.calls.length).toBeGreaterThanOrEqual(3);
+      for (const [beat] of heartbeatProcess.mock.calls) {
+        expect((beat as { tick_started_at: Date | null }).tick_started_at).toEqual(startAt);
+      }
+
+      finishLongRun();
+      const res = await tickPromise;
+      expect(res.exitCode).toBe(0);
+      const lastBeat = heartbeatProcess.mock.calls[heartbeatProcess.mock.calls.length - 1]?.[0] as {
+        tick_started_at: Date | null;
+      };
+      expect(lastBeat.tick_started_at).toBeNull();
+
+      const realtimeHandle: JobsTickHandle = {
+        ...handleStub(),
+        replayCollectedResults: replayRealtime,
+      };
+      await executeJobsTick(realtimeHandle, {
+        mode: "realtime",
+        serverNow: startAt,
+        log: vi.fn(),
+      });
+      expect(replayRealtime).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

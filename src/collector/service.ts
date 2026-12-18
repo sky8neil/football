@@ -827,7 +827,7 @@ export class CollectorService {
           }
           const rows: ApiFootballFixture[] = [];
           for (let index = startIndex; index < days.length; index += 1) {
-            if (gate.calls >= request.max_calls) {
+            if (gate.calls >= request.max_calls && index > startIndex) {
               return {
                 kind: "partial" as const,
                 data: rows,
@@ -844,7 +844,8 @@ export class CollectorService {
               });
               rows.push(...fixtures);
             } catch (error) {
-              if (error instanceof CollectorCallLimitError && gate.calls > 0) {
+              // 至少完成当天/本页首日抓取后才允许返回 206 partial，否则首个日切片超时应按 504 COLLECTOR_TIMEOUT 报错。
+              if (error instanceof CollectorCallLimitError && index > startIndex) {
                 return {
                   kind: "partial" as const,
                   data: rows,

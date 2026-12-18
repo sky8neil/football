@@ -228,18 +228,22 @@ export interface JobsTickExecutionOptions {
   onPeriodicFinishHeartbeat?: (saved: boolean, finishedAt: Date) => void;
 }
 
+export const PERIODIC_IN_TICK_HEARTBEAT_INTERVAL_MS = 20_000;
+
 export async function executeJobsTick(
   handle: JobsTickHandle,
   options: JobsTickExecutionOptions,
 ): Promise<JobsTickResult> {
   const { mode, serverNow, log } = options;
-  if (options.dryRun !== true) {
+  // periodic 模式仅负责慢速周期任务，跳过实时 collected replay 以避免与 worker 争抢 sync:due_match_poll 锁。
+  if (options.dryRun !== true && mode !== "periodic") {
     await handle.replayCollectedResults?.().catch(() => undefined);
   }
   const periodicHeartbeat = mode === "periodic" && options.dryRun !== true
     ? handle.heartbeatProcess
     : undefined;
   const periodicBuild = options.build !== undefined ? options.build : (process.env.FOOTBALL_BUILD ?? null);
+  const periodicHeartbeatIntervalMs = PERIODIC_IN_TICK_HEARTBEAT_INTERVAL_MS;
   const shouldStop = () => Boolean(options.stopContext?.stopRequested() || options.stopContext?.signal.aborted);
   if (periodicHeartbeat !== undefined && !shouldStop()) {
     await periodicHeartbeat({
@@ -276,6 +280,26 @@ export async function executeJobsTick(
     };
     log(plan);
     return { exitCode: 0, plan };
+  }
+
+  let periodicHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let periodicHeartbeatInFlight: Promise<void> | undefined;
+  if (periodicHeartbeat !== undefined) {
+    periodicHeartbeatTimer = setInterval(() => {
+      if (shouldStop()) return;
+      const beatNow = new Date();
+      periodicHeartbeatInFlight = periodicHeartbeat({
+        role: "periodic",
+        instance_id: handle.periodic_instance_id ?? "periodic",
+        boot_id: handle.periodic_boot_id ?? "periodic",
+        heartbeat_at: beatNow,
+        tick_started_at: serverNow,
+        next_wake_at: new Date(beatNow.getTime() + 15 * 60_000),
+        build: periodicBuild,
+        protocol: 1,
+      }).catch(() => undefined);
+    }, periodicHeartbeatIntervalMs);
+    periodicHeartbeatTimer.unref?.();
   }
 
   try {
@@ -392,6 +416,13 @@ export async function executeJobsTick(
     };
     return { exitCode: failed ? 1 : 0, summary, worker };
   } finally {
+    if (periodicHeartbeatTimer !== undefined) {
+      clearInterval(periodicHeartbeatTimer);
+      periodicHeartbeatTimer = undefined;
+    }
+    if (periodicHeartbeatInFlight !== undefined) {
+      await periodicHeartbeatInFlight.catch(() => undefined);
+    }
     if (periodicHeartbeat !== undefined) {
       const finishNow = new Date();
       let saved = false;

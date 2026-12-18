@@ -329,4 +329,42 @@ describe("CollectorService", () => {
     expect(resBad.response).toMatchObject({ ok: false, execution: "none", calls: 0, error: { code: "INVALID_REQUEST", stage: "request" } });
     expect(requestedUrls).toHaveLength(0);
   });
+
+  it("range 模式首日超时返回 504 COLLECTOR_TIMEOUT 而非零进度的 206 partial", async () => {
+    const fetchImpl = vi.fn((_input: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      signal?.addEventListener("abort", () => {
+        reject(signal.reason ?? new Error("aborted"));
+      }, { once: true });
+    })) as unknown as typeof fetch;
+
+    const baseConfig = loadCollectorConfig(env());
+    const service = new CollectorService(
+      { ...baseConfig, upstreamTimeoutMs: 25 },
+      { fetchImpl },
+    );
+    const res = await service.handle("/internal/v1/fixtures", request({
+      budget_ms: 1000,
+      max_calls: 3,
+      query: {
+        league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" },
+        mode: "range",
+        from: "2026-12-15",
+        to: "2026-12-17",
+      },
+    }));
+
+    expect(res.status).toBe(504);
+    expect(res.response).toMatchObject({
+      ok: false,
+      complete: false,
+      next_cursor: null,
+      error: { code: "COLLECTOR_TIMEOUT", stage: "budget" },
+    });
+    expect(res.response.calls).toBeGreaterThanOrEqual(1);
+  });
 });

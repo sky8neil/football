@@ -291,12 +291,19 @@ export async function logWatchdogTransition(env, logger, stale, now, options = {
   const state = await loadWatchdogLoggingState(statePath);
   const transition = computeWatchdogLogTransitions(state.last_stale, stale);
   if (transition.newAlerts.length > 0) {
+    const newAlertSet = new Set(transition.newAlerts);
+    const reasons = [...new Set(
+      stale
+        .filter((row) => newAlertSet.has(`${row.node}:${row.role}`))
+        .map((row) => (typeof row.reason === "string" && row.reason.length > 0 ? row.reason : "heartbeat_stale")),
+    )];
     logger.log({
       level: "warn",
       event: "watchdog_stale",
       count: transition.newAlerts.length,
       stale: transition.newAlerts,
-      reason: "heartbeat_stale",
+      reason: reasons.length === 1 ? reasons[0] : reasons.length > 1 ? "multiple" : "heartbeat_stale",
+      reasons,
     });
   }
   if (transition.recovered.length > 0) {
