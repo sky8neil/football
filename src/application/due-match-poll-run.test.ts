@@ -2377,4 +2377,81 @@ describe("R4-01 / R4-02 due match poll 事务与观测边界", () => {
     expect((await repo.matches.findById(m1.match_id))?.next_poll_at).toEqual(expectedBackoff);
     expect((await repo.matches.findById(m2.match_id))?.next_poll_at).toEqual(expectedBackoff);
   });
+
+  it("杯赛无可用备源或备源 miss 时保留主源 budget_retry_at，live/halftime/finished/manual 均推迟 15m", async () => {
+    const repo = new InMemoryRepository();
+    const dueAt = new Date(NOW.getTime() - 60_000);
+    const liveCup = {
+      ...makeMatch("00000000-0000-4000-8000-000000000981", dueAt),
+      league_id: "coupe_de_france" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+      live_phase: MatchLivePhase.SecondHalf,
+    };
+    const halftimeCup = {
+      ...makeMatch("00000000-0000-4000-8000-000000000982", dueAt),
+      league_id: "coupe_de_france" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+      live_phase: MatchLivePhase.Halftime,
+    };
+    const finishedCup = {
+      ...makeMatch("00000000-0000-4000-8000-000000000983", dueAt),
+      league_id: "fa_cup" as Match["league_id"],
+      match_status: "finished" as Match["match_status"],
+    };
+    const manualCup = {
+      ...makeMatch("00000000-0000-4000-8000-000000000984", dueAt),
+      league_id: "coupe_de_france" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+      manual_control_mode: "manual",
+    } as Match;
+    const missWithFallback = {
+      ...makeMatch("00000000-0000-4000-8000-000000000985", dueAt),
+      league_id: "premier_league" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+    };
+
+    for (const item of [liveCup, halftimeCup, finishedCup, manualCup, missWithFallback]) {
+      await repo.matches.insert(item);
+    }
+
+    const retryAt = new Date(NOW.getTime() + 3 * 60 * 60_000);
+    const observeFallback = Object.assign(
+      async () => ({ primary_failure: "not_found" as const, fallback_source: true }),
+      {
+        listFallbackSources: (leagueId: string) =>
+          leagueId === "premier_league" ? (["sp"] as const) : ([] as const),
+        observeFromSource: async (sourceId: "sp") => ({
+          sourceId,
+          fixtures: [],
+          observation: null,
+          hit: false,
+          emptyPayload: true,
+        }),
+      },
+    );
+
+    const res = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({
+        primary_failure: "rate_limited",
+        budget_retry_at: retryAt,
+        budget_reason: "day_limit",
+      }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(res.errors).toEqual([]);
+    const expectedBackoff = new Date(NOW.getTime() + 15 * 60_000);
+    for (const id of [
+      liveCup.match_id,
+      halftimeCup.match_id,
+      finishedCup.match_id,
+      manualCup.match_id,
+      missWithFallback.match_id,
+    ]) {
+      expect((await repo.matches.findById(id))?.next_poll_at).toEqual(expectedBackoff);
+    }
+  });
 });

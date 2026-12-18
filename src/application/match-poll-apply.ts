@@ -6,6 +6,7 @@ import type { AnomalyRepository, AppRepository, UnitOfWork } from "../infrastruc
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { CanonicalGroupMoved } from "./canonical-lock.js";
 import {
+  computeBudgetBackoffNextPollAt,
   computeNextPollAt,
   isExtraOrPenaltyLivePhase,
   isLivePollObservation,
@@ -472,7 +473,13 @@ async function applyManualControlObservation(
     if (snapshot !== null) fields.last_data_changed_at = mono(match.last_data_changed_at);
   }
   const kickoffForClamp = snapshot?.kickoff_at ?? previous?.kickoff_at ?? null;
-  const nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
+  let nextPollAt = clampNextPollAtForFutureKickoff(now, delayMs, kickoffForClamp);
+  if (!success && observed?.budget_retry_at != null) {
+    const budgetBackoff = computeBudgetBackoffNextPollAt(now, observed.budget_retry_at);
+    if (budgetBackoff.getTime() > nextPollAt.getTime()) {
+      nextPollAt = budgetBackoff;
+    }
+  }
   fields.next_poll_at = nextPollAt;
   fields.last_polled_at = now;
   // 无变化/失败退避只推进调度字段，不覆写业务 updated_at，便于审计区分。

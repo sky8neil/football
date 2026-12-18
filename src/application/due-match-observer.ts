@@ -42,20 +42,26 @@ export function createDueMatchObserver(
   deps: DueMatchObserverDeps,
 ): (match: Match) => Promise<MatchPollObservation | null> {
   const fixturesByLeagueDay = new Map<string, Promise<readonly ApiFootballFixture[]>>();
+  const loggedBudgetKeys = new Set<string>();
 
   return async (match) => {
     try {
       return await observeDueMatch(deps, fixturesByLeagueDay, match);
     } catch (error) {
       if (error instanceof ProviderBudgetDeferredError) {
-        deps.log?.({
-          event: "due_match_poll_observe_failed",
-          match_id: match.match_id,
-          league_id: match.league_id,
-          error_code: error.code,
-          reason: error.reason,
-          retry_at: error.retry_at.toISOString(),
-        });
+        const logKey = `${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${error.code}|${error.reason}`;
+        if (!loggedBudgetKeys.has(logKey)) {
+          loggedBudgetKeys.add(logKey);
+          deps.log?.({
+            level: "warn",
+            event: "due_match_poll_observe_failed",
+            match_id: match.match_id,
+            league_id: match.league_id,
+            error_code: error.code,
+            reason: error.reason,
+            retry_at: error.retry_at.toISOString(),
+          });
+        }
         return {
           primary_failure: "rate_limited",
           budget_retry_at: error.retry_at,
@@ -315,6 +321,7 @@ export function createDueMatchFallbackObserver(
     } catch (error) {
       if (error instanceof ProviderBudgetDeferredError) {
         deps.log?.({
+          level: "warn",
           event: "due_match_poll_fallback_observe_failed",
           match_id: match.match_id,
           league_id: match.league_id,

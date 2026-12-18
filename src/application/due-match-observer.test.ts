@@ -842,6 +842,7 @@ describe("createDueMatchFallbackObserver", () => {
       budget_reason: "day_limit",
     });
     expect(primaryLogs[0]).toMatchObject({
+      level: "warn",
       event: "due_match_poll_observe_failed",
       match_id: "m-budget",
       league_id: "premier_league",
@@ -849,6 +850,13 @@ describe("createDueMatchFallbackObserver", () => {
       reason: "day_limit",
       retry_at: retryAt.toISOString(),
     });
+    // 同联赛同日多场共享同一次配额拒绝时，只输出 1 条 warn，但每场仍拿回 budget_retry_at 退避。
+    await expect(observePrimary(makeMatch("m-budget-2"))).resolves.toEqual({
+      primary_failure: "rate_limited",
+      budget_retry_at: retryAt,
+      budget_reason: "day_limit",
+    });
+    expect(primaryLogs).toHaveLength(1);
 
     const fallbackLogs: Array<Record<string, unknown>> = [];
     const observeFallback = createDueMatchFallbackObserver({

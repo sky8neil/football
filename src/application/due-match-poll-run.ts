@@ -378,7 +378,14 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
             const candidateSources = deps.observeFallback.listFallbackSources!(leagueId);
             if (candidateSources.length === 0) {
               for (const entry of leagueCandidates) {
-                entry.fallbackObservation = { primary_failure: "not_found", fallback_source: true };
+                entry.fallbackObservation = entry.observation?.budget_retry_at != null
+                  ? {
+                      primary_failure: "rate_limited",
+                      fallback_source: true,
+                      budget_retry_at: entry.observation.budget_retry_at,
+                      budget_reason: entry.observation.budget_reason ?? null,
+                    }
+                  : { primary_failure: "not_found", fallback_source: true };
               }
               continue;
             }
@@ -479,6 +486,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
                       budgetDeferredReason = error.reason;
                     }
                     deps.log?.({
+                      level: "warn",
                       event: "due_match_poll_fallback_observe_failed",
                       match_id: entry.match.match_id,
                       league_id: entry.match.league_id,
@@ -543,18 +551,16 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
             if (remaining.length > 0 && (!anySourceError || !nonBudgetSourceError)) {
               for (const entry of remaining) {
                 if (entry.fallbackObservation !== null) continue;
-                if (!anySourceError) {
+                const effectiveRetryAt = budgetDeferredRetryAt ?? entry.observation?.budget_retry_at ?? null;
+                if (effectiveRetryAt !== null) {
+                  entry.fallbackObservation = {
+                    primary_failure: anySourceError ? "rate_limited" : "not_found",
+                    fallback_source: true,
+                    budget_retry_at: effectiveRetryAt,
+                    budget_reason: budgetDeferredReason ?? entry.observation?.budget_reason ?? null,
+                  };
+                } else if (!anySourceError) {
                   entry.fallbackObservation = { primary_failure: "not_found", fallback_source: true };
-                } else {
-                  const effectiveRetryAt = budgetDeferredRetryAt ?? entry.observation?.budget_retry_at ?? null;
-                  if (effectiveRetryAt !== null) {
-                    entry.fallbackObservation = {
-                      primary_failure: "rate_limited",
-                      fallback_source: true,
-                      budget_retry_at: effectiveRetryAt,
-                      budget_reason: budgetDeferredReason ?? entry.observation?.budget_reason ?? null,
-                    };
-                  }
                 }
               }
             }
@@ -1199,11 +1205,21 @@ async function executePrimaryAndFallbackApply(params: {
       const stillNeeds = needsBsdFallbackForMatch(latestMatch, observation, primaryNow);
       if (stillNeeds !== null) {
         if (fallbackObservation !== null && canUseFallback) {
-          await persistBsdExtraTimePendingInTx(baseRepo, latestMatch, fallbackObservation, fallbackNow, deps.log);
+          const effectiveFallbackObservation =
+            fallbackObservation.primary_failure != null
+            && fallbackObservation.budget_retry_at == null
+            && observation?.budget_retry_at != null
+              ? {
+                  ...fallbackObservation,
+                  budget_retry_at: observation.budget_retry_at,
+                  ...(observation.budget_reason === undefined ? {} : { budget_reason: observation.budget_reason }),
+                }
+              : fallbackObservation;
+          await persistBsdExtraTimePendingInTx(baseRepo, latestMatch, effectiveFallbackObservation, fallbackNow, deps.log);
           const fallbackChange = await applyMatchPollSchedule(
             applyRepo,
             latestMatch,
-            fallbackObservation,
+            effectiveFallbackObservation,
             fallbackNow,
             freeze,
             deps.log,
@@ -1212,13 +1228,20 @@ async function executePrimaryAndFallbackApply(params: {
           fallbackApplied = true;
           if (fallbackChange.needs_bsd_fallback === undefined) {
             change = fallbackChange;
-            effectiveObservation = fallbackObservation;
+            effectiveObservation = effectiveFallbackObservation;
           }
         } else if (fallbackObservation === null && !hasFallbackReceipt && isManualControlActive(latestMatch)) {
           change = await applyMatchPollSchedule(
             applyRepo,
             latestMatch,
-            { primary_failure: stillNeeds, fallback_source: true },
+            {
+              primary_failure: stillNeeds,
+              fallback_source: true,
+              ...(observation?.budget_retry_at == null ? {} : {
+                budget_retry_at: observation.budget_retry_at,
+                budget_reason: observation.budget_reason ?? null,
+              }),
+            },
             primaryNow,
             freeze,
             deps.log,
