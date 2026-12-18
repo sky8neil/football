@@ -244,7 +244,7 @@ export class CollectorService {
   ) {
     this.now = options.now ?? (() => new Date());
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.log = options.log ?? (() => undefined);
     this.instanceId = options.instanceId ?? randomUUID();
     this.bootId = options.bootId ?? PROCESS_BOOT_ID;
     this.configDigest = createHash("sha256").update(JSON.stringify(collectorKeyFingerprints(config))).digest("hex").slice(0, 16);
@@ -424,6 +424,22 @@ export class CollectorService {
       // error response with calls null is valid; validation issues should be programming error.
       throw new Error(`invalid collector error response: ${JSON.stringify(validated.issues)}`);
     }
+    this.log({
+      level: httpStatus >= 500 ? "error" : httpStatus >= 400 ? "warn" : "info",
+      event: "collector_request",
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      node: this.config.node,
+      provider: request.provider,
+      source_id: request.provider,
+      job: request.job,
+      status: httpStatus,
+      result: "error",
+      elapsed_ms: response.elapsed_ms,
+      calls: response.calls,
+      error_code: code,
+      stage,
+    });
     return { status: httpStatus, response };
   }
 
@@ -466,6 +482,18 @@ export class CollectorService {
       });
     }
     const request = validated.value;
+    this.log({
+      level: "debug",
+      event: "collector_route",
+      phase: "dispatch",
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      provider: request.provider,
+      source_id: request.provider,
+      job: request.job,
+      path,
+      node: this.config.node,
+    });
     if (request.protocol !== this.config.protocol) {
       return this.errorResult(request, "PROTOCOL_CONFLICT", "protocol", startedAt, { httpStatus: 409 });
     }
@@ -485,15 +513,52 @@ export class CollectorService {
     const cached = this.idempotency.get(request.attempt_id);
     if (cached !== undefined) {
       if (cached.digest !== digest) {
+        this.log({
+          level: "debug",
+          event: "collector_cache",
+          request_id: request.request_id,
+          attempt_id: request.attempt_id,
+          provider: request.provider,
+          job: request.job,
+          result: "conflict",
+        });
         return this.errorResult(request, "ATTEMPT_CONFLICT", "idempotency", startedAt, { httpStatus: 409 });
       }
+      this.log({
+        level: "debug",
+        event: "collector_cache",
+        request_id: request.request_id,
+        attempt_id: request.attempt_id,
+        provider: request.provider,
+        job: request.job,
+        result: "hit",
+        status: cached.status,
+      });
       return { status: cached.status, response: cached.response };
     }
     const pending = this.pendingAttempts.get(request.attempt_id);
     if (pending !== undefined) {
       if (pending.digest !== digest) {
+        this.log({
+          level: "debug",
+          event: "collector_cache",
+          request_id: request.request_id,
+          attempt_id: request.attempt_id,
+          provider: request.provider,
+          job: request.job,
+          result: "conflict",
+        });
         return this.errorResult(request, "ATTEMPT_CONFLICT", "idempotency", startedAt, { httpStatus: 409 });
       }
+      this.log({
+        level: "debug",
+        event: "collector_cache",
+        request_id: request.request_id,
+        attempt_id: request.attempt_id,
+        provider: request.provider,
+        job: request.job,
+        result: "pending",
+      });
       return pending.promise;
     }
     if (request.provider !== "wikidata") {
@@ -558,6 +623,17 @@ export class CollectorService {
     const keyId = request.key_ref ?? (request.provider === "wikidata" ? null : this.sources.get(request.provider)?.api_keys[0]?.key_id ?? null);
     const statusKey = `${request.provider}|${keyId ?? ""}`;
     const statusEntry = this.providerStatus.get(statusKey);
+    this.log({
+      level: "debug",
+      event: "collector_request_phase",
+      phase: "execute_start",
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      provider: request.provider,
+      source_id: request.provider,
+      job: request.job,
+      key_ref: request.key_ref,
+    });
 
     try {
       if (request.provider === "wikidata") {
@@ -752,11 +828,28 @@ export class CollectorService {
       if (!validatedResponse.ok) throw new Error(`invalid collector response: ${JSON.stringify(validatedResponse.issues)}`);
       this.markSuccess(statusKey, gate.calls, observed.getTime() - startedAt);
       this.log({
+        level: "info",
         event: "collector_request",
         request_id: request.request_id,
         attempt_id: request.attempt_id,
         node: this.config.node,
         provider: request.provider,
+        source_id: request.provider,
+        job: request.job,
+        status: result.complete ? 200 : 206,
+        result: result.complete ? "ok" : "partial",
+        elapsed_ms: response.elapsed_ms,
+        calls: gate.calls,
+        rows: Array.isArray(result.data) ? result.data.length : result.data === null ? 0 : 1,
+      });
+      this.log({
+        level: "debug",
+        event: "collector_request_phase",
+        phase: "execute_done",
+        request_id: request.request_id,
+        attempt_id: request.attempt_id,
+        provider: request.provider,
+        source_id: request.provider,
         job: request.job,
         status: result.complete ? 200 : 206,
         elapsed_ms: response.elapsed_ms,
@@ -791,19 +884,6 @@ export class CollectorService {
       if (statusEntryNow !== undefined) {
         statusEntryNow.last_error = { code: mapped.code, at: isoNow(errorAt) };
       }
-      this.log({
-        event: "collector_request",
-        request_id: request.request_id,
-        attempt_id: request.attempt_id,
-        node: this.config.node,
-        provider: request.provider,
-        job: request.job,
-        status: mapped.httpStatus,
-        elapsed_ms: Math.max(0, errorAt.getTime() - startedAt),
-        calls: gate.calls,
-        error_code: mapped.code,
-        stage: mapped.stage,
-      });
       const response = this.baseResponse(request, {
         ok: false,
         execution: error instanceof CollectorCallLimitError

@@ -1104,4 +1104,92 @@ describe("jobs worker heartbeat", () => {
   });
 });
 
+
+  it("fails stop with non-zero semantics when active tick exceeds the stop budget and still closes resources", async () => {
+    const runTick = vi.fn(() => new Promise<JobsTickResult>(() => undefined));
+    const stub = handleStub();
+    const timers = timerHarness();
+    const log = vi.fn();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log,
+      assemble: async () => stub.handle,
+      runTick,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      stopTimeoutMs: 30,
+    });
+    timers.fire();
+    await flush();
+    await expect(worker.stop()).rejects.toThrow("worker shutdown timed out");
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: "worker_shutdown_timeout", timeout_ms: 30 }));
+    expect(stub.close).toHaveBeenCalledTimes(1);
+    await expect(worker.stop()).rejects.toThrow("worker shutdown timed out");
+    expect(log.mock.calls.filter(([entry]) => (entry as Record<string, unknown>).event === "jobs_worker_stopped")).toHaveLength(1);
+  });
+
+  it("emits worker_tick_summary and debug schedule decisions through the dedup downstream", async () => {
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => ({ exitCode: 0 })),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    timers.fire();
+    await flush();
+    const events = log.mock.calls.map(([entry]) => (entry as Record<string, unknown>).event);
+    expect(events).toContain("worker_tick_summary");
+    expect(events).toContain("worker_schedule_decision");
+    await worker.stop();
+  });
+
+  it("MA-R06 bounds hung closeHandle and combined hung tick+closeHandle within single stopTimeoutMs budget", async () => {
+    const hungTick = vi.fn(() => new Promise<JobsTickResult>(() => undefined));
+    const stub = handleStub();
+    stub.close.mockImplementation(() => new Promise<void>(() => undefined));
+    const timers = timerHarness();
+    const log = vi.fn();
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log,
+      assemble: async () => stub.handle,
+      runTick: hungTick,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      stopTimeoutMs: 50,
+    });
+    timers.fire();
+    await flush();
+    const started = Date.now();
+    await expect(worker.stop()).rejects.toThrow(/timed out/i);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(stub.close).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: "worker_shutdown_timeout", stage: expect.any(String) }));
+
+    // 仅 closeHandle 挂起也必须在 stopTimeoutMs 内超时退出且不重复 close
+    const stub2 = handleStub();
+    stub2.close.mockImplementation(() => new Promise<void>(() => undefined));
+    const worker2 = await startJobsWorker({
+      env: ENV,
+      now: () => new Date("2026-12-02T00:00:50.000Z"),
+      log: vi.fn(),
+      assemble: async () => stub2.handle,
+      runTick: vi.fn(async () => ({ exitCode: 0 })),
+      setTimer: timerHarness().setTimer,
+      clearTimer: timerHarness().clearTimer,
+      stopTimeoutMs: 50,
+    });
+    const started2 = Date.now();
+    await expect(worker2.stop()).rejects.toThrow(/timed out/i);
+    expect(Date.now() - started2).toBeLessThan(1_000);
+    expect(stub2.close).toHaveBeenCalledTimes(1);
+  });
 });

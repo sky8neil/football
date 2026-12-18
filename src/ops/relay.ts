@@ -2,14 +2,22 @@ import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { readFile, rename, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sendEmailViaSmtp, type EmailSender } from "./email.js";
 import { renderNotifyText, validateNotifyEnvelope, type NotifyEnvelope } from "./notify.js";
 import { checkTlsCertificate, urlHostPort } from "./tls-check.js";
 import { collectClockOffset, evaluateClockOffset } from "./clock.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { createServiceLogger, isMainModule, writeSafeStartupFailure, type ServiceLogger } from "../shared/service-logging.js";
 
+const RELAY_STOP_TIMEOUT_MS = 20_000;
+
+export interface RelayProbeResult {
+  ok: boolean;
+  failures: number;
+  shouldReport: boolean;
+  recovered: boolean;
+}
 
 export interface RelayState {
   observer: "B" | "C";
@@ -19,6 +27,7 @@ export interface RelayState {
   first_failed_at: string | null;
   last_checked_at: string | null;
   stage: "idle" | "monitoring" | "alerting" | "recovered";
+  invocation_id?: string | null;
 }
 
 export interface RelayOptions {
@@ -27,6 +36,7 @@ export interface RelayOptions {
   aReadyToken: string;
   relayAuthToken: string;
   stateFile: string;
+  invocationId?: string | null;
   probeTimeoutMs?: number;
   intervalMs?: number;
   bGraceMs?: number;
@@ -74,6 +84,7 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
     tlsCheck: env.RELAY_TLS_CHECK === "true",
     clockCheck: env.RELAY_CLOCK_CHECK === "true",
     tlsProbeTimeoutMs: Number(env.RELAY_TLS_PROBE_TIMEOUT_MS ?? "3000"),
+    ...(env.INVOCATION_ID?.trim() ? { invocationId: env.INVOCATION_ID.trim() } : {}),
     ...(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
       ? { sendTelegram: createTelegramSender(env.TELEGRAM_BOT_TOKEN.trim(), env.TELEGRAM_CHAT_ID.trim()) }
       : {}),
@@ -124,6 +135,7 @@ export async function loadRelayState(stateFile: string, observer: "B" | "C"): Pr
       first_failed_at: typeof parsed.first_failed_at === "string" ? parsed.first_failed_at : null,
       last_checked_at: typeof parsed.last_checked_at === "string" ? parsed.last_checked_at : null,
       stage: parsed.stage === "alerting" || parsed.stage === "recovered" || parsed.stage === "monitoring" ? parsed.stage : "idle",
+      invocation_id: typeof parsed.invocation_id === "string" && parsed.invocation_id.trim().length > 0 ? parsed.invocation_id.trim() : null,
     };
   } catch {
     return {
@@ -134,6 +146,7 @@ export async function loadRelayState(stateFile: string, observer: "B" | "C"): Pr
       first_failed_at: null,
       last_checked_at: null,
       stage: "idle",
+      invocation_id: null,
     };
   }
 }
@@ -156,20 +169,25 @@ export class RelayMonitor {
   private lastClockAlertLevel: string | null = null;
   private infraBusy = false;
   private readonly tlsErrorAlerted = new Set<string>();
+  private activeProbe: Promise<RelayProbeResult> | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly log: (entry: Record<string, unknown>) => void;
   private readonly probeTimeoutMs: number;
   private readonly intervalMs: number;
   private readonly bGraceMs: number;
+  private readonly invocationId: string | null;
 
   constructor(private readonly options: RelayOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => new Date());
-    this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.log = options.log ?? (() => undefined);
     this.probeTimeoutMs = options.probeTimeoutMs ?? 3000;
     this.intervalMs = options.intervalMs ?? 15_000;
     this.bGraceMs = options.bGraceMs ?? 90_000;
+    this.invocationId = typeof options.invocationId === "string" && options.invocationId.trim().length > 0
+      ? options.invocationId.trim()
+      : null;
     this.state = {
       observer: options.node,
       last_event_id: null,
@@ -178,6 +196,7 @@ export class RelayMonitor {
       first_failed_at: null,
       last_checked_at: null,
       stage: "idle",
+      invocation_id: null,
     };
   }
 
@@ -189,13 +208,40 @@ export class RelayMonitor {
     this.state = await loadRelayState(this.options.stateFile, this.options.node);
   }
 
-  async probeOnce(): Promise<{ ok: boolean; failures: number; shouldReport: boolean; recovered: boolean }> {
+  async probeOnce(): Promise<RelayProbeResult> {
     if (this.probeBusy) return { ok: false, failures: this.state.consecutive_failures, shouldReport: false, recovered: false };
     this.probeBusy = true;
-    try {
-      return await this.probeOnceInner();
-    } finally {
-      this.probeBusy = false;
+    const startedAt = this.now().getTime();
+    const run = (async (): Promise<RelayProbeResult> => {
+      try {
+        const result = await this.probeOnceInner();
+        this.log({
+          level: "debug",
+          event: "relay_probe",
+          observer: this.options.node,
+          phase: "complete",
+          ok: result.ok,
+          failures: result.failures,
+          stage: this.state.stage,
+          should_report: result.shouldReport,
+          recovered: result.recovered,
+          consecutive_failures: this.state.consecutive_failures,
+          consecutive_successes: this.state.consecutive_successes,
+          elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        });
+        return result;
+      } finally {
+        this.probeBusy = false;
+        this.activeProbe = null;
+      }
+    })();
+    this.activeProbe = run;
+    return run;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.activeProbe !== null) {
+      await this.activeProbe.catch(() => undefined);
     }
   }
 
@@ -278,7 +324,7 @@ export class RelayMonitor {
     }
   }
 
-  private async probeOnceInner(): Promise<{ ok: boolean; failures: number; shouldReport: boolean; recovered: boolean }> {
+  private async probeOnceInner(): Promise<RelayProbeResult> {
     const now = this.now();
     void this.monitorInfra(now);
     let ok = false;
@@ -304,6 +350,7 @@ export class RelayMonitor {
       ok = false;
     }
     this.state.last_checked_at = now.toISOString();
+    this.state.invocation_id = this.invocationId;
     if (ok) {
       this.state.consecutive_failures = 0;
       this.state.first_failed_at = null;
@@ -362,7 +409,9 @@ export class RelayMonitor {
 
   private async deliver(text: string): Promise<void> {
     const failures: string[] = [];
+    const channels: string[] = [];
     if (this.options.sendTelegram) {
+      channels.push("telegram");
       try {
         await this.options.sendTelegram(text);
       } catch (error) {
@@ -370,29 +419,81 @@ export class RelayMonitor {
       }
     }
     if (this.options.sendEmail) {
+      channels.push("email");
       try {
         await this.options.sendEmail({ to: "fixed", subject: "Football 运行告警", text });
       } catch (error) {
         failures.push(`email:${error instanceof Error ? error.message : "failed"}`);
       }
     }
+    this.log({
+      level: failures.length > 0 ? "error" : "info",
+      event: "relay_delivery",
+      observer: this.options.node,
+      delivered: failures.length === 0,
+      channels,
+      failure_count: failures.length,
+    });
     if (failures.length > 0) {
-      this.log({ event: "relay_delivery_failed", observer: this.options.node, failures });
+      this.log({ level: "error", event: "relay_delivery_failed", observer: this.options.node, failures });
     }
   }
 
   async notify(recipient: "telegram", envelope: NotifyEnvelope): Promise<{ status: number; body: Record<string, unknown> }> {
-    if (recipient !== "telegram") return { status: 422, body: { ok: false, error: "unsupported channel", execution: "none" } };
+    if (recipient !== "telegram") {
+      this.log({
+        level: "warn",
+        event: "relay_notify",
+        observer: this.options.node,
+        status: 422,
+        result: "rejected",
+        error_code: "UNSUPPORTED_CHANNEL",
+      });
+      return { status: 422, body: { ok: false, error: "unsupported channel", execution: "none" } };
+    }
     if (Date.parse(envelope.expires_at) <= this.now().getTime()) {
+      this.log({
+        level: "warn",
+        event: "relay_notify",
+        observer: this.options.node,
+        status: 422,
+        result: "rejected",
+        error_code: "EXPIRED",
+      });
       return { status: 422, body: { ok: false, error: "expired", execution: "none" } };
     }
     if (this.options.sendTelegram === undefined) {
+      this.log({
+        level: "warn",
+        event: "relay_notify",
+        observer: this.options.node,
+        status: 503,
+        result: "rejected",
+        error_code: "TELEGRAM_NOT_CONFIGURED",
+      });
       return { status: 503, body: { ok: false, error: "telegram not configured", execution: "none" } };
     }
     try {
       await this.options.sendTelegram(renderNotifyText(envelope.template, envelope.params));
+      this.log({
+        level: "info",
+        event: "relay_notify",
+        observer: this.options.node,
+        status: 200,
+        result: "accepted",
+        delivery_id: envelope.delivery_id,
+      });
       return { status: 200, body: { ok: true, accepted: true, execution: "complete" } };
     } catch (error) {
+      this.log({
+        level: "warn",
+        event: "relay_notify",
+        observer: this.options.node,
+        status: 502,
+        result: "failed",
+        error_code: "TELEGRAM_SEND_FAILED",
+        message: error instanceof Error ? error.message : "failed",
+      });
       return { status: 502, body: { ok: false, execution: "unknown", error: error instanceof Error ? error.message : "failed" } };
     }
   }
@@ -491,60 +592,153 @@ export function createRelayServer(monitor: RelayMonitor, authToken: string): htt
   });
 }
 
-export async function startRelay(env: Record<string, string | undefined> = process.env): Promise<{ monitor: RelayMonitor; server: http.Server | null; close(): Promise<void> }> {
+export async function startRelay(env: Record<string, string | undefined> = process.env): Promise<{ monitor: RelayMonitor; server: http.Server | null; logger: ServiceLogger; close(): Promise<void> }> {
   const options = relayConfigFromEnv(env);
+  const logger = await createServiceLogger({
+    service: "relay",
+    env,
+    node: options.node,
+    build: env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev",
+    secrets: [
+      options.aReadyToken,
+      options.relayAuthToken,
+      ...(env.TELEGRAM_BOT_TOKEN ? [env.TELEGRAM_BOT_TOKEN] : []),
+      ...(env.COLLECTOR_SMTP_PASS ? [env.COLLECTOR_SMTP_PASS] : []),
+      ...(env.FOOTBALL_SMTP_PASS ? [env.FOOTBALL_SMTP_PASS] : []),
+    ],
+  });
+  options.log = logger.log;
   let closePool: (() => Promise<void>) | null = null;
   const databaseUrl = env.FOOTBALL_DATABASE_URL;
   const schema = env.FOOTBALL_DATABASE_SCHEMA;
-  if (databaseUrl && schema) {
-    const { createPostgresPool } = await import("../gateway/repository-factory.js");
-    const { createPostgresQueryFn } = await import("../infrastructure/postgres-document-db.js");
-    const { OpsStore } = await import("./store.js");
-    const pool = createPostgresPool(databaseUrl, env);
-    const store = new OpsStore(createPostgresQueryFn(pool), schema, env.FOOTBALL_RESOURCE_NAMESPACE);
-    options.onClockRecovered = async (summary) => {
-      if (summary.offset_ms === null || Math.abs(summary.offset_ms) > 1000) return;
-      await store.resolveEvent("clock_offset", summary.node, {
-        node: summary.node,
-        offset_ms: summary.offset_ms,
-        at: summary.at,
-      });
-    };
-    closePool = () => pool.end();
-  }
-  const monitor = new RelayMonitor(options);
-  await monitor.init();
-  monitor.start();
   let server: http.Server | null = null;
-  if (options.notifyPort !== undefined && Number.isFinite(options.notifyPort) && options.notifyPort > 0) {
-    server = createRelayServer(monitor, options.relayAuthToken);
-    await new Promise<void>((resolve, reject) => {
-      server!.once("error", reject);
-      server!.listen(options.notifyPort, options.notifyHost ?? "127.0.0.1", () => resolve());
+  const monitor = new RelayMonitor(options);
+  try {
+    if (databaseUrl && schema) {
+      const { createPostgresPool } = await import("../gateway/repository-factory.js");
+      const { createPostgresQueryFn } = await import("../infrastructure/postgres-document-db.js");
+      const { OpsStore } = await import("./store.js");
+      const pool = createPostgresPool(databaseUrl, env);
+      const store = new OpsStore(createPostgresQueryFn(pool), schema, env.FOOTBALL_RESOURCE_NAMESPACE);
+      options.onClockRecovered = async (summary) => {
+        if (summary.offset_ms === null || Math.abs(summary.offset_ms) > 1000) return;
+        await store.resolveEvent("clock_offset", summary.node, {
+          node: summary.node,
+          offset_ms: summary.offset_ms,
+          at: summary.at,
+        });
+      };
+      closePool = () => pool.end();
+    }
+    await monitor.init();
+    monitor.start();
+    if (options.notifyPort !== undefined && Number.isFinite(options.notifyPort) && options.notifyPort > 0) {
+      server = createRelayServer(monitor, options.relayAuthToken);
+      await new Promise<void>((resolve, reject) => {
+        server!.once("error", reject);
+        server!.listen(options.notifyPort, options.notifyHost ?? "127.0.0.1", () => resolve());
+      });
+    }
+  } catch (error) {
+    monitor.stop();
+    await monitor.waitForIdle();
+    if (server !== null) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    if (closePool !== null) await closePool();
+    logger.log({
+      level: "error",
+      event: "relay_startup_error",
+      error_code: "STARTUP_FAILED",
+      message: error instanceof Error ? error.message : String(error),
     });
+    await logger.close();
+    throw error;
   }
-  console.log(JSON.stringify({ event: "relay_started", node: options.node, notify_port: options.notifyPort ?? null }));
+  logger.log({
+    level: "info",
+    event: "relay_started",
+    node: options.node,
+    host: options.notifyHost ?? "127.0.0.1",
+    notify_port: options.notifyPort ?? null,
+    build: env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev",
+  });
+  let closed = false;
   return {
     monitor,
     server,
+    logger,
     close: async () => {
+      if (closed) return;
+      closed = true;
+      logger.log({ level: "info", event: "relay_stopping" });
       monitor.stop();
-      if (server !== null) await new Promise<void>((resolve) => server!.close(() => resolve()));
+      await monitor.waitForIdle();
+      try {
+        await saveRelayState(options.stateFile, monitor.getState());
+      } catch (error) {
+        logger.log({
+          level: "error",
+          event: "relay_state_save_failed",
+          error_code: "STATE_SAVE_FAILED",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (server !== null) {
+        server.closeIdleConnections?.();
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
       if (closePool !== null) await closePool();
+      logger.log({ level: "info", event: "relay_stopped", node: options.node, exit_code: 0 });
+      await logger.close();
     },
   };
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch (error) {
+  writeSafeStartupFailure("relay", process.env, error);
+  process.exitCode = 1;
+}
 if (invoked) {
-  startRelay().then((handle) => {
-    const shutdown = () => {
-      void handle.close().finally(() => process.exit(0));
-    };
-    process.once("SIGTERM", shutdown);
-    process.once("SIGINT", shutdown);
-  }).catch((error) => {
-    console.error(JSON.stringify({ event: "relay_startup_error", message: error instanceof Error ? error.message : String(error) }));
+  if (process.argv.slice(2).length > 0) {
+    writeSafeStartupFailure("relay", process.env, new Error(`unexpected arguments: ${process.argv.slice(2).join(" ")}`));
     process.exitCode = 1;
-  });
+  } else {
+    startRelay().then((handle) => {
+      let shuttingDown = false;
+      const shutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const forceTimer = setTimeout(() => {
+          handle.logger.log({
+            level: "warn",
+            event: "relay_shutdown_timeout",
+            timeout_ms: RELAY_STOP_TIMEOUT_MS,
+            signal,
+          });
+          void handle.logger.close().finally(() => process.exit(1));
+        }, RELAY_STOP_TIMEOUT_MS - 1000);
+        forceTimer.unref();
+        void handle.close()
+          .catch((error) => {
+            handle.logger.log({
+              level: "error",
+              event: "relay_shutdown_error",
+              error_code: "SHUTDOWN_FAILED",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          })
+          .finally(() => {
+            clearTimeout(forceTimer);
+            process.exit(0);
+          });
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    }).catch((error) => {
+      writeSafeStartupFailure("relay", process.env, error);
+      process.exitCode = 1;
+    });
+  }
 }

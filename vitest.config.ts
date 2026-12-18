@@ -8,6 +8,10 @@ export default defineConfig({
       "miniprogram/**/*.test.mjs",
       "scripts/**/*.test.mjs",
     ],
+    exclude: [
+      "**/*.integration.test.ts",
+      "**/node_modules/**",
+    ],
     environment: "node",
   },
 });

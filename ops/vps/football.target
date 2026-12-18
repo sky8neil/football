@@ -3,6 +3,8 @@ Description=Football Backend Services Target (API + worker + periodic timer + op
 Documentation=https://github.com/sky8neil/football
 After=network-online.target
 Wants=football-api.service football-worker.service football-periodic.timer football-ops.service football-watchdog.timer
+# 仅向正在运行的单次任务传播停止；不得把它们放进 Wants，避免每次开机/重启额外执行结算或探测。
+PropagatesStopTo=football-periodic.service football-watchdog.service
 
 [Install]
 WantedBy=multi-user.target

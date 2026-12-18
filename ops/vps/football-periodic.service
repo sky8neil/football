@@ -3,17 +3,28 @@ StartLimitIntervalSec=300
 StartLimitBurst=3
 OnFailure=football-failure@%n.service
 Description=Football periodic maintenance jobs
-After=network-online.target
+After=network-online.target football.target
 Wants=network-online.target
+Requisite=football.target
 
 [Service]
 Type=oneshot
+StandardOutput=null
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
+Environment=FOOTBALL_LOG_SERVICE=periodic
+Environment=FOOTBALL_PERIODIC_STATE_FILE=/var/lib/football-periodic/last-success.json
 EnvironmentFile=/home/neilxu/football/shared/football.env
+EnvironmentFile=-/etc/football/logging.env
 Environment=FOOTBALL_PG_POOL_MAX=2
+ExecCondition=/usr/bin/node /home/neilxu/football/current/scripts/main-mode-check.mjs
 ExecStart=/usr/bin/node /home/neilxu/football/current/dist/jobs/tick.js --mode=periodic
 TimeoutStartSec=600
+TimeoutStopSec=120
 MemoryMax=256M
 NoNewPrivileges=true
 PrivateTmp=true
+StateDirectory=football-periodic
+LogsDirectory=football/periodic
+LogsDirectoryMode=0750
+UMask=0027

@@ -71,6 +71,7 @@ export interface CreateVpsRuntimeInput {
   postgres: PostgresRepositoryConfig;
   wechatHttp?: WechatCode2SessionHttp;
   env?: Record<string, string | undefined>;
+  log?: (entry: Record<string, unknown>) => void;
 }
 
 const HEALTH_CHECK_TTL_MS = 1_500;
@@ -87,7 +88,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
   );
   const wechatHttp = input.wechatHttp ?? createWechatCode2SessionHttp();
   const env = input.env ?? process.env;
-  const logger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
+  const logger = input.log ?? ((entry: Record<string, unknown>) => console.log(JSON.stringify(entry)));
   const databaseSchema = input.postgres.database_schema;
   const opsStore = new OpsStore(query, databaseSchema, input.postgres.resource_namespace);
   const configManager = new OpsConfigSnapshotManager({

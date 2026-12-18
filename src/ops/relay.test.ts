@@ -1,10 +1,50 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RelayMonitor, createRelayServer } from "./relay.js";
+import { RelayMonitor, createRelayServer, relayConfigFromEnv } from "./relay.js";
 
 describe("RelayMonitor", () => {
+  it("UL-05 keeps prior InvocationID until a probe completes in the new invocation, then persists INVOCATION_ID", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "relay-inv-"));
+    const stateFile = join(dir, "state.json");
+    await writeFile(stateFile, JSON.stringify({
+      observer: "B",
+      last_event_id: null,
+      consecutive_failures: 0,
+      consecutive_successes: 5,
+      first_failed_at: null,
+      last_checked_at: "2026-12-18T08:59:50.000Z",
+      stage: "monitoring",
+      invocation_id: "inv-previous",
+    }));
+
+    const opts = relayConfigFromEnv({
+      NODE_ID: "B",
+      A_READY_TOKEN: "a-tok",
+      RELAY_AUTH_TOKEN: "r-tok",
+      RELAY_STATE_FILE: stateFile,
+      INVOCATION_ID: "inv-new-123",
+    });
+    expect(opts.invocationId).toBe("inv-new-123");
+
+    const monitor = new RelayMonitor({
+      ...opts,
+      fetchImpl: (async () => new Response(JSON.stringify({ node: "A", ready: true }), { status: 200 })) as unknown as typeof fetch,
+      now: () => new Date("2026-12-18T09:00:00.000Z"),
+    });
+    await monitor.init();
+    // Before first probe finishes, disk state still belongs to inv-previous (must not spoof current startup)
+    const beforeProbe = JSON.parse(await readFile(stateFile, "utf8")) as { invocation_id?: string };
+    expect(beforeProbe.invocation_id).toBe("inv-previous");
+
+    await monitor.probeOnce();
+    const afterProbe = JSON.parse(await readFile(stateFile, "utf8")) as { invocation_id?: string; stage: string; consecutive_successes: number };
+    expect(afterProbe.invocation_id).toBe("inv-new-123");
+    expect(afterProbe.stage).toBe("monitoring");
+    expect(afterProbe.consecutive_successes).toBeGreaterThan(0);
+  });
+
   it("C reports after 3 failures; recovery only after 3 successes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "relay-test-"));
     let fail = true;

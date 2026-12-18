@@ -1,9 +1,12 @@
+import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SyncJobType } from "../domain/enums.js";
 import type { ApplicationRuntime } from "../runtime/application-runtime.js";
 import { weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import { UNWIRED_PERIODIC_TASKS, WIRED_PERIODIC_TASKS } from "../runtime/scheduled-jobs.js";
-import { executeJobsTick, parseTickMode, runJobsTick, type JobsTickHandle } from "./tick.js";
+import { executeJobsTick, parseTickMode, runJobsTick, runJobsTickEntrypoint, type JobsTickHandle } from "./tick.js";
 import { createCountingDb } from "../infrastructure/db-op-counter.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 
@@ -708,4 +711,291 @@ describe("runJobsTick", () => {
     }
   });
 
+});
+
+describe("jobs tick entrypoint shutdown semantics", () => {
+  it("registers SIGTERM/SIGINT once, preserves business exit code and exits non-zero on stop timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals = new Map();
+      const exit = vi.fn();
+      const logError = vi.fn();
+      let resolveRun: ((value: { exitCode: number }) => void) | undefined;
+      const pending = new Promise<{ exitCode: number }>((resolve) => { resolveRun = resolve; });
+      runJobsTickEntrypoint({
+        start: () => pending,
+        onceSignal: (signal, listener) => signals.set(signal, listener),
+        exit,
+        logError,
+        shutdownTimeoutMs: 100,
+      });
+      expect([...signals.keys()]).toEqual(["SIGTERM", "SIGINT"]);
+      signals.get("SIGTERM")?.();
+      signals.get("SIGTERM")?.();
+      signals.get("SIGINT")?.();
+      await vi.advanceTimersByTimeAsync(99);
+      expect(exit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(logError).toHaveBeenCalledWith("periodic shutdown timed out");
+      expect(exit).toHaveBeenCalledTimes(1);
+      expect(exit).toHaveBeenCalledWith(1);
+      resolveRun?.({ exitCode: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("exits with the business result code when the short task finishes normally", async () => {
+    const exit = vi.fn();
+    const signals = new Map();
+    runJobsTickEntrypoint({
+      start: async () => ({ exitCode: 1 }),
+      onceSignal: (signal, listener) => signals.set(signal, listener),
+      exit,
+      logError: vi.fn(),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(exit).toHaveBeenCalledWith(1);
+  });
+
+  it("MA-R13 & MA-R20 records periodic last-success.json atomically and attaches instance_id to periodic_completed only when finish heartbeat succeeds", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "football-periodic-state-"));
+    try {
+      const stateFile = join(dir, "last-success.json");
+      const logs: Array<Record<string, unknown>> = [];
+      const heartbeatProcess = vi.fn(async () => undefined);
+      const handle = { ...handleStub(), periodic_instance_id: "inv-per-r13", heartbeatProcess };
+      const res = await runJobsTick({
+        env: { ...ENV, FOOTBALL_BUILD: "build-r13", INVOCATION_ID: "inv-per-r13", FOOTBALL_PERIODIC_STATE_FILE: stateFile },
+        argv: ["--mode=periodic"],
+        now: () => new Date("2026-12-18T08:45:00.000Z"),
+        logger: {
+          role: "periodic",
+          dir,
+          mode: "info",
+          log: (entry) => logs.push(entry),
+          flush: async () => undefined,
+          close: async () => ({ status: "closed", ok: true, remainingQueued: 0 }),
+          getStats: () => ({} as never),
+        },
+        assemble: async () => handle,
+      });
+      expect(res.exitCode).toBe(0);
+      expect(existsSync(stateFile)).toBe(true);
+      const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+      expect(saved).toMatchObject({ instance_id: "inv-per-r13", build: "build-r13" });
+      expect(typeof saved.started_at).toBe("string");
+      expect(typeof saved.finished_at).toBe("string");
+      const completed = logs.find((entry) => entry.event === "periodic_completed");
+      expect(completed).toMatchObject({ instance_id: "inv-per-r13", exit_code: 0 });
+
+      // 若结束心跳失败，绝不能写入 last-success.json
+      const failStateFile = join(dir, "should-not-exist.json");
+      const failHandle = {
+        ...handleStub(),
+        periodic_instance_id: "inv-per-fail",
+        heartbeatProcess: vi.fn(async () => { throw new Error("db down"); }),
+      };
+      await runJobsTick({
+        env: { ...ENV, FOOTBALL_BUILD: "build-r13", INVOCATION_ID: "inv-per-fail", FOOTBALL_PERIODIC_STATE_FILE: failStateFile },
+        argv: ["--mode=periodic"],
+        assemble: async () => failHandle,
+      });
+      expect(existsSync(failStateFile)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("MA-R05 & MA-R07 stops scheduling next periodic item after SIGTERM while item 1 is running and exits non-zero when logger close fails", async () => {
+    let releaseFirstTask: (() => void) | undefined;
+    const dailyRun = vi.fn(() => new Promise<{ kind: "completed"; checked_at: Date; differences: never[]; skipped_active_settlement: never[] }>((resolve) => {
+      releaseFirstTask = () => resolve({ kind: "completed", checked_at: new Date("2026-12-18T00:05:00.000Z"), differences: [], skipped_active_settlement: [] });
+    }));
+    const boardGenerate = vi.fn(async () => []);
+    const handle = handleStub({
+      schedulerState: {
+        getSettlementFallback: vi.fn(async () => null),
+        upsertSettlementFallback: vi.fn(async () => undefined),
+        getPeriodicJobCycle: vi.fn(async () => null),
+        upsertPeriodicJobCycle: vi.fn(async () => undefined),
+      },
+      dailyConsistency: { run: dailyRun },
+      boardSnapshot: { generate: boardGenerate, generateSeasonFinal: vi.fn(async () => []) },
+    });
+    const signals = new Map<string, () => void>();
+    const exit = vi.fn();
+    const logs: Array<Record<string, unknown>> = [];
+    runJobsTickEntrypoint({
+      start: (stopCtx) => runJobsTick({
+        env: ENV,
+        argv: ["--mode=periodic"],
+        now: () => new Date("2026-12-18T00:05:00.000Z"),
+        assemble: async () => handle,
+        ...(stopCtx === undefined ? {} : { stopContext: stopCtx }),
+        logger: {
+          role: "periodic",
+          dir: "/tmp",
+          mode: "info",
+          log: (entry: Record<string, unknown>) => logs.push(entry),
+          flush: async () => undefined,
+          close: async () => ({ status: "closed", ok: true, remainingQueued: 0 }),
+          getStats: () => ({} as never),
+        } as never,
+      }),
+      onceSignal: (signal, listener) => signals.set(signal, listener),
+      exit,
+      logError: vi.fn(),
+    });
+    for (let i = 0; i < 30 && releaseFirstTask === undefined; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(releaseFirstTask).toBeDefined();
+    signals.get("SIGTERM")?.();
+    signals.get("SIGINT")?.();
+    releaseFirstTask?.();
+    for (let i = 0; i < 30 && exit.mock.calls.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(dailyRun).toHaveBeenCalledTimes(1);
+    expect(boardGenerate).not.toHaveBeenCalled();
+    expect(logs.filter((entry) => entry.event === "periodic_completed" || entry.event === "periodic_failed")).toHaveLength(1);
+    expect(exit).toHaveBeenCalledWith(0);
+
+    // MA-R07: 若 logger.close 返回 ok=false 或超时，tick 必须非零退出而不是吞错
+    const failedCloseTick = await runJobsTick({
+      env: ENV,
+      argv: ["--mode=periodic"],
+      assemble: async () => handleStub(),
+      logger: {
+        role: "periodic",
+        dir: "/tmp",
+        mode: "info",
+        log: () => undefined,
+        flush: () => new Promise<void>(() => undefined),
+        close: async () => ({ status: "unflushed", ok: false, remainingQueued: 2, errorCode: "LOG_UNFLUSHED" }),
+        getStats: () => ({} as never),
+      } as never,
+    });
+    expect(failedCloseTick.exitCode).toBe(1);
+  });
+
+  it("MA-R17 emits periodic_failed exclusively on nonzero exit, exception, handle close failure, and dual failure without masking business error", async () => {
+    const runCase = async (options: {
+      dailyError?: Error;
+      dailyMismatch?: boolean;
+      closeError?: Error;
+    }) => {
+      const logs: Array<Record<string, unknown>> = [];
+      const handle = handleStub({
+        ...(options.dailyError !== undefined || options.dailyMismatch === true
+          ? {
+              providerRegistry: {
+                beginTickCache: () => {
+                  if (options.dailyError !== undefined) throw options.dailyError;
+                },
+                endTickCache: vi.fn(),
+                dueLeagues: vi.fn(async () => []),
+              },
+              boardSnapshot: {
+                generate: vi.fn(async () => {
+                  throw Object.assign(new Error("board fail"), { code: "BOARD_FAIL" });
+                }),
+                generateSeasonFinal: vi.fn(async () => []),
+              },
+              dailyConsistency: {
+                run: vi.fn(async () => ({
+                  kind: "completed" as const,
+                  checked_at: new Date("2026-12-18T00:05:00.000Z"),
+                  differences: [],
+                  skipped_active_settlement: [],
+                })),
+              },
+            }
+          : {}),
+      });
+      if (options.closeError !== undefined) {
+        handle.close = vi.fn(async () => { throw options.closeError; });
+      }
+      let thrown: unknown = null;
+      let res: { exitCode: number } | null = null;
+      try {
+        res = await runJobsTick({
+          env: ENV,
+          argv: ["--mode=periodic"],
+          now: () => new Date("2026-12-18T00:05:00.000Z"),
+          assemble: async () => handle,
+          logger: {
+            role: "periodic",
+            dir: "/tmp",
+            mode: "info",
+            log: (entry: Record<string, unknown>) => logs.push(entry),
+            flush: async () => undefined,
+            close: async () => ({ status: "closed", ok: true, remainingQueued: 0 }),
+            getStats: () => ({} as never),
+          } as never,
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      const terminal = logs.filter((entry) => entry.event === "periodic_completed" || entry.event === "periodic_failed");
+      return { res, thrown, terminal };
+    };
+
+    // 1. 正常退出 0 -> 仅 periodic_completed
+    const okCase = await runCase({});
+    expect(okCase.res?.exitCode).toBe(0);
+    expect(okCase.terminal).toHaveLength(1);
+    expect(okCase.terminal[0]).toMatchObject({ level: "info", event: "periodic_completed", exit_code: 0 });
+    expect(typeof okCase.terminal[0]?.task_id).toBe("string");
+
+    // 2. 业务返回 exitCode 1 (一致性差异) -> 仅 periodic_failed + PERIODIC_NONZERO + exit_code=1
+    const nonzeroCase = await runCase({ dailyMismatch: true });
+    expect(nonzeroCase.res?.exitCode).toBe(1);
+    expect(nonzeroCase.terminal).toHaveLength(1);
+    expect(nonzeroCase.terminal[0]).toMatchObject({
+      level: "error",
+      event: "periodic_failed",
+      error_code: "PERIODIC_NONZERO",
+      exit_code: 1,
+    });
+    expect(typeof nonzeroCase.terminal[0]?.task_id).toBe("string");
+
+    // 3. 执行抛错 -> 仅 periodic_failed + 安全错误码
+    const throwCase = await runCase({ dailyError: Object.assign(new Error("boom"), { code: "E_DAILY_BOOM" }) });
+    expect(throwCase.res?.exitCode).toBe(1);
+    expect(throwCase.terminal).toHaveLength(1);
+    expect(throwCase.terminal[0]).toMatchObject({
+      level: "error",
+      event: "periodic_failed",
+      error_code: "E_DAILY_BOOM",
+      exit_code: 1,
+    });
+
+    // 4. 仅 handle.close 失败 -> 仅 periodic_failed + CLOSE_FAILED
+    const closeFailCase = await runCase({ closeError: new Error("pool close boom") });
+    expect(closeFailCase.thrown).toBeInstanceOf(Error);
+    expect(closeFailCase.terminal).toHaveLength(1);
+    expect(closeFailCase.terminal[0]).toMatchObject({
+      level: "error",
+      event: "periodic_failed",
+      error_code: "CLOSE_FAILED",
+    });
+
+    // 5. 业务异常 + close 失败双重失败 -> 保留业务错误码与返回，不让 finally 覆盖业务错误
+    const dualFailCase = await runCase({
+      dailyError: Object.assign(new Error("business fail"), { code: "E_BIZ_FAIL" }),
+      closeError: new Error("pool close fail"),
+    });
+    expect(dualFailCase.thrown).toBeNull();
+    expect(dualFailCase.res?.exitCode).toBe(1);
+    expect(dualFailCase.terminal).toHaveLength(1);
+    expect(dualFailCase.terminal[0]).toMatchObject({
+      level: "error",
+      event: "periodic_failed",
+      error_code: "E_BIZ_FAIL",
+      exit_code: 1,
+    });
+  });
 });

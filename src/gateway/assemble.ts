@@ -118,6 +118,8 @@ export interface GatewayRequestInput {
   client_ip?: string;
   /** 可选：外部注入的 request_id（云函数）；缺省由网关生成。 */
   request_id?: string;
+  /** 可选：由外层 HTTP 服务接管访问/错误日志，缺省保留控制台输出。 */
+  log?: (entry: Record<string, unknown>) => void;
   authorization?: unknown;
   sessions?: AuthSessionStore;
   admin_consumed_jtis?: AdminConsumedJtiStore | Map<string, number>;
@@ -431,11 +433,22 @@ function responseCode(body: unknown): string | undefined {
 }
 
 function logGateway(
+  input: GatewayRequestInput,
   requestId: string,
   path: string,
   status: number,
   code: string | undefined,
 ): void {
+  if (typeof input.log === "function") {
+    input.log({
+      event: "gateway_request",
+      request_id: requestId,
+      path,
+      status,
+      code: code ?? null,
+    });
+    return;
+  }
   console.log(JSON.stringify({
     event: "gateway_request",
     request_id: requestId,
@@ -476,7 +489,7 @@ export async function handleGatewayRequest(
         now: input.server_now,
         consumedJtis: input.admin_consumed_jtis ?? DEFAULT_ADMIN_CONSUMED_JTIS,
       });
-      logGateway(requestId, path, 200, undefined);
+      logGateway(input, requestId, path, 200, undefined);
       return {
         status: 200,
         body: { data: issued, request_id: requestId },
@@ -506,7 +519,7 @@ export async function handleGatewayRequest(
         sessions,
         now: input.server_now,
       });
-      logGateway(requestId, path, 200, undefined);
+      logGateway(input, requestId, path, 200, undefined);
       return {
         status: 200,
         body: { data: issued, request_id: requestId },
@@ -531,7 +544,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -545,7 +558,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -559,7 +572,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -577,7 +590,7 @@ export async function handleGatewayRequest(
         query: input.query,
         request_id: requestId,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -590,7 +603,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -605,7 +618,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -621,7 +634,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -637,7 +650,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -654,7 +667,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -667,7 +680,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -687,7 +700,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -708,7 +721,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -723,7 +736,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -741,7 +754,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -759,7 +772,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -775,7 +788,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -790,7 +803,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -805,7 +818,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -823,7 +836,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -837,7 +850,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -862,7 +875,7 @@ export async function handleGatewayRequest(
           request_id: requestId,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -873,7 +886,7 @@ export async function handleGatewayRequest(
         trusted_openid: trustedOpenid,
       });
       await input.rate_limiter.check("admin_apis", trustedOpenid!, input.server_now);
-      logGateway(requestId, path, 200, undefined);
+      logGateway(input, requestId, path, 200, undefined);
       return {
         status: 200,
         body: { data: me, request_id: requestId },
@@ -891,7 +904,7 @@ export async function handleGatewayRequest(
         sessions: input.sessions,
         now: input.server_now,
       });
-      logGateway(requestId, path, 204, undefined);
+      logGateway(input, requestId, path, 204, undefined);
       return { status: 204 };
     }
 
@@ -906,7 +919,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -923,7 +936,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -935,7 +948,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -955,7 +968,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -970,7 +983,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -982,7 +995,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -994,7 +1007,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1022,7 +1035,7 @@ export async function handleGatewayRequest(
               ),
             }),
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1037,7 +1050,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1052,7 +1065,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1064,7 +1077,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1081,7 +1094,7 @@ export async function handleGatewayRequest(
         rate_limiter: input.rate_limiter,
       });
       input.services.league_status?.invalidate?.();
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1093,7 +1106,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1112,7 +1125,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1131,7 +1144,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1145,7 +1158,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1162,7 +1175,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1182,7 +1195,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1200,7 +1213,7 @@ export async function handleGatewayRequest(
           rate_limiter: input.rate_limiter,
         },
       );
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1213,7 +1226,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1229,27 +1242,27 @@ export async function handleGatewayRequest(
       if (method === "GET" && path === "/v1/admin/ops/status") {
         assertUnknownFields(input.query, new Set());
         const data = await input.ops.getStatus();
-        logGateway(requestId, path, 200, undefined);
+        logGateway(input, requestId, path, 200, undefined);
         return { status: 200, body: { data, request_id: requestId } };
       }
       if (method === "GET" && path === "/v1/admin/ops/history") {
         assertUnknownFields(input.query, new Set(["kind", "cursor", "limit"]));
         const data = await input.ops.getHistory(input.query.kind, input.query.cursor, input.query.limit);
-        logGateway(requestId, path, 200, undefined);
+        logGateway(input, requestId, path, 200, undefined);
         return { status: 200, body: { data, request_id: requestId } };
       }
       if (method === "POST" && path === "/v1/admin/ops/commands") {
         assertUnknownFields(input.query, new Set());
         const body = resolveJsonObjectBody(input.body);
         const result = await input.ops.submitCommand(body, trustedOpenid);
-        logGateway(requestId, path, 202, undefined);
+        logGateway(input, requestId, path, 202, undefined);
         return { status: 202, body: { data: result, request_id: requestId } };
       }
       const commandId = singlePathParameter(path, "/v1/admin/ops/commands/");
       if (method === "GET" && commandId !== null) {
         assertUnknownFields(input.query, new Set());
         const data = await input.ops.getCommand(commandId);
-        logGateway(requestId, path, 200, undefined);
+        logGateway(input, requestId, path, 200, undefined);
         return { status: 200, body: { data, request_id: requestId } };
       }
       throw conflictError("METHOD_NOT_ALLOWED", "方法不允许");
@@ -1267,7 +1280,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1280,7 +1293,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1295,7 +1308,7 @@ export async function handleGatewayRequest(
           request_id: requestId,
           rate_limiter: input.rate_limiter,
         });
-        logGateway(requestId, path, result.status, undefined);
+        logGateway(input, requestId, path, result.status, undefined);
         return result;
       }
     }
@@ -1309,7 +1322,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1322,7 +1335,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1335,7 +1348,7 @@ export async function handleGatewayRequest(
         request_id: requestId,
         rate_limiter: input.rate_limiter,
       });
-      logGateway(requestId, path, result.status, undefined);
+      logGateway(input, requestId, path, result.status, undefined);
       return result;
     }
 
@@ -1344,16 +1357,26 @@ export async function handleGatewayRequest(
   } catch (err) {
     const mapped = mapErrorToHttp(err, requestId);
     if (mapped.status === 500 || mapped.status === 503) {
-      console.error(JSON.stringify({
-        event: "gateway_error",
-        request_id: requestId,
-        path,
-        status: mapped.status,
-        message: err instanceof Error ? err.message : String(err),
-        details: err instanceof DomainError ? err.details : null,
-      }));
+      if (typeof input.log === "function") {
+        input.log({
+          level: "error",
+          event: "gateway_error",
+          request_id: requestId,
+          status: mapped.status,
+          error_code: mapped.body.code,
+        });
+      } else {
+        console.error(JSON.stringify({
+          event: "gateway_error",
+          request_id: requestId,
+          path,
+          status: mapped.status,
+          message: err instanceof Error ? err.message : String(err),
+          details: err instanceof DomainError ? err.details : null,
+        }));
+      }
     }
-    logGateway(requestId, path, mapped.status, mapped.body.code);
+    logGateway(input, requestId, path, mapped.status, mapped.body.code);
     return mapped;
   }
 }

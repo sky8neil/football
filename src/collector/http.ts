@@ -1,13 +1,14 @@
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { pathToFileURL } from "node:url";
 import type { CollectorConfig } from "./config.js";
 import { loadCollectorConfig } from "./config.js";
 import { CollectorService } from "./service.js";
 import { COLLECTOR_MAX_REQUEST_BYTES, COLLECTOR_PROTOCOL_VERSION } from "../shared/collector-contract.js";
+import { createServiceLogger, isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 import { newUuid } from "../domain/ids.js";
 
 const PUBLIC_PATHS = new Set(["/healthz"]);
+const COLLECTOR_STOP_TIMEOUT_MS = 30_000;
 
 function writeJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
   const payload = JSON.stringify(body);
@@ -112,10 +113,17 @@ export function createCollectorServer(
   config: CollectorConfig,
   options: { fetchImpl?: typeof fetch; now?: () => Date; log?: (entry: Record<string, unknown>) => void } = {},
 ): CollectorServerHandle {
-  const service = new CollectorService(config, options);
+  const log = options.log ?? (() => undefined);
+  const service = new CollectorService(config, { ...options, log });
   const server = http.createServer((req, res) => {
     void handle(req, res).catch((error) => {
       const message = error instanceof Error ? error.message : "internal error";
+      log({
+        level: "error",
+        event: "collector_http_error",
+        error_code: "P_SERVER_ERROR",
+        message,
+      });
       if (!res.headersSent) {
         writeJson(res, 500, {
           protocol: COLLECTOR_PROTOCOL_VERSION,
@@ -135,6 +143,7 @@ export function createCollectorServer(
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
+    log({ level: "debug", event: "collector_route", phase: "request", method: req.method, path: pathname });
     if (pathname === "/healthz") {
       if (req.method !== "GET") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
       res.statusCode = 200;
@@ -146,9 +155,27 @@ export function createCollectorServer(
     if (!PUBLIC_PATHS.has(pathname)) {
       const rawAuth = req.headers.authorization;
       if (typeof rawAuth !== "string" || rawAuth.trim().length === 0) {
+        log({
+          level: "warn",
+          event: "collector_auth_failure",
+          error_code: "AUTH_REQUIRED",
+          status: 401,
+          method: req.method,
+          path: pathname,
+          observer: config.node,
+        });
         return writeJson(res, 401, authErrorBody(config, "AUTH_REQUIRED"));
       }
       if (!tokenMatches(config.authToken, bearerToken(req))) {
+        log({
+          level: "warn",
+          event: "collector_auth_failure",
+          error_code: "ACCESS_DENIED",
+          status: 403,
+          method: req.method,
+          path: pathname,
+          observer: config.node,
+        });
         return writeJson(res, 403, authErrorBody(config, "ACCESS_DENIED"));
       }
     }
@@ -170,14 +197,20 @@ export function createCollectorServer(
       "/internal/v1/search",
     ]);
     if (!allowedPosts.has(pathname)) {
+      log({ level: "info", event: "collector_request_rejected", error_code: "NOT_FOUND", status: 404, method: req.method, path: pathname });
       return writeJson(res, 404, { ok: false, error: "NOT_FOUND" });
     }
-    if (req.method !== "POST") return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+    if (req.method !== "POST") {
+      log({ level: "info", event: "collector_request_rejected", error_code: "METHOD_NOT_ALLOWED", status: 405, method: req.method, path: pathname });
+      return writeJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+    }
     const body = await readBody(req, Math.min(COLLECTOR_MAX_REQUEST_BYTES, config.maxRequestBytes));
     if (!body.ok) {
       if (body.reason === "limit") {
+        log({ level: "info", event: "collector_request_rejected", error_code: "PAYLOAD_LIMIT", status: 413, method: req.method, path: pathname });
         return writeJson(res, 413, errorEnvelope(config, "PAYLOAD_LIMIT", "request", 413));
       }
+      log({ level: "info", event: "collector_request_rejected", error_code: "INVALID_REQUEST", status: 400, method: req.method, path: pathname });
       return writeJson(res, 400, errorEnvelope(config, "INVALID_REQUEST", "request", 400));
     }
     const controller = new AbortController();
@@ -218,34 +251,89 @@ export function createCollectorServer(
 
 export async function startCollectorServer(env: Record<string, string | undefined> = process.env): Promise<CollectorServerHandle> {
   const config = loadCollectorConfig(env);
-  const handle = createCollectorServer(config);
-  await new Promise<void>((resolve, reject) => {
-    handle.server.once("error", reject);
-    handle.server.listen(config.port, config.host, () => resolve());
+  const logger = await createServiceLogger({
+    service: "collector",
+    env,
+    node: config.node,
+    build: config.build,
+    secrets: [
+      config.authToken,
+      ...config.providerSources.sources.flatMap((source) => source.api_keys.map((key) => key.api_key)),
+    ],
   });
-  console.log(JSON.stringify({
+  const handle = createCollectorServer(config, { log: logger.log });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      handle.server.once("error", reject);
+      handle.server.listen(config.port, config.host, () => resolve());
+    });
+  } catch (error) {
+    logger.log({
+      level: "error",
+      event: "collector_startup_error",
+      error_code: "STARTUP_FAILED",
+      message: error instanceof Error ? error.message : String(error),
+    });
+    await logger.close();
+    throw error;
+  }
+  logger.log({
+    level: "info",
     event: "collector_started",
     node: config.node,
     host: config.host,
     port: config.port,
     protocol: config.protocol,
     build: config.build,
-  }));
-  const shutdown = () => {
-    void handle.close().finally(() => process.exit(0));
+  });
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.log({ level: "info", event: "collector_stopping", signal });
+    const forceTimer = setTimeout(() => {
+      logger.log({
+        level: "warn",
+        event: "collector_shutdown_timeout",
+        timeout_ms: COLLECTOR_STOP_TIMEOUT_MS,
+        signal,
+      });
+      handle.server.closeAllConnections?.();
+      void logger.close().finally(() => process.exit(1));
+    }, COLLECTOR_STOP_TIMEOUT_MS - 1000);
+    forceTimer.unref();
+    void (async () => {
+      try {
+        handle.server.closeIdleConnections?.();
+        await handle.close();
+      } finally {
+        clearTimeout(forceTimer);
+      }
+      logger.log({ level: "info", event: "collector_stopped", signal, exit_code: 0 });
+      await logger.close();
+      process.exit(0);
+    })();
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
   return handle;
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch (error) {
+  writeSafeStartupFailure("collector", process.env, error);
+  process.exitCode = 1;
+}
 if (invoked) {
-  startCollectorServer().catch((error) => {
-    console.error(JSON.stringify({
-      event: "collector_startup_error",
-      message: error instanceof Error ? error.message : String(error),
-    }));
+  if (process.argv.slice(2).length > 0) {
+    writeSafeStartupFailure("collector", process.env, new Error(`unexpected arguments: ${process.argv.slice(2).join(" ")}`));
     process.exitCode = 1;
-  });
+  } else {
+    startCollectorServer().catch((error) => {
+      writeSafeStartupFailure("collector", process.env, error);
+      process.exitCode = 1;
+    });
+  }
 }

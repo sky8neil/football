@@ -1,19 +1,26 @@
 [Unit]
 Description=Football local process heartbeat watchdog
-After=network-online.target
+After=network-online.target football.target
 Wants=network-online.target
+Requisite=football.target
 
 [Service]
 Type=oneshot
+StandardOutput=null
 User=neilxu
 WorkingDirectory=/home/neilxu/football/current
-# 默认明确启用 periodic 与 B/C 采集节点监控，并固化启动时间文件（可由 football.env 覆盖）。
+Environment=FOOTBALL_LOG_SERVICE=watchdog
+# 默认明确启用 periodic 与 B 采集节点监控，并固化启动时间文件（可由 football.env 覆盖）。
 Environment=FOOTBALL_PERIODIC_ENABLED=true
-Environment=FOOTBALL_WATCHDOG_COLLECTOR_NODES=B,C
+Environment=FOOTBALL_WATCHDOG_COLLECTOR_NODES=B
 Environment=WATCHDOG_STATE_FILE=/var/lib/football-watchdog/alert.json
 Environment=FOOTBALL_WATCHDOG_BOOT_FILE=/var/lib/football-watchdog/boot.json
 EnvironmentFile=/home/neilxu/football/shared/football.env
+EnvironmentFile=-/etc/football/logging.env
+ExecCondition=/usr/bin/node /home/neilxu/football/current/scripts/main-mode-check.mjs
 ExecStart=/usr/bin/node /home/neilxu/football/current/scripts/ops-watchdog.mjs
+TimeoutStartSec=12
+TimeoutStopSec=10
 MemoryMax=64M
 NoNewPrivileges=true
 PrivateTmp=true
@@ -21,3 +28,6 @@ ProtectSystem=strict
 ProtectHome=read-only
 StateDirectory=football-watchdog
 ReadWritePaths=/var/lib/football-watchdog
+LogsDirectory=football/watchdog
+LogsDirectoryMode=0750
+UMask=0027
