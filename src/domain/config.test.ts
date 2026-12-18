@@ -17,6 +17,7 @@ import {
   SUPPORTED_LEAGUES,
   previousLeagueSeasonId,
   providerSeasonRef,
+  targetProviderSeasonRef,
   type SupportedLeague,
 } from "./config.js";
 
@@ -270,5 +271,43 @@ describe("杯赛归属", () => {
       expect(league.parent_league_id).not.toBeNull();
       expect(nonCupIds.has(league.parent_league_id!)).toBe(true);
     }
+  });
+
+  it("T01 resolves BSD season refs for all six cups across current, previous and next seasons without granting fd capability", () => {
+    const cups = [
+      ["fa_cup", "39"],
+      ["efl_cup", "40"],
+      ["copa_del_rey", "41"],
+      ["coppa_italia", "42"],
+      ["dfb_pokal", "43"],
+      ["coupe_de_france", "44"],
+    ] as const;
+    for (const [cupId, bsdRef] of cups) {
+      const league = findSupportedLeagueById(cupId)!;
+      expect(league.provider_refs.bsd).toBe(bsdRef);
+      expect(targetProviderSeasonRef(league, "bsd", "2026_2027")).toBe("2026");
+      expect(targetProviderSeasonRef(league, "bsd", "2025_2026")).toBe("2025");
+      expect(targetProviderSeasonRef(league, "bsd", "2027_2028")).toBe("2027");
+      expect(providerSeasonRef(league, "bsd")).toBe("2026");
+      expect(targetProviderSeasonRef(league, "fd", "2026_2027")).toBe("");
+      expect(targetProviderSeasonRef(league, "fd", "2025_2026")).toBe("");
+    }
+    const baseFa = findSupportedLeagueById("fa_cup")!;
+    const blankBsdAndCommon = {
+      ...baseFa,
+      source_season_ref: "  ",
+      provider_season_refs: { ...baseFa.provider_season_refs, bsd: " " },
+    } as unknown as SupportedLeague;
+    expect(targetProviderSeasonRef(blankBsdAndCommon, "bsd", "2026_2027")).toBe("2026");
+    const explicitBsd = {
+      ...baseFa,
+      source_season_ref: "2024",
+      provider_season_refs: { ...baseFa.provider_season_refs, bsd: " 2026 " },
+    } as unknown as SupportedLeague;
+    expect(targetProviderSeasonRef(explicitBsd, "bsd", "2026_2027")).toBe("2026");
+    expect(targetProviderSeasonRef(explicitBsd, "bsd", "2025_2026")).toBe("2025");
+    const pl = findSupportedLeagueById("premier_league")!;
+    expect(targetProviderSeasonRef(pl, "of", "2025_2026")).toBe("2025/26");
+    expect(targetProviderSeasonRef(pl, "of", "2027_2028")).toBe("2027/28");
   });
 });

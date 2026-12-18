@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   COLLECTOR_PROTOCOL_VERSION,
+  emptyQueryFromRequest,
   isFinalCollectorResult,
   validateCollectorEnvelope,
   validateCollectorRequest,
@@ -128,5 +129,108 @@ describe("collector contract", () => {
     // 错误状态不允许携带 ok=true，200 不允许 ok=false。
     expect(validateCollectorEnvelope(response(), expected, 504)).toBe(false);
     expect(validateCollectorEnvelope(errorResponse, expected, 200)).toBe(false);
+  });
+
+  it("T02 validates BSD season_id and season_ref combinations based on COLLECTOR_REQUEST_SAMPLE while keeping other providers unconstrained", () => {
+    const bsdSample = (queryOverrides: Record<string, unknown>) => ({
+      ...COLLECTOR_REQUEST_SAMPLE,
+      provider: "bsd" as const,
+      key_ref: "bsd#1",
+      job: "fixtures" as const,
+      query: {
+        ...COLLECTOR_REQUEST_SAMPLE.query,
+        ...queryOverrides,
+      },
+    });
+    // 1. 旧空 season_ref 精确命中 query.league.season_ref
+    const emptyRef = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "" },
+    }));
+    expect(emptyRef.ok).toBe(false);
+    if (!emptyRef.ok) expect(emptyRef.issues.some((i) => i.path === "query.league.season_ref")).toBe(true);
+
+    // 2. 合法新请求 (fa_cup 2026_2027) 与合法旧兼容请求 (无 season_id 但有四位 season_ref=2025)
+    expect(validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "2026_2027",
+    })).ok).toBe(true);
+    expect(validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2025" },
+    })).ok).toBe(true);
+    expect(validateCollectorRequest(bsdSample({
+      league: { league_id: "chinese_super_league", source_league_ref: "52", season_ref: "2026" },
+      season_id: "2026",
+    })).ok).toBe(true);
+
+    // 3. 拒绝非法年份 span 2026_2028、年份冲突、空白、自然年使用 YYYY_YYYY、反向日期
+    const badSpan = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "2026_2028",
+    }));
+    expect(badSpan.ok).toBe(false);
+    if (!badSpan.ok) expect(badSpan.issues.some((i) => i.path === "query.season_id")).toBe(true);
+
+    const conflict = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2025" },
+      season_id: "2026_2027",
+    }));
+    expect(conflict.ok).toBe(false);
+
+    const blankSeasonId = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "   ",
+    }));
+    expect(blankSeasonId.ok).toBe(false);
+
+    const blankLeagueRef = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "   ", season_ref: "2026" },
+    }));
+    expect(blankLeagueRef.ok).toBe(false);
+
+    const cslCrossYear = validateCollectorRequest(bsdSample({
+      league: { league_id: "chinese_super_league", source_league_ref: "52", season_ref: "2026" },
+      season_id: "2026_2027",
+    }));
+    expect(cslCrossYear.ok).toBe(false);
+
+    const reversedDates = validateCollectorRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "2026_2027",
+      from: "2026-12-20",
+      to: "2026-12-10",
+    }));
+    expect(reversedDates.ok).toBe(false);
+
+    // 4. champion 与非 BSD 的特殊格式 (如 of 的 2026/27) 保持放行
+    expect(validateCollectorRequest(request({
+      provider: "of",
+      key_ref: "of#1",
+      job: "fixtures",
+      query: {
+        league: { league_id: "premier_league", source_league_ref: "47", season_ref: "2026/27" },
+        mode: "season",
+      },
+    })).ok).toBe(true);
+    expect(validateCollectorRequest(request({
+      provider: "wikidata",
+      key_ref: null,
+      job: "champion",
+      query: { league_id: "fa_cup", season_id: "2026_2027" },
+    })).ok).toBe(true);
+
+    // 5. emptyQueryFromRequest 区分不同目标赛季，并保持同目标赛季新旧请求 key 一致
+    const key2025 = emptyQueryFromRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2025" },
+      season_id: "2025_2026",
+    }));
+    const key2026WithSeasonId = emptyQueryFromRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "2026_2027",
+    }));
+    const key2026Legacy = emptyQueryFromRequest(bsdSample({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+    }));
+    expect(key2025).not.toBe(key2026WithSeasonId);
+    expect(key2026Legacy).toBe(key2026WithSeasonId);
   });
 });

@@ -556,11 +556,17 @@ export function findSupportedLeagueById(leagueId: string): SupportedLeague | und
   return SUPPORTED_LEAGUES.find((row) => row.league_id === leagueId);
 }
 
+function trimNonEmpty(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function providerSeasonRef(
   league: SupportedLeague,
   sourceId: ProviderLeagueSourceId,
 ): string {
-  return league.provider_season_refs[sourceId] ?? league.source_season_ref ?? "";
+  return targetProviderSeasonRef(league, sourceId, league.season_id);
 }
 
 /** 解析赛季标识的起始年；无法解析返回 null。 */
@@ -575,7 +581,17 @@ export function seasonStartYear(seasonId: string): number | null {
 export function targetProviderSeasonRef(league: SupportedLeague, sourceId: ProviderLeagueSourceId, seasonId: string): string {
   const year = seasonStartYear(seasonId);
   if (year === null) throw new Error(`invalid season_id: ${seasonId}`);
-  if (seasonId === league.season_id) return league.provider_season_refs[sourceId] ?? league.source_season_ref ?? "";
+  if (seasonId === league.season_id) {
+    if (sourceId === "bsd") {
+      return trimNonEmpty(league.provider_season_refs.bsd)
+        ?? trimNonEmpty(league.source_season_ref)
+        ?? (trimNonEmpty(league.provider_refs.bsd) !== null ? String(year) : "");
+    }
+    return trimNonEmpty(league.provider_season_refs[sourceId]) ?? trimNonEmpty(league.source_season_ref) ?? "";
+  }
+  if (sourceId === "fd" && trimNonEmpty(league.provider_refs.fd) === null && trimNonEmpty(league.provider_season_refs.fd) === null) {
+    return "";
+  }
   if (/^\d{4}_\d{4}$/.test(seasonId) && sourceId === "of" && league.provider_season_refs.of !== null) {
     return `${year}/${String(year + 1).slice(-2)}`;
   }
@@ -612,8 +628,6 @@ function deriveProviderSeasonRefs(
       refs[sourceId] = null;
     } else if (crossYear && sourceId === "of") {
       refs[sourceId] = `${year}/${String(year + 1).slice(-2)}`;
-    } else if (crossYear) {
-      refs[sourceId] = existingRef;
     } else {
       refs[sourceId] = String(year);
     }

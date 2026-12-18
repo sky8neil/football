@@ -437,4 +437,40 @@ describe("BsdAdapter.fetchFixtureById", () => {
 
     expect(getJson).toHaveBeenCalledWith("events/evt-1/", {}, { disableTransientRetry: true });
   });
+
+  it("T04 fetches exact UTC season bounds for cross-year cups and natural-year CSL without bleed across June 30 / July 1", async () => {
+    const getJson = vi.fn(async () => ({ count: 0, next: null, results: [] }));
+    const adapter = new BsdAdapter({ getJson });
+
+    await adapter.fetchSeasonFixtures({ ...FA_CUP, target_season_id: "2026_2027" });
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      league_id: "39",
+      date_from: "2026-07-01",
+      date_to: "2027-06-30",
+    }));
+
+    getJson.mockClear();
+    await adapter.fetchSeasonFixtures({ ...FA_CUP, season_ref: "2025", target_season_id: "2025_2026" });
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      league_id: "39",
+      date_from: "2025-07-01",
+      date_to: "2026-06-30",
+    }));
+
+    getJson.mockClear();
+    await adapter.fetchSeasonFixtures({ ...CSL, target_season_id: "2026" });
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      league_id: "52",
+      date_from: "2026-01-01",
+      date_to: "2026-12-31",
+    }));
+
+    // range 保持精确起止日不扩为整季
+    getJson.mockClear();
+    await adapter.fetchFixturesByDateRange({ ...FA_CUP, target_season_id: "2026_2027" }, "2026-06-30", "2026-07-01");
+    expect(getJson).toHaveBeenCalledWith("events/", expect.objectContaining({
+      date_from: "2026-06-30",
+      date_to: "2026-07-01",
+    }));
+  });
 });

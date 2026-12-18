@@ -1,4 +1,4 @@
-import { targetProviderSeasonRef, SUPPORTED_LEAGUES } from "../domain/config.js";
+import { activeLeagueSeason, targetProviderSeasonRef, SUPPORTED_LEAGUES, type SupportedLeague } from "../domain/config.js";
 import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import type { ApiFootballFixturesQuery, ApiFootballSeasonFixturesQuery, ApiFootballTeamQuery, ProviderHttpClient as LegacyProviderHttpClient } from "./http.js";
 import { ApiFootballClient, ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
@@ -257,6 +257,11 @@ function adapterForSource(
   }
 }
 
+function isInvalidCollectorQuery(error: unknown): boolean {
+  return error instanceof ProviderDataError
+    && error.message.startsWith("INVALID_COLLECTOR_QUERY");
+}
+
 interface SourceLeagueEntry {
   source: ProviderSource;
   adapter: ProviderAdapter;
@@ -450,11 +455,7 @@ export class ProviderRegistry {
     const league = SUPPORTED_LEAGUES.find((row) => row.league_id === leagueId);
     if (league === undefined) return null;
     const jobType = SyncJobType.FutureSchedule;
-    const requestLeague = {
-      ...entry.league,
-      target_season_id: seasonId,
-      season_ref: targetProviderSeasonRef(league, sourceId, seasonId),
-    };
+    const requestLeague = this.buildRequestLeague(league, entry, seasonId);
     const callOptions = {
       ...this.callOptions(entry, jobType, serverNow, true, false, 1),
       ...(options?.disableTransientRetry === true ? { disableTransientRetry: true } : {}),
@@ -480,11 +481,7 @@ export class ProviderRegistry {
     const league = SUPPORTED_LEAGUES.find((row) => row.league_id === leagueId);
     if (league === undefined) return [];
     const jobType = SyncJobType.FutureSchedule;
-    const requestLeague = {
-      ...entry.league,
-      target_season_id: seasonId,
-      season_ref: targetProviderSeasonRef(league, sourceId, seasonId),
-    };
+    const requestLeague = this.buildRequestLeague(league, entry, seasonId);
     return this.withRequest(
       sourceId,
       jobType,
@@ -635,9 +632,45 @@ export class ProviderRegistry {
     const byKey = key.leagueKey === undefined
       ? undefined
       : SUPPORTED_LEAGUES.find((row) => row.league_id === key.leagueKey);
-    return byKey
-      ?? SUPPORTED_LEAGUES.find((row) => row.league_id === key.leagueId)
-      ?? SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === key.leagueId);
+    if (byKey !== undefined) return byKey;
+    const byInternal = SUPPORTED_LEAGUES.find((row) => row.league_id === key.leagueId);
+    if (byInternal !== undefined) return byInternal;
+    if (key.leagueId === "0" || key.leagueId.trim().length === 0) return undefined;
+    return SUPPORTED_LEAGUES.find((row) => row.api_football_league_id === key.leagueId);
+  }
+
+  private resolveTargetSeasonId(
+    league: SupportedLeague,
+    query: { seasonId?: string; season?: string },
+    now: Date,
+  ): string {
+    const explicit = query.seasonId?.trim();
+    if (explicit) {
+      if (/^\d{4}$/.test(explicit) && /^\d{4}_\d{4}$/.test(league.season_id)) {
+        return `${explicit}_${Number(explicit) + 1}`;
+      }
+      return explicit;
+    }
+    const rawSeason = query.season?.trim();
+    if (rawSeason) {
+      if (/^\d{4}$/.test(rawSeason) && /^\d{4}_\d{4}$/.test(league.season_id)) {
+        return `${rawSeason}_${Number(rawSeason) + 1}`;
+      }
+      return rawSeason;
+    }
+    return activeLeagueSeason(league, now).season_id;
+  }
+
+  private buildRequestLeague(
+    league: SupportedLeague,
+    entry: SourceLeagueEntry,
+    targetSeasonId: string,
+  ): ProviderAdapterLeague {
+    return {
+      ...entry.league,
+      target_season_id: targetSeasonId,
+      season_ref: targetProviderSeasonRef(league, entry.source.source_id, targetSeasonId),
+    };
   }
 
   asClient(): ProviderRegistryClient {
@@ -651,13 +684,15 @@ export class ProviderRegistry {
         if (entry === null || entry === undefined) return this.legacyClient?.getTeams(query) ?? [];
         const now = query.serverNow ?? new Date();
         const jobType = asBudgetJob(query.jobType);
-        const target = query.seasonId ?? (/^\d{4}$/.test(query.season) && /^\d{4}_\d{4}$/.test(league.season_id) ? `${query.season}_${Number(query.season) + 1}` : query.season);
-        const requestLeague = { ...entry.league, target_season_id: target, season_ref: targetProviderSeasonRef(league, entry.source.source_id, target) };
+        const target = this.resolveTargetSeasonId(league, query, now);
+        const requestLeague = this.buildRequestLeague(league, entry, target);
         return this.withRequest(entry.source.source_id, jobType, now, () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, now)), league.league_id);
       },
       getFixturesFromSource: async (sourceId, query) => {
         const league = this.resolveLeague(query);
-        if (!league || !this.source(sourceId)) return [];
+        if (!league || !this.source(sourceId) || !this.entryForSource(sourceId, league.league_id)) {
+          throw new ProviderDataError(`DIAG_PROVIDER_UNSUPPORTED_SOURCE source_id=${sourceId} league_id=${league?.league_id ?? query.leagueKey ?? query.leagueId}`);
+        }
         return this.fetchQuery(query, sourceId);
       },
       getFixtureBySourceId: (sourceId, externalId, leagueId, seasonId, serverNow, options) =>
@@ -698,6 +733,9 @@ export class ProviderRegistry {
             : null)
           : selectedPlan ? this.entryForSource(selectedPlan.source_id, league.league_id) : null;
     if (selected === null || selected === undefined) {
+      if (explicitSourceId) {
+        throw new ProviderDataError(`DIAG_PROVIDER_UNSUPPORTED_SOURCE source_id=${explicitSourceId} league_id=${league.league_id}`);
+      }
       if (
         !explicitSourceId &&
         jobType !== SyncJobType.StaleRecovery &&
@@ -721,9 +759,8 @@ export class ProviderRegistry {
     const trackLeagueInBudget = !(jobType === SyncJobType.LiveMatch && selected.source.source_id === "5d");
     const disableTransientRetry = query.disableTransientRetry === true;
     const callOptions = this.callOptions(selected, jobType, now, trackLeagueInBudget, disableTransientRetry);
-    const target = query.seasonId ?? (/^\d{4}$/.test(query.season) && /^\d{4}_\d{4}$/.test(league.season_id)
-      ? `${query.season}_${Number(query.season) + 1}` : query.season);
-    const requestLeague = { ...selected.league, target_season_id: target, season_ref: targetProviderSeasonRef(league, selected.source.source_id, target) };
+    const target = this.resolveTargetSeasonId(league, query, now);
+    const requestLeague = this.buildRequestLeague(league, selected, target);
     const fetch = async (): Promise<readonly ApiFootballFixture[]> => {
       if (season || !("dateFrom" in query) || query.dateFrom === undefined || query.dateTo === undefined) {
         return selected.adapter.fetchSeasonFixtures(requestLeague, callOptions);
@@ -834,7 +871,7 @@ export class ProviderRegistry {
           diag_code: "DIAG_PROVIDER_NO_DATA",
           source_id: selected.source.source_id,
           league_id: league.league_id,
-          season_ref: selected.league.season_ref,
+          season_ref: requestLeague.season_ref,
           job_type: jobType,
           hint: "检查联赛赛季参数是否已过期",
         });
@@ -843,6 +880,9 @@ export class ProviderRegistry {
     } catch (error) {
       if (error instanceof ProviderStatePersistenceError || this.isSourcePersistencePaused(selected.source.source_id)) {
         // 持久化故障期间禁止换出口重试。
+        throw error;
+      }
+      if (isInvalidCollectorQuery(error)) {
         throw error;
       }
       if (explicitSourceId) throw error;
@@ -897,11 +937,7 @@ export class ProviderRegistry {
           reason: fallbackReason,
         });
         const fallbackOptions = this.callOptions(fallback, jobType, now, true, disableTransientRetry);
-        const fallbackLeague = {
-          ...fallback.league,
-          target_season_id: target,
-          season_ref: targetProviderSeasonRef(league, fallback.source.source_id, target),
-        };
+        const fallbackLeague = this.buildRequestLeague(league, fallback, target);
         try {
           const fallbackFixtures = await this.withRequest(fallback.source.source_id, jobType, now, () =>
             season || !("dateFrom" in query) || query.dateFrom === undefined || query.dateTo === undefined
@@ -912,7 +948,7 @@ export class ProviderRegistry {
               diag_code: "DIAG_PROVIDER_NO_DATA",
               source_id: fallback.source.source_id,
               league_id: league.league_id,
-              season_ref: fallback.league.season_ref,
+              season_ref: fallbackLeague.season_ref,
               job_type: jobType,
               hint: "检查联赛赛季参数是否已过期",
             });
@@ -920,6 +956,9 @@ export class ProviderRegistry {
           return fallbackFixtures;
         } catch (fallbackError) {
           if (fallbackError instanceof ProviderStatePersistenceError || this.isSourcePersistencePaused(fallback.source.source_id)) {
+            throw fallbackError;
+          }
+          if (isInvalidCollectorQuery(fallbackError)) {
             throw fallbackError;
           }
           const reason = fallbackError instanceof ProviderBudgetDeniedError ? fallbackError.reason : "provider_unavailable";

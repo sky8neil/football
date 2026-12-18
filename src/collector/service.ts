@@ -10,6 +10,7 @@ import { normalizeTeamName, fetchWikidataChampion, type WikidataChampionResult }
 import type { ApiFootballFixture, ApiFootballTeam } from "../provider/types.js";
 import type { ProviderSource } from "../provider/sources.js";
 import { keyFingerprint } from "../provider/key-pool.js";
+import { findSupportedLeagueById } from "../domain/config.js";
 import {
   COLLECTOR_IDEMPOTENCY_MAX_BYTES,
   COLLECTOR_IDEMPOTENCY_MAX_ENTRIES,
@@ -17,7 +18,10 @@ import {
   COLLECTOR_PROTOCOL_VERSION,
   emptyQueryFromRequest,
   errorDetail,
+  isCollectorJob,
+  isCollectorProvider,
   isUuidV4,
+  sanitizeCollectorIssuePaths,
   validateCollectorRequest,
   validateCollectorResponse,
   type CollectorErrorCode,
@@ -400,19 +404,63 @@ export class CollectorService {
     };
   }
 
+  private resolveRequestAdapterLeague(request: CollectorRequest): ProviderAdapterLeague | null {
+    const raw = request.query.league;
+    if (raw === undefined) return null;
+    if (request.provider !== "bsd") {
+      return {
+        league_id: raw.league_id,
+        source_league_ref: raw.source_league_ref,
+        season_ref: raw.season_ref,
+      };
+    }
+    const explicitSeasonId = typeof request.query.season_id === "string" ? request.query.season_id.trim() : "";
+    let targetSeasonId: string | undefined;
+    if (explicitSeasonId.length > 0) {
+      targetSeasonId = explicitSeasonId;
+    } else {
+      const supported = findSupportedLeagueById(raw.league_id.trim());
+      const ref = raw.season_ref.trim();
+      if (supported !== undefined && /^\d{4}$/.test(ref)) {
+        if (/^\d{4}_\d{4}$/.test(supported.season_id)) {
+          targetSeasonId = `${ref}_${Number(ref) + 1}`;
+        } else if (/^\d{4}$/.test(supported.season_id)) {
+          targetSeasonId = ref;
+        }
+      }
+    }
+    if (targetSeasonId === undefined) return null;
+    return {
+      league_id: raw.league_id.trim(),
+      source_league_ref: raw.source_league_ref.trim(),
+      season_ref: raw.season_ref.trim(),
+      target_season_id: targetSeasonId,
+    };
+  }
+
   private errorResult(
     request: CollectorRequest,
     code: CollectorErrorCode,
     stage: string,
     startedAt: number,
-    extra: { upstreamStatus?: number | null; retryAfterMs?: number | null; calls?: number | null; httpStatus?: number; execution?: CollectorExecution } = {},
+    extra: {
+      upstreamStatus?: number | null;
+      retryAfterMs?: number | null;
+      calls?: number | null;
+      httpStatus?: number;
+      execution?: CollectorExecution;
+      invalidFields?: string;
+      identityFallbackFields?: string;
+    } = {},
   ): CollectorExecuteResult {
     const now = this.now();
     const httpStatus = extra.httpStatus ?? statusForError(code);
+    const execution: CollectorExecution = extra.execution ?? "none";
+    const calls = extra.calls !== undefined ? extra.calls : (execution === "none" ? 0 : null);
     const response = this.baseResponse(request, {
       ok: false,
-      execution: extra.execution ?? "none",
-      calls: extra.calls === undefined ? null : extra.calls,
+      execution,
+      calls,
       elapsed_ms: Math.max(0, now.getTime() - startedAt),
       upstream_ms: Math.max(0, now.getTime() - startedAt),
       error: errorDetail(code, stage, extra.upstreamStatus ?? null, extra.retryAfterMs ?? null),
@@ -421,7 +469,6 @@ export class CollectorService {
     });
     const validated = validateCollectorResponse(response);
     if (!validated.ok) {
-      // error response with calls null is valid; validation issues should be programming error.
       throw new Error(`invalid collector error response: ${JSON.stringify(validated.issues)}`);
     }
     this.log({
@@ -439,6 +486,8 @@ export class CollectorService {
       calls: response.calls,
       error_code: code,
       stage,
+      ...(extra.invalidFields ? { invalid_fields: extra.invalidFields } : {}),
+      ...(extra.identityFallbackFields ? { identity_fallback_fields: extra.identityFallbackFields } : {}),
     });
     return { status: httpStatus, response };
   }
@@ -460,25 +509,40 @@ export class CollectorService {
     const validated = validateCollectorRequest(body);
     if (!validated.ok) {
       const raw = typeof body === "object" && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : {};
+      const fallbackFields: string[] = [];
+      const requestId = isUuidV4(raw.request_id)
+        ? raw.request_id
+        : (fallbackFields.push("request_id"), "00000000-0000-4000-8000-000000000000");
+      const attemptId = isUuidV4(raw.attempt_id)
+        ? raw.attempt_id
+        : (fallbackFields.push("attempt_id"), "00000000-0000-4000-8000-000000000001");
+      const provider = isCollectorProvider(raw.provider)
+        ? raw.provider
+        : (fallbackFields.push("provider"), "fd");
+      const job = isCollectorJob(raw.job)
+        ? raw.job
+        : (fallbackFields.push("job"), "fixtures");
       const fallback: CollectorRequest = {
         protocol: COLLECTOR_PROTOCOL_VERSION,
-        request_id: isUuidV4(raw.request_id)
-          ? raw.request_id
-          : "00000000-0000-4000-8000-000000000000",
-        attempt_id: isUuidV4(raw.attempt_id)
-          ? raw.attempt_id
-          : "00000000-0000-4000-8000-000000000001",
+        request_id: requestId,
+        attempt_id: attemptId,
         node: this.config.node,
-        provider: "fd",
+        provider,
         key_ref: null,
         cursor: null,
         budget_ms: 1000,
         max_calls: 0,
-        job: "fixtures",
+        job,
         query: {},
       };
+      const invalidFields = sanitizeCollectorIssuePaths(validated.issues.map((item) => item.path));
+      const identityFallbackFields = fallbackFields.length > 0 ? sanitizeCollectorIssuePaths(fallbackFields) : undefined;
       return this.errorResult(fallback, "INVALID_REQUEST", "request", startedAt, {
         httpStatus: 400,
+        execution: "none",
+        calls: 0,
+        invalidFields,
+        ...(identityFallbackFields === undefined ? {} : { identityFallbackFields }),
       });
     }
     const request = validated.value;
@@ -695,10 +759,13 @@ export class CollectorService {
           return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
         }
         if (request.job === "search") {
-          if (request.query.type !== "team" || typeof request.query.name !== "string" || request.query.league === undefined) {
-            return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "search", startedAt, { httpStatus: 422 });
+          const searchLeague = this.resolveRequestAdapterLeague(request);
+          if (request.query.type !== "team" || typeof request.query.name !== "string" || searchLeague === null) {
+            return this.errorResult(request, searchLeague === null ? "INVALID_REQUEST" : "UNSUPPORTED_CAPABILITY", "search", startedAt, {
+              httpStatus: searchLeague === null ? 400 : 422,
+            });
           }
-          const teams = await adapter.fetchTeams(request.query.league as ProviderAdapterLeague, {
+          const teams = await adapter.fetchTeams(searchLeague, {
             jobType: "future_schedule" as never,
             serverNow: this.now(),
             disableTransientRetry: true,
@@ -712,10 +779,11 @@ export class CollectorService {
           return { kind: "data" as const, data: filtered, complete: true, nextCursor: null as string | null };
         }
         if (request.job === "teams") {
-          if (request.query.league === undefined) {
+          const teamsLeague = this.resolveRequestAdapterLeague(request);
+          if (teamsLeague === null) {
             return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
           }
-          const teams = await adapter.fetchTeams(request.query.league as ProviderAdapterLeague, {
+          const teams = await adapter.fetchTeams(teamsLeague, {
             jobType: "future_schedule" as never,
             serverNow: this.now(),
             disableTransientRetry: true,
@@ -723,23 +791,24 @@ export class CollectorService {
           return { kind: "data" as const, data: teams, complete: true, nextCursor: null as string | null };
         }
         if (path === "/internal/v1/match") {
-          if (request.query.league === undefined || typeof request.query.event_id !== "string") {
+          const matchLeague = this.resolveRequestAdapterLeague(request);
+          if (matchLeague === null || typeof request.query.event_id !== "string") {
             return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
           }
           if (adapter.fetchFixtureById === undefined) {
             return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
           }
-          const fixture = await adapter.fetchFixtureById(request.query.event_id, request.query.league as ProviderAdapterLeague, {
+          const fixture = await adapter.fetchFixtureById(request.query.event_id, matchLeague, {
             jobType: "future_schedule" as never,
             serverNow: this.now(),
             disableTransientRetry: true,
           });
           return { kind: "data" as const, data: fixture, complete: true, nextCursor: null as string | null };
         }
-        if (request.query.league === undefined) {
+        const league = this.resolveRequestAdapterLeague(request);
+        if (league === null) {
           return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
         }
-        const league = request.query.league as ProviderAdapterLeague;
         if (request.query.mode === "range") {
           if (typeof request.query.from !== "string" || typeof request.query.to !== "string") {
             return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });

@@ -998,4 +998,89 @@ describe("jobs tick entrypoint shutdown semantics", () => {
       exit_code: 1,
     });
   });
+
+  it("T06 covers future_schedule, full_schedule_verify, stale_recovery and post_finish_verify cleanly and exits 1 on real failure", async () => {
+    const now = new Date("2026-08-09T00:05:00.000Z");
+    const runCalls: string[] = [];
+    const staleRuns: number[] = [];
+    const okHandle = handleStub({
+      providerSources: {
+        sources: [{ source_id: "bsd" }, { source_id: "fd" }],
+        sync_leagues: new Set(["premier_league", "fa_cup"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagues: unknown, jobType: SyncJobType) =>
+          jobType === SyncJobType.FutureSchedule || jobType === SyncJobType.FullScheduleVerify
+            ? ["fa_cup"]
+            : [],
+        ),
+      },
+      providerDispatcher: {
+        run: vi.fn(async (jobType: SyncJobType) => {
+          runCalls.push(jobType);
+          return {
+            kind: "completed",
+            fixtures: { kind: "completed", job_type: jobType, items_read: 1, items_changed: 1, items_failed: 0 },
+          };
+        }),
+      },
+      providerStaleRecovery: {
+        run: vi.fn(async () => {
+          staleRuns.push(1);
+          return { kind: "completed", items_failed: 0 };
+        }),
+      },
+      db: {
+        query: vi.fn(async (_col: string, filter: { job_type?: string }) =>
+          filter.job_type === SyncJobType.PostFinishVerify ? [] : [],
+        ),
+      },
+    });
+    const okTick = await runJobsTick({
+      env: ENV,
+      argv: [],
+      now: () => now,
+      assemble: async () => okHandle,
+    });
+    expect(okTick.exitCode).toBe(0);
+    expect(runCalls).toEqual(expect.arrayContaining([
+      SyncJobType.FutureSchedule,
+      SyncJobType.FullScheduleVerify,
+      SyncJobType.PostFinishVerify,
+    ]));
+    expect(staleRuns.length).toBeGreaterThanOrEqual(1);
+
+    // 真实失败路径（items_failed > 0）必须退出 1
+    const failHandle = handleStub({
+      providerSources: {
+        sources: [{ source_id: "bsd" }],
+        sync_leagues: new Set(["fa_cup"]),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagues: unknown, jobType: SyncJobType) =>
+          jobType === SyncJobType.PostFinishVerify ? ["fa_cup"] : [],
+        ),
+      },
+      providerDispatcher: {
+        run: vi.fn(async () => ({
+          kind: "completed",
+          fixtures: { kind: "completed", job_type: SyncJobType.PostFinishVerify, items_read: 1, items_changed: 0, items_failed: 1 },
+        })),
+      },
+      db: { query: vi.fn(async () => []) },
+    });
+    const failTick = await runJobsTick({
+      env: ENV,
+      argv: ["--mode=realtime"],
+      now: () => now,
+      assemble: async () => failHandle,
+    });
+    expect(failTick.exitCode).toBe(1);
+  });
 });

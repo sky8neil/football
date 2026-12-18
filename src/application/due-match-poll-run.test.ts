@@ -2241,4 +2241,89 @@ describe("R4-01 / R4-02 due match poll 事务与观测边界", () => {
     expect(afterB.finish_first_snapshot).toBeUndefined();
     expect(afterB.next_poll_at!.getTime()).toBeLessThanOrEqual(NOW.getTime());
   });
+
+  it("T06 (due_match_poll 固定时钟多轮): 过期 fa_cup 场次首轮推进 next_poll_at、次轮不再重复到期、终局只冻结一次", async () => {
+    const repo = new InMemoryRepository();
+    const cupMatch: Match = {
+      ...makeMatch("00000000-0000-4000-8000-000000000901", new Date(NOW.getTime() - 30_000)),
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      kickoff_at: new Date(NOW.getTime()),
+      next_poll_at: new Date(NOW.getTime() - 30_000),
+      match_status: "scheduled",
+      settlement_status: "pending",
+      result_version: 0,
+      settled_result_version: 0,
+    };
+    await repo.matches.insert(cupMatch);
+
+    let phase: "ns" | "ft" = "ns";
+    let freezeCount = 0;
+    const observe = vi.fn(async (): Promise<MatchPollObservation> => {
+      if (phase === "ns") {
+        return {
+          live_phase: MatchLivePhase.PreMatch,
+          status_code: "NS",
+          match_status: "scheduled",
+          provider: "bsd",
+        };
+      }
+      return {
+        live_phase: MatchLivePhase.Ft,
+        status_code: "FT",
+        match_status: "finished",
+        provider: "bsd",
+        regular_home_score: 2,
+        regular_away_score: 1,
+      };
+    });
+    const freeze: MatchPollFreeze = async ({ match, snapshot, now }) => {
+      freezeCount += 1;
+      const frozenMatch: Match = {
+        ...match,
+        match_status: "finished",
+        regular_home_score: snapshot.home_score,
+        regular_away_score: snapshot.away_score,
+        result_version: match.result_version + 1,
+        result_source: "provider",
+        updated_at: now,
+      };
+      await repo.matches.update(frozenMatch);
+      return frozenMatch;
+    };
+
+    // Round 1 (T0): 推进 next_poll_at 到 T0+60s，不反复滞留过期队列
+    const r1 = await pollDueMatches({ repo, freeze, observe, serverNow: NOW });
+    expect(r1.errors).toEqual([]);
+    expect(r1.due).toBe(1);
+    expect(r1.updated).toBe(1);
+    const afterR1 = (await repo.matches.findById(cupMatch.match_id))!;
+    expect(afterR1.next_poll_at!.getTime()).toBeGreaterThan(NOW.getTime());
+    expect(afterR1.next_poll_at).toEqual(new Date(NOW.getTime() + 60_000));
+
+    // Round 2 (T0+30s): 未到新 next_poll_at，due 必须为 0
+    const r2 = await pollDueMatches({ repo, freeze, observe, serverNow: new Date(NOW.getTime() + 30_000) });
+    expect(r2.due).toBe(0);
+    expect(observe).toHaveBeenCalledTimes(1);
+
+    // Round 3 (T0+60s): 首见 FT -> 写 finish_first_snapshot 并推迟到 5m+ 确认窗
+    phase = "ft";
+    const t3 = new Date(NOW.getTime() + 60_000);
+    const r3 = await pollDueMatches({ repo, freeze, observe, serverNow: t3 });
+    expect(r3.due).toBe(1);
+    expect(r3.frozen).toBe(0);
+    const afterR3 = (await repo.matches.findById(cupMatch.match_id))!;
+    expect(afterR3.finish_first_snapshot).toMatchObject({ provider: "bsd", home_score: 2, away_score: 1 });
+    expect(afterR3.next_poll_at!.getTime()).toBeGreaterThan(t3.getTime());
+
+    // Round 4 (after confirm window): 冻结一次后不再重复冻结
+    const t4 = afterR3.next_poll_at!;
+    const r4 = await pollDueMatches({ repo, freeze, observe, serverNow: t4 });
+    expect(r4.frozen).toBe(1);
+    expect(freezeCount).toBe(1);
+    const afterR4 = (await repo.matches.findById(cupMatch.match_id))!;
+    const r5 = await pollDueMatches({ repo, freeze, observe, serverNow: new Date(afterR4.next_poll_at!.getTime() - 1_000) });
+    expect(r5.due).toBe(0);
+    expect(freezeCount).toBe(1);
+  });
 });

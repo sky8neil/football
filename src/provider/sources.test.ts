@@ -211,6 +211,7 @@ describe("loadProviderSources", () => {
     for (const cupId of cups) {
       expect(bsd.leagues.find((entry) => entry.league_id === cupId)).toMatchObject({
         source_league_ref: findSupportedLeagueById(cupId)!.provider_refs.bsd,
+        season_ref: "2026",
         roles: {
           schedule: "primary",
           kickoff: "primary",

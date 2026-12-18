@@ -254,4 +254,79 @@ describe("CollectorService", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("T04 executes BSD cup/CSL full season and explicit date range with exact UTC bounds and legacy compat without guessing", async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const bsdEnv = {
+      NODE_ID: "B",
+      COLLECTOR_AUTH_TOKEN: "secret-token",
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_SYNC_LEAGUES: "fa_cup,chinese_super_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-1",
+    };
+    const service = new CollectorService(loadCollectorConfig(bsdEnv), {
+      fetchImpl,
+      now: () => new Date("2026-12-18T12:00:00.000Z"),
+    });
+
+    // 1. 新协议 FA Cup 2026_2027 全季 -> 2026-07-01..2027-06-30
+    const resNew = await service.handle("/internal/v1/fixtures", bsdRequest({
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, season_id: "2026_2027", mode: "season" },
+    }));
+    expect(resNew.status).toBe(200);
+    expect(requestedUrls.some((u) => u.includes("date_from=2026-07-01") && u.includes("date_to=2027-06-30"))).toBe(true);
+
+    // 2. 旧 A 兼容 FA Cup season_ref=2025 无 season_id -> 2025-07-01..2026-06-30
+    requestedUrls.length = 0;
+    const resLegacyCup = await service.handle("/internal/v1/fixtures", bsdRequest({
+      attempt_id: "e8df65ee-d966-4a56-a897-60926c975921",
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2025" }, mode: "season" },
+    }));
+    expect(resLegacyCup.status).toBe(200);
+    expect(requestedUrls.some((u) => u.includes("date_from=2025-07-01") && u.includes("date_to=2026-06-30"))).toBe(true);
+
+    // 3. 中超自然年 2026 无 season_id -> 2026-01-01..2026-12-31
+    requestedUrls.length = 0;
+    const resCsl = await service.handle("/internal/v1/fixtures", bsdRequest({
+      attempt_id: "e8df65ee-d966-4a56-a897-60926c975922",
+      query: { league: { league_id: "chinese_super_league", source_league_ref: "52", season_ref: "2026" }, mode: "season" },
+    }));
+    expect(resCsl.status).toBe(200);
+    expect(requestedUrls.some((u) => u.includes("date_from=2026-01-01") && u.includes("date_to=2026-12-31"))).toBe(true);
+
+    // 4. 显式 range (6/30..7/01) 不扩展为整季
+    requestedUrls.length = 0;
+    const resRange = await service.handle("/internal/v1/fixtures", bsdRequest({
+      attempt_id: "e8df65ee-d966-4a56-a897-60926c975923",
+      query: {
+        league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+        season_id: "2026_2027",
+        mode: "range",
+        from: "2026-06-30",
+        to: "2026-07-01",
+      },
+    }));
+    expect(resRange.status).toBe(200);
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[0]).toContain("date_from=2026-06-30&date_to=2026-06-30");
+    expect(requestedUrls[1]).toContain("date_from=2026-07-01&date_to=2026-07-01");
+
+    // 5. 非法显式值 2026_2028 返回 400 INVALID_REQUEST 且不调用上游
+    requestedUrls.length = 0;
+    const resBad = await service.handle("/internal/v1/fixtures", bsdRequest({
+      attempt_id: "e8df65ee-d966-4a56-a897-60926c975924",
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, season_id: "2026_2028", mode: "season" },
+    }));
+    expect(resBad.status).toBe(400);
+    expect(resBad.response).toMatchObject({ ok: false, execution: "none", calls: 0, error: { code: "INVALID_REQUEST", stage: "request" } });
+    expect(requestedUrls).toHaveLength(0);
+  });
 });

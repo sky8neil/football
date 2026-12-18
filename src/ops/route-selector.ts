@@ -542,8 +542,20 @@ export class LocalRouteSelector {
       };
     };
 
+    const hasConfiguredEndpoints = Boolean(
+      this.env.COLLECTOR_B_URL?.trim() || this.env.COLLECTOR_C_URL?.trim(),
+    );
+    const isNodeConfigured = (node: CollectorNode): boolean => {
+      if (!hasConfiguredEndpoints) return true;
+      const endpoint = this.endpoint(node);
+      return endpoint.baseUrl.length > 0 && endpoint.token.length > 0;
+    };
+    const candidateNodeNames = (["B", "C"] as const).filter(
+      (node) => !excludeNodes.has(node) && isNodeConfigured(node),
+    );
+
     if (opsAlive && routeLeaseAlive) {
-      const nodes: NodeCandidate[] = (["B", "C"] as const).filter((node) => !excludeNodes.has(node)).map((node) => {
+      const nodes: NodeCandidate[] = candidateNodeNames.map((node) => {
         const health = healthRows.find((item) => item.node === node) ?? {
           node,
           state: "unknown" as const,
@@ -562,7 +574,9 @@ export class LocalRouteSelector {
           capability_ok: !sourceBlocked(node),
         };
       });
-      const cValidation = await this.maybeClaimCValidation(provider, job, route, nodes, now, excludeNodes, dispatch);
+      const cValidation = isNodeConfigured("C")
+        ? await this.maybeClaimCValidation(provider, job, route, nodes, now, excludeNodes, dispatch)
+        : null;
       if (cValidation !== null) return buildResult(cValidation);
       const chosen = await this.takeSelection(
         route,
@@ -578,7 +592,7 @@ export class LocalRouteSelector {
     }
 
     // ops 或路由租约失联：本地并行探测 + 15 秒缓存；禁止领取试用与 C 验证，不写全局状态。
-    const probed = await Promise.all((["B", "C"] as const).filter((node) => !excludeNodes.has(node)).map(async (node) => {
+    const probed = await Promise.all(candidateNodeNames.map(async (node) => {
       const stored = healthRows.find((item) => item.node === node);
       if (stored !== undefined && isHealthManuallyDisabled(stored, now)) {
         return { node, stored, ok: false };

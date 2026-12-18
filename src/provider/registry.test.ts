@@ -7,7 +7,7 @@ import { InMemoryProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore } from "./league-state.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
-import { ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
+import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
 import { RemoteCollectorClient } from "./remote-client.js";
 import { loadProviderSources as loadProviderSourcesBase, type ProviderSourcesConfig } from "./sources.js";
 
@@ -2068,5 +2068,308 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
     await hLong.budget.blockSource("bsd", longUntil, "429", "bsd#1", new Date(tLong));
     await expect(hLong.registry.asClient().getFixtures(hLong.q(new Date(tLong))))
       .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+  });
+
+  it("T01 resolves cup leagues by internal key without api_football_league_id=0 collision, preserves target season and rejects unsupported explicit source", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd,fd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key",
+      FOOTBALL_PROVIDER_KEY_FD: "fd-key",
+      FOOTBALL_SYNC_LEAGUES: "premier_league,la_liga,fa_cup,efl_cup,copa_del_rey,coppa_italia,dfb_pokal,coupe_de_france",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const requests: string[] = [];
+    const logs: Array<Record<string, unknown>> = [];
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      log: (entry) => logs.push(entry),
+      fetchImpl: (async (input: string | URL | Request) => {
+        requests.push(String(input));
+        return new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+      minimumGapMs: 0,
+    });
+    const client = registry.asClient();
+    const now = new Date("2026-12-18T12:00:00.000Z");
+
+    // 按当前/上一/下一赛季拉取足总杯全赛季与赛程，均不得复用静态空 season_ref 或篡改目标赛季
+    await client.getSeasonFixtures({
+      leagueId: "0",
+      leagueKey: "fa_cup",
+      season: "2025",
+      seasonId: "2025_2026",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    });
+    await client.getSeasonFixtures({
+      leagueId: "0",
+      leagueKey: "coupe_de_france",
+      season: "2027",
+      seasonId: "2027_2028",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    });
+    const noDataLogs = logs.filter((entry) => entry.diag_code === "DIAG_PROVIDER_NO_DATA");
+    expect(noDataLogs.find((entry) => entry.league_id === "fa_cup")?.season_ref).toBe("2025");
+    expect(noDataLogs.find((entry) => entry.league_id === "coupe_de_france")?.season_ref).toBe("2027");
+    expect(requests.some((u) => u.includes("league_id=39"))).toBe(true);
+    expect(requests.some((u) => u.includes("league_id=44"))).toBe(true);
+
+    // 显式指定不支持杯赛的 fd 时直接抛配置错误，不得发请求或伪造空结果
+    const reqBefore = requests.length;
+    await expect(client.getFixturesFromSource("fd", {
+      leagueId: "0",
+      leagueKey: "fa_cup",
+      season: "2026",
+      seasonId: "2026_2027",
+      dateFrom: "2026-12-18",
+      dateTo: "2026-12-18",
+      jobType: SyncJobType.ProviderReconcile,
+      serverNow: now,
+    })).rejects.toBeInstanceOf(ProviderDataError);
+    expect(requests.length).toBe(reqBefore);
+  });
+
+  it("T03 skips fallback, source unavailability and budget consumption when INVALID_COLLECTOR_QUERY is raised on A side", async () => {
+    const config = loadProviderSourcesBase({
+      FOOTBALL_COLLECTOR_MODE: "remote",
+      FOOTBALL_PROVIDER_SOURCES: "bsd,sp",
+      COLLECTOR_REMOTE_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key",
+      FOOTBALL_PROVIDER_KEY_SP: "sp-key",
+      FOOTBALL_SYNC_LEAGUES: "premier_league,fa_cup",
+    });
+    const usageStore = new InMemoryProviderUsageStore();
+    const budget = new ProviderBudget(config.sources, usageStore);
+    const selectRoute = vi.fn(async () => ({
+      node: "B" as const,
+      allowed_key_refs: ["bsd#1"],
+      route_epoch: 1,
+      config_version: 1,
+      token: "tok-b",
+      trial_id: null,
+    }));
+    const remoteFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body)) as { request_id: string; attempt_id: string; node: "B" | "C"; provider: string };
+      return new Response(JSON.stringify({
+        protocol: 1,
+        request_id: req.request_id,
+        attempt_id: req.attempt_id,
+        node: req.node,
+        provider: req.provider,
+        ok: true,
+        execution: "complete",
+        calls: 1,
+        observed_at: "2026-12-18T12:00:00.000Z",
+        elapsed_ms: 10,
+        upstream_ms: 5,
+        complete: true,
+        data: [],
+        error: null,
+        next_cursor: null,
+        rate_limit: null,
+        cache_status: "fresh",
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const directFetch = vi.fn(async () => new Response("unexpected fallback call", { status: 500 }));
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      selectRoute,
+      fetchImpl: remoteFetch as unknown as typeof fetch,
+    });
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      remoteClient,
+      fetchImpl: directFetch as unknown as typeof fetch,
+      minimumGapMs: 0,
+    });
+    const now = new Date("2026-12-18T12:00:00.000Z");
+
+    registry.beginTickCache();
+    try {
+      await expect(registry.asClient().getFixtures({
+        leagueId: "39",
+        leagueKey: "premier_league",
+        season: "invalid-season",
+        seasonId: "2026_2028",
+        dateFrom: "2026-12-18",
+        dateTo: "2026-12-18",
+        jobType: SyncJobType.FutureSchedule,
+        serverNow: now,
+      })).rejects.toSatisfy((err: unknown) =>
+        err instanceof ProviderDataError && err.message.startsWith("INVALID_COLLECTOR_QUERY"),
+      );
+      expect(selectRoute).not.toHaveBeenCalled();
+      expect(remoteFetch).not.toHaveBeenCalled();
+      expect(directFetch).not.toHaveBeenCalled();
+      await expect(budget.usageSnapshot(now)).resolves.toMatchObject({
+        bsd: { minute_used: 0, used: 0 },
+      });
+
+      // 同一 tick 后续合法查询仍优先走 bsd，说明 bsd 未被标记不可用或熔断
+      await expect(registry.asClient().getFixtures({
+        leagueId: "0",
+        leagueKey: "fa_cup",
+        season: "2026",
+        seasonId: "2026_2027",
+        dateFrom: "2026-12-18",
+        dateTo: "2026-12-18",
+        jobType: SyncJobType.FutureSchedule,
+        serverNow: now,
+      })).resolves.toEqual([]);
+      expect(selectRoute).toHaveBeenCalledTimes(1);
+      expect(remoteFetch).toHaveBeenCalledTimes(1);
+      expect(directFetch).not.toHaveBeenCalled();
+    } finally {
+      registry.endTickCache();
+    }
+  });
+
+  it("T03-R1 preserves fallback INVALID_COLLECTOR_QUERY without polluting same-tick BSD route for cups", async () => {
+    const config = loadProviderSourcesBase({
+      FOOTBALL_COLLECTOR_MODE: "remote",
+      FOOTBALL_PROVIDER_SOURCES: "5d,bsd,of",
+      FOOTBALL_PROVIDER_KEY_5D: "5d-key",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key",
+      FOOTBALL_PROVIDER_KEY_OF: "of-key",
+      FOOTBALL_SYNC_LEAGUES: "premier_league,fa_cup",
+    });
+    const usageStore = new InMemoryProviderUsageStore();
+    const budget = new ProviderBudget(config.sources, usageStore);
+    const now = new Date("2026-12-18T12:00:00.000Z");
+    const cooldownUntil = new Date("2026-12-18T12:01:00.000Z");
+    await budget.blockSource("5d", cooldownUntil, "provider_cooldown", "5d#1", now);
+
+    const logs: Array<Record<string, unknown>> = [];
+    const sentBodies: Array<{ query: { league?: { source_league_ref?: string }; season_id?: string } }> = [];
+    const selectRoute = vi.fn(async (provider?: string) => ({
+      node: "B" as const,
+      allowed_key_refs: provider === "5d" ? ["5d#1"] : provider === "of" ? ["of#1"] : ["bsd#1"],
+      route_epoch: 1,
+      config_version: 1,
+      token: "tok-b",
+      trial_id: null,
+    }));
+    const remoteFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body)) as {
+        request_id: string;
+        attempt_id: string;
+        node: "B" | "C";
+        provider: string;
+        query: { league?: { source_league_ref?: string }; season_id?: string };
+      };
+      sentBodies.push({ query: req.query });
+      return new Response(JSON.stringify({
+        protocol: 1,
+        request_id: req.request_id,
+        attempt_id: req.attempt_id,
+        node: req.node,
+        provider: req.provider,
+        ok: true,
+        execution: "complete",
+        calls: 1,
+        observed_at: now.toISOString(),
+        elapsed_ms: 10,
+        upstream_ms: 5,
+        complete: true,
+        data: [],
+        error: null,
+        next_cursor: null,
+        rate_limit: null,
+        cache_status: "fresh",
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const directFetch = vi.fn(async () => new Response("unexpected direct/3rd-source call", { status: 500 }));
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      selectRoute,
+      fetchImpl: remoteFetch as unknown as typeof fetch,
+      now: () => now,
+    });
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      remoteClient,
+      fetchImpl: directFetch as unknown as typeof fetch,
+      log: (entry) => logs.push(entry),
+      now: () => now,
+      minimumGapMs: 0,
+    });
+
+    registry.beginTickCache();
+    try {
+      await expect(budget.usageSnapshot(now)).resolves.toMatchObject({
+        bsd: { minute_used: 0, used: 0 },
+      });
+
+      // 步骤 2: 5d 冷却后切源进入 BSD，BSD 本地预检拒绝不得污染同轮 BSD 或继续切第三来源 of
+      await expect(registry.asClient().getFixtures({
+        leagueId: "39",
+        leagueKey: "premier_league",
+        season: "2026",
+        seasonId: "2026_2028",
+        dateFrom: "2026-12-18",
+        dateTo: "2026-12-18",
+        jobType: SyncJobType.PostFinishVerify,
+        serverNow: now,
+      })).rejects.toSatisfy((err: unknown) =>
+        err instanceof ProviderDataError
+        && err.message.startsWith("INVALID_COLLECTOR_QUERY")
+        && err.message.includes("query.season_id"),
+      );
+      expect(logs).toContainEqual(expect.objectContaining({
+        event: "fallback_used",
+        source_id: "bsd",
+        failed_source_id: "5d",
+        league_id: "premier_league",
+        job_type: SyncJobType.PostFinishVerify,
+      }));
+      const routesBeforeCup = selectRoute.mock.calls.map(([p]) => p);
+      expect(routesBeforeCup.filter((p) => p === "bsd")).toHaveLength(0);
+      expect(routesBeforeCup.filter((p) => p === "of")).toHaveLength(0);
+      expect(remoteFetch).not.toHaveBeenCalled();
+      expect(directFetch).not.toHaveBeenCalled();
+      await expect(budget.usageSnapshot(now)).resolves.toMatchObject({
+        bsd: { minute_used: 0, used: 0 },
+      });
+
+      // 步骤 3: 同 tick 同任务同时间发起合法足总杯 PostFinishVerify，BSD 仍可用且仅向 B 发 1 次合法请求；5d 仍保持原冷却
+      await expect(registry.asClient().getFixtures({
+        leagueId: "0",
+        leagueKey: "fa_cup",
+        season: "2026",
+        seasonId: "2026_2027",
+        dateFrom: "2026-12-18",
+        dateTo: "2026-12-18",
+        jobType: SyncJobType.PostFinishVerify,
+        serverNow: now,
+      })).resolves.toEqual([]);
+      expect(selectRoute.mock.calls.filter(([p]) => p === "bsd")).toHaveLength(1);
+      expect(selectRoute.mock.calls.filter(([p]) => p === "of")).toHaveLength(0);
+      expect(remoteFetch).toHaveBeenCalledTimes(1);
+      expect(directFetch).not.toHaveBeenCalled();
+      expect(sentBodies).toEqual([{
+        query: expect.objectContaining({
+          league: expect.objectContaining({ source_league_ref: "39" }),
+          season_id: "2026_2027",
+        }),
+      }]);
+      await expect(registry.asClient().getFixturesFromSource("5d", {
+        leagueId: "39",
+        leagueKey: "premier_league",
+        season: "2026",
+        dateFrom: "2026-12-18",
+        dateTo: "2026-12-18",
+        jobType: SyncJobType.PostFinishVerify,
+        serverNow: now,
+      })).rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+    } finally {
+      registry.endTickCache();
+    }
   });
 });

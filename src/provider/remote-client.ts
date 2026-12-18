@@ -19,7 +19,10 @@ import {
   COLLECTOR_PROTOCOL_VERSION,
   isFinalCollectorResult,
   isPartialCollectorResult,
+  sanitizeCollectorIssuePaths,
   validateCollectorEnvelope,
+  validateCollectorQuery,
+  validateCollectorRequest,
   validateCollectorResponse,
   type CollectorJob,
   type CollectorNode,
@@ -31,7 +34,7 @@ import {
 } from "../shared/collector-contract.js";
 import { fetchWikidataChampion, type WikidataChampionResult } from "./wikidata-champion-client.js";
 import { SyncJobType } from "../domain/enums.js";
-import { SUPPORTED_LEAGUES, activeLeagueSeason } from "../domain/config.js";
+import { SUPPORTED_LEAGUES, activeLeagueSeason, findSupportedLeagueById } from "../domain/config.js";
 import type { ProviderSourceId } from "./sources.js";
 import {
   activeCollectorContext,
@@ -219,22 +222,94 @@ function inferSeasonIdFromQuery(query: CollectorQuery, at: Date): string | null 
       season_id?: unknown;
       league?: { league_id?: unknown; season_ref?: unknown };
     };
-    if (typeof q.season_id === "string" && q.season_id.length > 0) return q.season_id;
-    const leagueId = typeof q.league?.league_id === "string" ? q.league.league_id : null;
-    const seasonRef = typeof q.league?.season_ref === "string" ? q.league.season_ref : null;
-    if (leagueId !== null) {
-      const league = SUPPORTED_LEAGUES.find((item) => item.league_id === leagueId);
+    if (typeof q.season_id === "string" && q.season_id.trim().length > 0) return q.season_id.trim();
+    const leagueId = typeof q.league?.league_id === "string" ? q.league.league_id.trim() : null;
+    const seasonRef = typeof q.league?.season_ref === "string" ? q.league.season_ref.trim() : null;
+    if (leagueId !== null && leagueId.length > 0) {
+      const league = findSupportedLeagueById(leagueId);
       if (league !== undefined) {
-        const active = activeLeagueSeason(league, at);
-        if (seasonRef === null || active.season_id === seasonRef || active.season_id.startsWith(`${seasonRef}_`)) {
-          return active.season_id;
+        if (seasonRef !== null && /^\d{4}$/.test(seasonRef)) {
+          return /^\d{4}_\d{4}$/.test(league.season_id)
+            ? `${seasonRef}_${Number(seasonRef) + 1}`
+            : seasonRef;
         }
-        return seasonRef;
+        if (seasonRef !== null && seasonRef.length > 0) {
+          const active = activeLeagueSeason(league, at);
+          if (active.season_id === seasonRef || active.season_id.startsWith(`${seasonRef}_`)) {
+            return active.season_id;
+          }
+          return seasonRef;
+        }
+        return activeLeagueSeason(league, at).season_id;
       }
-      return seasonRef;
+      return seasonRef && seasonRef.length > 0 ? seasonRef : null;
     }
   }
   return null;
+}
+
+function buildLeagueCollectorQuery(
+  provider: CollectorProvider,
+  league: ProviderAdapterLeague,
+  extras: {
+    mode?: "season" | "range";
+    from?: string | undefined;
+    to?: string | undefined;
+    event_id?: string | undefined;
+    type?: "team";
+    name?: string | undefined;
+  } = {},
+): CollectorQuery {
+  const explicitTarget = typeof league.target_season_id === "string" && league.target_season_id.trim().length > 0
+    ? league.target_season_id.trim()
+    : null;
+  let seasonId = explicitTarget;
+  if (provider === "bsd" && seasonId === null) {
+    const ref = league.season_ref.trim();
+    const cfg = findSupportedLeagueById(league.league_id);
+    if (cfg !== undefined && /^\d{4}$/.test(ref)) {
+      seasonId = /^\d{4}_\d{4}$/.test(cfg.season_id) ? `${ref}_${Number(ref) + 1}` : ref;
+    }
+  }
+  return {
+    league: {
+      league_id: league.league_id,
+      source_league_ref: league.source_league_ref,
+      season_ref: league.season_ref,
+    },
+    ...(provider === "bsd" && seasonId !== null ? { season_id: seasonId } : {}),
+    ...(extras.mode === undefined ? {} : { mode: extras.mode }),
+    ...(extras.from === undefined ? {} : { from: extras.from }),
+    ...(extras.to === undefined ? {} : { to: extras.to }),
+    ...(extras.event_id === undefined ? {} : { event_id: extras.event_id }),
+    ...(extras.type === undefined ? {} : { type: extras.type }),
+    ...(extras.name === undefined ? {} : { name: extras.name }),
+  };
+}
+
+function logAndThrowInvalidCollectorQuery(
+  log: ((entry: Record<string, unknown>) => void) | undefined,
+  provider: CollectorProvider,
+  job: CollectorJob,
+  query: CollectorQuery,
+  issuePaths: readonly string[],
+  ids?: { request_id?: string; attempt_id?: string },
+): never {
+  const invalidFields = sanitizeCollectorIssuePaths(issuePaths);
+  const leagueId = query.league?.league_id ?? query.league_id ?? null;
+  const seasonId = query.season_id ?? null;
+  log?.({
+    level: "warn",
+    event: "collector_query_rejected",
+    source_id: provider,
+    job,
+    ...(leagueId === null ? {} : { league_id: leagueId }),
+    ...(seasonId === null ? {} : { season_id: seasonId }),
+    invalid_fields: invalidFields,
+    ...(ids?.request_id === undefined ? {} : { request_id: ids.request_id }),
+    ...(ids?.attempt_id === undefined ? {} : { attempt_id: ids.attempt_id }),
+  });
+  throw new ProviderDataError(`INVALID_COLLECTOR_QUERY fields=${invalidFields}`);
 }
 
 interface DispatchSelection {
@@ -462,6 +537,10 @@ export class RemoteCollectorClient {
     if (this.selectRouteFn !== undefined) {
       const res = await this.selectRouteFn(provider, job, options);
       if (res === null || res === undefined) throw new ProviderHttpError(503, "collector unavailable");
+      if (!this.nodes.has(res.node)) {
+        await this.settleUnenteredDispatch(res.node, res.token, "not_executed").catch(() => undefined);
+        throw new ProviderHttpError(503, "collector unavailable");
+      }
       if (options.dispatch !== undefined) {
         options.dispatch.token = res.token;
         options.dispatch.trialId = res.trial_id ?? options.dispatch.trialId ?? null;
@@ -478,6 +557,10 @@ export class RemoteCollectorClient {
       dispatch,
     });
     if (node === null || node === undefined) throw new ProviderHttpError(503, "collector unavailable");
+    if (!this.nodes.has(node)) {
+      await this.settleUnenteredDispatch(node, dispatch.token ?? dispatch.trialId ?? null, "not_executed").catch(() => undefined);
+      throw new ProviderHttpError(503, "collector unavailable");
+    }
     return {
       node,
       allowed_key_refs: dispatch.allowedKeyRefs ?? null,
@@ -2201,6 +2284,16 @@ export class RemoteAdapter implements ProviderAdapter {
     timeoutMs?: number,
     pathOverride?: string,
   ): Promise<CollectorResponse> {
+    const preflightQuery = validateCollectorQuery(this.source.source_id, job, query);
+    if (!preflightQuery.ok) {
+      logAndThrowInvalidCollectorQuery(
+        this.client["log"],
+        this.source.source_id,
+        job,
+        query,
+        preflightQuery.issues.map((item) => item.path),
+      );
+    }
     const configSnapshot = await this.client.resolveConfigSnapshot();
     const cfg = configSnapshot.body;
     const wiki = job === "champion";
@@ -2262,6 +2355,17 @@ export class RemoteAdapter implements ProviderAdapter {
         budgetMs: Math.max(1, deadlineMs - this.now().getTime()),
         maxCalls: reserved,
       });
+      const validatedEnvelope = validateCollectorRequest(request);
+      if (!validatedEnvelope.ok) {
+        logAndThrowInvalidCollectorQuery(
+          this.client["log"],
+          this.source.source_id,
+          job,
+          query,
+          validatedEnvelope.issues.map((item) => item.path),
+          { request_id: request.request_id, attempt_id: request.attempt_id },
+        );
+      }
       const path = pathOverride ?? (job === "live" ? "/internal/v1/live"
         : job === "verify" || job === "fixtures" ? "/internal/v1/fixtures"
         : job === "teams" ? "/internal/v1/teams"
@@ -2330,16 +2434,7 @@ export class RemoteAdapter implements ProviderAdapter {
   }
 
   private leagueQuery(league: ProviderAdapterLeague, mode: "season" | "range", from?: string, to?: string): CollectorQuery {
-    return {
-      league: {
-        league_id: league.league_id,
-        source_league_ref: league.source_league_ref,
-        season_ref: league.season_ref,
-      },
-      mode,
-      ...(from === undefined ? {} : { from }),
-      ...(to === undefined ? {} : { to }),
-    };
+    return buildLeagueCollectorQuery(this.source.source_id, league, { mode, from, to });
   }
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
@@ -2372,7 +2467,8 @@ export class RemoteAdapter implements ProviderAdapter {
     league: ProviderAdapterLeague,
     options?: ProviderAdapterCallOptions,
   ): Promise<ApiFootballFixture | null> {
-    const response = await this.send("verify", { league: { league_id: league.league_id, source_league_ref: league.source_league_ref, season_ref: league.season_ref }, event_id: eventId }, options, undefined, "/internal/v1/match");
+    const query = buildLeagueCollectorQuery(this.source.source_id, league, { event_id: eventId });
+    const response = await this.send("verify", query, options, undefined, "/internal/v1/match");
     if (response.data === null) {
       this.stampFixtures([], response, "verify");
       return null;
@@ -2415,6 +2511,11 @@ export async function fetchWikidataChampionViaCollector(
   client: RemoteCollectorClient,
   input: { league_id: string; season_id: string; node?: CollectorNode; timeoutMs?: number },
 ): Promise<WikidataChampionResult> {
+  const query: CollectorQuery = { league_id: input.league_id, season_id: input.season_id };
+  const preflightChampion = validateCollectorQuery("wikidata", "champion", query);
+  if (!preflightChampion.ok) {
+    logAndThrowInvalidCollectorQuery(client["log"], "wikidata", "champion", query, preflightChampion.issues.map((i) => i.path));
+  }
   const configSnapshot = await client.resolveConfigSnapshot();
   const taskCapMs = Math.round(configSnapshot.body.wiki_task_timeout_s * 1000);
   const startedAtMs = client.clock().getTime();
@@ -2433,10 +2534,21 @@ export async function fetchWikidataChampionViaCollector(
       provider: "wikidata",
       keyRef: null,
       job: "champion",
-      query: { league_id: input.league_id, season_id: input.season_id },
+      query,
       budgetMs: Math.max(1, deadlineMs - client.clock().getTime()),
       maxCalls: 1,
     });
+    const validatedEnvelope = validateCollectorRequest(request);
+    if (!validatedEnvelope.ok) {
+      logAndThrowInvalidCollectorQuery(
+        client["log"],
+        "wikidata",
+        "champion",
+        query,
+        validatedEnvelope.issues.map((i) => i.path),
+        { request_id: request.request_id, attempt_id: request.attempt_id },
+      );
+    }
     enteredCollect = true;
     const response = await client.collect(node, "/internal/v1/champion", request, parentMs, {
       startedAtMs,
@@ -2466,12 +2578,23 @@ export async function searchTeamViaCollector(
   client: RemoteCollectorClient,
   input: { node?: CollectorNode; league: ProviderAdapterLeague; name: string; timeoutMs?: number; keyRef?: string | null; provider?: CollectorProvider },
 ): Promise<readonly ApiFootballTeam[]> {
+  const provider = input.provider ?? "bsd";
+  const query = buildLeagueCollectorQuery(provider, input.league, { type: "team", name: input.name });
+  const preflightSearch = validateCollectorQuery(provider, "search", query);
+  if (!preflightSearch.ok) {
+    logAndThrowInvalidCollectorQuery(
+      client["log"],
+      provider,
+      "search",
+      query,
+      preflightSearch.issues.map((item) => item.path),
+    );
+  }
   const configSnapshot = await client.resolveConfigSnapshot();
   const taskCapMs = Math.round(configSnapshot.body.task_timeout_s * 1000);
   const startedAtMs = client.clock().getTime();
   const parentMs = input.timeoutMs ?? taskCapMs;
   const deadlineMs = Math.min(startedAtMs + taskCapMs, startedAtMs + parentMs);
-  const provider = input.provider ?? "bsd";
   const initialKeyRef = input.keyRef ?? client.defaultKeyRef(provider);
   if (initialKeyRef === null) throw new ProviderDataError(`collector key_ref missing for search provider ${provider}`);
   const routeSelection = input.node === undefined
@@ -2503,18 +2626,21 @@ export async function searchTeamViaCollector(
       provider,
       keyRef,
       job: "search",
-      query: {
-        type: "team",
-        name: input.name,
-        league: {
-          league_id: input.league.league_id,
-          source_league_ref: input.league.source_league_ref,
-          season_ref: input.league.season_ref,
-        },
-      },
+      query,
       budgetMs: Math.max(1, deadlineMs - client.clock().getTime()),
       maxCalls: 3,
     });
+    const validatedSearch = validateCollectorRequest(request);
+    if (!validatedSearch.ok) {
+      logAndThrowInvalidCollectorQuery(
+        client["log"],
+        provider,
+        "search",
+        query,
+        validatedSearch.issues.map((item) => item.path),
+        { request_id: request.request_id, attempt_id: request.attempt_id },
+      );
+    }
     enteredCollect = true;
     const response = await client.collect(node, "/internal/v1/search", request, parentMs, {
       startedAtMs,

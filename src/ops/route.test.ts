@@ -452,4 +452,54 @@ describe("route selection", () => {
     expect(sqlTrace[sqlTrace.length - 1]).toBe("COMMIT");
     expect(resolveParams[0]?.slice(0, 2)).toEqual(["node_isolated", "B"]);
   });
+
+  it("P1-C-node: A+B 配置下（未配置 COLLECTOR_C_URL）即使 B 被排除或隔离且库中残留 C 健康状态，也绝不选路到 C", async () => {
+    const claimCValCalls: unknown[] = [];
+    const store = {
+      getLatestConfig: async () => ({ version: 1, body: OPS_CONFIG_DEFAULTS, actor: "t", reason: "t", created_at: NOW }),
+      getRoute: async () => ({
+        config_version: 1,
+        epoch: 2,
+        active_node: "B",
+        mode: "auto",
+        switched_at: NOW,
+        lease_owner: "ops",
+        lease_until: new Date(NOW.getTime() + 60_000),
+        drill_state: null,
+      }),
+      listHealthAll: async () => [
+        health("B", "isolated"),
+        health("C", "healthy"),
+      ],
+      listLatestProcesses: async () => [{ node: "A", role: "ops", heartbeat_at: NOW }],
+      claimCValidation: async (...args: unknown[]) => {
+        claimCValCalls.push(args);
+        return "tok-cval";
+      },
+    } as unknown as OpsStore;
+    const selectorOnlyB = new LocalRouteSelector(
+      store,
+      { COLLECTOR_B_URL: "https://collector-b.example", COLLECTOR_B_TOKEN: "tb" },
+      { now: () => NOW },
+    );
+    await expect(selectorOnlyB.selectRoute("bsd", "fixtures")).resolves.toBeNull();
+    await expect(selectorOnlyB.selectRoute("bsd", "fixtures", { excludeNodes: ["B"] })).resolves.toBeNull();
+    expect(claimCValCalls).toEqual([]);
+
+    // 即使在 ops 失联本地探测路径，也绝不返回未配置的 C
+    const offlineStore = {
+      ...store,
+      listHealthAll: async () => [health("B", "isolated"), health("C", "healthy")],
+      listLatestProcesses: async () => [],
+    } as unknown as OpsStore;
+    const offlineOnlyB = new LocalRouteSelector(
+      offlineStore,
+      { COLLECTOR_B_URL: "https://collector-b.example", COLLECTOR_B_TOKEN: "tb" },
+      {
+        now: () => NOW,
+        fetchImpl: (async () => new Response("down", { status: 503 })) as unknown as typeof fetch,
+      },
+    );
+    await expect(offlineOnlyB.selectRoute("bsd", "fixtures")).resolves.toBeNull();
+  });
 });

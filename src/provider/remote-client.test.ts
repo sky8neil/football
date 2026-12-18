@@ -6,11 +6,14 @@ import { loadCollectorConfig } from "../collector/config.js";
 import { CollectorLedger, type CollectorTaskHandle } from "./collector-ledger.js";
 import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import { buildCollectorRequest, ProviderErrorFromTransport, RemoteAdapter, RemoteCollectorClient, searchTeamViaCollector } from "./remote-client.js";
+import { LocalRouteSelector } from "../ops/route-selector.js";
+import type { OpsStore } from "../ops/store.js";
 import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
 import { ProviderStatePersistenceError } from "./key-pool.js";
 import { ProviderBudgetDeferredError } from "./budget.js";
-import { ProviderQuotaExceededError } from "./http.js";
-import { COLLECTOR_PROTOCOL_VERSION, isUuidV4, type CollectorRequest, type CollectorResponse } from "../shared/collector-contract.js";
+import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
+import { SyncJobType } from "../domain/enums.js";
+import { COLLECTOR_PROTOCOL_VERSION, isUuidV4, validateCollectorEnvelope, type CollectorRequest, type CollectorResponse } from "../shared/collector-contract.js";
 
 function responseFor(req: CollectorRequest, overrides: Partial<CollectorResponse> = {}): CollectorResponse {
   return {
@@ -1353,5 +1356,266 @@ describe("RemoteCollectorClient", () => {
       query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
     }), 25_000)).rejects.toThrow(/timeout/i);
     expect(timeout504Finishes[0]).toMatchObject({ endReason: "COLLECTOR_TIMEOUT", timedOut: true, execution: "started", calls: 1 });
+  });
+
+  it("T03 serializes season_id across BSD RemoteAdapter & searchTeamViaCollector paths, blocks invalid queries before routing/budget, and settles post-reserve failures once", async () => {
+    const sentBodies: CollectorRequest[] = [];
+    const logs: Array<Record<string, unknown>> = [];
+    let currentCursor: string | null = "next-p2";
+    const selectNode = vi.fn(async () => "B" as const);
+    const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body)) as CollectorRequest;
+      sentBodies.push(body);
+      if (currentCursor !== null && body.job === "fixtures" && body.query.mode === "range") {
+        const next = currentCursor;
+        currentCursor = null;
+        return new Response(JSON.stringify(responseFor(body, {
+          ok: true, execution: "started", complete: false, next_cursor: next, data: [], calls: 1,
+        })), { status: 206 });
+      }
+      if (url.endsWith("/internal/v1/match")) {
+        return new Response(JSON.stringify(responseFor(body, { data: null, calls: 1 })), { status: 200 });
+      }
+      return new Response(JSON.stringify(responseFor(body, { data: [], calls: 1 })), { status: 200 });
+    });
+    const fetchImpl = fetchSpy as unknown as typeof fetch;
+
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      keyRefs: { bsd: "bsd#1" },
+      selectNode,
+      fetchImpl,
+      log: (entry) => logs.push(entry),
+    });
+    const adapter = new RemoteAdapter(client, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1"] });
+    const faCup = { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026", target_season_id: "2026_2027" };
+    const callNow = new Date("2026-12-18T12:00:00.000Z");
+
+    // 1. season / range(含分页) / teams / fetchFixtureById / searchTeamViaCollector 均保留 season_id
+    await adapter.fetchSeasonFixtures(faCup);
+    await adapter.fetchFixturesByDateRange(faCup, "2026-06-30", "2026-07-01");
+    await adapter.fetchTeams(faCup);
+    await adapter.fetchFixtureById("evt-7", faCup);
+    await searchTeamViaCollector(client, { league: faCup, name: "Arsenal", provider: "bsd" });
+
+    expect(sentBodies.find((b) => b.query.mode === "season" && b.job === "fixtures")?.query).toEqual({
+      league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" },
+      season_id: "2026_2027",
+      mode: "season",
+    });
+    const rangePages = sentBodies.filter((b) => b.query.mode === "range");
+    expect(rangePages).toHaveLength(2);
+    expect(rangePages[0]?.query.season_id).toBe("2026_2027");
+    expect(rangePages[1]?.query.season_id).toBe("2026_2027");
+    expect(sentBodies.find((b) => b.job === "teams")?.query.season_id).toBe("2026_2027");
+    expect(sentBodies.find((b) => b.query.event_id === "evt-7")?.query.season_id).toBe("2026_2027");
+    expect(sentBodies.find((b) => b.job === "search")?.query.season_id).toBe("2026_2027");
+
+    // 2. 非法查询在 A 端拦截：resolveRoute/beforeRequest/HTTP 均不调用
+    const beforeRequest = vi.fn(async () => ({ keyId: "bsd#1", reserved: 1, handleId: "h-never" }));
+    const settleAttempt = vi.fn(async () => undefined);
+    const httpCallsBefore = fetchSpy.mock.calls.length;
+    const selectBefore = selectNode.mock.calls.length;
+    const emptyCup = { league_id: "fa_cup", source_league_ref: "39", season_ref: "", target_season_id: "2026_2027" };
+    await expect(adapter.fetchSeasonFixtures(emptyCup, {
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: callNow,
+      beforeRequest,
+      settleAttempt,
+    })).rejects.toSatisfy((err: unknown) =>
+      err instanceof ProviderDataError && err.message.startsWith("INVALID_COLLECTOR_QUERY") && err.message.includes("query.league.season_ref"),
+    );
+    expect(beforeRequest).not.toHaveBeenCalled();
+    expect(settleAttempt).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.length).toBe(httpCallsBefore);
+    expect(selectNode.mock.calls.length).toBe(selectBefore);
+
+    // 3. 预留后完整请求组装失败 -> 仅结算一次 execution="none", calls=0，且无 HTTP
+    const badKeyAdapter = new RemoteAdapter(client, { source_id: "bsd", provider: "bsd", key_refs: ["invalid_key_ref"] });
+    const settleOnce = vi.fn(async () => undefined);
+    const beforeOk = vi.fn(async () => ({ keyId: "invalid_key_ref", reserved: 1, handleId: "h-post-reserve" }));
+    await expect(badKeyAdapter.fetchSeasonFixtures(faCup, {
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: callNow,
+      beforeRequest: beforeOk,
+      settleAttempt: settleOnce,
+    })).rejects.toBeInstanceOf(ProviderDataError);
+    expect(beforeOk).toHaveBeenCalledTimes(1);
+    expect(settleOnce).toHaveBeenCalledTimes(1);
+    expect(settleOnce).toHaveBeenCalledWith("h-post-reserve", { execution: "none", calls: 0 });
+    expect(fetchSpy.mock.calls.length).toBe(httpCallsBefore);
+  });
+
+  it("T05 (A side) distinguishes valid 400 INVALID_REQUEST (execution=none, calls=0) from execution=none+calls=null N_INVALID_ENVELOPE", async () => {
+    const fetchValid400 = vi.fn(async (_u: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(req, {
+        ok: false,
+        complete: false,
+        execution: "none",
+        calls: 0,
+        data: null,
+        error: { code: "INVALID_REQUEST", stage: "request", upstream_status: null, retry_after_ms: null },
+      })), { status: 400 });
+    }) as unknown as typeof fetch;
+
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      fetchImpl: fetchValid400,
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "verify",
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, season_id: "2026_2027", mode: "season" },
+    });
+    await expect(client.collect("B", "/internal/v1/fixtures", req, 5000)).rejects.toSatisfy((err: unknown) =>
+      err instanceof ProviderHttpError && err.status === 400 && err.message.includes("INVALID_REQUEST"),
+    );
+
+    const fetchNullCalls = vi.fn(async (_u: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body)) as CollectorRequest;
+      return new Response(JSON.stringify(responseFor(reqBody, {
+        ok: false,
+        complete: false,
+        execution: "none",
+        calls: null,
+        data: null,
+        error: { code: "INVALID_REQUEST", stage: "request", upstream_status: null, retry_after_ms: null },
+      })), { status: 400 });
+    }) as unknown as typeof fetch;
+    const nullClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      fetchImpl: fetchNullCalls,
+    });
+    await expect(nullClient.collect("B", "/internal/v1/fixtures", req, 5000)).rejects.toSatisfy((err: unknown) =>
+      err instanceof ProviderDataError && err.message.includes("N_INVALID_ENVELOPE"),
+    );
+    expect(validateCollectorEnvelope(
+      responseFor(req, { ok: false, complete: false, execution: "none", calls: 0, data: null, error: { code: "INVALID_REQUEST", stage: "request", upstream_status: null, retry_after_ms: null } }),
+      { request_id: req.request_id, attempt_id: req.attempt_id, node: "B", provider: "bsd", max_calls: req.max_calls },
+      400,
+    )).toBe(true);
+  });
+
+  it("T07 runs A -> B CollectorService -> mock BSD end-to-end for fa_cup 2026_2027 and never touches C in A+B when B is down", async () => {
+    const bsdUrls: string[] = [];
+    const callNow = new Date("2026-08-15T12:00:00.000Z");
+    const service = new CollectorService(loadCollectorConfig({
+      NODE_ID: "B",
+      COLLECTOR_AUTH_TOKEN: "tok-b",
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_SYNC_LEAGUES: "fa_cup",
+      FOOTBALL_SYNC_PROFILE: "test",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key",
+    }), {
+      now: () => callNow,
+      fetchImpl: (async (url: string | URL | Request) => {
+        bsdUrls.push(String(url));
+        return new Response(JSON.stringify({
+          count: 1,
+          next: null,
+          results: [{
+            id: 90901,
+            utcDate: "2026-08-20T15:00:00Z",
+            status: "SCHEDULED",
+            homeTeam: { id: 1001, name: "Arsenal" },
+            awayTeam: { id: 1002, name: "Chelsea" },
+            score: { fullTime: { home: null, away: null } },
+          }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch,
+    });
+
+    let bAvailable = true;
+    const opsStore = {
+      getLatestConfig: async () => ({ version: 1, body: OPS_CONFIG_DEFAULTS, actor: "t", reason: "t", created_at: callNow }),
+      getRoute: async () => ({
+        config_version: 1,
+        epoch: 1,
+        active_node: "B" as const,
+        mode: "auto" as const,
+        switched_at: callNow,
+        lease_owner: "ops",
+        lease_until: new Date(callNow.getTime() + 60_000),
+        drill_state: null,
+      }),
+      listHealthAll: async () => [
+        { node: "B" as const, state: (bAvailable ? "healthy" : "isolated") as "healthy" | "isolated", failure_count: 0, healthy_since: callNow, blocked_until: null, trial_id: null, last_success: callNow, observed_at: callNow },
+        { node: "C" as const, state: "healthy" as const, failure_count: 0, healthy_since: callNow, blocked_until: null, trial_id: null, last_success: callNow, observed_at: callNow },
+      ],
+      listLatestProcesses: async () => [{ node: "A" as const, role: "ops" as const, heartbeat_at: callNow }],
+    } as unknown as OpsStore;
+    const selector = new LocalRouteSelector(
+      opsStore,
+      { COLLECTOR_B_URL: "https://collector-b.example.com", COLLECTOR_B_TOKEN: "tok-b" },
+      { now: () => callNow },
+    );
+
+    const finishCalls: Array<Parameters<CollectorLedger["recordFinish"]>[0]> = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000971",
+      queryHash: () => "qhash-fa-cup-2026-2027",
+      recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: req.request_id,
+        batch_id: "00000000-0000-4000-8000-000000000971",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: req.attempt_id,
+      }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
+        finishCalls.push(input);
+      }),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+
+    const requestLog: string[] = [];
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      selectRoute: (p, j, opts) => selector.selectRoute(p, j, opts),
+      onDispatchSettled: (n, t, o) => selector.releaseDispatch(n, o ?? "success", t),
+      ledger,
+      now: () => callNow,
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        requestLog.push(url);
+        const body = JSON.parse(String(init?.body)) as CollectorRequest;
+        const handled = await service.handle(new URL(url).pathname, body);
+        return new Response(JSON.stringify(handled.response), { status: handled.status });
+      }) as unknown as typeof fetch,
+    });
+    const adapter = new RemoteAdapter(client, { source_id: "bsd", provider: "bsd", key_refs: ["bsd#1"] });
+    const rows = await adapter.fetchSeasonFixtures(
+      { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026", target_season_id: "2026_2027" },
+      { jobType: SyncJobType.FutureSchedule, serverNow: callNow },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      fixture: { id: 90901 },
+      collector_receipt: { job: "fixtures" },
+    });
+    expect(finishCalls).toHaveLength(1);
+    expect(finishCalls[0]).toMatchObject({
+      ok: true,
+      complete: true,
+      seasonId: "2026_2027",
+      execution: "complete",
+    });
+    expect(bsdUrls.length).toBeGreaterThanOrEqual(1);
+    expect(bsdUrls.some((u) => u.includes("league_id=39"))).toBe(true);
+
+    // B 不可用时，A+B 配置绝不向 C 发请求，也不会抛出 "collector node unavailable: C"
+    bAvailable = false;
+    const beforeCalls = requestLog.length;
+    await expect(
+      adapter.fetchSeasonFixtures(
+        { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026", target_season_id: "2026_2027" },
+        { jobType: SyncJobType.FutureSchedule, serverNow: callNow },
+      ),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof ProviderHttpError && err.status === 503 && !err.message.includes("collector node unavailable: C"),
+    );
+    expect(requestLog.length).toBe(beforeCalls);
   });
 });

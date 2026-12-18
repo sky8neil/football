@@ -5,6 +5,8 @@
  * 所有时刻均为带 Z 的 ISO 8601 毫秒值。
  */
 
+import { findSupportedLeagueById, targetProviderSeasonRef } from "../domain/config.js";
+
 export const COLLECTOR_PROTOCOL_VERSION = 1 as const;
 export const COLLECTOR_MAX_REQUEST_BYTES = 64 * 1024;
 export const COLLECTOR_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -207,6 +209,155 @@ export function isCollectorErrorCode(value: unknown): value is CollectorErrorCod
   return typeof value === "string" && (COLLECTOR_ERROR_CODES as readonly string[]).includes(value);
 }
 
+const KNOWN_COLLECTOR_ISSUE_PATHS = new Set([
+  "$",
+  "protocol",
+  "request_id",
+  "attempt_id",
+  "node",
+  "provider",
+  "key_ref",
+  "cursor",
+  "budget_ms",
+  "max_calls",
+  "job",
+  "query",
+  "query.league",
+  "query.league.league_id",
+  "query.league.source_league_ref",
+  "query.league.season_ref",
+  "query.mode",
+  "query.from",
+  "query.to",
+  "query.event_id",
+  "query.league_id",
+  "query.season_id",
+  "query.type",
+  "query.name",
+]);
+
+export function sanitizeCollectorIssuePaths(paths: readonly string[]): string {
+  const unique = new Set<string>();
+  for (const rawPath of paths) {
+    unique.add(KNOWN_COLLECTOR_ISSUE_PATHS.has(rawPath) ? rawPath : "unknown");
+  }
+  return [...unique].sort().slice(0, 8).join(",");
+}
+
+function validateCollectorQueryIntoIssues(
+  provider: unknown,
+  job: unknown,
+  queryInput: unknown,
+  issues: CollectorValidationIssue[],
+): void {
+  const push = (path: string, message: string) => issues.push({ path, message });
+  if (!isRecord(queryInput)) {
+    push("query", "must be an object");
+    return;
+  }
+  const q = queryInput;
+  for (const key of Object.keys(q)) {
+    if (!["league", "mode", "from", "to", "event_id", "league_id", "season_id", "type", "name"].includes(key)) {
+      push(`query.${key}`, "unknown field");
+    }
+  }
+  if (q.league !== undefined) {
+    if (!isRecord(q.league)) push("query.league", "must be object");
+    else {
+      if (typeof q.league.league_id !== "string" || q.league.league_id.trim().length === 0) push("query.league.league_id", "required");
+      if (typeof q.league.source_league_ref !== "string" || q.league.source_league_ref.trim().length === 0) push("query.league.source_league_ref", "required");
+      if (typeof q.league.season_ref !== "string" || q.league.season_ref.trim().length === 0) push("query.league.season_ref", "required");
+    }
+  }
+  if (q.mode !== undefined && q.mode !== "season" && q.mode !== "range") push("query.mode", "must be season or range");
+  if (q.mode === "range") {
+    if (typeof q.from !== "string" || !DATE_ONLY.test(q.from)) push("query.from", "YYYY-MM-DD required for range");
+    if (typeof q.to !== "string" || !DATE_ONLY.test(q.to)) push("query.to", "YYYY-MM-DD required for range");
+    if (typeof q.from === "string" && typeof q.to === "string" && q.from > q.to) push("query", "from must not exceed to");
+  }
+  if (q.event_id !== undefined && (typeof q.event_id !== "string" || q.event_id.trim().length === 0)) push("query.event_id", "must be non-empty string");
+  if (q.league_id !== undefined && (typeof q.league_id !== "string" || q.league_id.trim().length === 0)) push("query.league_id", "must be non-empty string");
+  if (q.season_id !== undefined && (typeof q.season_id !== "string" || q.season_id.trim().length === 0)) push("query.season_id", "must be non-empty string");
+  if (q.type !== undefined && (typeof q.type !== "string" || q.type.trim().length === 0)) push("query.type", "must be non-empty string");
+  if (q.name !== undefined && (typeof q.name !== "string" || q.name.trim().length === 0)) push("query.name", "must be non-empty string");
+
+  if (job === "champion") {
+    if (typeof q.league_id !== "string" || q.league_id.trim().length === 0 || typeof q.season_id !== "string" || q.season_id.trim().length === 0) {
+      push("query", "league_id and season_id required");
+    }
+  } else if (job === "search") {
+    if (typeof q.type !== "string" || q.type.trim().length === 0 || typeof q.name !== "string" || q.name.trim().length === 0 || !isRecord(q.league)) {
+      push("query", "search requires type, name and league");
+    }
+  } else if (job === "teams") {
+    if (!isRecord(q.league)) push("query.league", "required");
+  } else if (job === "match") {
+    if (!isRecord(q.league) || typeof q.event_id !== "string" || q.event_id.trim().length === 0) push("query", "match requires league and event_id");
+  } else if (job === "fixtures" || job === "live" || job === "verify") {
+    if (!isRecord(q.league)) push("query.league", "required");
+    if (q.event_id !== undefined) {
+      if (typeof q.event_id !== "string" || q.event_id.trim().length === 0) push("query.event_id", "must be non-empty string");
+    } else if (q.mode !== "season" && q.mode !== "range") {
+      push("query.mode", "must be season or range");
+    }
+  }
+
+  if (provider === "bsd" && isRecord(q.league)) {
+    const rawLeagueId = typeof q.league.league_id === "string" ? q.league.league_id.trim() : "";
+    const rawSeasonRef = typeof q.league.season_ref === "string" ? q.league.season_ref.trim() : "";
+    const supported = rawLeagueId.length > 0 ? findSupportedLeagueById(rawLeagueId) : undefined;
+    const refIsFourDigits = /^\d{4}$/.test(rawSeasonRef);
+    if (rawSeasonRef.length > 0 && !refIsFourDigits) {
+      push("query.league.season_ref", "bsd season_ref must be YYYY");
+    }
+    if (q.season_id !== undefined) {
+      if (typeof q.season_id === "string" && q.season_id.trim().length > 0) {
+        const trimmedSeasonId = q.season_id.trim();
+        if (supported !== undefined) {
+          const isCrossYear = /^\d{4}_\d{4}$/.test(supported.season_id);
+          const isNaturalYear = /^\d{4}$/.test(supported.season_id);
+          if (isCrossYear) {
+            const match = /^(\d{4})_(\d{4})$/.exec(trimmedSeasonId);
+            if (match === null || Number(match[2]) !== Number(match[1]) + 1) {
+              push("query.season_id", "cross-year league requires YYYY_YYYY with consecutive years");
+            } else if (refIsFourDigits && targetProviderSeasonRef(supported, "bsd", trimmedSeasonId) !== rawSeasonRef) {
+              push("query.season_id", "season_id conflicts with query.league.season_ref");
+            }
+          } else if (isNaturalYear) {
+            if (!/^\d{4}$/.test(trimmedSeasonId)) {
+              push("query.season_id", "natural-year league requires YYYY");
+            } else if (refIsFourDigits && targetProviderSeasonRef(supported, "bsd", trimmedSeasonId) !== rawSeasonRef) {
+              push("query.season_id", "season_id conflicts with query.league.season_ref");
+            }
+          }
+        } else {
+          const match = /^(\d{4})(?:_(\d{4}))?$/.exec(trimmedSeasonId);
+          if (match === null || (match[2] !== undefined && Number(match[2]) !== Number(match[1]) + 1)) {
+            push("query.season_id", "invalid season_id format");
+          } else if (refIsFourDigits && match[1] !== rawSeasonRef) {
+            push("query.season_id", "season_id conflicts with query.league.season_ref");
+          }
+        }
+      }
+    } else if (supported === undefined || !/^(?:\d{4}_\d{4}|\d{4})$/.test(supported.season_id)) {
+      // 旧 A 兼容仅当已知赛事配置且四位 season_ref 可无歧义还原目标赛季时放行；否则要求显式 season_id。
+      push("query.season_id", "season_id required when league season shape is unknown");
+    }
+  }
+}
+
+export function validateCollectorQuery(
+  provider: CollectorProvider,
+  job: CollectorJob,
+  queryInput: unknown,
+): CollectorValidation<CollectorQuery> {
+  const issues: CollectorValidationIssue[] = [];
+  validateCollectorQueryIntoIssues(provider, job, queryInput, issues);
+  return issues.length === 0
+    ? { ok: true, value: queryInput as CollectorQuery }
+    : { ok: false, issues };
+}
+
 export function validateCollectorRequest(input: unknown): CollectorValidation<CollectorRequest> {
   const issues: CollectorValidationIssue[] = [];
   if (!isRecord(input)) return { ok: false, issues: [{ path: "$", message: "request must be an object" }] };
@@ -232,55 +383,7 @@ export function validateCollectorRequest(input: unknown): CollectorValidation<Co
     push("max_calls", "must be integer 0..50");
   }
   if (!isCollectorJob(input.job)) push("job", "unsupported job");
-  if (!isRecord(input.query)) {
-    push("query", "must be an object");
-  } else {
-    const q = input.query;
-    for (const key of Object.keys(q)) {
-      if (!["league", "mode", "from", "to", "event_id", "league_id", "season_id", "type", "name"].includes(key)) {
-        push(`query.${key}`, "unknown field");
-      }
-    }
-    if (q.league !== undefined) {
-      if (!isRecord(q.league)) push("query.league", "must be object");
-      else {
-        if (typeof q.league.league_id !== "string" || q.league.league_id.length === 0) push("query.league.league_id", "required");
-        if (typeof q.league.source_league_ref !== "string" || q.league.source_league_ref.length === 0) push("query.league.source_league_ref", "required");
-        if (typeof q.league.season_ref !== "string" || q.league.season_ref.length === 0) push("query.league.season_ref", "required");
-      }
-    }
-    if (q.mode !== undefined && q.mode !== "season" && q.mode !== "range") push("query.mode", "must be season or range");
-    if (q.mode === "range") {
-      if (typeof q.from !== "string" || !DATE_ONLY.test(q.from)) push("query.from", "YYYY-MM-DD required for range");
-      if (typeof q.to !== "string" || !DATE_ONLY.test(q.to)) push("query.to", "YYYY-MM-DD required for range");
-      if (typeof q.from === "string" && typeof q.to === "string" && q.from > q.to) push("query", "from must not exceed to");
-    }
-    if (q.event_id !== undefined && typeof q.event_id !== "string") push("query.event_id", "must be string");
-    if (q.league_id !== undefined && typeof q.league_id !== "string") push("query.league_id", "must be string");
-    if (q.season_id !== undefined && typeof q.season_id !== "string") push("query.season_id", "must be string");
-    if (q.type !== undefined && (typeof q.type !== "string" || q.type.trim().length === 0)) push("query.type", "must be non-empty string");
-    if (q.name !== undefined && typeof q.name !== "string") push("query.name", "must be string");
-  }
-  const job = input.job;
-  const q = isRecord(input.query) ? input.query : {};
-  if (job === "champion") {
-    if (typeof q.league_id !== "string" || typeof q.season_id !== "string") push("query", "league_id and season_id required");
-  } else if (job === "search") {
-    if (typeof q.type !== "string" || q.type.trim().length === 0 || typeof q.name !== "string" || q.name.trim().length === 0 || !isRecord(q.league)) {
-      push("query", "search requires type, name and league");
-    }
-  } else if (job === "teams") {
-    if (!isRecord(q.league)) push("query.league", "required");
-  } else if (job === "match") {
-    if (!isRecord(q.league) || typeof q.event_id !== "string") push("query", "match requires league and event_id");
-  } else if (job === "fixtures" || job === "live" || job === "verify") {
-    if (!isRecord(q.league)) push("query.league", "required");
-    if (q.event_id !== undefined) {
-      if (typeof q.event_id !== "string" || q.event_id.length === 0) push("query.event_id", "must be non-empty string");
-    } else if (q.mode !== "season" && q.mode !== "range") {
-      push("query.mode", "must be season or range");
-    }
-  }
+  validateCollectorQueryIntoIssues(input.provider, input.job, input.query, issues);
   return issues.length === 0
     ? { ok: true, value: input as unknown as CollectorRequest }
     : { ok: false, issues };

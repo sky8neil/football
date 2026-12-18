@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadCollectorConfig } from "./config.js";
 import { createCollectorServer } from "./http.js";
 import { createServiceLogger } from "../shared/service-logging.js";
-import { COLLECTOR_PROTOCOL_VERSION, type CollectorRequest } from "../shared/collector-contract.js";
+import { COLLECTOR_PROTOCOL_VERSION, validateCollectorEnvelope, type CollectorRequest } from "../shared/collector-contract.js";
 import { RelayMonitor } from "../ops/relay.js";
 
 const DIRS: string[] = [];
@@ -269,5 +269,108 @@ describe("relay logging integration", () => {
     const infoEvents = activeLines(infoDir).map((line) => line.event);
     expect(infoEvents).not.toContain("relay_probe");
     await infoLogger.close();
+  });
+
+  it("T05 (B side) preserves valid request identity on BSD invalid query rejection, falls back safely on bad identity without leaking raw values, and records whitelisted invalid_fields / identity_fallback_fields", async () => {
+    const dir = tempDir();
+    const logger = await createServiceLogger({
+      service: "collector",
+      dir,
+      node: "B",
+      build: "build-t05",
+      env: { FOOTBALL_LOG_LEVEL: "info" },
+      now: () => new Date("2026-12-18T12:00:00.000Z"),
+    });
+    const handle = createCollectorServer(loadCollectorConfig(collectorEnv()), {
+      log: logger.log,
+      now: () => new Date("2026-12-18T12:00:00.000Z"),
+    });
+
+    // 1. 合法 BSD + verify 身份、但 query.league.season_ref 为空 -> 不回退为 fd，响应 calls=0 且通过 A 信封校验
+    const badCupReq = {
+      protocol: 1,
+      request_id: REQUEST_ID,
+      attempt_id: ATTEMPT_ID,
+      node: "B",
+      provider: "bsd",
+      key_ref: "bsd#1",
+      cursor: null,
+      budget_ms: 5000,
+      max_calls: 2,
+      job: "verify",
+      query: {
+        league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "" },
+        mode: "season",
+      },
+    };
+    const r1 = await handle.service.handle("/internal/v1/fixtures", badCupReq);
+    expect(r1.status).toBe(400);
+    expect(r1.response).toMatchObject({
+      request_id: REQUEST_ID,
+      attempt_id: ATTEMPT_ID,
+      node: "B",
+      provider: "bsd",
+      ok: false,
+      execution: "none",
+      calls: 0,
+      error: { code: "INVALID_REQUEST", stage: "request" },
+    });
+    expect(validateCollectorEnvelope(r1.response, {
+      request_id: REQUEST_ID,
+      attempt_id: ATTEMPT_ID,
+      node: "B",
+      provider: "bsd",
+      max_calls: 2,
+    }, 400)).toBe(true);
+
+    // 2. 非法 provider、attempt_id 与未知敏感字段 -> 仅兜底非法身份，敏感值不落盘，日志只录白名单路径
+    const badIdReq = {
+      protocol: 1,
+      request_id: REQUEST_ID,
+      attempt_id: "not-a-uuid-secret-token",
+      node: "B",
+      provider: "rogue_provider_leak",
+      key_ref: null,
+      cursor: null,
+      budget_ms: 5000,
+      max_calls: 2,
+      job: "verify",
+      secret_extra_leak: "SHOULD_NOT_APPEAR",
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, season_id: "2026_2027", mode: "season" },
+    };
+    const r2 = await handle.service.handle("/internal/v1/fixtures", badIdReq);
+    expect(r2.status).toBe(400);
+    expect(r2.response).toMatchObject({
+      request_id: REQUEST_ID,
+      provider: "fd",
+      execution: "none",
+      calls: 0,
+      error: { code: "INVALID_REQUEST", stage: "request" },
+    });
+    await logger.flush();
+    await logger.close();
+
+    const lines = activeLines(dir).filter((l) => l.event === "collector_request");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      provider: "bsd",
+      job: "verify",
+      calls: 0,
+      invalid_fields: "query.league.season_ref",
+    });
+    expect(lines[0]).not.toHaveProperty("identity_fallback_fields");
+    expect(lines[1]).toMatchObject({
+      request_id: REQUEST_ID,
+      provider: "fd",
+      job: "verify",
+      calls: 0,
+      invalid_fields: "attempt_id,provider,unknown",
+      identity_fallback_fields: "attempt_id,provider",
+    });
+    const rawLogs = JSON.stringify(lines);
+    expect(rawLogs).not.toContain("rogue_provider_leak");
+    expect(rawLogs).not.toContain("not-a-uuid-secret-token");
+    expect(rawLogs).not.toContain("SHOULD_NOT_APPEAR");
+    expect(rawLogs).not.toContain("secret_extra_leak");
   });
 });

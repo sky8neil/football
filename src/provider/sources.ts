@@ -1,5 +1,5 @@
 import { Provider } from "../domain/enums.js";
-import { SUPPORTED_LEAGUES, buildProviderLeagueRefs, type ProviderLeagueRefs, type SupportedLeagueId } from "../domain/config.js";
+import { SUPPORTED_LEAGUES, buildProviderLeagueRefs, targetProviderSeasonRef, type ProviderLeagueRefs, type SupportedLeagueId } from "../domain/config.js";
 import { ProviderDataError } from "./http.js";
 
 export type ProviderSourceId = "fd" | "bsd" | "5d" | "of" | "sp";
@@ -180,10 +180,14 @@ function league(
   reconcile: ProviderRole,
 ): ProviderSourceLeague {
   const supported = SUPPORTED_LEAGUES.find((entry) => entry.league_id === league_id);
+  const sourceLeagueRef = supported?.provider_refs[sourceId] ?? "";
+  const seasonRef = sourceId === "bsd" && supported !== undefined && sourceLeagueRef.trim().length > 0
+    ? targetProviderSeasonRef(supported, "bsd", supported.season_id)
+    : (supported?.source_season_ref ?? supported?.api_football_season ?? "");
   return {
     league_id,
-    source_league_ref: supported?.provider_refs[sourceId] ?? "",
-    season_ref: supported?.source_season_ref ?? supported?.api_football_season ?? "",
+    source_league_ref: sourceLeagueRef,
+    season_ref: seasonRef,
     roles: { schedule, kickoff, live, result, reconcile },
   };
 }
@@ -200,16 +204,27 @@ function providerBaseUrl(value: string): string {
 }
 
 function configuredRefs(
+  sourceId: ProviderSourceId,
   raw: string | undefined,
   defaults: readonly ProviderSourceLeague[],
 ): ProviderSourceLeague[] {
   if (!raw?.trim()) return defaults.map((value) => ({ ...value, roles: { ...value.roles } }));
   const refs = JSON.parse(raw) as Record<string, string>;
-  return defaults.map((value) => ({
-    ...value,
-    source_league_ref: refs[value.league_id] ?? value.source_league_ref,
-    roles: { ...value.roles },
-  }));
+  return defaults.map((value) => {
+    const sourceLeagueRef = refs[value.league_id] ?? value.source_league_ref;
+    const supported = SUPPORTED_LEAGUES.find((entry) => entry.league_id === value.league_id);
+    const seasonRef = value.season_ref.trim().length > 0
+      ? value.season_ref
+      : supported !== undefined && sourceLeagueRef.trim().length > 0
+        ? targetProviderSeasonRef(supported, sourceId, supported.season_id)
+        : value.season_ref;
+    return {
+      ...value,
+      source_league_ref: sourceLeagueRef,
+      season_ref: seasonRef,
+      roles: { ...value.roles },
+    };
+  });
 }
 
 export function loadProviderSources(env: Record<string, string | undefined>): ProviderSourcesConfig {
@@ -263,7 +278,7 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
     }
     const leagueEnv = sourceId === "5d" ? "FOOTBALL_PROVIDER_LEAGUE_REF_5D"
       : sourceId === "of" ? "FOOTBALL_PROVIDER_LEAGUE_REF_OF" : undefined;
-    const configuredLeagues = configuredRefs(leagueEnv ? env[leagueEnv] : undefined, defaults.default_leagues)
+    const configuredLeagues = configuredRefs(sourceId, leagueEnv ? env[leagueEnv] : undefined, defaults.default_leagues)
       .filter((value) => requestedLeagueIds.has(value.league_id));
     const maxPerMinute = sourceId === "fd"
       ? keys.reduce((sum, key) => sum + key.max_per_minute, 0)

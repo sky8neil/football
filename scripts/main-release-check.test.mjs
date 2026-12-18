@@ -805,6 +805,49 @@ describe("Batch 2 regression: MA-R03, MA-R11, MA-R13, MA-R14, MA-R15, MA-R20", (
     expect(symlinkEvidence.result).toBe("FAIL");
     expect(byName(symlinkEvidence, "logs:evidence:api")?.status).toBe("FAIL");
   });
+
+  it("T07 fails when build evidence is missing or outdated and passes for current-build B-only evidence", async () => {
+    const missingEvidence = await runMainReleaseCheck(productionFixture({
+      readTextFile: async (path) => {
+        if (path.endsWith(".last-log-evidence.json")) {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }
+        return defaultFixtureReadTextFile(path);
+      },
+      lstatPath: async (path) => {
+        if (path.endsWith(".last-log-evidence.json")) {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }
+        return { isDirectory: false, isFile: true, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o640 };
+      },
+    }));
+    expect(missingEvidence.result).toBe("FAIL");
+    expect(byName(missingEvidence, "logs:evidence:worker")?.status).toBe("FAIL");
+
+    const wrongBuildHeartbeat = await runMainReleaseCheck(productionFixture({
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-worker.service") {
+          return { ...base, ActiveEnterTimestamp: "2026-12-18T08:40:00.000Z" };
+        }
+        return base;
+      },
+      loadOpsProcesses: async () => ([
+        { node: "A", role: "api", instance_id: "inv-api", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z", next_wake_at: "2026-12-18T09:00:10.000Z" },
+        { node: "A", role: "worker", instance_id: "inv-worker", build: "old-build-000", heartbeat_at: "2026-12-18T08:59:55.000Z", next_wake_at: "2026-12-18T09:00:30.000Z" },
+        { node: "A", role: "ops", instance_id: "inv-ops", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z", next_wake_at: "2026-12-18T09:00:10.000Z" },
+        { node: "A", role: "periodic", instance_id: "inv-periodic", build: BUILD, heartbeat_at: "2026-12-18T08:45:05.000Z", next_wake_at: "2026-12-18T09:00:05.000Z", tick_started_at: null },
+        { node: "B", role: "collector", instance_id: "inv-b", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z" },
+      ]),
+    }));
+    expect(wrongBuildHeartbeat.result).toBe("FAIL");
+    expect(byName(wrongBuildHeartbeat, "heartbeat:worker")?.status).toBe("FAIL");
+
+    const okBOnly = await runMainReleaseCheck(productionFixture());
+    expect(okBOnly.result).toBe("PASS");
+    expect(byName(okBOnly, "collector:B")?.status).toBe("PASS");
+    expect(byName(okBOnly, "collector:C")).toBeUndefined();
+  });
 });
 
 import { readFileSync as fsReadFileSync } from "node:fs";
