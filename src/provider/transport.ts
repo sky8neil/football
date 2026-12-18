@@ -37,6 +37,10 @@ const QUOTA_RESET_HEADERS = [
 
 export interface FetchProviderHttpClientOptions {
   apiKey: string;
+  /** 上游来源，用于按来源解析 RateLimit 组合头（BSD 等）。 */
+  sourceId?: string;
+  /** 可注入时钟；收到响应头时立即取时刻计算相对重置时间。 */
+  now?: () => Date;
   baseUrl?: string;
   authHeaderName?: string;
   authScheme?: "raw" | "token" | "bearer";
@@ -106,6 +110,24 @@ function parseQuotaResetAt(value: string | null | undefined, now: Date): Date | 
 }
 
 /**
+ * 只解析本次响应的余额字段（不计算重置时间），供冻结时刻后的失败分支判断零余额。
+ */
+export function parseProviderQuotaRemaining(
+  sourceId: string | null | undefined,
+  metadata: ProviderResponseMetadata,
+): number | null {
+  const remainingFallback = parseQuotaInteger(metadata.rate_limit_remaining)
+    ?? parseQuotaInteger(metadata.requests_available_minute);
+  if (sourceId === "fd") {
+    return parseQuotaInteger(metadata.requests_available_minute) ?? parseQuotaInteger(metadata.rate_limit_remaining);
+  }
+  if (sourceId === "bsd") {
+    return parseRateLimitParam(metadata.rate_limit, "r") ?? remainingFallback;
+  }
+  return remainingFallback;
+}
+
+/**
  * 02：统一本地与 collector 两端的配额响应头解析。
  * BSD 优先读取组合头的 r/t，缺失字段分别回退到独立头；保留有效的 0；
  * 按接收时间 now 计算 UTC reset_at。其他来源保持各自的独立头语义。
@@ -115,35 +137,54 @@ export function parseProviderQuotaHeaders(
   metadata: ProviderResponseMetadata,
   now: Date,
 ): ProviderQuotaObservation {
-  const remainingFallback = parseQuotaInteger(metadata.rate_limit_remaining)
-    ?? parseQuotaInteger(metadata.requests_available_minute);
   const resetFallback = parseQuotaResetAt(metadata.rate_limit_reset, now)
     ?? parseQuotaResetAt(metadata.request_counter_reset, now)
     ?? parseQuotaResetAt(metadata.retry_after, now)
     ?? parseQuotaResetAt(metadata.rate_limit_month_reset, now);
   if (sourceId === "fd") {
     return {
-      remaining: parseQuotaInteger(metadata.requests_available_minute) ?? parseQuotaInteger(metadata.rate_limit_remaining),
+      remaining: parseProviderQuotaRemaining("fd", metadata),
       reset_at: parseQuotaResetAt(metadata.request_counter_reset, now)
         ?? parseQuotaResetAt(metadata.retry_after, now)
         ?? parseQuotaResetAt(metadata.rate_limit_reset, now),
     };
   }
   if (sourceId === "bsd") {
-    const combinedRemaining = parseRateLimitParam(metadata.rate_limit, "r");
     const combinedResetSeconds = parseRateLimitParam(metadata.rate_limit, "t");
     return {
-      remaining: combinedRemaining ?? remainingFallback,
+      remaining: parseProviderQuotaRemaining("bsd", metadata),
       reset_at: combinedResetSeconds !== null
         ? new Date(now.getTime() + combinedResetSeconds * 1000)
         : resetFallback,
     };
   }
-  return { remaining: remainingFallback, reset_at: resetFallback };
+  return { remaining: parseProviderQuotaRemaining(sourceId, metadata), reset_at: resetFallback };
+}
+
+export function nextUtcMidnight(now: Date): Date {
+  const midnight = new Date(now.getTime());
+  midnight.setUTCHours(24, 0, 0, 0);
+  return midnight;
+}
+
+/** R3-02：BSD taster_exhausted 无明确上游恢复时间时，按收到响应头的 UTC 次日 00:00:00.000Z 恢复。 */
+export function resolveBsdTasterExhaustedResetAt(
+  sourceId: string | null | undefined,
+  providerCode: string | null | undefined,
+  explicitResetAt: Date | null,
+  receivedAt: Date,
+): Date | null {
+  if (explicitResetAt !== null) return explicitResetAt;
+  if (sourceId === "bsd" && providerCode === "taster_exhausted") {
+    return nextUtcMidnight(receivedAt);
+  }
+  return null;
 }
 
 export class FetchProviderHttpClient implements ProviderHttpClient {
   private readonly apiKey: string;
+  private readonly sourceId: string | undefined;
+  private readonly now: () => Date;
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -158,6 +199,8 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
 
   constructor(options: FetchProviderHttpClientOptions) {
     this.apiKey = options.apiKey;
+    this.sourceId = options.sourceId;
+    this.now = options.now ?? (() => new Date());
     this.baseUrl = options.baseUrl ?? API_FOOTBALL_BASE_URL;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -213,6 +256,8 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
   ): Promise<{ data: unknown; status: number; headers: Headers }> {
     const url = buildRequestUrl(this.baseUrl, path, query);
     const response = await this.fetchResponse(url, extraHeaders);
+    // MR-01：收到响应头即固定接收时刻，后续读取响应体的耗时不得重复计入相对重置时间。
+    const receivedAt = this.now();
     const status = response.status;
     const metadata = responseMetadata(response);
     this.onResponse?.(metadata);
@@ -220,8 +265,12 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     if (status === 304) return { data: null, status, headers: response.headers };
 
     if (status === 429) {
-      const details = await readQuotaDetails(response);
-      throw new ProviderQuotaExceededError(readQuotaResetAt(response, details.reset_at), details.code);
+      const details = await readQuotaDetails(response, receivedAt);
+      const explicitResetAt = this.sourceId === "bsd"
+        ? (parseProviderQuotaHeaders("bsd", metadata, receivedAt).reset_at ?? details.reset_at)
+        : readQuotaResetAt(response, details.reset_at, receivedAt);
+      const resetAt = resolveBsdTasterExhaustedResetAt(this.sourceId, details.code, explicitResetAt, receivedAt);
+      throw new ProviderQuotaExceededError(resetAt, details.code);
     }
     if (status < 200 || status >= 300) {
       throw new ProviderHttpError(status, httpErrorMessage(status, response.statusText), await readProviderErrorCode(response));
@@ -301,7 +350,7 @@ function responseMetadata(response: Response): ProviderResponseMetadata {
   };
 }
 
-async function readQuotaDetails(response: Response): Promise<{ code: string | null; reset_at: Date | null }> {
+async function readQuotaDetails(response: Response, receivedAt: Date): Promise<{ code: string | null; reset_at: Date | null }> {
   try {
     const body: unknown = await response.clone().json();
     if (typeof body !== "object" || body === null || Array.isArray(body)) return { code: null, reset_at: null };
@@ -312,7 +361,7 @@ async function readQuotaDetails(response: Response): Promise<{ code: string | nu
     const wait = /wait\s+(\d+)\s+seconds?/i.exec(message);
     return {
       code,
-      reset_at: wait ? new Date(Date.now() + Number(wait[1]) * 1000) : null,
+      reset_at: wait ? new Date(receivedAt.getTime() + Number(wait[1]) * 1000) : null,
     };
   } catch {
     return { code: null, reset_at: null };
@@ -392,9 +441,9 @@ function isAbortOrTimeout(err: Error): boolean {
   return err.name === "AbortError" || err.name === "TimeoutError";
 }
 
-function readQuotaResetAt(response: Response, bodyResetAt: Date | null = null): Date | null {
+function readQuotaResetAt(response: Response, bodyResetAt: Date | null = null, now: Date = new Date()): Date | null {
   const monthResetRaw = response.headers.get("x-ratelimit-month-reset");
-  const monthReset = monthResetRaw === null ? null : parseResetHeader("x-ratelimit-month-reset", monthResetRaw);
+  const monthReset = monthResetRaw === null ? null : parseResetHeader("x-ratelimit-month-reset", monthResetRaw, now);
   if (monthReset !== null) {
     return monthReset;
   }
@@ -410,7 +459,7 @@ function readQuotaResetAt(response: Response, bodyResetAt: Date | null = null): 
     if (raw === null) {
       continue;
     }
-    const parsed = parseResetHeader(name, raw);
+    const parsed = parseResetHeader(name, raw, now);
     if (parsed !== null) {
       return parsed;
     }
@@ -418,7 +467,7 @@ function readQuotaResetAt(response: Response, bodyResetAt: Date | null = null): 
   return null;
 }
 
-export function parseResetHeader(name: string, raw: string): Date | null {
+export function parseResetHeader(name: string, raw: string, now: Date = new Date()): Date | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return null;
@@ -429,10 +478,10 @@ export function parseResetHeader(name: string, raw: string): Date | null {
       return null;
     }
     if (name === "retry-after") {
-      return new Date(Date.now() + numeric * 1000);
+      return new Date(now.getTime() + numeric * 1000);
     }
     if (name === "x-requestcounter-reset") {
-      return new Date(Date.now() + numeric * 1000);
+      return new Date(now.getTime() + numeric * 1000);
     }
     if (numeric >= 1e12) {
       return new Date(numeric);

@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>双服务器部署方案对比 · 国内阿里云 + 国外 VPS</title>
+<style>
+  :root{
+    --bg:#f5f7fa;
+    --surface:#ffffff;
+    --ink:#0f172a;
+    --muted:#64748b;
+    --line:#e2e8f0;
+    --blue:#2563eb;
+    --blue-soft:#eff6ff;
+    --green:#0f9f6e;
+    --green-soft:#ecfdf5;
+    --amber:#d97706;
+    --amber-soft:#fffbeb;
+    --red:#dc2626;
+    --red-soft:#fef2f2;
+    --violet:#7c3aed;
+    --radius:16px;
+    --shadow:0 1px 2px rgba(15,23,42,.04),0 8px 24px -12px rgba(15,23,42,.18);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+    background:var(--bg);
+    color:var(--ink);
+    line-height:1.7;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--blue);text-decoration:none}
+  .wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+
+  /* ---------- 顶部导航 ---------- */
+  .nav{
+    position:sticky;top:0;z-index:50;
+    backdrop-filter:saturate(180%) blur(12px);
+    background:rgba(245,247,250,.82);
+    border-bottom:1px solid var(--line);
+  }
+  .nav-inner{max-width:1180px;margin:0 auto;padding:0 24px;height:58px;display:flex;align-items:center;gap:20px}
+  .brand{font-weight:800;font-size:15px;white-space:nowrap;display:flex;align-items:center;gap:8px}
+  .brand-dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,#2563eb,#10b981)}
+  .nav-links{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
+  .nav-links::-webkit-scrollbar{display:none}
+  .nav-links a{
+    font-size:13px;color:var(--muted);padding:6px 10px;border-radius:8px;white-space:nowrap;
+    transition:.18s;
+  }
+  .nav-links a:hover{color:var(--ink);background:#e9eef5}
+  .nav-links a.active{color:var(--blue);background:var(--blue-soft);font-weight:600}
+
+  /* ---------- 头图 ---------- */
+  header.hero{
+    padding:64px 0 48px;
+    background:
+      radial-gradient(900px 380px at 12% -10%,rgba(37,99,235,.14),transparent 65%),
+      radial-gradient(700px 340px at 92% 0%,rgba(16,185,129,.14),transparent 60%);
+  }
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:8px;
+    font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+    color:var(--blue);background:#fff;border:1px solid #dbeafe;
+    padding:5px 12px;border-radius:999px;margin-bottom:20px;
+  }
+  h1{font-size:clamp(28px,4.4vw,46px);line-height:1.2;margin:0 0 16px;letter-spacing:-.02em}
+  .sub{font-size:16px;color:var(--muted);max-width:720px;margin:0 0 28px}
+  .chips{display:flex;flex-wrap:wrap;gap:10px}
+  .chip{
+    background:#fff;border:1px solid var(--line);border-radius:999px;
+    padding:7px 14px;font-size:13px;color:#334155;display:flex;align-items:center;gap:8px;
+    box-shadow:0 1px 2px rgba(15,23,42,.03);
+  }
+  .chip b{color:var(--ink)}
+  .dot{width:7px;height:7px;border-radius:50%;flex:none}
+  .dot.g{background:#10b981}.dot.b{background:#3b82f6}.dot.a{background:#f59e0b}.dot.r{background:#ef4444}
+
+  /* ---------- 通用区块 ---------- */
+  section{padding:56px 0;scroll-margin-top:70px}
+  section+section{border-top:1px solid var(--line)}
+  .sec-head{display:flex;align-items:baseline;gap:14px;margin-bottom:8px}
+  .sec-num{
+    font-size:12px;font-weight:700;color:var(--blue);
+    background:var(--blue-soft);padding:3px 9px;border-radius:6px;letter-spacing:.04em;
+  }
+  h2{font-size:clamp(21px,2.6vw,28px);margin:0;letter-spacing:-.01em}
+  .sec-desc{color:var(--muted);font-size:14.5px;margin:10px 0 28px;max-width:760px}
+
+  .card{
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:var(--shadow);
+  }
+  .grid{display:grid;gap:18px}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g4{grid-template-columns:repeat(4,1fr)}
+
+  /* ---------- 核心结论 ---------- */
+  .verdict{
+    border:1px solid #bbf7d0;background:linear-gradient(135deg,#f0fdf4,#ffffff 60%);
+    border-radius:20px;padding:28px 30px;display:flex;gap:24px;align-items:flex-start;
+    box-shadow:0 10px 30px -18px rgba(15,159,110,.45);
+  }
+  .verdict-mark{
+    flex:none;width:52px;height:52px;border-radius:14px;
+    background:linear-gradient(135deg,#0f9f6e,#34d399);color:#fff;
+    display:grid;place-items:center;font-size:24px;font-weight:800;
+  }
+  .verdict h3{margin:0 0 6px;font-size:19px}
+  .verdict p{margin:0;color:#334155;font-size:14.5px}
+  .verdict .tags{margin-top:14px;display:flex;flex-wrap:wrap;gap:8px}
+  .tag{font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid #bbf7d0;background:#fff;color:#0f766e}
+
+  /* ---------- 服务器职责 ---------- */
+  .server{overflow:hidden;display:flex;flex-direction:column}
+  .server-head{padding:20px 22px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+  .server-head h3{margin:0;font-size:16.5px}
+  .server-head .loc{font-size:12.5px;color:var(--muted);margin-top:2px}
+  .server-a .server-head{background:linear-gradient(135deg,#eff6ff,#fff)}
+  .server-b .server-head{background:linear-gradient(135deg,#fffbeb,#fff)}
+  .role{font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:999px;white-space:nowrap}
+  .server-a .role{background:#dbeafe;color:#1d4ed8}
+  .server-b .role{background:#fef3c7;color:#b45309}
+  .server ul{list-style:none;margin:0;padding:16px 22px 20px;display:grid;gap:9px}
+  .server li{display:flex;align-items:flex-start;gap:10px;font-size:14px;color:#334155}
+  .server li svg{flex:none;margin-top:4px}
+  .server-foot{margin-top:auto;padding:14px 22px;border-top:1px dashed var(--line);font-size:12.5px;color:var(--muted);background:#fafbfc}
+
+  /* ---------- 方案卡片 ---------- */
+  .scheme{position:relative;padding:26px 24px;display:flex;flex-direction:column;gap:14px;transition:.22s}
+  .scheme:hover{transform:translateY(-3px);box-shadow:0 14px 34px -18px rgba(15,23,42,.3)}
+  .scheme.best{border-color:#86efac;box-shadow:0 0 0 1px #86efac,0 14px 34px -20px rgba(15,159,110,.5)}
+  .scheme-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+  .scheme-idx{font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.1em}
+  .scheme h3{font-size:18px;margin:2px 0 0;letter-spacing:-.01em}
+  .stars{color:#f59e0b;font-size:13px;letter-spacing:1px;white-space:nowrap}
+  .ribbon{
+    position:absolute;top:-11px;right:18px;
+    background:linear-gradient(135deg,#0f9f6e,#10b981);color:#fff;
+    font-size:11.5px;font-weight:700;padding:4px 12px;border-radius:999px;
+    box-shadow:0 4px 10px -4px rgba(15,159,110,.7);
+  }
+  .flow{
+    font-size:13px;background:#f8fafc;border:1px solid var(--line);border-radius:10px;
+    padding:10px 12px;color:#475569;display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  }
+  .flow b{color:var(--ink);font-weight:600}
+  .flow .arw{color:#94a3b8}
+  .meta{display:flex;flex-wrap:wrap;gap:6px}
+  .pill{
+    font-size:11.5px;padding:3px 9px;border-radius:6px;background:#f1f5f9;color:#475569;border:1px solid transparent;
+  }
+  .pill.ok{background:var(--green-soft);color:#047857}
+  .pill.no{background:var(--red-soft);color:#b91c1c}
+  .pill.mid{background:var(--amber-soft);color:#b45309}
+  .proscons{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:2px}
+  .pc{border-radius:10px;padding:12px 14px;font-size:13px}
+  .pc h4{margin:0 0 8px;font-size:12px;letter-spacing:.06em;text-transform:uppercase}
+  .pc ul{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+  .pc li{position:relative;padding-left:16px;line-height:1.55}
+  .pc li::before{position:absolute;left:0;top:0;font-weight:700}
+  .pros{background:var(--green-soft);color:#065f46}
+  .pros h4{color:#047857}
+  .pros li::before{content:"+";color:#059669}
+  .cons{background:var(--red-soft);color:#7f1d1d}
+  .cons h4{color:#b91c1c}
+  .cons li::before{content:"−";color:#dc2626}
+  .fit{font-size:13px;color:#475569;border-top:1px dashed var(--line);padding-top:12px}
+  .fit b{color:var(--ink)}
+
+  /* ---------- 对比表 ---------- */
+  .table-scroll{overflow-x:auto;border-radius:14px;border:1px solid var(--line);background:#fff}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;min-width:860px}
+  th,td{padding:12px 14px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+  thead th{
+    background:#f8fafc;font-size:12.5px;color:#475569;font-weight:600;white-space:nowrap;
+    position:sticky;top:0;
+  }
+  thead th.hl{background:#ecfdf5;color:#047857;box-shadow:inset 0 -2px 0 #10b981}
+  tbody tr:hover td{background:#f8fafc}
+  td:first-child,th:first-child{font-weight:600;color:#334155;white-space:nowrap;position:sticky;left:0;background:#fff}
+  thead th:first-child{background:#f8fafc;z-index:2}
+  tbody tr:hover td:first-child{background:#f8fafc}
+  td.hl{background:#f0fdf4}
+  tbody tr:hover td.hl{background:#dcfce7}
+  .yes{color:#047857;font-weight:600}
+  .no{color:#b91c1c}
+  .partial{color:#b45309}
+
+  /* ---------- 架构图 ---------- */
+  .arch{padding:30px;background:
+      linear-gradient(#fff,#fff) padding-box,
+      linear-gradient(135deg,#dbeafe,#ecfdf5) border-box;
+    border:1px solid transparent;border-radius:20px;box-shadow:var(--shadow);
+  }
+  .arch-tier{display:flex;justify-content:center;gap:12px;flex-wrap:wrap}
+  .box{
+    background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 18px;
+    text-align:center;font-size:13.5px;min-width:150px;box-shadow:0 2px 6px -2px rgba(15,23,42,.08);
+  }
+  .box small{display:block;color:var(--muted);font-size:11.5px;margin-top:3px}
+  .box.a{border-color:#bfdbfe;background:linear-gradient(180deg,#f8fbff,#fff)}
+  .box.b{border-color:#fde68a;background:linear-gradient(180deg,#fffdf5,#fff)}
+  .box.src{border-style:dashed;background:#fafbfc;font-size:12.5px;padding:10px 14px;min-width:120px}
+  .box-title{font-weight:700;font-size:14px}
+  .box .svc{font-size:12px;color:#475569;margin-top:6px;line-height:1.8}
+  .connector{display:flex;flex-direction:column;align-items:center;gap:0;margin:6px 0}
+  .connector .line{width:2px;height:22px;background:#cbd5e1}
+  .connector .arrow{width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #94a3b8}
+  .connector .label{
+    font-size:12px;color:#475569;background:#f1f5f9;border:1px solid var(--line);
+    border-radius:999px;padding:3px 12px;margin:6px 0;
+  }
+  .connector .label b{color:var(--ink)}
+  .svc-row{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px;text-align:left}
+  .svc-item{font-size:11.5px;color:#475569;background:#f8fafc;border-radius:6px;padding:3px 8px}
+  .ext{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:12px}
+  .ext span{font-size:11.5px;color:#475569;background:#fff;border:1px dashed #cbd5e1;padding:3px 9px;border-radius:999px}
+
+  /* ---------- 延迟 ---------- */
+  .delay-card{padding:24px;display:flex;flex-direction:column;gap:10px}
+  .delay-row{display:grid;grid-template-columns:120px 1fr 64px;align-items:center;gap:12px;font-size:13px}
+  .delay-row .bar{height:10px;border-radius:6px;background:linear-gradient(90deg,#93c5fd,#2563eb);min-width:4px}
+  .delay-row .val{text-align:right;font-variant-numeric:tabular-nums;font-weight:600;color:#1d4ed8}
+  .delay-row .lbl{color:#475569}
+  .note{font-size:12.5px;color:var(--muted);margin-top:14px}
+
+  .peak{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .cmp-card{padding:22px;border-radius:14px;border:1px solid var(--line);background:#fff}
+  .cmp-card h4{margin:0 0 4px;font-size:14.5px}
+  .cmp-card .big{font-size:30px;font-weight:800;letter-spacing:-.02em;margin:6px 0 2px}
+  .cmp-card.bad .big{color:#b45309}
+  .cmp-card.good .big{color:#047857}
+  .cmp-card p{margin:0;font-size:12.5px;color:var(--muted)}
+
+  /* ---------- 故障分类 ---------- */
+  .fault{padding:18px;border-radius:12px;border:1px solid var(--line);background:#fff;border-top:3px solid}
+  .fault h4{margin:0 0 4px;font-size:14px;display:flex;align-items:center;gap:8px}
+  .fault .code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;
+    padding:2px 7px;border-radius:5px;
+  }
+  .fault p{margin:0;font-size:12.5px;color:var(--muted)}
+  .fault.a{border-top-color:#3b82f6}.fault.a .code{background:#dbeafe;color:#1d4ed8}
+  .fault.n{border-top-color:#8b5cf6}.fault.n .code{background:#ede9fe;color:#6d28d9}
+  .fault.b{border-top-color:#f59e0b}.fault.b .code{background:#fef3c7;color:#b45309}
+  .fault.p{border-top-color:#ef4444}.fault.p .code{background:#fee2e2;color:#b91c1c}
+
+  .codes{display:flex;flex-wrap:wrap;gap:8px}
+  .codechip{
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;
+    padding:5px 10px;border-radius:6px;border:1px solid var(--line);background:#fff;color:#334155;
+    display:inline-flex;align-items:center;gap:7px;
+  }
+  .codechip i{width:6px;height:6px;border-radius:50%;display:inline-block}
+
+  /* ---------- 内存 ---------- */
+  .mem{padding:24px}
+  .mem h4{margin:0 0 2px;font-size:15px}
+  .mem .cap{font-size:12.5px;color:var(--muted);margin-bottom:14px}
+  .stack{display:flex;height:26px;border-radius:8px;overflow:hidden;background:#f1f5f9;margin-bottom:12px}
+  .stack span{display:block;height:100%;transition:.3s}
+  .legend{display:grid;gap:7px}
+  .legend div{display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:#475569}
+  .legend .k{display:flex;align-items:center;gap:8px}
+  .legend .sw{width:9px;height:9px;border-radius:3px;flex:none}
+  .legend .v{font-variant-numeric:tabular-nums;color:#334155}
+  .mem-foot{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);font-size:12.5px;color:#047857;font-weight:600}
+
+  /* ---------- 稳定性 ---------- */
+  .stab{padding:20px 22px}
+  .stab .icon{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;background:var(--blue-soft);color:var(--blue);margin-bottom:12px;font-size:16px}
+  .stab h4{margin:0 0 6px;font-size:14.5px}
+  .stab p{margin:0;font-size:13px;color:var(--muted)}
+
+  /* ---------- 演进 ---------- */
+  .road{display:grid;grid-template-columns:1fr auto 1fr;gap:18px;align-items:center}
+  .road-step{padding:22px;border-radius:14px;border:1px solid var(--line);background:#fff}
+  .road-step h4{margin:0 0 6px;font-size:15px}
+  .road-step p{margin:0;font-size:13px;color:var(--muted)}
+  .road-step .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;margin-bottom:10px;display:inline-block}
+  .road-step.now .badge{background:#d1fae5;color:#047857}
+  .road-step.next .badge{background:#ede9fe;color:#6d28d9}
+  .road-arrow{font-size:22px;color:#94a3b8}
+
+  footer{padding:36px 0 48px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
+  footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+  /* ---------- 动画 ---------- */
+  .reveal{opacity:0;transform:translateY(14px);transition:opacity .5s ease,transform .5s ease}
+  .reveal.in{opacity:1;transform:none}
+
+  @media (max-width:900px){
+    .g4{grid-template-columns:repeat(2,1fr)}
+    .g3{grid-template-columns:1fr}
+    .peak{grid-template-columns:1fr}
+    .road{grid-template-columns:1fr}
+    .road-arrow{transform:rotate(90deg);justify-self:center}
+  }
+  @media (max-width:720px){
+    .g2,.g4{grid-template-columns:1fr}
+    .proscons{grid-template-columns:1fr}
+    .verdict{flex-direction:column;gap:16px}
+    .svc-row{grid-template-columns:1fr}
+    .nav-links{display:none}
+    section{padding:40px 0}
+    .arch{padding:20px 16px}
+    .delay-row{grid-template-columns:92px 1fr 52px;font-size:12px}
+  }
+  @media print{
+    .nav{display:none}
+    .reveal{opacity:1;transform:none}
+    body{background:#fff}
+    section{page-break-inside:avoid}
+  }
+</style>
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="brand"><span class="brand-dot"></span>双服务器部署方案</div>
+    <div class="nav-links">
+      <a href="#verdict">结论</a>
+      <a href="#roles">分工</a>
+      <a href="#schemes">四方案</a>
+      <a href="#matrix">对比</a>
+      <a href="#arch">推荐架构</a>
+      <a href="#latency">延迟</a>
+      <a href="#fault">故障定位</a>
+      <a href="#memory">内存</a>
+      <a href="#stability">稳定性</a>
+      <a href="#evolution">演进</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <span class="eyebrow">架构评审 · 2026-12-14</span>
+    <h1>国内阿里云 + 国外 VPS<br>双服务器部署方案可视化</h1>
+    <p class="sub">把小程序业务服务留在国内，把足球 API、Wikidata 和所有海外联网查询放到国外。四种架构怎么选、各自怕什么、文档到底推荐哪个——一页看完。</p>
+    <div class="chips">
+      <span class="chip"><span class="dot b"></span>阿里云 A · <b>2GB</b> · 业务与主库</span>
+      <span class="chip"><span class="dot a"></span>国外 VPS B · <b>1GB</b> · 采集与查询</span>
+      <span class="chip"><span class="dot g"></span>跨境延迟 <b>≈180ms</b> · 网络稳定</span>
+      <span class="chip"><span class="dot r"></span>业务主库 <b>只有国内一个</b></span>
+    </div>
+  </div>
+</header>
+
+<!-- 结论 -->
+<section id="verdict">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">01</span><h2>一句话结论</h2></div>
+    <p class="sec-desc">文档在第 14 节给出的最终推荐，以及推荐它的核心理由。</p>
+    <div class="verdict reveal">
+      <div class="verdict-mark">2</div>
+      <div>
+        <h3>推荐方案二：国外独立数据采集 API，国内主动拉取</h3>
+        <p>国内 A 负责业务、调度、额度决策、入库和结算；国外 B 只负责拿密钥、请求第三方、分页、解析和标准化。两台机器用普通 HTTPS 通信，<strong>不引入消息队列、WebSocket、跨境数据库同步或国外主动推送</strong>。</p>
+        <div class="tags">
+          <span class="tag">单一主数据库</span>
+          <span class="tag">双向心跳</span>
+          <span class="tag">故障可定位到阶段</span>
+          <span class="tag">国外服务可替换</span>
+          <span class="tag">1GB 内存够用</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 分工 -->
+<section id="roles">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">02</span><h2>两台服务器各干什么</h2></div>
+    <p class="sec-desc">职责边界清晰是后面所有方案的前提：涉及用户、积分、结算的，全在国内；涉及出境联网的，全在国外。</p>
+    <div class="grid g2">
+      <div class="card server server-a reveal">
+        <div class="server-head">
+          <div>
+            <h3>国内阿里云 A</h3>
+            <div class="loc">2GB · 业务权威 · 唯一主数据库</div>
+          </div>
+          <span class="role">业务主力</span>
+        </div>
+        <ul>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#0f9f6e" stroke-width="2" stroke-linecap="round"/></svg>小程序业务 API、管理后台前端与 API</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#0f9f6e" stroke-width="2" stroke-linecap="round"/></svg>微信登录、用户管理</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#0f9f6e" stroke-width="2" stroke-linecap="round"/></svg>预测、竞猜、积分结算、排行榜</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#0f9f6e" stroke-width="2" stroke-linecap="round"/></svg>PostgreSQL 主数据库</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#0f9f6e" stroke-width="2" stroke-linecap="round"/></svg>比赛状态业务判断、封盘</li>
+        </ul>
+        <div class="server-foot">用户、预测、积分、比赛结果与结算状态，以这里的数据库为<strong>唯一权威</strong>。</div>
+      </div>
+
+      <div class="card server server-b reveal">
+        <div class="server-head">
+          <div>
+            <h3>国外 VPS B</h3>
+            <div class="loc">1GB · 只做出境联网 · 不存业务数据</div>
+          </div>
+          <span class="role">出境出口</span>
+        </div>
+        <ul>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#d97706" stroke-width="2" stroke-linecap="round"/></svg>Football-Data、Bzzoiro（BSD）、5DollarFootballAPI</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#d97706" stroke-width="2" stroke-linecap="round"/></svg>OpenFootAPI、SportAPI</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#d97706" stroke-width="2" stroke-linecap="round"/></svg>Wikidata</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#d97706" stroke-width="2" stroke-linecap="round"/></svg>其他海外联网查询与搜索</li>
+          <li><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3 3 7-7" stroke="#d97706" stroke-width="2" stroke-linecap="round"/></svg>数据源连通性检测</li>
+        </ul>
+        <div class="server-foot">国外整机可以随时重建：程序 + 密钥重新部署即可，国内业务数据不受影响。</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 四方案 -->
+<section id="schemes">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">03</span><h2>四种方案，各自好在哪、怕什么</h2></div>
+    <p class="sec-desc">方案一最省事，方案二最平衡，方案三最强但最重，方案四最像“正规军”但对当前规模偏复杂。</p>
+
+    <div class="grid g2">
+
+      <!-- 方案一 -->
+      <div class="card scheme reveal">
+        <div class="scheme-top">
+          <div>
+            <div class="scheme-idx">方案一</div>
+            <h3>HTTPS 反向代理</h3>
+          </div>
+          <div class="stars">★★★★☆</div>
+        </div>
+        <div class="flow">
+          <b>国内</b><span class="arw">→</span>国外 Caddy 纯转发<span class="arw">→</span><b>数据源</b>
+        </div>
+        <div class="meta">
+          <span class="pill">国外仅 Caddy</span>
+          <span class="pill">内存 20–60MB</span>
+          <span class="pill ok">改动很小</span>
+          <span class="pill ok">部署很低</span>
+          <span class="pill no">断网即停采</span>
+        </div>
+        <div class="proscons">
+          <div class="pc pros">
+            <h4>优点</h4>
+            <ul>
+              <li>国外只跑一个 Caddy，几乎不用维护</li>
+              <li>数据库不拆，现有调度、额度、解析、结算逻辑全保留</li>
+              <li>容易上线，也容易回滚</li>
+              <li><code>src/provider/sources.ts</code> 已有 URL 配置机制，改地址即可</li>
+            </ul>
+          </div>
+          <div class="pc cons">
+            <h4>缺点</h4>
+            <ul>
+              <li>采集逻辑仍在国内，密钥、解析、重试也还在国内</li>
+              <li>每次外部请求都要跨境往返，分页会被放大</li>
+              <li>跨境中断时采集直接停</li>
+              <li>数据源错误和代理错误混在一起，要靠日志区分</li>
+              <li>Wikidata 固定地址、BSD 分页、旧 API-Football、独立监测脚本等入口容易漏改</li>
+            </ul>
+          </div>
+        </div>
+        <div class="fit"><b>适合：</b>只想让海外请求“换个出口 IP”，不要求采集服务整体出境。</div>
+      </div>
+
+      <!-- 方案二 -->
+      <div class="card scheme best reveal">
+        <span class="ribbon">文档推荐</span>
+        <div class="scheme-top">
+          <div>
+            <div class="scheme-idx">方案二</div>
+            <h3>独立数据采集 API</h3>
+          </div>
+          <div class="stars">★★★★★</div>
+        </div>
+        <div class="flow">
+          <b>国内</b> 决定时机<span class="arw">→</span>国外采集与标准化<span class="arw">→</span><b>国内</b> 入库结算
+        </div>
+        <div class="meta">
+          <span class="pill">Caddy + Node.js</span>
+          <span class="pill">内存 80–200MB</span>
+          <span class="pill mid">改动中等</span>
+          <span class="pill ok">定位非常好</span>
+          <span class="pill no">断网无法新发采集</span>
+        </div>
+        <div class="proscons">
+          <div class="pc pros">
+            <h4>优点</h4>
+            <ul>
+              <li>业务与联网采集真正分离，边界干净</li>
+              <li>API 实际密钥只存国外，国内只知道密钥编号</li>
+              <li>国外翻完页一次性返回，10 页只付一次跨境延迟</li>
+              <li>国内数据库结构基本不变，也不必懂第三方返回格式</li>
+              <li>数据源改版通常只改国外；故障能定位到具体阶段</li>
+              <li>国外不需要 PostgreSQL、Redis、消息队列</li>
+            </ul>
+          </div>
+          <div class="pc cons">
+            <h4>缺点</h4>
+            <ul>
+              <li>需要做代码拆分，并长期维护内部 API 的数据格式与版本</li>
+              <li>跨境中断期间，国内发不出新的采集请求</li>
+              <li>额度决策与真实消耗分居两地，要做“预留 + 回传”对账</li>
+            </ul>
+          </div>
+        </div>
+        <div class="fit"><b>适合：</b>要求采集服务整体运行在国外，同时保持国内业务与单一主库不动。</div>
+      </div>
+
+      <!-- 方案三 -->
+      <div class="card scheme reveal">
+        <div class="scheme-top">
+          <div>
+            <div class="scheme-idx">方案三</div>
+            <h3>自主采集 + 主动推送</h3>
+          </div>
+          <div class="stars">★★★★☆</div>
+        </div>
+        <div class="flow">
+          <b>国内</b> 下发计划<span class="arw">→</span>国外自主采集 + SQLite<span class="arw">→</span>推送<b>国内</b>
+        </div>
+        <div class="meta">
+          <span class="pill">Node.js + SQLite</span>
+          <span class="pill">内存 100–250MB</span>
+          <span class="pill no">改动较大</span>
+          <span class="pill mid">部署中等</span>
+          <span class="pill ok">断网可继续采集</span>
+        </div>
+        <div class="proscons">
+          <div class="pc pros">
+            <h4>优点</h4>
+            <ul>
+              <li>跨境短暂中断也能继续采集，恢复后自动补发</li>
+              <li>采集节奏不受 180ms 延迟影响</li>
+              <li>可保存完整比赛变化过程（每分钟比分）</li>
+              <li>国内外相对独立，适合未来高频实时采集</li>
+            </ul>
+          </div>
+          <div class="pc cons">
+            <h4>缺点</h4>
+            <ul>
+              <li>两端都要维护运行状态，还要同步采集计划</li>
+              <li>要处理重传、重复、乱序、数据过期、重启恢复</li>
+              <li>额度管理和现有调度改造量最大</li>
+              <li>排查链路环节更多，定位反而更费劲</li>
+            </ul>
+          </div>
+        </div>
+        <div class="fit"><b>适合：</b>断网十几分钟也不能漏比赛过程，或未来要更高频跟踪。</div>
+      </div>
+
+      <!-- 方案四 -->
+      <div class="card scheme reveal">
+        <div class="scheme-top">
+          <div>
+            <div class="scheme-idx">方案四</div>
+            <h3>轻量任务队列</h3>
+          </div>
+          <div class="stars">★★★☆☆</div>
+        </div>
+        <div class="flow">
+          <b>国内</b> 写任务表<span class="arw">⇄</span>国外长轮询领取 + 回传
+        </div>
+        <div class="meta">
+          <span class="pill">Node.js Worker</span>
+          <span class="pill">内存 80–200MB</span>
+          <span class="pill no">改动较大</span>
+          <span class="pill mid">部署中等</span>
+          <span class="pill ok">已领取任务可继续</span>
+        </div>
+        <div class="proscons">
+          <div class="pc pros">
+            <h4>优点</h4>
+            <ul>
+              <li>每个任务都有执行记录，失败任务一眼可见</li>
+              <li>天然支持优先级，可持久化任务与重试状态</li>
+              <li>国外只需建立出站连接，不用开放入站</li>
+              <li>未来大量异步爬取、搜索、历史补全时很值</li>
+            </ul>
+          </div>
+          <div class="pc cons">
+            <h4>缺点</h4>
+            <ul>
+              <li>要新增任务表，并维护超时、租约、重试、去重</li>
+              <li>还要清理过期任务，处理网络恢复后的“无效实时任务”</li>
+              <li>对当前规模明显偏复杂，收益不成比例</li>
+            </ul>
+          </div>
+        </div>
+        <div class="fit"><b>适合：</b>未来任务量大幅上升、需要排队与优先级调度时。</div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- 对比矩阵 -->
+<section id="matrix">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">04</span><h2>横向对比矩阵</h2></div>
+    <p class="sec-desc">绿色列是文档推荐方案。可以看到它在“故障定位、扩展性、内存、改动量”之间取得了最好的平衡。</p>
+    <div class="table-scroll reveal">
+      <table>
+        <thead>
+          <tr>
+            <th>对比项</th>
+            <th>方案一 · HTTPS 反代</th>
+            <th class="hl">方案二 · 独立采集 API</th>
+            <th>方案三 · 自主采集推送</th>
+            <th>方案四 · 轻量任务队列</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>交互方式</td><td>国内请求</td><td class="hl">国内按需拉取</td><td>国外主动推送</td><td>国外领取任务并回传</td></tr>
+          <tr><td>国外服务</td><td>Caddy</td><td class="hl">Caddy + Node.js</td><td>Node.js + SQLite</td><td>Node.js</td></tr>
+          <tr><td>国外预估内存</td><td class="yes">20–60MB</td><td class="hl">80–200MB</td><td>100–250MB</td><td>80–200MB</td></tr>
+          <tr><td>国内代码改动</td><td class="yes">很小</td><td class="hl">中等</td><td class="no">较大</td><td class="no">较大</td></tr>
+          <tr><td>部署复杂度</td><td class="yes">很低</td><td class="hl">低</td><td>中等</td><td>中等</td></tr>
+          <tr><td>故障定位</td><td class="partial">较好</td><td class="hl yes">非常好</td><td class="yes">非常好</td><td class="yes">非常好</td></tr>
+          <tr><td>断网时继续采集</td><td class="no">否</td><td class="hl no">否</td><td class="yes">是</td><td class="partial">已领取任务可继续</td></tr>
+          <tr><td>数据源逻辑独立</td><td class="no">较弱</td><td class="hl yes">强</td><td class="yes">非常强</td><td class="yes">强</td></tr>
+          <tr><td>长期扩展性</td><td class="partial">一般</td><td class="hl yes">很好</td><td class="yes">很好</td><td class="yes">很好</td></tr>
+          <tr><td>推荐程度</td><td>★★★★☆</td><td class="hl"><strong style="color:#047857">★★★★★</strong></td><td>★★★★☆</td><td>★★★☆☆</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">表中内存为轻量部署规划估算，不含操作系统，尚未在两台目标服务器上做实际压测。</p>
+  </div>
+</section>
+
+<!-- 架构图 -->
+<section id="arch">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">05</span><h2>推荐架构长什么样</h2></div>
+    <p class="sec-desc">方案二的完整链路：用户流量只碰国内；采集请求走一次跨境，国外把分页和解析全部做完。</p>
+    <div class="arch reveal">
+      <div class="arch-tier">
+        <div class="box">微信小程序<small>运行在用户手机</small></div>
+        <div class="box">管理后台<small>浏览器访问</small></div>
+      </div>
+
+      <div class="connector"><div class="line"></div><div class="arrow"></div></div>
+
+      <div class="arch-tier">
+        <div class="box a" style="min-width:min(100%,420px)">
+          <div class="box-title">国内阿里云 A · 2GB</div>
+          <small>Caddy · 业务 API · Worker · 周期任务 · PostgreSQL</small>
+          <div class="svc-row">
+            <div class="svc-item">业务 API / 管理 API</div>
+            <div class="svc-item">实时调度 · 周期维护</div>
+            <div class="svc-item">额度决策 · 数据源策略</div>
+            <div class="svc-item">数据入库 · 封盘 · 结算</div>
+            <div class="svc-item">PostgreSQL（唯一主库）</div>
+            <div class="svc-item">密钥编号与冷却状态</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="connector">
+        <div class="line"></div>
+        <div class="label">HTTPS 内部 API · <b>约 180ms</b> · 仅国内可访问</div>
+        <div class="line"></div><div class="arrow"></div>
+      </div>
+
+      <div class="arch-tier">
+        <div class="box b" style="min-width:min(100%,420px)">
+          <div class="box-title">国外 VPS B · 1GB</div>
+          <small>Caddy · football-collector</small>
+          <div class="svc-row">
+            <div class="svc-item">读取真实 API 密钥</div>
+            <div class="svc-item">第三方请求 · 分页 · 重试</div>
+            <div class="svc-item">响应解析 · 格式标准化</div>
+            <div class="svc-item">Wikidata / 搜索</div>
+            <div class="svc-item">/healthz · /readyz</div>
+            <div class="svc-item">返回真实请求次数与额度</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="connector"><div class="line"></div><div class="arrow"></div></div>
+
+      <div class="ext">
+        <span>Football-Data</span>
+        <span>Bzzoiro（BSD）</span>
+        <span>5DollarFootballAPI</span>
+        <span>OpenFootAPI</span>
+        <span>SportAPI</span>
+        <span>Wikidata</span>
+        <span>其他授权查询</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 延迟 -->
+<section id="latency">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">06</span><h2>180ms 到底影响多大</h2></div>
+    <p class="sec-desc">跨境延迟本身不可怕，可怕的是“每翻一页都跨境一次”。这也是方案二相对方案一的核心优势。</p>
+    <div class="grid g2">
+      <div class="card delay-card reveal">
+        <div class="delay-row"><span class="lbl">1 次请求</span><div class="bar" style="width:2%"></div><span class="val">0.18s</span></div>
+        <div class="delay-row"><span class="lbl">5 次串行</span><div class="bar" style="width:10%"></div><span class="val">0.9s</span></div>
+        <div class="delay-row"><span class="lbl">10 次串行</span><div class="bar" style="width:20%"></div><span class="val">1.8s</span></div>
+        <div class="delay-row"><span class="lbl">20 次串行</span><div class="bar" style="width:40%"></div><span class="val">3.6s</span></div>
+        <div class="delay-row"><span class="lbl">50 次串行</span><div class="bar" style="width:100%"></div><span class="val">9s</span></div>
+        <div class="delay-row"><span class="lbl">5 次并行</span><div class="bar" style="width:2%;background:linear-gradient(90deg,#6ee7b7,#059669)"></div><span class="val" style="color:#047857">≈0.18s</span></div>
+        <p class="note">只算跨境往返，不含第三方响应、传输时间和新建连接开销。连接已复用的前提下。</p>
+      </div>
+      <div class="peak">
+        <div class="cmp-card bad reveal">
+          <h4>方案一：BSD 翻 10 页</h4>
+          <div class="big">1.8s</div>
+          <p>每页各走一次国内 ↔ 国外往返，延迟被页数线性放大。</p>
+        </div>
+        <div class="cmp-card good reveal">
+          <h4>方案二：国外翻完再回传</h4>
+          <div class="big">0.18s</div>
+          <p>10 页分页在国外内部完成，只付一次跨境往返，另加最终数据包传输。</p>
+        </div>
+      </div>
+    </div>
+    <p class="note">用户侧不受影响：只要用户请求与后台采集解耦，180ms 不会拖慢打开小程序、看比赛、提交预测。</p>
+  </div>
+</section>
+
+<!-- 故障定位 -->
+<section id="fault">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">07</span><h2>出问题怎么判断是谁的锅</h2></div>
+    <p class="sec-desc">四类故障、一套错误码、一个 request_id 串起两端日志。这是方案二“故障定位非常好”的底气。</p>
+    <div class="grid g4">
+      <div class="fault a reveal">
+        <h4><span class="code">A</span>国内业务故障</h4>
+        <p>数据库、调度、入库环节出问题，用户侧可能直接报错。</p>
+      </div>
+      <div class="fault n reveal">
+        <h4><span class="code">N</span>跨境网络故障</h4>
+        <p>连接超时、TLS 异常；先看是链路还是国外入口。</p>
+      </div>
+      <div class="fault b reveal">
+        <h4><span class="code">B</span>国外采集故障</h4>
+        <p>未就绪、配置错、解析失败；多为适配器或上游格式变化。</p>
+      </div>
+      <div class="fault p reveal">
+        <h4><span class="code">P</span>第三方数据源故障</h4>
+        <p>超时、429、401、5xx、脏数据；属于上游或额度问题。</p>
+      </div>
+    </div>
+
+    <div class="grid g2" style="margin-top:18px">
+      <div class="card reveal" style="padding:22px">
+        <h3 style="margin:0 0 14px;font-size:14.5px">错误码示例</h3>
+        <div class="codes">
+          <span class="codechip"><i style="background:#3b82f6"></i>A_DB_ERROR</span>
+          <span class="codechip"><i style="background:#3b82f6"></i>A_WORKER_TIMEOUT</span>
+          <span class="codechip"><i style="background:#3b82f6"></i>A_SAVE_FAILED</span>
+          <span class="codechip"><i style="background:#8b5cf6"></i>N_CONNECT_TIMEOUT</span>
+          <span class="codechip"><i style="background:#8b5cf6"></i>N_TLS_ERROR</span>
+          <span class="codechip"><i style="background:#f59e0b"></i>B_NOT_READY</span>
+          <span class="codechip"><i style="background:#f59e0b"></i>B_CONFIG_ERROR</span>
+          <span class="codechip"><i style="background:#f59e0b"></i>B_PARSE_ERROR</span>
+          <span class="codechip"><i style="background:#ef4444"></i>P_TIMEOUT</span>
+          <span class="codechip"><i style="background:#ef4444"></i>P_RATE_LIMIT</span>
+          <span class="codechip"><i style="background:#ef4444"></i>P_UNAUTHORIZED</span>
+          <span class="codechip"><i style="background:#ef4444"></i>P_SERVER_ERROR</span>
+          <span class="codechip"><i style="background:#ef4444"></i>P_INVALID_DATA</span>
+        </div>
+        <p class="note" style="margin-top:14px">统一追踪编号：<code>sync-20261214-203000-bsd-001</code>，两端日志按同一编号对齐，耗时用各自本机单调时钟统计。</p>
+      </div>
+
+      <div class="card reveal" style="padding:22px">
+        <h3 style="margin:0 0 14px;font-size:14.5px">双向心跳判断表</h3>
+        <table style="min-width:0;font-size:12.5px">
+          <thead>
+            <tr><th style="position:static;background:#f8fafc">现象</th><th style="position:static;background:#f8fafc">初步判断</th></tr>
+          </thead>
+          <tbody>
+            <tr><td style="position:static;white-space:normal">A 正常、B 正常，某 API 失败</td><td>数据源或该适配器异常</td></tr>
+            <tr><td style="position:static;white-space:normal">B 心跳正常但采集失败</td><td>国外采集程序或上游异常</td></tr>
+            <tr><td style="position:static;white-space:normal">B 可访问但国内入库失败</td><td>国内业务或数据库异常</td></tr>
+            <tr><td style="position:static;white-space:normal">A 连不上 B，B 仍上报 A</td><td>A→B 方向链路异常</td></tr>
+            <tr><td style="position:static;white-space:normal">A 连不上 B，B 也没上报</td><td>B 宕机或跨境链路中断</td></tr>
+            <tr><td style="position:static;white-space:normal">两端正常但比分久未更新</td><td>调度、数据内容或业务处理异常</td></tr>
+          </tbody>
+        </table>
+        <p class="note" style="margin-top:12px">仅两台机器无法完全区分“B 整机宕机”和“跨境完全中断”，必要时加云厂商实例监控或独立探测点。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 内存 -->
+<section id="memory">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">08</span><h2>这点内存扛得住吗</h2></div>
+    <p class="sec-desc">按方案二的轻量部署估算：国内 2GB 留 448MB 缓冲，国外 1GB 留 424MB 缓冲，都有余量。</p>
+    <div class="grid g2">
+      <div class="card mem reveal">
+        <h4>国内阿里云 A</h4>
+        <div class="cap">总容量 2048MB · 规划占用 1600MB</div>
+        <div class="stack">
+          <span style="width:14.6%;background:#94a3b8" title="系统 300MB"></span>
+          <span style="width:2.4%;background:#60a5fa" title="Caddy 50MB"></span>
+          <span style="width:19.5%;background:#3b82f6" title="PostgreSQL 400MB"></span>
+          <span style="width:17.1%;background:#2563eb" title="football-api 350MB"></span>
+          <span style="width:12.2%;background:#1d4ed8" title="football-worker 250MB"></span>
+          <span style="width:9.8%;background:#1e40af" title="football-periodic 200MB"></span>
+          <span style="width:2.4%;background:#cbd5e1" title="日志监控 50MB"></span>
+          <span style="flex:1;background:repeating-linear-gradient(45deg,#f1f5f9,#f1f5f9 6px,#e2e8f0 6px,#e2e8f0 12px)" title="缓冲 448MB"></span>
+        </div>
+        <div class="legend">
+          <div><span class="k"><span class="sw" style="background:#94a3b8"></span>Linux 系统及基础服务</span><span class="v">300MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#60a5fa"></span>Caddy</span><span class="v">50MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#3b82f6"></span>PostgreSQL</span><span class="v">400MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#2563eb"></span>football-api</span><span class="v">350MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#1d4ed8"></span>football-worker</span><span class="v">250MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#1e40af"></span>football-periodic</span><span class="v">200MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#cbd5e1"></span>日志及基础监控</span><span class="v">50MB</span></div>
+        </div>
+        <div class="mem-foot">剩余缓冲 448MB · 现有 systemd 已限制 API 512MB、Worker 与周期任务各 256MB</div>
+      </div>
+
+      <div class="card mem reveal">
+        <h4>国外 VPS B</h4>
+        <div class="cap">总容量 1024MB · 规划占用 600MB</div>
+        <div class="stack">
+          <span style="width:24.4%;background:#94a3b8" title="系统 250MB"></span>
+          <span style="width:4.9%;background:#fbbf24" title="Caddy 50MB"></span>
+          <span style="width:24.4%;background:#f59e0b" title="collector 250MB"></span>
+          <span style="width:4.9%;background:#cbd5e1" title="日志监控 50MB"></span>
+          <span style="flex:1;background:repeating-linear-gradient(45deg,#f1f5f9,#f1f5f9 6px,#e2e8f0 6px,#e2e8f0 12px)" title="缓冲 424MB"></span>
+        </div>
+        <div class="legend">
+          <div><span class="k"><span class="sw" style="background:#94a3b8"></span>Linux 系统及基础服务</span><span class="v">250MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#fbbf24"></span>Caddy</span><span class="v">50MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#f59e0b"></span>football-collector</span><span class="v">250MB</span></div>
+          <div><span class="k"><span class="sw" style="background:#cbd5e1"></span>日志及基础监控</span><span class="v">50MB</span></div>
+        </div>
+        <div class="mem-foot">剩余缓冲 424MB · 无需 PostgreSQL / Redis / 消息队列</div>
+      </div>
+    </div>
+    <p class="note">这是容量规划目标，真实峰值还要用“并发采集、比赛集中开赛、周期任务同时跑”来验证。</p>
+  </div>
+</section>
+
+<!-- 稳定性 -->
+<section id="stability">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">09</span><h2>稳定性与安全怎么兜底</h2></div>
+    <p class="sec-desc">方案二不是“拆完就不管”，配套的超时、隔离、补偿和接口保护都要一起上。</p>
+    <div class="grid g4">
+      <div class="card stab reveal">
+        <div class="icon">⏱</div>
+        <h4>超时与重试</h4>
+        <p>跨境连接 3s；单次数据源 8s；采集任务 15–25s；Wikidata 30–45s；瞬时错误最多重试 1 次。</p>
+      </div>
+      <div class="card stab reveal">
+        <div class="icon">🧩</div>
+        <h4>数据源隔离</h4>
+        <p>一个数据源超时不阻塞其他源；实时比分优先于历史补全、Wikidata 和低优先级搜索。</p>
+      </div>
+      <div class="card stab reveal">
+        <div class="icon">🔄</div>
+        <h4>恢复后补偿</h4>
+        <p>只补“进行中、未确认完赛、未结算、待复核、未完成查询”，不重放中断期间每一分钟的过期任务。</p>
+      </div>
+      <div class="card stab reveal">
+        <div class="icon">🛡</div>
+        <h4>内部接口保护</h4>
+        <p>HTTPS + 国内固定出口 IP 白名单 + 独立凭证；日志脱敏；不传用户身份与预测；数据库不开放公网。</p>
+      </div>
+    </div>
+    <div class="card reveal" style="margin-top:18px;padding:22px 24px;display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap">
+      <div style="flex:1;min-width:260px">
+        <h4 style="margin:0 0 6px;font-size:14.5px">国外挂了，国内还能干什么？</h4>
+        <p style="margin:0;font-size:13px;color:var(--muted)">登录、看已有赛程、看历史比赛、看排行榜、看个人预测、用管理后台、按可靠赛程封盘——都照常。实时比分暂停更新并显示最后更新时间；无法确认的结果暂停自动结算，恢复后复核。</p>
+      </div>
+      <div style="flex:1;min-width:240px">
+        <h4 style="margin:0 0 6px;font-size:14.5px">服务自动恢复</h4>
+        <p style="margin:0;font-size:13px;color:var(--muted)">systemd 托管：异常退出自动重启、开机自启、限制重启频率与单服务内存、限制日志占用，国内 PostgreSQL 定期备份。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 演进 -->
+<section id="evolution">
+  <div class="wrap">
+    <div class="sec-head"><span class="sec-num">10</span><h2>以后不够用了怎么办</h2></div>
+    <p class="sec-desc">文档没有把方案二写死，而是给了明确的升级路径：真遇到频繁断网或需要保存每分钟比分，再演进到方案三。</p>
+    <div class="road">
+      <div class="road-step now reveal">
+        <span class="badge">现在 · 推荐</span>
+        <h4>方案二：独立采集 API</h4>
+        <p>国内主动拉取 + 双向心跳 + 单一主数据库。结构简单、够用、好排查。</p>
+      </div>
+      <div class="road-arrow">→</div>
+      <div class="road-step next reveal">
+        <span class="badge">触发条件后</span>
+        <h4>方案三：加 SQLite + 自主推送</h4>
+        <p>跨境中断频繁，或要保存每分钟比分变化时，在方案二基础上给国外加本地缓存和推送能力。</p>
+      </div>
+    </div>
+    <div class="card reveal" style="margin-top:18px;padding:22px 24px">
+      <h4 style="margin:0 0 8px;font-size:14px">最终核心服务清单</h4>
+      <div class="grid g2">
+        <div style="font-size:13px;color:#475569"><strong>国内 A：</strong>Caddy · football-api · football-worker · football-periodic · PostgreSQL</div>
+        <div style="font-size:13px;color:#475569"><strong>国外 B：</strong>Caddy · football-collector</div>
+      </div>
+      <p style="margin:12px 0 0;font-size:12.5px;color:var(--muted)">代码仍放一个仓库、部署成两个运行角色：新增 <code>src/collector</code> 与 <code>src/shared</code>，现有五个数据源 Adapter 和 Wikidata 客户端逐步迁移到国外复用。</p>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>来源：docs/DOUBLE_SERVER_DEPLOYMENT_REQUIREMENTS.md · 方案设计，尚未修改代码或服务器配置</span>
+    <span>可视化版本 · 2026-12-14</span>
+  </div>
+</footer>
+
+<script>
+  // 滚动进入动画
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach(e => {
+      if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+    });
+  }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+  document.querySelectorAll('.reveal').forEach(el => io.observe(el));
+
+  // 导航高亮
+  const links = [...document.querySelectorAll('.nav-links a')];
+  const sections = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  const navIO = new IntersectionObserver((entries) => {
+    entries.forEach(e => {
+      if (e.isIntersecting) {
+        links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + e.target.id));
+      }
+    });
+  }, { rootMargin: '-45% 0px -50% 0px' });
+  sections.forEach(s => navIO.observe(s));
+</script>
+</body>
+</html>

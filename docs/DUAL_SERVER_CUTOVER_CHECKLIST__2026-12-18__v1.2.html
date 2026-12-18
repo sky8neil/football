@@ -1,0 +1,864 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>从旧生产 C 迁到主业务 A 和采集 B · 上线审核与执行单 v1.2</title>
+  <style>
+    :root {
+      --ink: #15211f;
+      --ink-soft: #40514d;
+      --paper: #f6f4ee;
+      --card: #fffefb;
+      --line: #ddd8cc;
+      --accent: #0f766e;
+      --accent-2: #0b5f59;
+      --accent-soft: #dff3ef;
+      --amber: #b45309;
+      --amber-soft: #fef3df;
+      --red: #b42318;
+      --red-soft: #fde8e6;
+      --shadow: 0 18px 50px rgba(21, 33, 31, 0.08);
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 12% 8%, rgba(15, 118, 110, 0.13), transparent 28rem),
+        radial-gradient(circle at 92% 20%, rgba(180, 83, 9, 0.09), transparent 24rem),
+        var(--paper);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.7;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent-2); }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(246, 244, 238, 0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid rgba(221, 216, 204, 0.9);
+    }
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 22px;
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .brand {
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      font-size: 15px;
+      white-space: nowrap;
+      color: var(--accent-2);
+    }
+    .nav {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      flex: 1;
+    }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav a {
+      text-decoration: none;
+      color: var(--ink-soft);
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .nav a:hover { background: var(--accent-soft); color: var(--accent-2); }
+    .progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--ink-soft);
+      white-space: nowrap;
+    }
+    .progress-track {
+      width: 110px;
+      height: 7px;
+      background: #e5e0d5;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0;
+      background: linear-gradient(90deg, var(--accent), #2fa89d);
+      border-radius: inherit;
+      transition: width .25s ease;
+    }
+    .hero {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 54px 22px 26px;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--accent-2);
+      background: var(--accent-soft);
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    h1 {
+      font-size: clamp(30px, 4.4vw, 52px);
+      line-height: 1.15;
+      letter-spacing: -0.035em;
+      margin: 18px 0 14px;
+      max-width: 900px;
+    }
+    .lead {
+      max-width: 820px;
+      font-size: 16px;
+      color: var(--ink-soft);
+      margin: 0 0 26px;
+    }
+    .rule {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+      background: var(--ink);
+      color: #f5f2e9;
+      border-radius: var(--radius);
+      padding: 18px 22px;
+      box-shadow: var(--shadow);
+      margin: 26px 0;
+    }
+    .rule-icon {
+      flex: 0 0 auto;
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      background: rgba(255,255,255,.13);
+      font-size: 17px;
+    }
+    .rule strong { color: #fff; }
+    .rule p { margin: 0; }
+    .role-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .role-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 6px 20px rgba(21,33,31,.035);
+    }
+    .role-card h3 {
+      margin: 0 0 4px;
+      font-size: 13px;
+      color: var(--accent-2);
+      letter-spacing: .02em;
+    }
+    .role-card p { margin: 0; font-size: 13px; color: var(--ink-soft); line-height: 1.55; }
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 22px 80px;
+    }
+    section {
+      scroll-margin-top: 84px;
+      margin-top: 34px;
+      background: rgba(255, 254, 251, 0.74);
+      border: 1px solid rgba(221, 216, 204, 0.9);
+      border-radius: var(--radius);
+      padding: 26px 28px 28px;
+      box-shadow: 0 10px 34px rgba(21, 33, 31, 0.04);
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .section-num {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--accent-2);
+      background: var(--accent-soft);
+      padding: 3px 9px;
+      border-radius: 8px;
+      letter-spacing: .05em;
+    }
+    h2 {
+      margin: 0;
+      font-size: clamp(20px, 2.4vw, 27px);
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+    }
+    .section-sub {
+      color: var(--ink-soft);
+      font-size: 13px;
+      margin: -6px 0 18px;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      margin: 14px 0 18px;
+      background: var(--card);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 620px;
+      font-size: 14px;
+    }
+    th {
+      text-align: left;
+      font-size: 12px;
+      letter-spacing: .04em;
+      color: var(--ink-soft);
+      background: #f0ede5;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    td {
+      padding: 13px 14px;
+      border-bottom: 1px solid #ebe6db;
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { font-weight: 600; color: var(--ink); }
+    .callout {
+      border-left: 4px solid var(--amber);
+      background: var(--amber-soft);
+      padding: 12px 15px;
+      border-radius: 0 12px 12px 0;
+      font-size: 13px;
+      color: #6b3b06;
+      margin: 14px 0;
+    }
+    .callout.red {
+      border-left-color: var(--red);
+      background: var(--red-soft);
+      color: #7a1a12;
+    }
+    ul.plain {
+      list-style: none;
+      padding: 0;
+      margin: 10px 0 0;
+      display: grid;
+      gap: 10px;
+    }
+    ul.plain li {
+      position: relative;
+      padding: 2px 0 2px 24px;
+      color: var(--ink);
+      font-size: 14px;
+    }
+    ul.plain li::before {
+      content: "•";
+      position: absolute;
+      left: 7px;
+      top: 1px;
+      color: var(--accent);
+      font-weight: 900;
+    }
+    .checklist {
+      display: grid;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .check-item {
+      display: flex;
+      gap: 13px;
+      align-items: flex-start;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px 15px;
+      transition: border-color .18s ease, transform .15s ease, background .18s ease;
+      cursor: pointer;
+    }
+    .check-item:hover {
+      border-color: #b8d9d3;
+      transform: translateY(-1px);
+    }
+    .check-item input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .check-box {
+      flex: 0 0 auto;
+      width: 22px;
+      height: 22px;
+      margin-top: 2px;
+      border: 2px solid #bfb9ab;
+      border-radius: 7px;
+      background: #fff;
+      display: grid;
+      place-items: center;
+      transition: all .15s ease;
+    }
+    .check-box svg {
+      width: 14px;
+      height: 14px;
+      opacity: 0;
+      transform: scale(.6);
+      transition: all .15s ease;
+    }
+    .check-item input:checked + .check-box {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .check-item input:checked + .check-box svg {
+      opacity: 1;
+      transform: scale(1);
+    }
+    .check-item input:checked ~ .check-text {
+      color: #7d8a86;
+      text-decoration: line-through;
+      text-decoration-color: #b96a63;
+      text-decoration-thickness: 1px;
+    }
+    .check-item input:checked ~ .check-text .num {
+      background: #e7ecea;
+      color: #84908c;
+    }
+    .check-item input:focus-visible + .check-box {
+      outline: 3px solid rgba(15, 118, 110, 0.25);
+      outline-offset: 2px;
+    }
+    .check-text {
+      font-size: 14px;
+      line-height: 1.7;
+      transition: color .15s ease;
+    }
+    .num {
+      display: inline-block;
+      min-width: 27px;
+      text-align: center;
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--accent-2);
+      background: var(--accent-soft);
+      border-radius: 6px;
+      padding: 1px 6px;
+      margin-right: 7px;
+      vertical-align: 1px;
+    }
+    .check-text strong { font-weight: 700; }
+    .redline {
+      background: #fff8f6;
+      border-color: #f0c8c2;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .mini-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px 18px;
+    }
+    .mini-card h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      color: var(--accent-2);
+    }
+    .mini-card ul { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink-soft); }
+    .mini-card li { margin: 4px 0; }
+    .footer {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 0 22px 50px;
+      color: #75827e;
+      font-size: 12px;
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    button {
+      font: inherit;
+      font-size: 12px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--ink-soft);
+      border-radius: 999px;
+      padding: 7px 13px;
+      cursor: pointer;
+      transition: all .15s ease;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent-2); background: var(--accent-soft); }
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent-2);
+      background: var(--accent-soft);
+      border-radius: 999px;
+      padding: 3px 9px;
+      margin-left: 4px;
+    }
+    @media (max-width: 900px) {
+      .role-grid { grid-template-columns: 1fr 1fr; }
+      .two-col { grid-template-columns: 1fr; }
+      .progress-track { width: 70px; }
+      section { padding: 22px 18px 24px; }
+      .hero { padding-top: 36px; }
+    }
+    @media (max-width: 620px) {
+      .role-grid { grid-template-columns: 1fr; }
+      .topbar-inner { padding: 10px 14px; gap: 10px; }
+      .brand { display: none; }
+      .progress-track { width: 56px; }
+      .check-item { padding: 12px; }
+      h1 { font-size: 30px; }
+    }
+    @media print {
+      .topbar, .actions, .footer { display: none !important; }
+      body { background: #fff; }
+      section { break-inside: avoid; box-shadow: none; border-color: #ddd; }
+      .check-item { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">迁移执行单 · v1.2</div>
+      <nav class="nav" aria-label="页面导航">
+        <a href="#intro">说明</a>
+        <a href="#changes">必改项</a>
+        <a href="#inventory">旧生产盘点</a>
+        <a href="#prepare">准备机器</a>
+        <a href="#rehearsal">部署与演练</a>
+        <a href="#cutover">正式交接</a>
+        <a href="#rollback">异常处理</a>
+        <a href="#finish">收尾</a>
+        <a href="#refs">核查入口</a>
+      </nav>
+      <div class="progress-wrap" aria-live="polite">
+        <span id="progressText">已完成 0 / 38</span>
+        <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+      </div>
+    </div>
+  </header>
+
+  <div class="hero" id="intro">
+    <span class="eyebrow"><span class="dot"></span>上线审核与执行单</span>
+    <h1>从旧生产 C 迁到主业务 A 和采集 B</h1>
+    <p class="lead">按 2026-12-18 本地 main 工作区审核。原文件名写 v1.0，正文写 v1.1。本单保留原稿的迁数据、沿用业务域名、允许计划停机、只上一个采集节点四项假设。实际机器、域名、旧库、第三方账户和恢复耗时尚未现场验证。逐项打勾，未通过就暂停。记录负责人、时间和脱敏证据。</p>
+
+    <div class="rule">
+      <div class="rule-icon">!</div>
+      <p><strong>全程只有一个地方能接受正式业务写入。</strong> 准备期是 C，搬家时两边都关，交接后是 A。B 始终不接用户请求。</p>
+    </div>
+
+    <div class="role-grid">
+      <div class="role-card">
+        <h3>旧生产 C</h3>
+        <p>目前用户访问的服务器和旧库。切换后保持维护页，保留回退能力。</p>
+      </div>
+      <div class="role-card">
+        <h3>新主机 A</h3>
+        <p>小程序接口、后台、唯一正式数据库、预测、积分结算、定时任务、监控和备份。</p>
+      </div>
+      <div class="role-card">
+        <h3>新采集机 B</h3>
+        <p>受 A 调用去取球赛数据，反向检查 A 和转发通知。无用户库，无独立业务调度。</p>
+      </div>
+      <div class="role-card">
+        <h3>程序里的采集节点 C</h3>
+        <p>未来的海外备用机，本次空缺。凡是采集配置里的 C 都不能填旧生产地址或令牌。</p>
+      </div>
+    </div>
+    <p class="lead" style="margin-top:18px;margin-bottom:0;font-size:14px;">同一个仓库构建一次，按职责启用不同服务。无需拆两个仓库。小程序继续访问原域名。</p>
+  </div>
+
+  <main>
+    <div class="actions" style="justify-content:flex-end;">
+      <button type="button" id="resetChecks">清空已勾选进度</button>
+    </div>
+
+    <section id="changes">
+      <div class="section-head">
+        <span class="section-num">01</span>
+        <h2>原稿必须先改的地方</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>位置</th><th>风险与改法</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>三、四、六的域名测试</td><td>公网还到旧生产，A 靠公网自动签证书可能失败。电脑改地址只影响电脑。提前签证书，给测试手机、电脑、B 分别安排到 A 的路径，查 A 的访问记录确认。</td></tr>
+            <tr><td>四第 3 步</td><td>统一启动会拉起任务，周期定时器可能补跑。预上线只单独开需要的服务，禁止任务自启。原启动顺序漏了运维进程。</td></tr>
+            <tr><td>四第 2 步</td><td>空库跑通无法证明旧数据能搬。增加一次旧库副本完整演练，计时并验证真实业务。</td></tr>
+            <tr><td>四第 4 步、六第 10 步</td><td>普通只读权限不够。物理备份覆盖整个数据库实例，同实例演练库也会被备份。正式保护不能空窗几天。</td></tr>
+            <tr><td>六第 4～6 步</td><td>缺少切换数据库连接和重启核对。正式库试预测、登录、自动结算都可能产生新记录。完整写入测试移到演练库。</td></tr>
+            <tr><td>六第 7～9 步</td><td>改解析不会让所有人同时换机器。旧入口必须持续禁止写入。回退看两边数据是否分叉，不能凭半小时或有没有新预测判断。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="inventory">
+      <div class="section-head">
+        <span class="section-num">02</span>
+        <h2>先盘点旧生产，定好谁喊停</h2>
+      </div>
+      <div class="checklist">
+        <label class="check-item">
+          <input type="checkbox" data-check id="c1">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">01</span>指定现场负责人、数据库操作人、域名操作人、业务验收人和通知人，可一人兼任。确认能登录三台机器、云控制台、域名服务、微信后台、数据源和备份仓库，准备应急登录方式。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c2">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">02</span>从线上实际进程确认旧版本、真实数据库位置、库名、表所在区域、数据库版本、扩展和账号权限。若数据在云开发、多个库或外部存储，先补齐对应迁移方案。下文按一个 PostgreSQL 主库操作。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c3">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">03</span>清点用户上传文件、头像、静态资源、会话、缓存、队列、回调、后台、手工脚本、云端定时器和外部对接。逐项写明迁移、沿用或停用。核对旧版小程序实际请求地址，排查写死的 IP、老域名和直连云函数。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c4">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">04</span>保存旧服务启动方式、开机自启项、代理配置、域名全部相关记录和原缓存时间、证书、白名单、配置和可恢复备份。密钥单独加密保管。记录正常接口耗时、错误率、采集延迟、待结算数量和剩余额度。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c5">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">05</span>选没有临场预测、开赛、集中结算、周榜切换的低峰。按演练耗时加回退余量确定停机时间、最晚放弃时间、可接受的数据损失和恢复时间。约定登录失败、数据对不上、重复结算、采集中断或无可用备份时谁叫停。提前通知用户。</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="prepare">
+      <div class="section-head">
+        <span class="section-num">03</span>
+        <h2>固定版本，准备机器和网络</h2>
+      </div>
+      <div class="checklist">
+        <label class="check-item">
+          <input type="checkbox" data-check id="c6">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">06</span>本地 main 比本地记录的 origin/main 多 10 个提交，还有未提交改动。确认哪些要发，核对远端和旧生产版本。完成类型检查、构建、全量测试、隔离数据库迁移和双采集测试。把 T01～T21 逐项对应到结果，跳过项单列，双机热备现场验收留待以后。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c7">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">07</span>固定提交、标签和构建号，保存可取回的发布包和校验值。包含编译结果、后台页面、依赖清单及锁文件、数据库和管理员工具、监控、备份、运维模板。排除密钥和数据库文件。在只有生产依赖的干净环境试跑。仓库部分快捷命令会先编译，现场直接使用已编译入口和配套脚本。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c8">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">08</span>两机装好系统更新、经测试且仍受维护的 Node.js、Caddy、对时和日志轮转。系统时间用 UTC，核对北京时间业务日期，对时误差小于一秒。A 另装兼容旧库的 PostgreSQL、匹配的导出恢复工具、restic 和备份工具。原稿目标为 PostgreSQL 17，源库若更新先验证兼容性。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c9">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">09</span>建独立运行用户、发布和配置目录、日志及状态目录。统一修改服务文件、代理静态路径、脚本权限、日志轮转和备份路径。检查后台文件可读，密钥仅授权进程可读。限制远程管理来源，数据库及应用端口只走本机，公网仅保留必要入口。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c10">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">10</span>实测 A、B 出口，检查 IPv4 和 IPv6。B 只让 A 调采集和中继，A 只让 B 调内部就绪接口，另验令牌。给五个数据源添加 B，保留旧生产授权。若只能放一个地址，先约好更换和回退方式。提前确认新接入商、域名和微信侧要求。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c11">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">11</span>提前调短业务域名缓存，等原缓存时间过去。保存原 IPv4、IPv6、别名和代理设置。B 用独立域名。A 提前通过域名验证签好正式域名证书，或安全部署已有有效证书，确认续期方案。公网业务地址暂时仍到旧生产。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c12">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">12</span>让测试手机、电脑和 B 通过受控网络把原业务域名解析到 A。限制 A 的演练访问来源。用真实手机和 B 各发请求，核对证书、A 日志和构建号。检查手机移动网络或独立解析是否绕过测试设置。无法证明到达 A 就不算通过。</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="rehearsal">
+      <div class="section-head">
+        <span class="section-num">04</span>
+        <h2>先装 B，再装 A，完整演练一次</h2>
+      </div>
+      <div class="checklist">
+        <label class="check-item">
+          <input type="checkbox" data-check id="c13">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">13</span>B 装发布包和生产依赖。节点选 B、本地采集、生产档、五个源六个联赛。配置 FD 两把及 BSD、5D、OF、SP 各一把真实密钥。新环境中真实源密钥只放 B。采集、中继、业务就绪各用一把独立随机令牌，按用途与 A 配对。配置中继状态目录、A 检查地址、彩排邮件和 Telegram。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c14">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">14</span>B 校验代理，安装采集、中继、失败记录和日志轮转，先单独启动采集。直接查本机采集进程的存活接口，代理的本机存活路径会直接返回成功。再从 A 查就绪和状态，核对节点、版本、联赛映射和密钥编号。错误令牌、外部来源应被拒绝，公网存活路径应隐藏，日志无明文凭据。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c15">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">15</span>A 建隔离演练环境，先在空库检查迁移计划、执行并复核。再用旧生产的一致性备份恢复到另一干净演练库，完整走一遍正式迁移。限制副本访问，禁止向真实用户发消息或触发外部业务回调。核对库属主、权限、扩展、表、字段、索引、序列和新旧配置。记录每一步耗时和峰值磁盘。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c16">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">16</span>A 装同版本程序，配置生产模式、演练库连接、微信、管理员、会话、原有周榜起点、等级评估时间和历史冻结配置。确认旧会话保留或要求重登。开启远程采集，仅填 B 地址、对应令牌和与 B 一致的源密钥编号。监控节点只填 B，打开对时、证书检查及彩排邮件。核对各进程连接池和总内存。关闭假用户和种子数据。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c17">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">17</span>A 安装代理、接口、运维、实时任务、周期任务、看门狗和失败记录。先只开代理、接口及运维，再开 B 中继。检查后台静态页和管理员登录、公网健康路径隐藏、内部就绪仅 B 可用。旧每分钟任务保持关闭。演练期间禁止统一启动和业务任务自启。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c18">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">18</span>先看任务预演计划，再核对五个源共享额度。优先使用独立测试额度。共用时预留旧生产用量，定请求上限，无法保证就暂停真实拉取。只在受控时间短开演练任务及看门狗。逐源验证，小范围同步，核对请求编号、入库结果和消耗。缩小联赛范围后记得恢复两端正式配置。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c19">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">19</span>用当前已发布小程序和测试账号走旧会话、新登录、赛程、预测、重复提交、封盘、赛果、结算、积分、榜单、群组和管理后台。用演练数据验证重跑不重复计分。旧包不兼容先解决兼容性。新版体验包另测。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c20">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">20</span>演练停 B，确认 A 可查旧数据、能登录、能告警。恢复 B 后验证继续同步。再模拟 A 不可达，验证 B 独立通知。核验两边邮件和 Telegram。后台缺备用采集节点的提示单独记录，不屏蔽 B 真实故障。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c21">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">21</span>停 A 实时任务、周期定时器及已启动的周期进程，确认无剩余任务。看门狗默认检查实时任务，停任务时同步暂停演练看门狗，保留外部监控。重启验证不会偷跑。检查 A 约 2GB、B 约 1GB 条件下的内存、磁盘、连接和日志增长，按实际规格复核。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c22">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">22</span>配置独立备份账户的复制连接、日志切换、恢复标记和备份状态所需最小权限。配置本地备份卷、国内加密仓库和离线解密口令。演练与正式仓库路径、状态、恢复目录分开。容量要覆盖旧库、演练副本、导出、索引重建、保留基线、新基线临时空间、连续日志和恢复空间。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c23">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">23</span>演练完整备份、连续日志接收、异地上传，从异地取回并在隔离实例恢复到指定时点。核对预测、结算和积分，记录能恢复到的时间和耗时。验证断链、磁盘阈值及失败告警。正式窗口前确认恢复耗时可接受。演练完停演练备份和相关服务，隔离演练数据。</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="cutover">
+      <div class="section-head">
+        <span class="section-num">05</span>
+        <h2>正式当天，按顺序交接</h2>
+      </div>
+      <div class="callout red">正式库只做确定不会产生业务写入的核验；登录、签发链接、预测和结算等完整写入测试留在演练库。决定接管前保持两边维护。</div>
+      <div class="checklist">
+        <label class="check-item">
+          <input type="checkbox" data-check id="c24">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">24</span>再确认版本、证书、旧生产恢复能力、人员、剩余时间、磁盘、额度和通知渠道。把彩排收件人换成正式值。确认 A 仍未对公众放行，任务不会自启。发布维护通知。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c25">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">25</span>旧生产进入维护，挡住用户、后台、回调和脚本写入。停实时、周期、旧每分钟、云端任务及自动重启，等在途请求、队列和事务结束。记录未处理回调和任务，确认旧库无业务写入。运维登录保持可用。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c26">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">26</span>记录截止时间、最后几笔预测和结算、各表数量及积分汇总。做最终一致性逻辑导出，同步最后变动的外部文件。加密传到 A 和独立安全位置，核对文件校验值，保留旧库原状。</span>
+        </label>
+        <label class="check-item redline">
+          <input type="checkbox" data-check id="c27">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">27</span>A 停演练接口、运维和所有连演练库的进程。新建干净正式库，恢复最终导出，检查错误和权限。核对目标库名、表所在区域、资源命名空间，查看迁移计划，显式确认生产迁移，再复核。任何失败先停，不在半恢复的库上带病继续。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c28">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">28</span>逐项对账用户、群组、比赛、预测、积分流水、结算、榜单、球队中文名、五源映射、待处理任务和额度。抽查最后几笔，核对新记录编号不会冲突。迁移造成的差异逐项解释。确认旧任务锁、过期心跳和历史补跑范围。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c29">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">29</span>把 A 的接口、后台工具、运维、实时和周期任务、看门狗、备份配置全部指向正式环境。核对正式联赛范围、会话和冻结配置。重新加载配置，逐个启动当前需要的服务，查实际连接和日志。任务继续锁住。确认 B 检查的是 A。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c30">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">30</span>建立覆盖正式库的完整备份和连续日志保护，确认异地恢复点有效。可提前建立同实例基线并保持日志连续，但必须演练证明能恢复到正式导入之后。无法证明就把新基线时间计入停机窗口。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c31">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">31</span>保持两边维护，仅做确定不会产生业务写入的核验。检查正式库只读抽样、证书、接口、后台静态页、B 就绪和任务预演。会写数据的登录、签发链接、预测和结算留到决定接管之后。核对是否有进程提前写入。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c32">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">32</span>负责人做第一次决定。任一关键项失败或超时，按下方回退。通过后改业务域名全部有效记录到 A，仍保持维护。从不同网络核对去向、证书和日志。旧生产继续返回维护提示，避免缓存用户写旧库。清除测试解析，检查 B 仍能到 A。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c33">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">33</span>负责人记录接管时间。确认旧生产写入和任务全关，才允许 A 写入。从此按已接管处理。先限测试人员验证登录、管理员和必要写入，再启动 A 运维进程、实时任务、周期定时器及看门狗，已运行的不要重复启动。检查补跑、额度和结算无异常，再对公众开放 A。启用正式自启，B 采集与中继也要自启。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c34">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">34</span>用正常网络、真实微信旧包验证登录、列表、群组、榜单、后台，核对首笔有效预测只入一次，跟踪首场真实赛果和结算。不要为验收改真实比分。确认 A 经 B 采集，B 能反查 A，正式告警可达。通知用户恢复，说明旧缓存可能短时仍显示维护。</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="rollback">
+      <div class="section-head">
+        <span class="section-num">06</span>
+        <h2>出问题怎么办</h2>
+      </div>
+      <div class="two-col">
+        <div class="mini-card">
+          <h3>尚未接管，且没有需要保留的新业务记录</h3>
+          <ul>
+            <li>先封 A、停 A 任务和自启，确认不再写。</li>
+            <li>若已改解析，恢复原记录。</li>
+            <li>核对旧生产库和入口，恢复旧生产唯一一套服务和任务。</li>
+            <li>验证登录、采集和积压处理；A 对仍命中它的用户显示维护。</li>
+            <li>通知结果。</li>
+          </ul>
+        </div>
+        <div class="mini-card">
+          <h3>A 已产生新业务记录，或无法确认</h3>
+          <ul>
+            <li>立即限制受影响写入，必要时两边维护，停相关任务，保存两边数据和日志。</li>
+            <li>优先修复 A，或用兼容版本恢复服务。</li>
+            <li>必须退回旧机器时，先把新增记录、积分和结算完整迁回并对账。</li>
+            <li>验证旧程序兼容，负责人确认后再交接。</li>
+            <li>禁止直接打开旧库接单。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout" style="margin-top:14px;"><strong>仅 B 故障：</strong>保留 A 可用功能，标明数据更新时间，按业务规则暂停依赖最新赛况的操作。排查 B、网络、密钥和额度，恢复后限量补采，核对漏结算和重复积分。旧生产不能冒充备用采集机。</div>
+    </section>
+
+    <section id="finish">
+      <div class="section-head">
+        <span class="section-num">07</span>
+        <h2>收尾</h2>
+      </div>
+      <div class="checklist">
+        <label class="check-item">
+          <input type="checkbox" data-check id="c35">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">35</span>前 30 分钟安排专人盯接口、登录、预测、采集、通知、内存、磁盘和备份，至少覆盖一轮周期任务。继续跟到首场结算、首个夜间备份和下一次榜单更新。核对旧生产没有新增业务记录，核查失败回调和漏跑任务。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c36">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">36</span>从正式异地备份再做隔离恢复，核验切换后新增记录。确认每日完整备份、连续日志、异地上传、定期恢复检查、清理及告警持续运行。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c37">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">37</span>等缓存和旧入口访问消退后恢复正常域名缓存时间。确认不再需要回退，移除旧生产数据源授权，撤销临时访问、测试账号和旧凭据，按约定期限保留加密导出、旧版本和隔离旧机，到期安全清理。记录上线版本、时间、差异和遗留风险。</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" data-check id="c38">
+          <span class="check-box"><svg viewBox="0 0 16 16" fill="none"><path d="M2.5 8.5l3.5 3.5 7.5-8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="check-text"><span class="num">38</span>小程序有新改动时另走体验版、真机验证、提审、发布和观察。补第二台海外采集机之前，明确 B 是单点。</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="refs">
+      <div class="section-head">
+        <span class="section-num">08</span>
+        <h2>仓库核查入口</h2>
+      </div>
+      <ul class="plain">
+        <li><a href="../ops/vps/football.target">A 统一启动项</a>、<a href="../ops/vps/football-periodic.timer">周期补跑</a>、<a href="../scripts/ops-watchdog.mjs">看门狗检查对象</a></li>
+        <li><a href="../ops/vps/Caddyfile">A 代理</a>、<a href="../ops/collector/Caddyfile">B 代理</a>、<a href="../ops/collector/football.target">B 统一启动项</a></li>
+        <li><a href="../package.json">构建与快捷命令</a>、<a href="../scripts/vps-db.mjs">迁移工具</a>、<a href="../src/jobs/tick.ts">任务预演</a></li>
+        <li><a href="../ops/backup/README.md">备份手册</a>、<a href="../ops/backup/football-backup-base.sh">完整备份</a>、<a href="../ops/backup/football-backup-wal.sh">连续日志与恢复标记</a></li>
+      </ul>
+      <p class="section-sub" style="margin-top:18px;margin-bottom:0;">本页由 <code>docs/DUAL_SERVER_CUTOVER_CHECKLIST__2026-12-18__v1.2.md</code> 可视化生成。勾选进度保存在当前浏览器本地，不会上传服务器。</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>上线审核与执行单 · v1.2</span>
+    <span>逐项打勾，未通过就暂停</span>
+  </footer>
+
+  <script>
+    (function () {
+      const checks = Array.from(document.querySelectorAll('input[data-check]'));
+      const total = checks.length;
+      const bar = document.getElementById('progressBar');
+      const text = document.getElementById('progressText');
+      const STORAGE_KEY = 'football-cutover-checklist-v1.2';
+
+      function load() {
+        try {
+          return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {};
+        } catch (e) {
+          return {};
+        }
+      }
+      function save(state) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+      }
+      function update() {
+        const done = checks.filter(function (c) { return c.checked; }).length;
+        const pct = total ? Math.round(done / total * 100) : 0;
+        bar.style.width = pct + '%';
+        text.textContent = '已完成 ' + done + ' / ' + total;
+        return { done, pct };
+      }
+
+      const initial = load();
+      checks.forEach(function (c) {
+        if (initial[c.id]) c.checked = true;
+        c.addEventListener('change', function () {
+          const state = load();
+          if (c.checked) state[c.id] = true; else delete state[c.id];
+          save(state);
+          update();
+        });
+      });
+      update();
+
+      document.getElementById('resetChecks').addEventListener('click', function () {
+        if (!confirm('确定清空所有已勾选进度吗？')) return;
+        checks.forEach(function (c) { c.checked = false; });
+        save({});
+        update();
+      });
+    })();
+  </script>
+</body>
+</html>

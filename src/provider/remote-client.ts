@@ -25,6 +25,7 @@ import {
   type CollectorNode,
   type CollectorProvider,
   type CollectorQuery,
+  type CollectorRateLimit,
   type CollectorRequest,
   type CollectorResponse,
 } from "../shared/collector-contract.js";
@@ -166,6 +167,30 @@ function validateBaseUrl(raw: string): string {
     throw new ProviderDataError("collector base URL must use https");
   }
   return raw.replace(/\/$/, "");
+}
+
+function parseCollectorResetAt(value: string | null | undefined): Date | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+/** MR-01：接收端只解析一次恢复时间，绝对时间优先，其次相对等待，最后默认 60 秒；已到期按当前可恢复。 */
+function resolveRemoteRateLimitResetAt(
+  rateLimit: CollectorRateLimit | null | undefined,
+  retryAfterMs: number | null | undefined,
+  receivedAt: Date,
+): Date {
+  let recoveryAt: Date;
+  const absolute = parseCollectorResetAt(rateLimit?.reset_at);
+  if (absolute !== null) {
+    recoveryAt = absolute;
+  } else if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)) {
+    recoveryAt = new Date(receivedAt.getTime() + Math.max(0, retryAfterMs));
+  } else {
+    recoveryAt = new Date(receivedAt.getTime() + 60_000);
+  }
+  return recoveryAt.getTime() < receivedAt.getTime() ? new Date(receivedAt.getTime()) : recoveryAt;
 }
 
 function defaultMappingVersion(): string {
@@ -1983,6 +2008,9 @@ export class RemoteCollectorClient {
           : execution === "none" && attemptCalls === 0
             ? "none"
             : execution === "none" ? "started" : execution;
+      const rateLimitRecoveryAt = detail?.code === "P_RATE_LIMIT"
+        ? resolveRemoteRateLimitResetAt(validResponse.rate_limit, detail.retry_after_ms ?? null, this.now())
+        : null;
       await observe({
         keyId: currentHandle?.keyId ?? segmentRequest.key_ref,
         handleId: currentHandle?.handleId ?? null,
@@ -1991,6 +2019,7 @@ export class RemoteCollectorClient {
         rateLimit: validResponse.rate_limit,
         errorCode: detail?.code ?? "N_INVALID_ENVELOPE",
         retryAfterMs: detail?.retry_after_ms ?? null,
+        ...(rateLimitRecoveryAt === null ? {} : { resetAt: rateLimitRecoveryAt.toISOString() }),
         execution,
         calls: attemptCalls === null ? null : totalCalls,
       });
@@ -2018,7 +2047,7 @@ export class RemoteCollectorClient {
       await settleCurrent(attemptFinalExecution, attemptCalls);
       if (detail?.code === "P_RATE_LIMIT") {
         const error = new ProviderQuotaExceededError(
-          detail.retry_after_ms === null ? null : new Date(this.now().getTime() + detail.retry_after_ms),
+          rateLimitRecoveryAt ?? new Date(this.now().getTime() + 60_000),
         );
         markEnd("P_RATE_LIMIT", false);
         await finishLedger(effectiveExecution, false, false, null);

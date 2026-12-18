@@ -24,6 +24,8 @@ export interface RemoteResponseObservation {
   rateLimit?: CollectorRateLimit | null;
   errorCode?: string | null;
   retryAfterMs?: number | null;
+  /** MR-01：P_RATE_LIMIT 解析出的绝对恢复时刻（UTC ISO 毫秒串），回调与抛错共用同一时刻。 */
+  resetAt?: string | null;
   execution: CollectorExecution;
   calls: number | null;
 }

@@ -264,8 +264,15 @@ export function usageBucketId(bucket: ProviderUsageBucket): string {
 export class ProviderBudget {
   private readonly sources = new Map<ProviderSourceId, ProviderSource>();
   private readonly blockedUntil = new Map<string, number>();
-  /** 余额与重置时间独立存储；只有上游明确给出余额时才写 count，缺失不推断为 0。 */
-  private readonly observedRemaining = new Map<string, { count: number | null; reset_at: number }>();
+  /**
+   * 余额与重置时间独立存储；只有上游明确给出余额时才写 count，缺失不推断为 0。
+   * resetKind 区分上游明确重置点与本地无头估算的 60 秒，避免估算时间覆盖明确点。
+   */
+  private readonly observedRemaining = new Map<string, {
+    count: number | null;
+    reset_at: number;
+    resetKind: "upstream" | "estimated";
+  }>();
   /** 派发时读到的 source:<id> updated_at。兼容未传 handleId 的调用方。 */
   private readonly sourceDispatchVersion = new Map<string, Date | null>();
   /** R4-14：每次尝试按 handleId 隔离来源状态版本，互不覆盖。 */
@@ -704,14 +711,14 @@ export class ProviderBudget {
     await this.store.reserve(dayBucket(source, now, leagueId), Number.MAX_SAFE_INTEGER, now);
   }
 
-  /** R7-02：统一入口，剩余余额可为 null（仅重置头），同窗口余额合并取最小并跨窗清空。 */
+  /** R7-02/R2-01：统一入口，剩余余额可为 null；无重置依据时记录为 estimated。 */
   observeRemoteQuota(sourceId: ProviderSourceId, remaining: number | null, resetAt: Date | null, now: Date, keyId?: string): void {
     const scope = keyId === undefined ? "source" : "key";
     this.observeRemoteQuotaSnapshot(sourceId, keyId ?? null, {
       remaining,
       reset_at: resetAt === null ? null : resetAt.toISOString(),
       scope,
-    }, now);
+    }, now, resetAt === null ? "estimated" : "upstream");
     const stateKey = providerStateKey(sourceId, keyId);
     const stored = this.observedRemaining.get(stateKey);
     this.log?.({
@@ -728,21 +735,47 @@ export class ProviderBudget {
     keyId: string | null,
     rateLimit: { remaining: number | null; reset_at: string | null; scope: string | null },
     now: Date,
+    resetKindOverride?: "upstream" | "estimated",
   ): void {
     if (rateLimit.remaining === null && rateLimit.reset_at === null) return;
     const stateKey = providerStateKey(sourceId, keyId ?? undefined);
     const previous = this.observedRemaining.get(stateKey);
     const validPrevious = previous !== undefined && now.getTime() < previous.reset_at ? previous : undefined;
-    const resetMs = rateLimit.reset_at !== null && Number.isFinite(Date.parse(rateLimit.reset_at))
+    const parsedResetMs = rateLimit.reset_at !== null && Number.isFinite(Date.parse(rateLimit.reset_at))
       ? Date.parse(rateLimit.reset_at)
-      : validPrevious?.reset_at ?? now.getTime() + 60_000;
-    // 只有 reset_at 时保留“余额未知”，不能凭空记成 0 并封禁来源；同窗口取最小已知余额，跨窗才接收新值。
+      : null;
+    // R2-01：以字段来源判定是否明确时间；补齐后的 ISO 不能自动视为上游明确值。
+    const incomingKind: "upstream" | "estimated" = parsedResetMs !== null && resetKindOverride !== "estimated"
+      ? "upstream"
+      : "estimated";
+    const incomingResetMs = parsedResetMs ?? now.getTime() + 60_000;
+    let resetMs: number;
+    let resetKind: "upstream" | "estimated";
+    if (validPrevious === undefined) {
+      resetMs = incomingResetMs;
+      resetKind = incomingKind;
+    } else if (incomingKind === "upstream") {
+      if (validPrevious.resetKind === "estimated") {
+        // 明确点直接替换本地估算点（允许更早）。
+        resetMs = incomingResetMs;
+        resetKind = "upstream";
+      } else {
+        // 同窗明确点不缩短已有更长冷却。
+        resetMs = Math.max(validPrevious.reset_at, incomingResetMs);
+        resetKind = "upstream";
+      }
+    } else {
+      // 新观测缺少明确时间：保留旧时间与旧来源，连续缺头不向后顺延估算点。
+      resetMs = validPrevious.reset_at;
+      resetKind = validPrevious.resetKind;
+    }
+    // 同一有效窗口继续取已知余额最小值；未知余额不得变成零，跨窗才接收新值。
     const count: number | null = rateLimit.remaining === null
       ? validPrevious?.count ?? null
       : validPrevious !== undefined && validPrevious.count !== null
         ? Math.min(validPrevious.count, rateLimit.remaining)
         : rateLimit.remaining;
-    this.observedRemaining.set(stateKey, { count, reset_at: resetMs });
+    this.observedRemaining.set(stateKey, { count, reset_at: resetMs, resetKind });
   }
 
   pauseSource(sourceId: ProviderSourceId, until: Date, providerCode: string | null, keyId?: string): void {

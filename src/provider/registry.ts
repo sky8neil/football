@@ -11,7 +11,7 @@ import { OpenFootAdapter } from "./openfoot-adapter.js";
 import { SportApiAdapter } from "./sportapi-adapter.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
 import type { ProviderResponseMetadata } from "./transport.js";
-import { FetchProviderHttpClient, parseProviderQuotaHeaders, parseResetHeader } from "./transport.js";
+import { FetchProviderHttpClient, parseProviderQuotaHeaders, parseProviderQuotaRemaining, parseResetHeader } from "./transport.js";
 import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob, type ProviderUsageBucket } from "./budget.js";
 import { quotaSettlementPlan } from "./collector-ledger.js";
 import { KeyPool, InMemoryProviderKeyStateStore, ProviderStatePersistenceError, type ProviderKeyStateStore } from "./key-pool.js";
@@ -101,7 +101,7 @@ class PooledProviderHttpClient implements ProviderHttpClient {
     return (await this.getJsonResponse(path, query, undefined, options)).data;
   }
 
-  private responseNow(): Date {
+  responseNow(): Date {
     if (this.hasCustomNow) return this.nowFn();
     if (this.context !== undefined && Math.abs(this.context.reservedAtWallMs - this.context.serverNow.getTime()) >= 5 * 60_000) {
       const elapsed = Math.max(0, Date.now() - this.context.reservedAtWallMs);
@@ -342,9 +342,12 @@ export class ProviderRegistry {
         adapter = new RemoteAdapter(options.remoteClient, source);
       } else {
         const transports = new Map<string, FetchProviderHttpClient>();
+        let pooledClient: PooledProviderHttpClient | undefined;
         for (const key of source.api_keys) {
           transports.set(key.key_id, new FetchProviderHttpClient({
             apiKey: key.api_key,
+            sourceId: source.source_id,
+            now: () => pooledClient?.responseNow() ?? this.nowOption?.() ?? new Date(),
             baseUrl: source.base_url,
             authHeaderName: source.auth.header,
             authScheme: source.auth.scheme,
@@ -368,6 +371,7 @@ export class ProviderRegistry {
           () => this.waitForSourceGap(source.source_id),
           options.now !== undefined,
         );
+        pooledClient = http;
         this.httpBySource.set(source.source_id, http);
         adapter = adapterForSource(source, http, this.log, (remaining, resetAt, now) => {
           this.budget?.observeRemoteQuota("of", remaining, resetAt, now);
@@ -1101,9 +1105,10 @@ export class ProviderRegistry {
               handleId?: string | null;
               status: number;
               success: boolean;
-              rateLimit?: { remaining: number | null; reset_at: string | null; scope: string | null } | null;
+              rateLimit?: { limit?: number | null; remaining: number | null; reset_at: string | null; scope: string | null } | null;
               errorCode?: string | null;
               retryAfterMs?: number | null;
+              resetAt?: string | null;
               execution: "none" | "started" | "complete" | "unknown";
               calls: number | null;
             }) => {
@@ -1138,9 +1143,21 @@ export class ProviderRegistry {
                 return;
               }
               if (code === "P_RATE_LIMIT") {
-                const resetAt = observation.retryAfterMs !== null && observation.retryAfterMs !== undefined
-                  ? new Date(observedAt.getTime() + observation.retryAfterMs)
-                  : new Date(observedAt.getTime() + 60_000);
+                const retryAfterMs = observation.retryAfterMs !== null && observation.retryAfterMs !== undefined
+                  ? Math.max(0, observation.retryAfterMs)
+                  : null;
+                const observationResetAt = observation.resetAt !== null && observation.resetAt !== undefined
+                  && Number.isFinite(Date.parse(observation.resetAt))
+                  ? new Date(Date.parse(observation.resetAt))
+                  : null;
+                const rawResetAt = parseResetAtString(observation.rateLimit?.reset_at ?? null);
+                const resolvedResetAt = observationResetAt
+                  ?? rawResetAt
+                  ?? (retryAfterMs !== null ? new Date(observedAt.getTime() + retryAfterMs) : new Date(observedAt.getTime() + 60_000));
+                // 已到期按当前可恢复处理。
+                const resetAt = resolvedResetAt.getTime() < observedAt.getTime()
+                  ? new Date(observedAt.getTime())
+                  : resolvedResetAt;
                 let persistErr: unknown = null;
                 if (keyId !== null && pool !== undefined) {
                   try {
@@ -1150,7 +1167,40 @@ export class ProviderRegistry {
                   }
                 }
                 const scope = observation.rateLimit?.scope ?? null;
-                if (scope === "account" || scope === "source") {
+                let zeroSourceQuota = false;
+                if (sourceId === "bsd") {
+                  const raw = observation.rateLimit ?? null;
+                  const trackerResetAt = parseResetAtString(raw?.reset_at ?? null);
+                  let effectiveRateLimit: { limit: number | null; remaining: number | null; reset_at: string | null; scope: string | null } | null = null;
+                  if (raw !== null || retryAfterMs !== null) {
+                    const hasExplicitReset = trackerResetAt !== null || retryAfterMs !== null;
+                    const effectiveResetAt = trackerResetAt ?? observationResetAt
+                      ?? (retryAfterMs !== null ? new Date(observedAt.getTime() + retryAfterMs) : null)
+                      ?? new Date(observedAt.getTime() + 60_000);
+                    const clampedResetAt = effectiveResetAt.getTime() < observedAt.getTime() ? new Date(observedAt.getTime()) : effectiveResetAt;
+                    // 仅 t 时余额保持未知；只有相对时间时补齐等价绝对时间并记录零余额。
+                    const onlyRelative = trackerResetAt === null && retryAfterMs !== null;
+                    effectiveRateLimit = {
+                      limit: raw?.limit ?? null,
+                      remaining: raw?.remaining !== undefined && raw?.remaining !== null
+                        ? raw.remaining
+                        : onlyRelative ? 0 : null,
+                      reset_at: clampedResetAt.toISOString(),
+                      scope: raw?.scope ?? null,
+                    };
+                    // R2-01：只有上游明确时间才标记 upstream；缺头补齐的 60 秒为 estimated。
+                    this.budget?.observeRemoteQuotaSnapshot(
+                      sourceId,
+                      keyId,
+                      effectiveRateLimit,
+                      observedAt,
+                      hasExplicitReset ? "upstream" : "estimated",
+                    );
+                    zeroSourceQuota = effectiveRateLimit.remaining !== null && effectiveRateLimit.remaining <= 0
+                      && effectiveRateLimit.reset_at !== null;
+                  }
+                }
+                if (scope === "account" || scope === "source" || zeroSourceQuota) {
                   try {
                     await this.budget?.blockSource(sourceId, resetAt, code, keyId ?? undefined, observedAt, handleId);
                   } catch (error) {
@@ -1359,7 +1409,25 @@ export class ProviderRegistry {
               : new Date(now.getTime() + Math.max(0, Date.now() - startedAt));
           const resetAt = quotaResetAt(sourceId, responseNow, error);
           const keyId = this.activeRequestContext.get(sourceId)?.key_id;
-          await this.budget?.blockSource(sourceId, resetAt, error.providerCode, keyId, responseNow);
+          if (sourceId === "bsd") {
+            const metadata = this.lastResponseMetadata.get(sourceId);
+            // R2-03：仅用本次响应余额判断零余额；重置时间一律使用异常携带的 receivedAt 结果。
+            const remaining = metadata === undefined ? null : parseProviderQuotaRemaining("bsd", metadata);
+            // R3-03：响应体或异常给出明确重置点且本次余额为 0 时，用 upstream 标记替换估算 60s 观测。
+            if (remaining !== null && remaining <= 0 && error.resetAt !== null) {
+              this.budget?.observeRemoteQuotaSnapshot(sourceId, null, {
+                remaining: 0,
+                reset_at: error.resetAt.toISOString(),
+                scope: "source",
+              }, responseNow, "upstream");
+            }
+            const zeroQuota = remaining !== null && remaining <= 0 && error.resetAt !== null;
+            if (zeroQuota || error.providerCode === "taster_exhausted") {
+              await this.budget?.blockSource(sourceId, resetAt, error.providerCode, keyId, responseNow);
+            }
+          } else {
+            await this.budget?.blockSource(sourceId, resetAt, error.providerCode, keyId, responseNow);
+          }
         }
         const status = providerErrorStatus(error);
         this.lastRequests.set(sourceId, this.requestInfo(sourceId, status, Date.now() - startedAt, now, error instanceof ProviderHttpError ? error.providerCode : undefined));
@@ -1576,6 +1644,12 @@ function quotaResetAt(sourceId: ProviderSourceId, now: Date, error: ProviderQuot
   }
   if (sourceId === "of") return monthStartAfter(now);
   return new Date(now.getTime() + 60_000);
+}
+
+function parseResetAtString(value: string | null | undefined): Date | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : null;
 }
 
 export function createProviderRegistry(

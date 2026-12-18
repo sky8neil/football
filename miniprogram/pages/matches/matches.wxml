@@ -70,7 +70,8 @@
     </view>
     <view wx:elif="{{state === 'error'}}" class="error"><text>{{errorMessage}}</text><button class="retry" bindtap="onRetry">重试</button></view>
     <scroll-view wx:elif="{{state === 'list'}}" class="feed" scroll-y scroll-with-animation scroll-into-view="{{scrollIntoView}}" bindtap="onFeedTap">
-    <view wx:for="{{items}}" wx:key="match_id" id="match-{{item.match_id}}" class="match {{item.cardClass}} {{item.uiState}}" data-match-id="{{item.match_id}}" bindtap="onCardTap">
+    <view wx:if="{{!listInteractive}}" class="results-loading-note">正在加载所选赛程</view>
+    <view wx:for="{{items}}" wx:key="match_id" id="match-{{item.match_id}}" class="match {{item.cardClass}} {{item.uiState}} {{listInteractive ? '' : 'is-inactive'}}" data-match-id="{{item.match_id}}" bindtap="onCardTap">
       <view class="match-top"><view class="kick"><text class="kick-time">{{item.timeText}}</text><text class="kick-meta">{{item.metaText}}</text></view><text wx:if="{{item.showCrowdLink}}" class="crowd-link" data-match-id="{{item.match_id}}" catchtap="onCardTap">{{item.crowdLinkText}}</text><view class="state {{item.stateClass}}">{{item.stateText}}</view></view>
       <view class="faceoff">
         <view class="team"><view wx:if="{{item.homeIsPlaceholder}}" class="crest crest-monogram">{{item.homeMonogram}}</view><image wx:else class="crest" src="{{item.homeLogo}}" mode="aspectFit"></image><view class="team-copy"><text class="team-name">{{item.homeNameZh}}</text><text class="team-role">主队</text></view></view>
@@ -79,9 +80,9 @@
       </view>
       <view wx:if="{{item.scoreLine}}" class="score-line">{{item.scoreLine}}</view>
       <view wx:if="{{item.freshnessText}}" class="freshness-hint">{{item.freshnessText}}</view>
-      <view class="foot"><text class="pred">{{item.predText}}</text><button wx:if="{{item.showPredict && !item.editorVisible}}" class="cta" data-match-id="{{item.match_id}}" catchtap="onPredictTap">去预测 <text>→</text></button><button wx:elif="{{item.showPredict && item.editorVisible}}" class="cta-collapse" data-match-id="{{item.match_id}}" catchtap="onCollapseTap" disabled="{{item.uiState === 'submitting'}}">收起 <text>↑</text></button><view wx:elif="{{item.chipText}}" class="chip {{item.chipClass}}">{{item.chipText}}</view></view>
+      <view class="foot"><text class="pred">{{item.predText}}</text><button wx:if="{{item.showPredict && !item.editorVisible}}" class="cta" data-match-id="{{item.match_id}}" catchtap="onPredictTap" disabled="{{!listInteractive || item.isProvisional}}">去预测 <text>→</text></button><button wx:elif="{{item.showPredict && item.editorVisible}}" class="cta-collapse" data-match-id="{{item.match_id}}" catchtap="onCollapseTap" disabled="{{!listInteractive || item.isProvisional || item.uiState === 'submitting'}}">收起 <text>↑</text></button><view wx:elif="{{item.chipText}}" class="chip {{item.chipClass}}">{{item.chipText}}</view></view>
 
-      <view wx:if="{{item.editorVisible}}" class="pred-wrap" catchtap="stopCardTap">
+      <view wx:if="{{listInteractive && !item.isProvisional && item.editorVisible}}" class="pred-wrap" catchtap="stopCardTap">
         <view class="pred-area">
           <view class="pred-body">
             <view wx:if="{{item.uiState !== 'submitted_locked'}}" class="pred-editor">
@@ -91,15 +92,15 @@
             </view>
             <view wx:if="{{item.uiState !== 'submitted_locked'}}" class="derived">即时判定 <text>{{item.derivedResult}}</text></view>
             <view wx:if="{{item.uiState !== 'submitted_locked'}}" class="pred-hint">赛果命中 +3 · 精确比分 +12</view>
-            <view wx:if="{{item.uiState !== 'submitted_locked'}}" class="pred-actions"><button class="submit-btn" catchtap="onSubmitTap" data-match-id="{{item.match_id}}" loading="{{item.uiState === 'submitting'}}" disabled="{{item.uiState === 'submitting'}}">{{item.uiState === 'submitting' ? '提交中…' : '提交预测'}}</button><text class="submit-note">提交后无法修改</text></view>
+            <view wx:if="{{item.uiState !== 'submitted_locked'}}" class="pred-actions"><button class="submit-btn" catchtap="onSubmitTap" data-match-id="{{item.match_id}}" loading="{{item.uiState === 'submitting'}}" disabled="{{!listInteractive || item.isProvisional || item.uiState === 'submitting'}}">{{item.uiState === 'submitting' ? '提交中…' : '提交预测'}}</button><text class="submit-note">提交后无法修改</text></view>
             <view wx:if="{{item.uiState !== 'submitted_locked' && item.submitError}}" class="submit-err">{{item.submitError}}</view>
             <view wx:if="{{item.uiState === 'submitted_locked'}}" class="pred-success">✓ 预测已提交</view>
           </view>
         </view>
       </view>
     </view>
-    <view wx:if="{{errorMessage}}" class="more-error"><text>{{errorMessage}}</text><button wx:if="{{hasMore}}" class="more" bindtap="onMore" disabled="{{loadingMore}}">重试</button></view>
-    <button wx:elif="{{hasMore}}" class="more" bindtap="onMore" disabled="{{loadingMore}}">{{loadingMore ? '加载中…' : '更多'}}</button>
+    <view wx:if="{{errorMessage}}" class="more-error"><text>{{errorMessage}}</text><button wx:if="{{hasMore}}" class="more" bindtap="onMore" disabled="{{loadingMore || refreshing || !listInteractive}}">重试</button></view>
+    <button wx:elif="{{hasMore}}" class="more" bindtap="onMore" disabled="{{loadingMore || refreshing || !listInteractive}}">{{loadingMore ? '加载中…' : '更多'}}</button>
     </scroll-view>
   </view>
 </view>

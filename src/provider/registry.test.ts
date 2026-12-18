@@ -7,7 +7,7 @@ import { InMemoryProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore } from "./league-state.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
-import { ProviderHttpError } from "./http.js";
+import { ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
 import { RemoteCollectorClient } from "./remote-client.js";
 import { loadProviderSources as loadProviderSourcesBase, type ProviderSourcesConfig } from "./sources.js";
 
@@ -1487,14 +1487,221 @@ describe("[R7-02] 本地直连 BSD 纯重置头不误封禁并记录窗口", () 
       serverNow: now,
     });
     const observed = (budget as unknown as {
-      observedRemaining: Map<string, { count: number | null; reset_at: number }>;
+      observedRemaining: Map<string, { count: number | null; reset_at: number; resetKind: string }>;
     }).observedRemaining.get("bsd");
-    expect(observed).toEqual({
+    expect(observed).toMatchObject({
       count: null,
       reset_at: now.getTime() + 120_000,
+      resetKind: "upstream",
     });
     await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, now, "bsd#1", undefined, 10))
       .resolves.toMatchObject({ units: 10 });
+  });
+});
+
+describe("[R2-03] 本地 BSD 429 冷却使用接收时刻", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function harness(responseFactory: (nowState: { ms: number }) => Response) {
+    const nowState = { ms: new Date("2026-12-17T08:00:00.000Z").getTime() };
+    let upstreamCalls = 0;
+    const fetchImpl = vi.fn(async () => {
+      upstreamCalls += 1;
+      if (upstreamCalls === 1) return responseFactory(nowState);
+      return new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json", RateLimit: "30;r=10;t=120" },
+      });
+    });
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const keyStateStore = new InMemoryProviderKeyStateStore();
+    const blockSpy = vi.spyOn(budget, "blockSource");
+    const registry = new ProviderRegistry({
+      config,
+      budget,
+      keyStateStore,
+      fetchImpl,
+      now: () => new Date(nowState.ms),
+      minimumGapMs: 0,
+    });
+    const query = (serverNow: Date) => ({
+      leagueId: "169",
+      season: "2026",
+      dateFrom: "2026-12-17",
+      dateTo: "2026-12-17",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow,
+    });
+    return {
+      nowState,
+      budget,
+      keyStateStore,
+      blockSpy,
+      registry,
+      query,
+      upstreamCalls: () => upstreamCalls,
+    };
+  }
+
+  function rateLimit429(nowState: { ms: number }, header: string, advanceMs: number): Response {
+    const base = new Response(JSON.stringify({}), {
+      status: 429,
+      headers: { "content-type": "application/json", RateLimit: header },
+    });
+    const originalClone = base.clone.bind(base);
+    (base as unknown as { clone: () => Response }).clone = () => {
+      nowState.ms += advanceMs;
+      return originalClone();
+    };
+    return base;
+  }
+
+  it("[R2-03] 体内耗时 2 秒不改写异常/Key/来源恢复点，T+9.999 不外呼、T+10 可派发", async () => {
+    const h = harness((nowState) => rateLimit429(nowState, "30;r=0;t=10", 2_000));
+    const start = h.nowState.ms;
+    const expected = new Date(start + 10_000);
+    const error = await h.registry.asClient().getFixtures(h.query(new Date(start))).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((error as ProviderQuotaExceededError).resetAt).toEqual(expected);
+    expect((await h.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(expected);
+    expect(h.blockSpy).toHaveBeenCalled();
+    const call = h.blockSpy.mock.calls[0]!;
+    expect(call[1]).toEqual(expected);
+    expect(call[4]).toEqual(new Date(start + 2_000));
+    expect(h.upstreamCalls()).toBe(1);
+
+    h.nowState.ms = expected.getTime() - 1;
+    await expect(h.registry.asClient().getFixtures(h.query(new Date(h.nowState.ms))))
+      .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+    expect(h.upstreamCalls()).toBe(1);
+
+    h.nowState.ms = expected.getTime();
+    await expect(h.registry.asClient().getFixtures(h.query(new Date(h.nowState.ms)))).resolves.toEqual([]);
+    expect(h.upstreamCalls()).toBe(2);
+  });
+
+  it("[R2-03] 体内耗时超过 10 秒不追加等待；t=0 立即恢复", async () => {
+    const slow = harness((nowState) => rateLimit429(nowState, "30;r=0;t=10", 12_000));
+    const start = slow.nowState.ms;
+    const expected = new Date(start + 10_000);
+    const slowError = await slow.registry.asClient().getFixtures(slow.query(new Date(start))).catch((caught: unknown) => caught);
+    expect((slowError as ProviderQuotaExceededError).resetAt).toEqual(expected);
+    expect((await slow.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(expected);
+    expect(slow.blockSpy.mock.calls[0]?.[1]).toEqual(expected);
+    expect(slow.blockSpy.mock.calls[0]?.[4]).toEqual(new Date(start + 12_000));
+    await expect(slow.registry.asClient().getFixtures(slow.query(new Date(slow.nowState.ms)))).resolves.toEqual([]);
+    expect(slow.upstreamCalls()).toBe(2);
+
+    const zero = harness((nowState) => rateLimit429(nowState, "30;r=0;t=0", 1_000));
+    const zeroStart = zero.nowState.ms;
+    const zeroError = await zero.registry.asClient().getFixtures(zero.query(new Date(zeroStart))).catch((caught: unknown) => caught);
+    expect((zeroError as ProviderQuotaExceededError).resetAt).toEqual(new Date(zeroStart));
+    expect((await zero.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(new Date(zeroStart));
+    expect(zero.blockSpy.mock.calls[0]?.[1]).toEqual(new Date(zeroStart));
+    expect(zero.budget.readRemoteQuota("bsd", undefined, new Date(zeroStart))).toEqual({ remaining: null, reset_at: null });
+    await expect(zero.registry.asClient().getFixtures(zero.query(new Date(zero.nowState.ms)))).resolves.toEqual([]);
+    expect(zero.upstreamCalls()).toBe(2);
+  });
+
+  it("[R2-03] 仅 t 无 r 只冷却命中 Key；无头 taster_exhausted 走 UTC 午夜", async () => {
+    const onlyT = harness((nowState) => rateLimit429(nowState, "30;t=10", 2_000));
+    const onlyTStart = onlyT.nowState.ms;
+    const onlyTExpected = new Date(onlyTStart + 10_000);
+    await expect(onlyT.registry.asClient().getFixtures(onlyT.query(new Date(onlyTStart))))
+      .rejects.toBeInstanceOf(ProviderQuotaExceededError);
+    expect(onlyT.blockSpy).not.toHaveBeenCalled();
+    expect((await onlyT.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(onlyTExpected);
+    expect(onlyT.budget.readRemoteQuota("bsd", undefined, new Date(onlyTStart + 2_000))).toEqual({
+      remaining: null,
+      reset_at: onlyTExpected.toISOString(),
+    });
+    const onlyTPlan = await onlyT.budget.remoteReservationPlan(
+      "bsd",
+      SyncJobType.FutureSchedule,
+      new Date(onlyTStart + 2_000),
+      "bsd#1",
+      undefined,
+      10,
+    );
+    expect(onlyTPlan.units).toBeGreaterThan(0);
+
+    const taster = harness((nowState) => {
+      const base = new Response(JSON.stringify({ code: "taster_exhausted" }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+      const originalClone = base.clone.bind(base);
+      (base as unknown as { clone: () => Response }).clone = () => {
+        nowState.ms += 2_000;
+        return originalClone();
+      };
+      return base;
+    });
+    const tasterStart = new Date(taster.nowState.ms);
+    const midnight = new Date("2026-12-18T00:00:00.000Z");
+    const tasterError = await taster.registry.asClient().getFixtures(taster.query(tasterStart)).catch((caught: unknown) => caught);
+    expect(tasterError).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((tasterError as ProviderQuotaExceededError).providerCode).toBe("taster_exhausted");
+    expect((await taster.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(midnight);
+    expect(taster.blockSpy).toHaveBeenCalled();
+    expect(taster.blockSpy.mock.calls[0]?.[1]).toEqual(midnight);
+    expect(taster.blockSpy.mock.calls[0]?.[4]).toEqual(new Date(tasterStart.getTime() + 2_000));
+    await expect(taster.budget.remoteReservationPlan(
+      "bsd",
+      SyncJobType.FutureSchedule,
+      new Date(tasterStart.getTime() + 2_000),
+      "bsd#1",
+      undefined,
+      10,
+    )).resolves.toMatchObject({ units: 0, reason: "provider_cooldown", retry_at: midnight });
+  });
+
+  it("[R2-03] 已有更长冷却不被 t=10 缩短", async () => {
+    const startMs = new Date("2026-12-17T08:00:00.000Z").getTime();
+    const startAt = new Date(startMs);
+    const longer = new Date(startMs + 180_000);
+    const expectedReset = new Date(startMs + 10_000);
+    let storeRef: InMemoryProviderKeyStateStore | null = null;
+    let budgetRef: ProviderBudget | null = null;
+    const h = harness((nowState) => {
+      const base = new Response(JSON.stringify({}), {
+        status: 429,
+        headers: { "content-type": "application/json", RateLimit: "30;r=0;t=10" },
+      });
+      const originalClone = base.clone.bind(base);
+      (base as unknown as { clone: () => Response }).clone = () => {
+        nowState.ms += 2_000;
+        storeRef!.save({
+          key_id: "bsd#1",
+          status: "cooldown",
+          cooldown_until: longer,
+          network_errors: 0,
+          last_error_code: "429",
+          updated_at: startAt,
+        });
+        budgetRef!.pauseSource("bsd", longer, "existing_cooldown");
+        return originalClone();
+      };
+      return base;
+    });
+    storeRef = h.keyStateStore;
+    budgetRef = h.budget;
+    const error = await h.registry.asClient().getFixtures(h.query(startAt)).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((await h.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(longer);
+    expect(h.blockSpy.mock.calls[0]?.[1]).toEqual(expectedReset);
+    await expect(h.budget.remoteReservationPlan(
+      "bsd",
+      SyncJobType.FutureSchedule,
+      expectedReset,
+      "bsd#1",
+      undefined,
+      10,
+    )).resolves.toMatchObject({ units: 0, reason: "provider_cooldown", retry_at: longer });
   });
 });
 
@@ -1776,5 +1983,90 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
     await expect(registry.fetchTeamsFromSource("of", "premier_league", "2026_2027", now)).resolves.toEqual([]);
     await expect(registry.fetchTeamsFromSource("bsd", "unknown_league", "2026_2027", now)).resolves.toEqual([]);
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("[R3-03] 本地 BSD 响应体明确等待时间替换预算估算值，T+10s 恢复外呼", async () => {
+    const makeHarness = (responseFactory: (nowState: { ms: number }) => Response) => {
+      const config = loadProviderSources({
+        FOOTBALL_PROVIDER_SOURCES: "bsd",
+        FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+      });
+      const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+      const keyStateStore = new InMemoryProviderKeyStateStore();
+      const nowState = { ms: new Date("2026-12-17T08:00:00.000Z").getTime() };
+      let calls = 0;
+      const fetchImpl: typeof fetch = async () => {
+        calls += 1;
+        if (calls === 1) return responseFactory(nowState);
+        return new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      const registry = new ProviderRegistry({
+        config,
+        budget,
+        keyStateStore,
+        fetchImpl,
+        now: () => new Date(nowState.ms),
+        minimumGapMs: 0,
+      });
+      const q = (serverNow: Date) => ({
+        leagueId: "39",
+        season: "2026",
+        dateFrom: "2026-12-17",
+        dateTo: "2026-12-17",
+        jobType: SyncJobType.FutureSchedule,
+        serverNow,
+      });
+      return { registry, budget, keyStateStore, nowState, q, calls: () => calls };
+    };
+
+    const h = makeHarness((nowState) => {
+      const base = new Response(JSON.stringify({ message: "wait 10 seconds" }), {
+        status: 429,
+        headers: { "content-type": "application/json", RateLimit: "30;r=0" },
+      });
+      const origClone = base.clone.bind(base);
+      (base as unknown as { clone: () => Response }).clone = () => {
+        nowState.ms += 2_000;
+        return origClone();
+      };
+      return base;
+    });
+    const t0 = h.nowState.ms;
+    const expected = new Date(t0 + 10_000);
+    const err = await h.registry.asClient().getFixtures(h.q(new Date(t0))).catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((err as ProviderQuotaExceededError).resetAt).toEqual(expected);
+    expect(h.budget.readRemoteQuota("bsd", undefined, new Date(t0 + 2_000))).toEqual({
+      remaining: 0,
+      reset_at: expected.toISOString(),
+    });
+    expect((await h.keyStateStore.get("bsd#1"))?.cooldown_until).toEqual(expected);
+
+    h.nowState.ms = t0 + 9_999;
+    await expect(h.registry.asClient().getFixtures(h.q(new Date(h.nowState.ms))))
+      .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
+    expect(h.calls()).toBe(1);
+
+    h.nowState.ms = t0 + 10_000;
+    expect(h.budget.readRemoteQuota("bsd", undefined, new Date(h.nowState.ms))).toEqual({
+      remaining: null,
+      reset_at: null,
+    });
+    await expect(h.registry.asClient().getFixtures(h.q(new Date(h.nowState.ms)))).resolves.toEqual([]);
+    expect(h.calls()).toBe(2);
+
+    // 已有 T+180s 长冷却时不缩短
+    const hLong = makeHarness(() => new Response(JSON.stringify({ message: "wait 10 seconds" }), {
+      status: 429,
+      headers: { "content-type": "application/json", RateLimit: "30;r=0" },
+    }));
+    const tLong = hLong.nowState.ms;
+    const longUntil = new Date(tLong + 180_000);
+    await hLong.budget.blockSource("bsd", longUntil, "429", "bsd#1", new Date(tLong));
+    await expect(hLong.registry.asClient().getFixtures(hLong.q(new Date(tLong))))
+      .rejects.toBeInstanceOf(ProviderBudgetDeferredError);
   });
 });

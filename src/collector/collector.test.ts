@@ -56,6 +56,21 @@ function request(overrides: Partial<CollectorRequest> = {}): CollectorRequest {
   };
 }
 
+function bsdRequest(overrides: Partial<CollectorRequest> = {}): CollectorRequest {
+  return request({
+    provider: "bsd",
+    key_ref: "bsd#1",
+    job: "fixtures",
+    query: {
+      league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" },
+      mode: "range",
+      from: "2026-12-15",
+      to: "2026-12-15",
+    },
+    ...overrides,
+  });
+}
+
 describe("CollectorService", () => {
   it("returns a validated 200 envelope, counts calls and filters search results", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ matches: [fixture("2026-12-15")] }), {
@@ -120,6 +135,70 @@ describe("CollectorService", () => {
     expect(mismatch.status).toBe(503);
     expect(mismatch.response.error?.code).toBe("COLLECTOR_CONFIG_ERROR");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("MR-01 BSD 上游 429 映射 HTTP 502/P_RATE_LIMIT 并带同一绝对重置时间", async () => {
+    const start = new Date("2026-12-17T08:00:00.000Z");
+    const service = new CollectorService(loadCollectorConfig({
+      NODE_ID: "B",
+      COLLECTOR_AUTH_TOKEN: "secret-token",
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "real-bsd-key",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+    }), {
+      now: () => start,
+      fetchImpl: (async () => new Response(JSON.stringify({}), {
+        status: 429,
+        headers: { "content-type": "application/json", RateLimit: "30;r=0;t=120" },
+      })) as unknown as typeof fetch,
+    });
+    const result = await service.handle("/internal/v1/fixtures", bsdRequest());
+    expect(result.status).toBe(502);
+    expect(result.response).toMatchObject({
+      ok: false,
+      error: { code: "P_RATE_LIMIT", upstream_status: 429, retry_after_ms: 120_000 },
+      rate_limit: {
+        remaining: 0,
+        reset_at: new Date(start.getTime() + 120_000).toISOString(),
+      },
+    });
+  });
+
+  it("MR-01 Collector 处理耗时 2 秒时 t=10 返回剩余 8000ms 且 tracker 仍指向 T+10s", async () => {
+    const start = new Date("2026-12-17T08:00:00.000Z");
+    let nowMs = start.getTime();
+    const service = new CollectorService(loadCollectorConfig({
+      NODE_ID: "B",
+      COLLECTOR_AUTH_TOKEN: "secret-token",
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "real-bsd-key",
+      FOOTBALL_SYNC_LEAGUES: "premier_league",
+      FOOTBALL_SYNC_PROFILE: "test",
+    }), {
+      now: () => new Date(nowMs),
+      fetchImpl: (async () => {
+        const base = new Response(JSON.stringify({}), {
+          status: 429,
+          headers: { "content-type": "application/json", RateLimit: "30;r=0;t=10" },
+        });
+        const originalClone = base.clone.bind(base);
+        (base as unknown as { clone: () => Response }).clone = () => {
+          nowMs += 2_000;
+          return originalClone();
+        };
+        return base;
+      }) as unknown as typeof fetch,
+    });
+    const result = await service.handle("/internal/v1/fixtures", bsdRequest());
+    expect(result.status).toBe(502);
+    expect(result.response).toMatchObject({
+      error: { code: "P_RATE_LIMIT", upstream_status: 429, retry_after_ms: 8_000 },
+      rate_limit: {
+        remaining: 0,
+        reset_at: new Date(start.getTime() + 10_000).toISOString(),
+      },
+    });
   });
 
   it("reports readyz and status without leaking raw keys", () => {

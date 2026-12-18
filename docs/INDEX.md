@@ -4,6 +4,9 @@
 
 ## 需求与业务规范
 
+- [国内业务与海外双采集节点部署需求](DOUBLE_SERVER_DEPLOYMENT_REQUIREMENTS.md) · 方案二及 12 项业务决定
+- [双采集节点开发与验收规范](DUAL_COLLECTOR_DEV_PLAN__v1.0.md) · 接口、迁移、故障演练与回滚
+
 - [MINIPROGRAM_UX_REQUIREMENTS__v1.0.md](MINIPROGRAM_UX_REQUIREMENTS__v1.0.md)：2026-11-17 小程序截图与测试报告整改需求，含 112 支球队两站一致中文定名、验收条件和暂缓范围。
 - [MINIPROGRAM_UX_DEV_PLAN__v1.0.md](MINIPROGRAM_UX_DEV_PLAN__v1.0.md)：对应逐项开发方案、调用链核查、测试矩阵与实施边界。
 - [TEAM_NAME_EVIDENCE__v1.0.md](TEAM_NAME_EVIDENCE__v1.0.md)：112 支球队中文定名的取证记录，含证据网站、URL、页面标题与查询日期。
@@ -21,6 +24,7 @@
 
 ## 开发计划
 
+- [main 合并后功能回归修复开发计划 v1.0](MAIN_POST_MERGE_FIX_DEV_PLAN__2026-12-17__v1.0.md) · 2026-12-17，基于 `5942bdb`，第六轮待修复任务为跨日期重试丢失比分、从空赛程切回时漏补查（R6-01、R6-02）。
 - `DEVELOPMENT_PLAN.md`：当前开发阶段和已完成/未完成状态。
 - `DEVELOPMENT_PLAN_ABC__v1.0.md`：A/B/C 阶段计划。
 - `DEV_PLAN_SEC49__v1.0.md`、`DEV_PLAN_SEC49_FIX__v1.0.md`：第 49 节冻结决策实施与修复计划。

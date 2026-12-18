@@ -103,6 +103,7 @@ export interface CountingHttpClientOptions {
   tracker: RateLimitTracker;
   upstreamTimeoutMs: number;
   fetchImpl?: typeof fetch;
+  now?: () => Date;
   log?: (entry: Record<string, unknown>) => void;
   signal?: AbortSignal;
 }
@@ -142,6 +143,8 @@ export class CountingProviderHttpClient implements ProviderHttpClient {
     };
     this.inner = new FetchProviderHttpClient({
       apiKey: options.apiKey,
+      sourceId: options.source.source_id,
+      ...(options.now === undefined ? {} : { now: options.now }),
       baseUrl: options.source.base_url,
       authHeaderName: options.source.auth.header,
       authScheme: options.source.auth.scheme,

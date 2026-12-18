@@ -608,6 +608,7 @@ export class CollectorService {
         tracker,
         upstreamTimeoutMs: Math.min(this.config.upstreamTimeoutMs, request.budget_ms),
         fetchImpl: this.fetchImpl,
+        now: () => this.now(),
         log: this.log,
         ...(signal === undefined ? {} : { signal }),
       });
@@ -764,13 +765,31 @@ export class CollectorService {
       });
       return { status: result.complete ? 200 : 206, response };
     } catch (error) {
-      let mapped = mapError(error, this.now());
+      const errorAt = this.now();
+      let mapped = mapError(error, errorAt);
       if (error instanceof CollectorCallLimitError && gate.calls > 0) {
         mapped = { code: "COLLECTOR_TIMEOUT", stage: "budget", upstreamStatus: null, retryAfterMs: null, httpStatus: 504 };
       }
+      let rateLimit = tracker.snapshot();
+      if (error instanceof ProviderQuotaExceededError && error.resetAt !== null) {
+        const resetIso = error.resetAt.toISOString();
+        const isTasterExhausted = request.provider === "bsd" && error.providerCode === "taster_exhausted";
+        if (isTasterExhausted) {
+          rateLimit = {
+            limit: rateLimit?.limit ?? null,
+            remaining: 0,
+            reset_at: resetIso,
+            scope: "source",
+          };
+        } else {
+          rateLimit = rateLimit === null
+            ? { limit: null, remaining: null, reset_at: resetIso, scope: "key" }
+            : { ...rateLimit, reset_at: resetIso };
+        }
+      }
       const statusEntryNow = this.providerStatus.get(statusKey);
       if (statusEntryNow !== undefined) {
-        statusEntryNow.last_error = { code: mapped.code, at: isoNow(this.now()) };
+        statusEntryNow.last_error = { code: mapped.code, at: isoNow(errorAt) };
       }
       this.log({
         event: "collector_request",
@@ -780,7 +799,7 @@ export class CollectorService {
         provider: request.provider,
         job: request.job,
         status: mapped.httpStatus,
-        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
+        elapsed_ms: Math.max(0, errorAt.getTime() - startedAt),
         calls: gate.calls,
         error_code: mapped.code,
         stage: mapped.stage,
@@ -791,13 +810,13 @@ export class CollectorService {
           ? (gate.calls > 0 ? "started" : "none")
           : (gate.calls > 0 ? "unknown" : "none"),
         calls: gate.calls > 0 ? gate.calls : 0,
-        elapsed_ms: Math.max(0, this.now().getTime() - startedAt),
-        upstream_ms: Math.max(0, this.now().getTime() - startedAt),
+        elapsed_ms: Math.max(0, errorAt.getTime() - startedAt),
+        upstream_ms: Math.max(0, errorAt.getTime() - startedAt),
         complete: false,
         data: null,
         error: errorDetail(mapped.code, mapped.stage, mapped.upstreamStatus, mapped.retryAfterMs),
         next_cursor: null,
-        rate_limit: tracker.snapshot(),
+        rate_limit: rateLimit,
         cache_status: mapped.code === "CACHE_MISS" ? "miss" : null,
       });
       void statusEntry;

@@ -9,6 +9,7 @@ import { buildCollectorRequest, ProviderErrorFromTransport, RemoteAdapter, Remot
 import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
 import { ProviderStatePersistenceError } from "./key-pool.js";
 import { ProviderBudgetDeferredError } from "./budget.js";
+import { ProviderQuotaExceededError } from "./http.js";
 import { COLLECTOR_PROTOCOL_VERSION, isUuidV4, type CollectorRequest, type CollectorResponse } from "../shared/collector-contract.js";
 
 function responseFor(req: CollectorRequest, overrides: Partial<CollectorResponse> = {}): CollectorResponse {
@@ -84,6 +85,87 @@ describe("RemoteCollectorClient", () => {
     expect(before).toHaveBeenCalledTimes(1);
     expect(seen).toEqual([1]);
     expect(fetchMock.mock.calls[0]?.[0]).toContain("/internal/v1/live");
+  });
+
+  it("MR-01 P_RATE_LIMIT 只解析一次恢复时间：绝对优先、相对兜底、默认 60 秒、0 有效、到期按当前", async () => {
+    const base = new Date("2026-12-17T08:00:00.000Z");
+    const receiveAt = new Date(base.getTime() + 3_000);
+    const request = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "season" },
+    });
+    const parseError = async (input: {
+      rateLimit: CollectorResponse["rate_limit"];
+      retryAfterMs: number | null;
+      advanceOnObserveMs?: number;
+    }) => {
+      let nowMs = receiveAt.getTime();
+      const observations: Array<{ resetAt?: string | null | undefined; retryAfterMs?: number | null | undefined }> = [];
+      const client = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+        now: () => new Date(nowMs),
+        fetchImpl: (async (_u: string, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as CollectorRequest;
+          return new Response(JSON.stringify(responseFor(body, {
+            ok: false,
+            execution: "none",
+            calls: 0,
+            complete: false,
+            data: null,
+            error: { code: "P_RATE_LIMIT", stage: "upstream", upstream_status: 429, retry_after_ms: input.retryAfterMs },
+            next_cursor: null,
+            rate_limit: input.rateLimit,
+            cache_status: null,
+          })), { status: 502 });
+        }) as unknown as typeof fetch,
+      });
+      const error = await client.collect("B", "/internal/v1/fixtures", request, 25_000, {
+        onRemoteResponse: (observation) => {
+          observations.push({ resetAt: observation.resetAt, retryAfterMs: observation.retryAfterMs });
+          if (input.advanceOnObserveMs !== undefined) nowMs += input.advanceOnObserveMs;
+        },
+      }).catch((caught: unknown) => caught);
+      return { error: error as ProviderQuotaExceededError, observation: observations[0], now: new Date(nowMs) };
+    };
+
+    const absolute = new Date(receiveAt.getTime() + 7_000);
+    const absResult = await parseError({
+      rateLimit: { limit: null, remaining: 0, reset_at: absolute.toISOString(), scope: "key" },
+      retryAfterMs: 8_000,
+      advanceOnObserveMs: 5_000,
+    });
+    expect(absResult.error).toBeInstanceOf(ProviderQuotaExceededError);
+    expect(absResult.error.resetAt?.toISOString()).toBe(absolute.toISOString());
+    expect(absResult.observation?.resetAt).toBe(absolute.toISOString());
+
+    const oldNode = await parseError({
+      rateLimit: { limit: null, remaining: 0, reset_at: absolute.toISOString(), scope: "key" },
+      retryAfterMs: null,
+    });
+    expect(oldNode.error.resetAt?.toISOString()).toBe(absolute.toISOString());
+
+    const relative = await parseError({
+      rateLimit: null,
+      retryAfterMs: 15_000,
+      advanceOnObserveMs: 4_000,
+    });
+    expect(relative.error.resetAt?.toISOString()).toBe(new Date(receiveAt.getTime() + 15_000).toISOString());
+    expect(relative.observation?.resetAt).toBe(new Date(receiveAt.getTime() + 15_000).toISOString());
+
+    const fallback = await parseError({ rateLimit: null, retryAfterMs: null });
+    expect(fallback.error.resetAt?.toISOString()).toBe(new Date(receiveAt.getTime() + 60_000).toISOString());
+
+    const zero = await parseError({ rateLimit: null, retryAfterMs: 0 });
+    expect(zero.error.resetAt?.toISOString()).toBe(receiveAt.toISOString());
+
+    const expired = await parseError({
+      rateLimit: { limit: null, remaining: 0, reset_at: new Date(receiveAt.getTime() - 5_000).toISOString(), scope: "key" },
+      retryAfterMs: null,
+    });
+    expect(expired.error.resetAt?.toISOString()).toBe(receiveAt.toISOString());
   });
 
   it("sends page 2 through CollectorService.handle with a new wire attempt id", async () => {

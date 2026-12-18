@@ -207,6 +207,66 @@ describe("FetchProviderHttpClient", () => {
     expect(err).toMatchObject({ status: 429, providerCode: "taster_exhausted" });
   });
 
+  it("MR-01 BSD 429 组合头 r=0/t=120 写入 resetAt，响应体读取耗时不计入", async () => {
+    const receivedAt = new Date("2026-12-17T08:00:00.000Z");
+    let nowMs = receivedAt.getTime();
+    const fetchImpl: typeof fetch = async () => {
+      const base = new Response(JSON.stringify({}), {
+        status: 429,
+        headers: { "content-type": "application/json", RateLimit: "30;r=0;t=120" },
+      });
+      const originalClone = base.clone.bind(base);
+      (base as unknown as { clone: () => Response }).clone = () => {
+        nowMs += 2_000;
+        return originalClone();
+      };
+      return base;
+    };
+    const client = new FetchProviderHttpClient({
+      apiKey: TEST_API_KEY,
+      sourceId: "bsd",
+      now: () => new Date(nowMs),
+      fetchImpl,
+      sleepImpl: async () => {},
+    });
+    const err = await client.getJson("fixtures", {}).catch((caught: unknown) => caught);
+    expect(err).toBeInstanceOf(ProviderQuotaExceededError);
+    expect((err as ProviderQuotaExceededError).resetAt?.toISOString()).toBe(new Date(receivedAt.getTime() + 120_000).toISOString());
+  });
+
+  it("MR-01 BSD 组合头缺 t 时回退独立重置头；body wait 从接收时刻计算", async () => {
+    const receivedAt = new Date("2026-12-17T08:00:00.000Z");
+    const fallbackFetch: typeof fetch = async () => new Response(JSON.stringify({}), {
+      status: 429,
+      headers: { "content-type": "application/json", RateLimit: "30;r=0", "x-ratelimit-reset": "90" },
+    });
+    const fallbackClient = new FetchProviderHttpClient({
+      apiKey: TEST_API_KEY,
+      sourceId: "bsd",
+      now: () => receivedAt,
+      fetchImpl: fallbackFetch,
+      sleepImpl: async () => {},
+    });
+    const fallbackErr = await fallbackClient.getJson("fixtures", {}).catch((caught: unknown) => caught);
+    expect((fallbackErr as ProviderQuotaExceededError).resetAt?.toISOString())
+      .toBe(new Date(receivedAt.getTime() + 90_000).toISOString());
+
+    const bodyFetch: typeof fetch = async () => new Response(JSON.stringify({ message: "Please wait 30 seconds" }), {
+      status: 429,
+      headers: { "content-type": "application/json" },
+    });
+    const bodyClient = new FetchProviderHttpClient({
+      apiKey: TEST_API_KEY,
+      sourceId: "bsd",
+      now: () => receivedAt,
+      fetchImpl: bodyFetch,
+      sleepImpl: async () => {},
+    });
+    const bodyErr = await bodyClient.getJson("fixtures", {}).catch((caught: unknown) => caught);
+    expect((bodyErr as ProviderQuotaExceededError).resetAt?.toISOString())
+      .toBe(new Date(receivedAt.getTime() + 30_000).toISOString());
+  });
+
   it("408 → ProviderHttpError status=408（§49.13 retry 集合）", async () => {
     const { fetchImpl } = createRecordingFetch(
       () => new Response("timeout", { status: 408, statusText: "Request Timeout" }),

@@ -258,9 +258,92 @@ describe("ProviderBudget", () => {
       bsd: { remote_remaining: null, remote_reset_at: null },
     });
     const store = (bsd as unknown as {
-      observedRemaining: Map<string, { count: number | null; reset_at: number }>;
+      observedRemaining: Map<string, { count: number | null; reset_at: number; resetKind: string }>;
     }).observedRemaining;
-    expect(store.get("bsd")).toEqual({ count: 0, reset_at: plus60.getTime() });
+    expect(store.get("bsd")).toMatchObject({ count: 0, reset_at: plus60.getTime(), resetKind: "upstream" });
+  });
+
+  it("[R2-01] 上游明确重置点替换本地估算点，跨窗后余额恢复", async () => {
+    const now = new Date("2026-12-17T08:00:00.000Z");
+    const at1 = new Date(now.getTime() + 1_000);
+    const explicit = new Date(now.getTime() + 11_000);
+    const budget = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    budget.observeRemoteQuota("bsd", 5, null, now);
+    expect(budget.readRemoteQuota("bsd", undefined, now)).toEqual({
+      remaining: 5,
+      reset_at: new Date(now.getTime() + 60_000).toISOString(),
+    });
+    budget.observeRemoteQuotaSnapshot("bsd", null, {
+      remaining: 0,
+      reset_at: explicit.toISOString(),
+      scope: "source",
+    }, at1);
+    expect(budget.readRemoteQuota("bsd", undefined, at1)).toEqual({
+      remaining: 0,
+      reset_at: explicit.toISOString(),
+    });
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, new Date(explicit.getTime() - 1), "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 0, retry_at: explicit });
+    expect(budget.readRemoteQuota("bsd", undefined, explicit)).toEqual({ remaining: null, reset_at: null });
+    const plan = await budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, explicit, "bsd#1", undefined, 10);
+    expect(plan.units).toBeGreaterThan(0);
+
+    const budget2 = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    const reset240 = new Date(now.getTime() + 240_000);
+    budget2.observeRemoteQuotaSnapshot("bsd", null, { remaining: 0, reset_at: new Date(now.getTime() + 120_000).toISOString(), scope: "source" }, now);
+    budget2.observeRemoteQuotaSnapshot("bsd", null, { remaining: 5, reset_at: new Date(now.getTime() + 120_000).toISOString(), scope: "source" }, new Date(now.getTime() + 60_000));
+    expect(budget2.readRemoteQuota("bsd", undefined, new Date(now.getTime() + 60_000))).toMatchObject({ remaining: 0 });
+    budget2.observeRemoteQuotaSnapshot("bsd", null, { remaining: 5, reset_at: reset240.toISOString(), scope: "source" }, new Date(now.getTime() + 120_000));
+    expect(budget2.readRemoteQuota("bsd", undefined, new Date(now.getTime() + 120_000))).toEqual({
+      remaining: 5,
+      reset_at: reset240.toISOString(),
+    });
+  });
+
+  it("[R2-01] 连续缺头不顺延估算点，旧明确点不被估算覆盖，明确 t=0 立即恢复", async () => {
+    const now = new Date("2026-12-17T08:00:00.000Z");
+    const estimatedReset = new Date(now.getTime() + 60_000);
+    const budget = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    budget.observeRemoteQuota("bsd", 5, null, now);
+    budget.observeRemoteQuota("bsd", 3, null, new Date(now.getTime() + 10_000));
+    budget.observeRemoteQuota("bsd", 4, null, new Date(now.getTime() + 50_000));
+    expect(budget.readRemoteQuota("bsd", undefined, new Date(now.getTime() + 50_000))).toEqual({
+      remaining: 3,
+      reset_at: estimatedReset.toISOString(),
+    });
+    expect(budget.readRemoteQuota("bsd", undefined, estimatedReset)).toEqual({ remaining: null, reset_at: null });
+
+    const explicitReset = new Date(now.getTime() + 120_000);
+    const budget2 = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    budget2.observeRemoteQuotaSnapshot("bsd", null, { remaining: 0, reset_at: explicitReset.toISOString(), scope: "source" }, now);
+    budget2.observeRemoteQuota("bsd", 7, null, new Date(now.getTime() + 10_000));
+    expect(budget2.readRemoteQuota("bsd", undefined, new Date(now.getTime() + 10_000))).toEqual({
+      remaining: 0,
+      reset_at: explicitReset.toISOString(),
+    });
+
+    const t0 = new Date(now.getTime() + 1_000);
+    const budget3 = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    budget3.observeRemoteQuota("bsd", 5, null, now);
+    budget3.observeRemoteQuotaSnapshot("bsd", null, { remaining: 0, reset_at: t0.toISOString(), scope: "source" }, t0);
+    expect(budget3.readRemoteQuota("bsd", undefined, t0)).toEqual({ remaining: null, reset_at: null });
+    const recovered = await budget3.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, t0, "bsd#1", undefined, 10);
+    expect(recovered.units).toBeGreaterThan(0);
+  });
+
+  it("[R2-01] 余额观测过期不清除独立长冷却", async () => {
+    const now = new Date("2026-12-17T08:00:00.000Z");
+    const explicitReset = new Date(now.getTime() + 11_000);
+    const longUntil = new Date(now.getTime() + 180_000);
+    const budget = new ProviderBudget([source], new InMemoryProviderUsageStore());
+    budget.observeRemoteQuota("bsd", 5, null, now);
+    budget.observeRemoteQuotaSnapshot("bsd", null, { remaining: 0, reset_at: explicitReset.toISOString(), scope: "source" }, new Date(now.getTime() + 1_000));
+    budget.pauseSource("bsd", longUntil, "existing_cooldown");
+    expect(budget.readRemoteQuota("bsd", undefined, explicitReset)).toEqual({ remaining: null, reset_at: null });
+    await expect(budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, explicitReset, "bsd#1", undefined, 10))
+      .resolves.toMatchObject({ units: 0, reason: "provider_cooldown", retry_at: longUntil });
+    const after = await budget.remoteReservationPlan("bsd", SyncJobType.FutureSchedule, longUntil, "bsd#1", undefined, 10);
+    expect(after.units).toBeGreaterThan(0);
   });
 
   it("shares atomic reservations across concurrent acquisitions and emits the 80% warning", async () => {

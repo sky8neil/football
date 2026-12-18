@@ -40,7 +40,7 @@ function createPage({ statuses = [status("chinese_super_league", "completed", { 
   });
   const requests = {
     getLeagueStatus: getLeagueStatus || vi.fn(async () => response({ items: statuses })),
-    listMatches: listMatches || vi.fn(async () => response({ items: [] })),
+    listMatches: listMatches || vi.fn(async () => response({ items: [], page: { has_more: false, next_cursor: null } })),
   };
   const factory = runInThisContext(`(function(module, exports, require) {\n${readFileSync(join(HERE, "matches.js"), "utf8")}\n})`);
   const module = { exports: {} };
