@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { LOG_SERVICE_DIR } from "../src/shared/service-logging.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 function read(rel) {
@@ -51,8 +52,14 @@ describe("collector unified control and logging templates", () => {
     expect(relay).toContain("EnvironmentFile=/etc/football/logging.env");
     expect(collector).toContain("EnvironmentFile=/etc/football/collector.env");
     expect(relay).toContain("EnvironmentFile=/etc/football/relay.env");
-    expect(collector).toContain("LogsDirectory=collector");
-    expect(relay).toContain("LogsDirectory=relay");
+    expect(collector).toContain("LogsDirectory=football/collector");
+    expect(relay).toContain("LogsDirectory=football/relay");
+    const parseLogsDirs = (content) => {
+      const line = content.split("\n").find((entry) => entry.startsWith("LogsDirectory="));
+      return line ? line.slice("LogsDirectory=".length).trim().split(/\s+/).map((rel) => posix.join("/var/log", rel)) : [];
+    };
+    expect(parseLogsDirs(collector)).toEqual([LOG_SERVICE_DIR.collector]);
+    expect(parseLogsDirs(relay)).toEqual([LOG_SERVICE_DIR.relay]);
     for (const unit of [collector, relay]) {
       expect(unit).toContain("LogsDirectoryMode=0750");
       expect(unit).toContain("UMask=0027");
@@ -65,7 +72,15 @@ describe("collector unified control and logging templates", () => {
   it("adds hourly persistent archive cleanup service and timer for both services", () => {
     expect(cleanupService).toContain("Type=oneshot");
     expect(cleanupService).toContain("ExecStart=/usr/bin/node /opt/football/current/dist/ops/log-cleanup.js");
-    expect(cleanupService).toContain("LogsDirectory=collector relay");
+    expect(cleanupService).toContain("LogsDirectory=football/collector football/relay");
+    const cleanupDirs = cleanupService
+      .split("\n")
+      .find((entry) => entry.startsWith("LogsDirectory="))
+      ?.slice("LogsDirectory=".length)
+      .trim()
+      .split(/\s+/)
+      .map((rel) => posix.join("/var/log", rel));
+    expect(cleanupDirs).toEqual([LOG_SERVICE_DIR.collector, LOG_SERVICE_DIR.relay]);
     expect(cleanupService).toContain("LogsDirectoryMode=0750");
     expect(cleanupService).toContain("ProtectSystem=strict");
     expect(cleanupTimer).toContain("OnCalendar=hourly");
@@ -82,6 +97,7 @@ describe("collector unified control and logging templates", () => {
       "systemctl restart football.target",
       "systemctl status football-collector.service football-relay.service",
       "collector-release-check.mjs",
+      "RESULT PASS",
       "logging.env",
       "240",
       "10 MB",
@@ -95,12 +111,20 @@ describe("collector unified control and logging templates", () => {
     expect(runbook).toContain("football.target");
     expect(runbook).toContain("football-log-cleanup.timer");
     expect(runbook).toContain("collector-release-check.mjs");
+    expect(runbook).toContain("npm test");
+    expect(runbook).toContain("npm run test:integration");
     expect(runbook).not.toContain("systemctl restart caddy football-collector football-relay");
     expect(deployPlan).toContain("systemctl enable --now football.target");
     expect(deployPlan).toContain("logging.env");
     expect(deployPlan).toContain("football-log-cleanup.timer");
+    expect(deployPlan).toContain("npm test");
+    expect(deployPlan).toContain("npm run test:integration");
     expect(checklist).toContain("collector-release-check.mjs");
     expect(checklist).toContain("football-log-cleanup.timer");
+    expect(checklist).toContain("npm test");
+    expect(checklist).toContain("npm run test:integration");
     expect(checklist).not.toContain("先单独启动采集");
+    expect(readme).toContain("npm test");
+    expect(readme).toContain("npm run test:integration");
   });
 });

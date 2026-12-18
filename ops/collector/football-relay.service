@@ -24,6 +24,6 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/football-relay
-LogsDirectory=relay
+LogsDirectory=football/relay
 LogsDirectoryMode=0750
 UMask=0027

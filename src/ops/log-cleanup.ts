@@ -1,10 +1,10 @@
-import { pathToFileURL } from "node:url";
 import {
   LOG_RETENTION_HOURS,
   LOG_SERVICE_DIR,
   LOG_SERVICE_PREFIX,
   cleanupArchiveLogs,
   formatLogTimestamp,
+  isMainModule,
   type ArchiveCleanupResult,
   type LogServiceKey,
 } from "../shared/service-logging.js";
@@ -57,7 +57,9 @@ export async function main(
   argv: string[] = process.argv.slice(2),
   options: { now?: Date; retentionHours?: number; stderr?: { write(chunk: string): unknown }; roots?: readonly LogCleanupRoot[] } = {},
 ): Promise<number> {
-  void argv;
+  if (argv.length > 0) {
+    throw new Error(`unexpected arguments: ${argv.join(" ")}`);
+  }
   const summary = await runLogCleanup({
     ...(options.roots === undefined ? {} : { roots: options.roots }),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -82,7 +84,20 @@ export async function main(
   return 1;
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch (error) {
+  process.stderr.write(`${JSON.stringify({
+    timestamp: formatLogTimestamp(new Date()),
+    level: "error",
+    service: "football-log-cleanup",
+    event: "log_cleanup_error",
+    error_code: "ENTRYPOINT_ERROR",
+    message: error instanceof Error ? error.message : String(error),
+  })}\n`);
+  process.exitCode = 1;
+}
 if (invoked) {
   main()
     .then((code) => {

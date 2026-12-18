@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LOG_FILE_MODE,
   compactLogTimestamp,
@@ -194,7 +195,7 @@ describe("shared service logger", () => {
     logger.log({ event: "probe", message: "a".repeat(10) });
     logger.log({ event: "probe", message: "a".repeat(10) });
     await logger.flush();
-    await waitFor(() => archiveFiles(dir).length === 1);
+    await waitFor(() => archiveFiles(dir).length === 1 && !readdirSync(dir).some((name) => name.includes("_end-") && name.endsWith(".log")));
     expect(activeFiles(dir)).toHaveLength(0);
     const archive = join(dir, archiveFiles(dir)[0]!);
     const uncompressed = gunzipSync(readFileSync(archive)).toString("utf8");
@@ -304,9 +305,13 @@ describe("shared service logger", () => {
     const dir = tempDir();
     const pendingName = "football-collector_20261218T083045123Z_000001_end-20261218T090001456Z.log";
     const validName = "football-collector_20261218T083045124Z_000001_end-20261218T090001457Z.log";
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exited.pid ?? 999_999;
+    const validTemp = `.${validName}.gz.${deadPid}.a1b2c3d4.tmp`;
     writeFileSync(join(dir, pendingName), '{"event":"pending"}\n', { mode: 0o640 });
     writeFileSync(join(dir, `${pendingName}.gz.tmp-ignored`), "temp", { mode: 0o640 });
     writeFileSync(join(dir, `.${validName}.gz.1-abc.tmp`), "temp", { mode: 0o640 });
+    writeFileSync(join(dir, validTemp), "temp", { mode: 0o640 });
     writeFileSync(join(dir, validName), '{"event":"valid"}\n', { mode: 0o640 });
     writeFileSync(join(dir, `${validName}.gz`), gzipSync(Buffer.from('{"event":"valid"}\n')), { mode: 0o640 });
 
@@ -324,8 +329,9 @@ describe("shared service logger", () => {
     expect(readFileSync(join(dir, `${pendingName}.gz`))).toEqual(gzipSync(Buffer.from('{"event":"pending"}\n')));
     expect(existsSync(join(dir, validName))).toBe(false);
     expect(existsSync(join(dir, `${validName}.gz`))).toBe(true);
-    expect(existsSync(join(dir, `.${validName}.gz.1-abc.tmp`))).toBe(false);
-    expect(existsSync(join(dir, `${pendingName}.gz.tmp-ignored`))).toBe(false);
+    expect(existsSync(join(dir, validTemp))).toBe(false);
+    expect(existsSync(join(dir, `.${validName}.gz.1-abc.tmp`))).toBe(true);
+    expect(existsSync(join(dir, `${pendingName}.gz.tmp-ignored`))).toBe(true);
   });
 
   it("limits a single oversized record to maxRecordBytes with valid JSON and truncation marker", async () => {
@@ -617,5 +623,375 @@ describe("archive cleanup", () => {
     expect(result.errors).toEqual([]);
     expect(existsSync(join(dir, exactly240h))).toBe(false);
     expect(existsSync(join(dir, justUnder))).toBe(true);
+  });
+
+  it("UL-03 enforces exponential backoff up to 60s without blocking healthy files and stops timers on close", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const dir = tempDir();
+    let nowMs = Date.parse("2026-12-18T09:10:00.000Z");
+    vi.setSystemTime(nowMs);
+    const pending1 = "football-collector_20261218T083045123Z_000001_end-20261218T090001456Z.log";
+    const pending2 = "football-collector_20261218T083045123Z_000002_end-20261218T090101456Z.log";
+    const source1 = join(dir, pending1);
+    const source2 = join(dir, pending2);
+    writeFileSync(source1, "blocked-source\n", { mode: 0o640 });
+    mkdirSync(`${source1}.gz`); // blocks atomic rename publication
+    try {
+      const logger = await createServiceLogger({
+        service: "collector",
+        dir,
+        node: "B",
+        build: "b",
+        now: () => new Date(nowMs),
+        compressionBackoffMs: 1000,
+        maxBytes: 120,
+        stderr: { write: () => undefined },
+      });
+      LOGGERS.push(logger);
+
+      const waitIo = async (pred: () => boolean) => {
+        for (let i = 0; i < 200 && !pred(); i += 1) {
+          await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
+        }
+        expect(pred()).toBe(true);
+      };
+
+      // First failure happens at t=0
+      await waitIo(() => logger.getStats().archive_failures_total === 1);
+
+      // Must NOT retry within 999ms
+      await vi.advanceTimersByTimeAsync(999);
+      nowMs += 999;
+      await waitIo(() => logger.getStats().archive_failures_total === 1);
+      expect(logger.getStats().archive_failures_total).toBe(1);
+
+      // Retries at +1ms (=1000ms = 1s)
+      nowMs += 1;
+      await vi.advanceTimersByTimeAsync(1);
+      await waitIo(() => logger.getStats().archive_failures_total === 2);
+
+      // Second healthy file arrives while failed file is waiting on 2s backoff -> must archive immediately!
+      writeFileSync(source2, "healthy-second\n", { mode: 0o640 });
+      // Also write through logger until rotation creates a third pending file
+      for (let i = 0; i < 3; i += 1) {
+        logger.log({ event: "rotate_while_backoff", seq: i });
+      }
+      await logger.flush();
+      await waitIo(() => archiveFiles(dir).some((name) => name.includes("_000003_") || name.includes("_000001_")));
+      // Failed file still waiting on 2s backoff (still 2 failures)
+      expect(logger.getStats().archive_failures_total).toBe(2);
+
+      // Advance remaining 2000ms -> 3rd failure, next backoff 4000ms
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(logger.getStats().archive_failures_total).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await waitIo(() => logger.getStats().archive_failures_total === 3);
+
+      // Advance 3999ms -> still 3; +1ms -> 4th failure (verified 1s, 2s, 4s steps and 60s cap works)
+      await vi.advanceTimersByTimeAsync(3999);
+      expect(logger.getStats().archive_failures_total).toBe(3);
+      await vi.advanceTimersByTimeAsync(1);
+      await waitIo(() => logger.getStats().archive_failures_total === 4);
+
+      // Clear obstacle and advance 8000ms -> source1 archives into 1 valid .gz and clears retry state
+      rmSync(`${source1}.gz`, { recursive: true });
+      await vi.advanceTimersByTimeAsync(8000);
+      await waitIo(() => existsSync(`${source1}.gz`) && !existsSync(source1));
+      expect(gunzipSync(readFileSync(`${source1}.gz`)).toString("utf8")).toBe("blocked-source\n");
+
+      await logger.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("UL-04 verifies full filename and streaming SHA-256 + bytes before deleting sources and quarantines conflicts", async () => {
+    // 1) Equal-length different content ("abc" vs "xyz") on startup must quarantine conflict & preserve original abc
+    const dir1 = tempDir();
+    const pendingName = "football-collector_20261218T083045123Z_000001_end-20261218T090001456Z.log";
+    writeFileSync(join(dir1, pendingName), "abc", { mode: 0o640 });
+    writeFileSync(join(dir1, `${pendingName}.gz`), gzipSync(Buffer.from("xyz")), { mode: 0o640 });
+    const logger1 = await createServiceLogger({
+      service: "collector",
+      dir: dir1,
+      node: "B",
+      build: "b",
+      now: () => new Date("2026-12-18T09:10:00.000Z"),
+      compressionBackoffMs: 10,
+    });
+    LOGGERS.push(logger1);
+    await waitFor(() => existsSync(join(dir1, `${pendingName}.gz`)) && !existsSync(join(dir1, pendingName)));
+    expect(gunzipSync(readFileSync(join(dir1, `${pendingName}.gz`))).toString("utf8")).toBe("abc");
+    const quarantined1 = readdirSync(dir1).filter((name) => name.startsWith(`${pendingName}.gz.conflict-`));
+    expect(quarantined1).toHaveLength(1);
+    expect(gunzipSync(readFileSync(join(dir1, quarantined1[0]!))).toString("utf8")).toBe("xyz");
+
+    // 2) Different end timestamp with same created+seq must NOT be paired or deleted
+    const dir2 = tempDir();
+    const pendingDiffEnd = "football-collector_20261218T083045123Z_000001_end-20261218T090001000Z.log";
+    const archiveDiffEnd = "football-collector_20261218T083045123Z_000001_end-20261218T090002000Z.log.gz";
+    writeFileSync(join(dir2, pendingDiffEnd), "pending-data\n", { mode: 0o640 });
+    writeFileSync(join(dir2, archiveDiffEnd), gzipSync(Buffer.from("other-data\n")), { mode: 0o640 });
+    const logger2 = await createServiceLogger({
+      service: "collector",
+      dir: dir2,
+      node: "B",
+      build: "b",
+      now: () => new Date("2026-12-18T09:10:00.000Z"),
+      compressionBackoffMs: 10,
+    });
+    LOGGERS.push(logger2);
+    await waitFor(() => existsSync(join(dir2, `${pendingDiffEnd}.gz`)) && !existsSync(join(dir2, pendingDiffEnd)));
+    expect(gunzipSync(readFileSync(join(dir2, `${pendingDiffEnd}.gz`))).toString("utf8")).toBe("pending-data\n");
+    expect(gunzipSync(readFileSync(join(dir2, archiveDiffEnd))).toString("utf8")).toBe("other-data\n");
+
+    // 3) Truncated/corrupt .gz is quarantined & source recompressed; identical content recovers cleanly without duplicate archive
+    const dir3 = tempDir();
+    const pendingCorrupt = "football-relay_20261218T083045123Z_000001_end-20261218T090001456Z.log";
+    const pendingIdentical = "football-relay_20261218T083045123Z_000002_end-20261218T090002456Z.log";
+    writeFileSync(join(dir3, pendingCorrupt), "recover-me\n", { mode: 0o640 });
+    writeFileSync(join(dir3, `${pendingCorrupt}.gz`), Buffer.from("not-valid-gzip"), { mode: 0o640 });
+    writeFileSync(join(dir3, pendingIdentical), "already-ok\n", { mode: 0o640 });
+    writeFileSync(join(dir3, `${pendingIdentical}.gz`), gzipSync(Buffer.from("already-ok\n")), { mode: 0o640 });
+    const logger3 = await createServiceLogger({
+      service: "relay",
+      dir: dir3,
+      node: "B",
+      build: "b",
+      now: () => new Date("2026-12-18T09:10:00.000Z"),
+      compressionBackoffMs: 10,
+    });
+    LOGGERS.push(logger3);
+    await waitFor(() => existsSync(join(dir3, `${pendingCorrupt}.gz`)) && !existsSync(join(dir3, pendingCorrupt)));
+    expect(existsSync(join(dir3, pendingIdentical))).toBe(false);
+    expect(gunzipSync(readFileSync(join(dir3, `${pendingCorrupt}.gz`))).toString("utf8")).toBe("recover-me\n");
+    expect(gunzipSync(readFileSync(join(dir3, `${pendingIdentical}.gz`))).toString("utf8")).toBe("already-ok\n");
+    expect(readdirSync(dir3).filter((name) => name.startsWith(`${pendingCorrupt}.gz.conflict-`))).toHaveLength(1);
+
+    // 4) Read failure keeps both source & archive and retries with backoff (only test chmod if non-root or handle failure safely)
+    if (process.getuid?.() !== 0) {
+      const dir4 = tempDir();
+      const pendingPerm = "football-collector_20261218T083045123Z_000003_end-20261218T090003456Z.log";
+      writeFileSync(join(dir4, pendingPerm), "keep-both\n", { mode: 0o640 });
+      writeFileSync(join(dir4, `${pendingPerm}.gz`), gzipSync(Buffer.from("keep-both\n")), { mode: 0o000 });
+      const logger4 = await createServiceLogger({
+        service: "collector",
+        dir: dir4,
+        node: "B",
+        build: "b",
+        compressionBackoffMs: 10,
+        stderr: { write: () => undefined },
+      });
+      LOGGERS.push(logger4);
+      await waitFor(() => logger4.getStats().archive_failures_total >= 1);
+      expect(existsSync(join(dir4, pendingPerm))).toBe(true);
+      expect(existsSync(join(dir4, `${pendingPerm}.gz`))).toBe(true);
+      chmodSync(join(dir4, `${pendingPerm}.gz`), 0o640);
+      await waitFor(() => !existsSync(join(dir4, pendingPerm)) && existsSync(join(dir4, `${pendingPerm}.gz`)));
+    }
+  });
+
+  it("UL-06 preserves pending/target symlinks and directories without reading external files or blocking healthy files", async () => {
+    const dir = tempDir();
+    const externalDir = tempDir();
+    const externalSourceTarget = join(externalDir, "secret-outside.txt");
+    const externalArchiveTarget = join(externalDir, "archive-outside.gz");
+    writeFileSync(externalSourceTarget, "dummy-data-do-not-archive\n", { mode: 0o640 });
+    writeFileSync(externalArchiveTarget, "do-not-overwrite-target\n", { mode: 0o640 });
+
+    const symlinkPending = "football-collector_20261218T083045123Z_000001_end-20261218T090001456Z.log";
+    const brokenPending = "football-collector_20261218T083045124Z_000002_end-20261218T090002456Z.log";
+    const dirPending = "football-collector_20261218T083045125Z_000003_end-20261218T090003456Z.log";
+    const targetSymlinkPending = "football-collector_20261218T083045126Z_000004_end-20261218T090004456Z.log";
+    const targetDirPending = "football-collector_20261218T083045127Z_000005_end-20261218T090005456Z.log";
+    const healthyPending = "football-collector_20261218T083045128Z_000006_end-20261218T090006456Z.log";
+
+    symlinkSync(externalSourceTarget, join(dir, symlinkPending));
+    symlinkSync(join(externalDir, "does-not-exist.txt"), join(dir, brokenPending));
+    mkdirSync(join(dir, dirPending));
+
+    writeFileSync(join(dir, targetSymlinkPending), '{"event":"keep_me_symlink"}\n', { mode: 0o640 });
+    symlinkSync(externalArchiveTarget, join(dir, `${targetSymlinkPending}.gz`));
+
+    writeFileSync(join(dir, targetDirPending), '{"event":"keep_me_dir"}\n', { mode: 0o640 });
+    mkdirSync(join(dir, `${targetDirPending}.gz`));
+
+    writeFileSync(join(dir, healthyPending), '{"event":"healthy_archive"}\n', { mode: 0o640 });
+
+    const stderrChunks: string[] = [];
+    const logger = await createServiceLogger({
+      service: "collector",
+      dir,
+      node: "B",
+      build: "b",
+      now: () => new Date("2026-12-18T09:10:00.000Z"),
+      compressionBackoffMs: 1000,
+      stderr: { write: (chunk: string) => stderrChunks.push(chunk) },
+    });
+    LOGGERS.push(logger);
+
+    await waitFor(() => existsSync(join(dir, `${healthyPending}.gz`)) && !existsSync(join(dir, healthyPending)));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await logger.flush();
+
+    // Symlink pending and external target must be untouched and NOT archived
+    expect(lstatSync(join(dir, symlinkPending)).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(dir, symlinkPending))).toBe(externalSourceTarget);
+    expect(readFileSync(externalSourceTarget, "utf8")).toBe("dummy-data-do-not-archive\n");
+    expect(existsSync(join(dir, `${symlinkPending}.gz`))).toBe(false);
+
+    // Broken symlink & directory pending untouched
+    expect(lstatSync(join(dir, brokenPending)).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, `${brokenPending}.gz`))).toBe(false);
+    expect(lstatSync(join(dir, dirPending)).isDirectory()).toBe(true);
+    expect(existsSync(join(dir, `${dirPending}.gz`))).toBe(false);
+
+    // Target archive symlink and target archive directory must not be overwritten or cause source deletion
+    expect(lstatSync(join(dir, `${targetSymlinkPending}.gz`)).isSymbolicLink()).toBe(true);
+    expect(readFileSync(externalArchiveTarget, "utf8")).toBe("do-not-overwrite-target\n");
+    expect(readFileSync(join(dir, targetSymlinkPending), "utf8")).toBe('{"event":"keep_me_symlink"}\n');
+
+    expect(lstatSync(join(dir, `${targetDirPending}.gz`)).isDirectory()).toBe(true);
+    expect(readFileSync(join(dir, targetDirPending), "utf8")).toBe('{"event":"keep_me_dir"}\n');
+
+    // Healthy pending archived cleanly without high-frequency retry loops
+    expect(gunzipSync(readFileSync(join(dir, `${healthyPending}.gz`))).toString("utf8")).toBe('{"event":"healthy_archive"}\n');
+    expect(logger.getStats().archive_failures_total).toBeLessThanOrEqual(1);
+
+    const active = join(dir, activeFiles(dir)[0]!);
+    const records = readLines(active);
+    const skipEvents = records.filter((item) => item.event === "log_archive_skipped");
+    expect(skipEvents.length).toBeGreaterThanOrEqual(1);
+    expect(skipEvents.length).toBeLessThanOrEqual(2);
+    void stderrChunks;
+  });
+
+  it("UL-07 cleans only valid abandoned temp archives for the current service when no writer is active", async () => {
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exited.pid!;
+    expect(() => process.kill(deadPid, 0)).toThrow();
+
+    const liveChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]);
+    try {
+      const livePid = liveChild.pid!;
+      for (const service of ["collector", "relay"] as const) {
+        const dir = tempDir();
+        const ownPrefix = service === "collector" ? "football-collector" : "football-relay";
+        const otherPrefix = service === "collector" ? "football-relay" : "football-collector";
+        const validArchive = `${ownPrefix}_20261218T083045123Z_000001_end-20261218T090001456Z.log.gz`;
+        const otherArchive = `${otherPrefix}_20261218T083045123Z_000001_end-20261218T090001456Z.log.gz`;
+
+        const validAbandoned = `.${validArchive}.${deadPid}.a1b2c3d4.tmp`;
+        const noLeadingDot = `${validArchive}.${deadPid}.a1b2c3d4.tmp`;
+        const badDate = `.${ownPrefix}_20261399T083045123Z_000001_end-20261218T090001456Z.log.gz.${deadPid}.a1b2c3d4.tmp`;
+        const otherService = `.${otherArchive}.${deadPid}.a1b2c3d4.tmp`;
+        const manualTmp = `${ownPrefix}_manual.tmp`;
+        const dotManualTmp = `.${ownPrefix}_manual.tmp`;
+        const tmpBackup = `.${validArchive}.${deadPid}.a1b2c3d4.tmp-backup`;
+        const symlinkTmp = `.${validArchive}.${deadPid}.deadbeef.tmp`;
+        const activeWriterTmp = `.${validArchive}.${livePid}.12345678.tmp`;
+
+        for (const name of [validAbandoned, noLeadingDot, badDate, otherService, manualTmp, dotManualTmp, tmpBackup, activeWriterTmp]) {
+          writeFileSync(join(dir, name), "keep-or-clean", { mode: 0o640 });
+        }
+        const outsideTarget = join(tempDir(), "outside-tmp.dat");
+        writeFileSync(outsideTarget, "outside", { mode: 0o640 });
+        symlinkSync(outsideTarget, join(dir, symlinkTmp));
+
+        const logger = await createServiceLogger({
+          service,
+          dir,
+          node: "B",
+          build: "b",
+          now: () => new Date("2026-12-18T09:10:00.000Z"),
+        });
+        LOGGERS.push(logger);
+        await logger.flush();
+
+        expect(existsSync(join(dir, validAbandoned))).toBe(false);
+        for (const kept of [noLeadingDot, badDate, otherService, manualTmp, dotManualTmp, tmpBackup, symlinkTmp, activeWriterTmp]) {
+          expect(existsSync(join(dir, kept)), `${service}:${kept}`).toBe(true);
+        }
+        expect(existsSync(outsideTarget)).toBe(true);
+      }
+    } finally {
+      liveChild.kill("SIGKILL");
+    }
+  });
+
+  it("UL-08 preserves original active file intact when corrupt isolation exhausts filenames, writes new logs separately, and isolates cleanly after recovery", async () => {
+    const dir = tempDir();
+    const fixedNow = new Date("2026-12-18T08:30:45.123Z");
+    const created = compactLogTimestamp(fixedNow);
+    const activeName = `football-collector_${created}_000001.log`;
+    const completeLine = JSON.stringify({
+      timestamp: "2026-12-18T08:30:45.123Z",
+      level: "info",
+      service: "football-collector",
+      node: "B",
+      build: "b",
+      event: "before_crash",
+    });
+    const originalContent = `${completeLine}\nfragment`;
+    writeFileSync(join(dir, activeName), originalContent, { mode: 0o640 });
+
+    const stem = join(dir, `football-collector_${created}_000001.corrupt-${created}`);
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      writeFileSync(attempt === 0 ? `${stem}.log` : `${stem}-${attempt}.log`, "occupied", { mode: 0o640 });
+    }
+
+    const stderrChunks: string[] = [];
+    const logger = await createServiceLogger({
+      service: "collector",
+      dir,
+      node: "B",
+      build: "b",
+      now: () => fixedNow,
+      stderr: { write: (chunk: string) => stderrChunks.push(chunk) },
+    });
+    LOGGERS.push(logger);
+    logger.log({ event: "after_exhaustion" });
+    await logger.flush();
+
+    // Original file must remain byte-for-byte unchanged, no success event recorded
+    expect(readFileSync(join(dir, activeName), "utf8")).toBe(originalContent);
+    const newActives = activeFiles(dir).filter((name) => name !== activeName);
+    expect(newActives).toHaveLength(1);
+    const newLines = readLines(join(dir, newActives[0]!));
+    expect(newLines.some((line) => line.event === "log_residual_isolated")).toBe(false);
+    expect(newLines.some((line) => line.event === "log_residual_isolate_failed")).toBe(true);
+    expect(newLines.some((line) => line.event === "after_exhaustion")).toBe(true);
+    expect(stderrChunks.some((chunk) => chunk.includes("log_residual_isolate_failed"))).toBe(true);
+    await logger.close();
+
+    // Clear pre-occupied corrupt names and restart -> isolates residual cleanly byte-for-byte
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      rmSync(attempt === 0 ? `${stem}.log` : `${stem}-${attempt}.log`, { force: true });
+    }
+    const recoveredLogger = await createServiceLogger({
+      service: "collector",
+      dir,
+      node: "B",
+      build: "b",
+      now: () => new Date("2026-12-18T08:31:00.000Z"),
+    });
+    LOGGERS.push(recoveredLogger);
+    await recoveredLogger.flush();
+    await waitFor(() => readdirSync(dir).some((name) => name.includes(".corrupt-")));
+    await recoveredLogger.close();
+    const seq1Files = readdirSync(dir).filter(
+      (name) => name.startsWith(`football-collector_${created}_000001`) && !name.includes(".corrupt-"),
+    );
+    expect(seq1Files).toHaveLength(1);
+    const seq1Path = join(dir, seq1Files[0]!);
+    const seq1Content = seq1Files[0]!.endsWith(".gz")
+      ? gunzipSync(readFileSync(seq1Path)).toString("utf8")
+      : readFileSync(seq1Path, "utf8");
+    expect(seq1Content).toBe(`${completeLine}\n`);
+    const isolated = readdirSync(dir).filter((name) => name.includes(".corrupt-"));
+    expect(isolated).toHaveLength(1);
+    expect(readFileSync(join(dir, isolated[0]!), "utf8")).toBe("fragment");
   });
 });

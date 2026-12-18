@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatReleaseCheckReport, runCollectorReleaseCheck } from "./collector-release-check.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, "..");
+const TEMP_DIRS = [];
+afterEach(() => {
+  for (const dir of TEMP_DIRS.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 const NOW = new Date("2026-12-18T09:00:00.000Z");
 
@@ -23,12 +35,19 @@ function deps(overrides = {}) {
     env: baseEnv(),
     now: () => NOW,
     systemctlState: async (unit) => (unit.startsWith("football-") ? "active" : "inactive"),
+    systemctlInvocationId: async () => "inv-current-001",
     fetchReady: async (url) => ({
       status: 200,
       body: url.includes("readyz") ? { ready: true, node: "B" } : { ready: true, node: "A" },
     }),
     tcpConnect: async () => true,
-    readStateFile: async () => JSON.stringify({ last_checked_at: "2026-12-18T08:59:50.000Z", stage: "monitoring" }),
+    readStateFile: async () => JSON.stringify({
+      last_checked_at: "2026-12-18T08:59:50.000Z",
+      stage: "monitoring",
+      consecutive_failures: 0,
+      consecutive_successes: 1,
+      invocation_id: "inv-current-001",
+    }),
     ...overrides,
   };
 }
@@ -100,5 +119,83 @@ describe("collector release check", () => {
     expect(result.checks.find((check) => check.name === "collector:readyz")?.ok).toBe(false);
     expect(result.checks.find((check) => check.name === "relay:reverse-probe")?.ok).toBe(false);
     expect(result.checks.find((check) => check.name === "relay:reverse-probe-state")?.ok).toBe(false);
+  });
+
+  it("UL-05 fails when relay state is alerting, failing, recovering below threshold, missing fields, stale/wrong InvocationID, or HTTP times out", async () => {
+    const scenarios = [
+      ["alerting with 5 failures", { stage: "alerting", consecutive_failures: 5, consecutive_successes: 0, invocation_id: "inv-current-001" }],
+      ["latest probe failed before alerting", { stage: "monitoring", consecutive_failures: 1, consecutive_successes: 0, invocation_id: "inv-current-001" }],
+      ["recovering below 3 successes", { stage: "alerting", consecutive_failures: 0, consecutive_successes: 2, invocation_id: "inv-current-001" }],
+      ["idle stage", { stage: "idle", consecutive_failures: 0, consecutive_successes: 1, invocation_id: "inv-current-001" }],
+      ["leftover previous InvocationID after restart", { stage: "monitoring", consecutive_failures: 0, consecutive_successes: 4, invocation_id: "inv-previous-999" }],
+      ["missing InvocationID in state", { stage: "monitoring", consecutive_failures: 0, consecutive_successes: 4 }],
+      ["missing consecutive_failures/successes fields", { stage: "monitoring", invocation_id: "inv-current-001" }],
+      ["zero consecutive_successes", { stage: "monitoring", consecutive_failures: 0, consecutive_successes: 0, invocation_id: "inv-current-001" }],
+    ];
+    for (const [label, stateObj] of scenarios) {
+      const result = await runCollectorReleaseCheck(deps({
+        readStateFile: async () => JSON.stringify({
+          last_checked_at: "2026-12-18T08:59:50.000Z",
+          ...stateObj,
+        }),
+      }));
+      expect(result.ok, label).toBe(false);
+      expect(result.checks.find((c) => c.name === "relay:reverse-probe-state")?.ok, label).toBe(false);
+    }
+
+    // Missing/unavailable systemd InvocationID must fail
+    const noSysInv = await runCollectorReleaseCheck(deps({
+      systemctlInvocationId: async () => null,
+    }));
+    expect(noSysInv.ok).toBe(false);
+    expect(noSysInv.checks.find((c) => c.name === "relay:reverse-probe-state")?.ok).toBe(false);
+
+    // Recovered with 3+ successes, 0 failures, matching InvocationID passes
+    const recoveredOk = await runCollectorReleaseCheck(deps({
+      readStateFile: async () => JSON.stringify({
+        last_checked_at: "2026-12-18T08:59:55.000Z",
+        stage: "recovered",
+        consecutive_failures: 0,
+        consecutive_successes: 3,
+        invocation_id: "inv-current-001",
+      }),
+    }));
+    expect(recoveredOk.ok).toBe(true);
+
+    // 5s HTTP total timeout on both collector readyz and relay reverse-probe
+    vi.useFakeTimers();
+    try {
+      const hangingPromise = runCollectorReleaseCheck(deps({
+        fetchReady: async () => await new Promise(() => undefined),
+      }));
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(5000);
+      const timedOut = await hangingPromise;
+      expect(timedOut.ok).toBe(false);
+      expect(timedOut.checks.find((c) => c.name === "collector:readyz")?.ok).toBe(false);
+      expect(timedOut.checks.find((c) => c.name === "relay:reverse-probe")?.ok).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("UL-02 executes release-check via symlinked current path, prints RESULT FAIL/non-zero when unhealthy, and rejects bad CLI args", () => {
+    const base = mkdtempSync(join(tmpdir(), "football-ul02-link-"));
+    TEMP_DIRS.push(base);
+    const current = join(base, "current");
+    symlinkSync(ROOT, current);
+
+    const run = spawnSync(process.execPath, [join(current, "scripts/collector-release-check.mjs")], {
+      env: { ...process.env, RELAY_STATE_FILE: join(base, "missing-state.json") },
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(1);
+    expect(run.stdout).toContain("RESULT FAIL");
+
+    const badArg = spawnSync(process.execPath, [join(current, "scripts/collector-release-check.mjs"), "--unknown"], {
+      encoding: "utf8",
+    });
+    expect(badArg.status).toBe(1);
+    expect(badArg.stderr).toContain("release_check_error");
   });
 });

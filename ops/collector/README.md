@@ -37,8 +37,8 @@
 
 | 服务 | 目录 | 文件前缀 | systemd 配置 |
 |---|---|---|---|
-| 采集 | `/var/log/football/collector/` | `football-collector` | `LogsDirectory=collector`、`LogsDirectoryMode=0750`、`UMask=0027` |
-| 中继 | `/var/log/football/relay/` | `football-relay` | `LogsDirectory=relay`、`LogsDirectoryMode=0750`、`UMask=0027` |
+| 采集 | `/var/log/football/collector/` | `football-collector` | `LogsDirectory=football/collector`、`LogsDirectoryMode=0750`、`UMask=0027` |
+| 中继 | `/var/log/football/relay/` | `football-relay` | `LogsDirectory=football/relay`、`LogsDirectoryMode=0750`、`UMask=0027` |
 
 目录权限 0750、文件权限 0640；在 `ProtectSystem=strict` 下通过 `LogsDirectory` 确保可写。
 
@@ -55,6 +55,8 @@
 - 队列有内存上限；磁盘满、目录无权限或严重积压时限频输出到标准错误并统计丢弃量，优先丢弃 debug，恢复后报告缺口，日志故障不会拖垮采集或告警。
 
 ## 安装与发布检查
+
+发布打包前必须先运行 `npm run typecheck`、`npm test`、`npm run test:integration` 与 `npm run build`，全部通过后再部署。
 
 模板中的 `/usr/bin/node`、`User=football`、`/opt/football/current` 应按目标机实际替换。
 
@@ -79,13 +81,13 @@ sudo systemctl enable --now football-log-cleanup.timer
 sudo systemctl enable --now football.target
 
 # 3. 发布检查：目标 active 不等于成功，必须逐项确认两个服务及中继链路
-sudo node /opt/football/current/scripts/collector-release-check.mjs
+sudo node /opt/football/current/scripts/collector-release-check.mjs  # 确认退出码为 0 且输出包含 RESULT PASS
 sudo systemctl status football-collector.service football-relay.service --no-pager
 curl -sS -H "Authorization: Bearer $COLLECTOR_AUTH_TOKEN" http://127.0.0.1:${COLLECTOR_PORT:-8790}/readyz
 ss -ltn | grep -E ":${RELAY_NOTIFY_PORT:-8791}\b"
 ```
 
-`scripts/collector-release-check.mjs` 分别检查两个 unit 为 `active`、采集 `/readyz` 通过、中继通知端口监听、A 就绪反向探测和中继状态文件新鲜度；它可用 root 运行并自动读取 `/etc/football/{logging,collector,relay}.env`（也接受调用方环境变量），全程只读。任一项失败时退出码非 0，并明确打印对应服务名（`football-collector.service` / `football-relay.service`），不会停止健康进程。发布检查时应同时确认 A 调 B、B 探测 A、通知、日志写入和重启验证。
+`scripts/collector-release-check.mjs` 分别检查两个 unit 为 `active`、采集 `/readyz` 通过、中继通知端口监听、A 就绪反向探测、中继 `InvocationID` 匹配与健康状态文件新鲜度；它可用 root 运行并自动读取 `/etc/football/{logging,collector,relay}.env`（也接受调用方环境变量），全程只读。执行发布检查必须同时确认退出码为 `0` 且输出明确包含 `RESULT PASS`；任一项失败时退出码非 0 并输出 `RESULT FAIL` 与对应服务名（`football-collector.service` / `football-relay.service`），不会停止健康进程。发布检查时应同时确认 A 调 B、B 探测 A、通知、日志写入和重启验证。
 
 环境变量：业务配置见 `collector.env.example`、`relay.env.example`；共享日志配置见 `logging.env.example`，真实密钥只来自受限文件。
 

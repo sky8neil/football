@@ -23,6 +23,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-LogsDirectory=collector
+LogsDirectory=football/collector
 LogsDirectoryMode=0750
 UMask=0027

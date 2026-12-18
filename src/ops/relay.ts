@@ -2,14 +2,13 @@ import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { readFile, rename, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sendEmailViaSmtp, type EmailSender } from "./email.js";
 import { renderNotifyText, validateNotifyEnvelope, type NotifyEnvelope } from "./notify.js";
 import { checkTlsCertificate, urlHostPort } from "./tls-check.js";
 import { collectClockOffset, evaluateClockOffset } from "./clock.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createServiceLogger, writeSafeStartupFailure, type ServiceLogger } from "../shared/service-logging.js";
+import { createServiceLogger, isMainModule, writeSafeStartupFailure, type ServiceLogger } from "../shared/service-logging.js";
 
 const RELAY_STOP_TIMEOUT_MS = 20_000;
 
@@ -28,6 +27,7 @@ export interface RelayState {
   first_failed_at: string | null;
   last_checked_at: string | null;
   stage: "idle" | "monitoring" | "alerting" | "recovered";
+  invocation_id?: string | null;
 }
 
 export interface RelayOptions {
@@ -36,6 +36,7 @@ export interface RelayOptions {
   aReadyToken: string;
   relayAuthToken: string;
   stateFile: string;
+  invocationId?: string | null;
   probeTimeoutMs?: number;
   intervalMs?: number;
   bGraceMs?: number;
@@ -83,6 +84,7 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
     tlsCheck: env.RELAY_TLS_CHECK === "true",
     clockCheck: env.RELAY_CLOCK_CHECK === "true",
     tlsProbeTimeoutMs: Number(env.RELAY_TLS_PROBE_TIMEOUT_MS ?? "3000"),
+    ...(env.INVOCATION_ID?.trim() ? { invocationId: env.INVOCATION_ID.trim() } : {}),
     ...(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
       ? { sendTelegram: createTelegramSender(env.TELEGRAM_BOT_TOKEN.trim(), env.TELEGRAM_CHAT_ID.trim()) }
       : {}),
@@ -133,6 +135,7 @@ export async function loadRelayState(stateFile: string, observer: "B" | "C"): Pr
       first_failed_at: typeof parsed.first_failed_at === "string" ? parsed.first_failed_at : null,
       last_checked_at: typeof parsed.last_checked_at === "string" ? parsed.last_checked_at : null,
       stage: parsed.stage === "alerting" || parsed.stage === "recovered" || parsed.stage === "monitoring" ? parsed.stage : "idle",
+      invocation_id: typeof parsed.invocation_id === "string" && parsed.invocation_id.trim().length > 0 ? parsed.invocation_id.trim() : null,
     };
   } catch {
     return {
@@ -143,6 +146,7 @@ export async function loadRelayState(stateFile: string, observer: "B" | "C"): Pr
       first_failed_at: null,
       last_checked_at: null,
       stage: "idle",
+      invocation_id: null,
     };
   }
 }
@@ -172,6 +176,7 @@ export class RelayMonitor {
   private readonly probeTimeoutMs: number;
   private readonly intervalMs: number;
   private readonly bGraceMs: number;
+  private readonly invocationId: string | null;
 
   constructor(private readonly options: RelayOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -180,6 +185,9 @@ export class RelayMonitor {
     this.probeTimeoutMs = options.probeTimeoutMs ?? 3000;
     this.intervalMs = options.intervalMs ?? 15_000;
     this.bGraceMs = options.bGraceMs ?? 90_000;
+    this.invocationId = typeof options.invocationId === "string" && options.invocationId.trim().length > 0
+      ? options.invocationId.trim()
+      : null;
     this.state = {
       observer: options.node,
       last_event_id: null,
@@ -188,6 +196,7 @@ export class RelayMonitor {
       first_failed_at: null,
       last_checked_at: null,
       stage: "idle",
+      invocation_id: null,
     };
   }
 
@@ -341,6 +350,7 @@ export class RelayMonitor {
       ok = false;
     }
     this.state.last_checked_at = now.toISOString();
+    this.state.invocation_id = this.invocationId;
     if (ok) {
       this.state.consecutive_failures = 0;
       this.state.first_failed_at = null;
@@ -683,41 +693,52 @@ export async function startRelay(env: Record<string, string | undefined> = proce
   };
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch (error) {
+  writeSafeStartupFailure("relay", process.env, error);
+  process.exitCode = 1;
+}
 if (invoked) {
-  startRelay().then((handle) => {
-    let shuttingDown = false;
-    const shutdown = (signal: NodeJS.Signals) => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      const forceTimer = setTimeout(() => {
-        handle.logger.log({
-          level: "warn",
-          event: "relay_shutdown_timeout",
-          timeout_ms: RELAY_STOP_TIMEOUT_MS,
-          signal,
-        });
-        void handle.logger.close().finally(() => process.exit(1));
-      }, RELAY_STOP_TIMEOUT_MS - 1000);
-      forceTimer.unref();
-      void handle.close()
-        .catch((error) => {
-          handle.logger.log({
-            level: "error",
-            event: "relay_shutdown_error",
-            error_code: "SHUTDOWN_FAILED",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        })
-        .finally(() => {
-          clearTimeout(forceTimer);
-          process.exit(0);
-        });
-    };
-    process.once("SIGTERM", shutdown);
-    process.once("SIGINT", shutdown);
-  }).catch((error) => {
-    writeSafeStartupFailure("relay", process.env, error);
+  if (process.argv.slice(2).length > 0) {
+    writeSafeStartupFailure("relay", process.env, new Error(`unexpected arguments: ${process.argv.slice(2).join(" ")}`));
     process.exitCode = 1;
-  });
+  } else {
+    startRelay().then((handle) => {
+      let shuttingDown = false;
+      const shutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const forceTimer = setTimeout(() => {
+          handle.logger.log({
+            level: "warn",
+            event: "relay_shutdown_timeout",
+            timeout_ms: RELAY_STOP_TIMEOUT_MS,
+            signal,
+          });
+          void handle.logger.close().finally(() => process.exit(1));
+        }, RELAY_STOP_TIMEOUT_MS - 1000);
+        forceTimer.unref();
+        void handle.close()
+          .catch((error) => {
+            handle.logger.log({
+              level: "error",
+              event: "relay_shutdown_error",
+              error_code: "SHUTDOWN_FAILED",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          })
+          .finally(() => {
+            clearTimeout(forceTimer);
+            process.exit(0);
+          });
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    }).catch((error) => {
+      writeSafeStartupFailure("relay", process.env, error);
+      process.exitCode = 1;
+    });
+  }
 }

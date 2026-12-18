@@ -1,10 +1,25 @@
-import { createReadStream, createWriteStream } from "node:fs";
+import { constants, createWriteStream, realpathSync, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 import { createGunzip, createGzip } from "node:zlib";
+
+export function isMainModule(metaUrl: string, argv1: string | undefined = process.argv[1]): boolean {
+  if (typeof argv1 !== "string" || argv1.trim().length === 0) return false;
+  const modulePath = realpathSync(fileURLToPath(metaUrl));
+  let entryPath: string;
+  try {
+    entryPath = realpathSync(resolve(argv1));
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+  return modulePath === entryPath;
+}
 
 export type LogServiceKey = "collector" | "relay";
 export type LogMode = "info" | "debug";
@@ -39,6 +54,58 @@ const TIMESTAMP_RE = /^(\d{8})T(\d{9})Z$/;
 const ACTIVE_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})\.log$/;
 const PENDING_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log$/;
 const ARCHIVE_FILE_RE = /^(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log\.gz$/;
+const ARCHIVE_TEMP_FILE_RE = /^\.(football-(?:collector|relay))_(\d{8}T\d{9}Z)_(\d{6})_end-(\d{8}T\d{9}Z)\.log\.gz\.([1-9]\d*)\.([0-9a-f]{8})\.tmp$/;
+
+export interface ParsedArchiveTempFilename {
+  prefix: string;
+  archiveName: string;
+  createdTimestamp: string;
+  sequence: string;
+  endTimestamp: string;
+  pid: number;
+  nonce: string;
+}
+
+export function buildArchiveTempFilename(
+  archiveName: string,
+  pid: number = process.pid,
+  nonce: string = randomBytes(4).toString("hex"),
+): string {
+  return `.${archiveName}.${pid}.${nonce}.tmp`;
+}
+
+export function parseArchiveTempFilename(name: string): ParsedArchiveTempFilename | null {
+  const match = ARCHIVE_TEMP_FILE_RE.exec(name);
+  if (match === null) return null;
+  const createdTimestamp = match[2]!;
+  const endTimestamp = match[4]!;
+  if (parseCompactLogTimestamp(createdTimestamp) === null) return null;
+  if (parseCompactLogTimestamp(endTimestamp) === null) return null;
+  const pid = Number(match[5]!);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const prefix = match[1]!;
+  const sequence = match[3]!;
+  return {
+    prefix,
+    archiveName: `${prefix}_${createdTimestamp}_${sequence}_end-${endTimestamp}.log.gz`,
+    createdTimestamp,
+    sequence,
+    endTimestamp,
+    pid,
+    nonce: match[6]!,
+  };
+}
+
+const ACTIVE_ARCHIVE_TEMP_PATHS = new Set<string>();
+
+function isProcessCertainlyDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+}
 
 const ERROR_EVENTS = new Set([
   "collector_startup_error",
@@ -46,6 +113,8 @@ const ERROR_EVENTS = new Set([
   "relay_probe_error",
   "relay_delivery_failed",
   "log_archive_failed",
+  "log_archive_conflict",
+  "log_residual_isolate_failed",
   "log_cleanup_error",
   "log_init_failed",
   "log_write_failed",
@@ -62,6 +131,7 @@ const WARN_EVENTS = new Set([
   "relay_tls_error",
   "logging_level_invalid",
   "log_gap",
+  "log_archive_skipped",
   "log_residual_isolated",
   "log_queue_dropped",
   "collector_shutdown_timeout",
@@ -495,24 +565,126 @@ export async function cleanupArchiveLogs(options: ArchiveCleanupOptions): Promis
   return result;
 }
 
-async function verifyGzipFile(path: string, expectedBytes?: number): Promise<boolean> {
+interface FileDigest {
+  bytes: number;
+  sha256: string;
+}
+
+type GzipVerifyOutcome =
+  | { status: "match" }
+  | { status: "mismatch"; actualBytes: number; actualSha256: string }
+  | { status: "corrupt"; error: unknown }
+  | { status: "read_error"; error: unknown };
+
+function isNonRegularError(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === "ENONREGULAR" || code === "ELOOP" || code === "EISDIR";
+}
+
+async function openRegularFileNoFollow(
+  filePath: string,
+  mode: "read" | "readwrite",
+): Promise<{ handle: FileHandle; lstatInfo: Stats; fdStat: Stats }> {
+  const lstatInfo = await lstat(filePath);
+  if (lstatInfo.isSymbolicLink() || !lstatInfo.isFile()) {
+    throw Object.assign(new Error(`non-regular file: ${basename(filePath)}`), { code: "ENONREGULAR" });
+  }
+  const baseFlags = mode === "read" ? constants.O_RDONLY : constants.O_RDWR;
+  const noFollowFlag = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const nonBlockFlag = mode === "read" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+  const handle = await open(filePath, baseFlags | noFollowFlag | nonBlockFlag, LOG_FILE_MODE);
   try {
-    let total = 0;
-    const counter = async function* (source: AsyncIterable<Buffer>): AsyncIterable<Buffer> {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile() || fdStat.dev !== lstatInfo.dev || fdStat.ino !== lstatInfo.ino) {
+      throw Object.assign(new Error(`non-regular or replaced file: ${basename(filePath)}`), { code: "ENONREGULAR" });
+    }
+    return { handle, lstatInfo, fdStat };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function writeAll(handle: FileHandle, buffer: Buffer, startOffset: number): Promise<void> {
+  let written = 0;
+  while (written < buffer.length) {
+    const result = await handle.write(buffer, written, buffer.length - written, startOffset + written);
+    if (result.bytesWritten <= 0) throw new Error("short write");
+    written += result.bytesWritten;
+  }
+}
+
+async function computeHandleDigest(handle: FileHandle): Promise<FileDigest> {
+  const hash = createHash("sha256");
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buf, 0, buf.length, offset);
+    if (bytesRead === 0) break;
+    hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return { bytes: offset, sha256: hash.digest("hex") };
+}
+
+async function* readHandleChunks(handle: FileHandle): AsyncGenerator<Buffer> {
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buf, 0, buf.length, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+    yield Buffer.from(buf.subarray(0, bytesRead));
+  }
+}
+
+function isZlibError(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code.startsWith("Z_") || code.startsWith("ERR_ZLIB")) return true;
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    msg.includes("incorrect header check") ||
+    msg.includes("unknown compression method") ||
+    msg.includes("invalid block type") ||
+    msg.includes("invalid stored block") ||
+    msg.includes("invalid distance") ||
+    msg.includes("invalid literal") ||
+    msg.includes("incorrect data check") ||
+    msg.includes("incorrect length check") ||
+    msg.includes("unexpected end of file")
+  );
+}
+
+async function verifyGzipMatchesDigest(path: string, expected: FileDigest): Promise<GzipVerifyOutcome> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let opened: { handle: FileHandle; lstatInfo: Stats; fdStat: Stats };
+  try {
+    opened = await openRegularFileNoFollow(path, "read");
+  } catch (error) {
+    return { status: "read_error", error };
+  }
+  try {
+    await pipeline(Readable.from(readHandleChunks(opened.handle)), createGunzip(), async function* (source: AsyncIterable<Buffer>) {
       for await (const chunk of source) {
-        total += chunk.length;
-        yield chunk;
-      }
-    };
-    await pipeline(createReadStream(path), createGunzip(), counter, async function* (source) {
-      for await (const _chunk of source) {
-        // consume to validate CRC/trailer
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        hash.update(buf);
       }
     });
-    return expectedBytes === undefined || total === expectedBytes;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isZlibError(error)) {
+      return { status: "corrupt", error };
+    }
+    return { status: "read_error", error };
+  } finally {
+    await opened.handle.close().catch(() => undefined);
   }
+  const sha256 = hash.digest("hex");
+  if (bytes === expected.bytes && sha256 === expected.sha256) {
+    return { status: "match" };
+  }
+  return { status: "mismatch", actualBytes: bytes, actualSha256: sha256 };
 }
 
 type QueuedRecord = {
@@ -612,8 +784,12 @@ class FileServiceLogger implements ServiceLogger {
   private readonly compressionQueue: string[] = [];
   private compressionRunning: Promise<void> | null = null;
   private compressionRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly compressionAttempts = new Map<string, number>();
+  private readonly compressionRetryState = new Map<string, { attempts: number; nextRetryAtMs: number }>();
   private lastArchiveWarningAt = -Infinity;
+  private lastSkipWarningAt = -Infinity;
+  private lastResidualAlertAt = -Infinity;
+  private readonly skippedArchivePaths = new Set<string>();
+  private readonly unisolatedActiveFiles = new Set<string>();
   private archivedTotal = 0;
   private archiveFailuresTotal = 0;
   private startupRecoveryDone = false;
@@ -977,23 +1153,10 @@ class FileServiceLogger implements ServiceLogger {
         await this.ensureActive();
       }
       const buffer = Buffer.from(`${line}\n`, "utf8");
-      for (;;) {
-        const handle = this.activeHandle;
-        if (handle === null) throw new Error("active log handle missing");
-        const result = await handle.write(buffer, 0, buffer.length, this.activeBytes);
-        if (result.bytesWritten <= 0) throw new Error("short write");
-        this.activeBytes += result.bytesWritten;
-        if (result.bytesWritten >= buffer.length) break;
-        // Rare partial write: finish the remaining bytes at the updated offset.
-        let offset = result.bytesWritten;
-        while (offset < buffer.length) {
-          const rest = await handle.write(buffer, offset, buffer.length - offset, this.activeBytes);
-          if (rest.bytesWritten <= 0) throw new Error("short write");
-          offset += rest.bytesWritten;
-          this.activeBytes += rest.bytesWritten;
-        }
-        break;
-      }
+      const handle = this.activeHandle;
+      if (handle === null) throw new Error("active log handle missing");
+      await writeAll(handle, buffer, this.activeBytes);
+      this.activeBytes += buffer.length;
       if (this.activeBytes >= this.maxBytes) await this.sealActive();
     } catch (error) {
       await this.resetActiveAfterFailure();
@@ -1015,58 +1178,69 @@ class FileServiceLogger implements ServiceLogger {
       throw error;
     }
     const pending = new Map<string, string>();
-    const archives = new Map<string, string>();
+    const archives = new Set<string>();
     for (const name of names) {
-      if ((name.startsWith(`.${this.prefix}_`) || name.startsWith(`${this.prefix}_`)) && /\.tmp(?:$|-)/.test(name)) {
+      const parsedTemp = parseArchiveTempFilename(name);
+      if (parsedTemp !== null && parsedTemp.prefix === this.prefix) {
         const tempPath = join(this.dir, name);
         try {
           const info = await lstat(tempPath);
-          if (info.isFile() && !info.isSymbolicLink()) await unlink(tempPath);
+          if (
+            info.isFile() &&
+            !info.isSymbolicLink() &&
+            !ACTIVE_ARCHIVE_TEMP_PATHS.has(tempPath) &&
+            isProcessCertainlyDead(parsedTemp.pid)
+          ) {
+            await unlink(tempPath);
+          }
         } catch {
           // Startup temp cleanup is best-effort.
         }
         continue;
       }
       const pendingMatch = PENDING_FILE_RE.exec(name);
-      if (pendingMatch !== null && pendingMatch[1] === this.prefix) {
-        pending.set(`${pendingMatch[2]}_${pendingMatch[3]}`, join(this.dir, name));
+      if (
+        pendingMatch !== null &&
+        pendingMatch[1] === this.prefix &&
+        parseCompactLogTimestamp(pendingMatch[2]!) !== null &&
+        parseCompactLogTimestamp(pendingMatch[4]!) !== null
+      ) {
+        pending.set(name, join(this.dir, name));
         continue;
       }
       const archiveMatch = ARCHIVE_FILE_RE.exec(name);
-      if (archiveMatch !== null && archiveMatch[1] === this.prefix) {
-        archives.set(`${archiveMatch[2]}_${archiveMatch[3]}`, join(this.dir, name));
+      if (
+        archiveMatch !== null &&
+        archiveMatch[1] === this.prefix &&
+        parseCompactLogTimestamp(archiveMatch[2]!) !== null &&
+        parseCompactLogTimestamp(archiveMatch[4]!) !== null
+      ) {
+        archives.add(name);
       }
     }
-    for (const [key, sourcePath] of pending) {
-      const archivePath = archives.get(key);
-      if (archivePath !== undefined) {
-        let sourceSize: number | null = null;
-        try {
-          sourceSize = (await stat(sourcePath)).size;
-        } catch {
-          sourceSize = null;
-        }
-        const valid = sourceSize !== null && await verifyGzipFile(archivePath, sourceSize);
-        if (valid) {
-          try {
-            await unlink(sourcePath);
-            this.archivedTotal += 1;
-          } catch {
-            // leave for next cleanup/compression retry
-          }
-          continue;
-        }
-        try {
-          await unlink(archivePath);
-        } catch {
-          // ignore
-        }
+    for (const [name, sourcePath] of pending) {
+      let sourceInfo: Stats;
+      try {
+        sourceInfo = await lstat(sourcePath);
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") continue;
+        this.recordCompressionFailure(sourcePath, error, true);
+        continue;
+      }
+      if (sourceInfo.isSymbolicLink() || !sourceInfo.isFile()) {
+        this.emitSkippedArchiveAlert(
+          sourcePath,
+          sourceInfo.isSymbolicLink() ? "non_regular_source_symlink" : "non_regular_source",
+          true,
+        );
+        continue;
+      }
+      const archiveName = `${name}.gz`;
+      if (archives.has(archiveName)) {
+        const resolution = await this.reconcileExistingArchive(sourcePath, join(this.dir, archiveName), true);
+        if (resolution === "resolved" || resolution === "backoff" || resolution === "skip_non_regular") continue;
       }
       this.queueCompression(sourcePath);
-    }
-    for (const [key, archivePath] of archives) {
-      if (!pending.has(key)) continue;
-      // handled in the pending pass
     }
   }
 
@@ -1100,25 +1274,34 @@ class FileServiceLogger implements ServiceLogger {
 
     let resumePath: string | null = null;
     let resumeSize = 0;
+    let skipResumingAfterFailure = false;
     for (const candidate of candidates) {
-      const prepared = await this.prepareActiveFile(candidate.path);
-      if (prepared === null) continue;
-      if (resumePath === null && prepared > 0 && prepared < this.maxBytes) {
-        resumePath = candidate.path;
-        resumeSize = prepared;
+      if (this.unisolatedActiveFiles.has(candidate.path)) {
+        skipResumingAfterFailure = true;
         continue;
       }
-      if (prepared > 0) await this.sealSpecificActive(candidate.path);
+      const prepared = await this.prepareActiveFile(candidate.path);
+      if (prepared.status === "empty") continue;
+      if (prepared.status === "skip") {
+        skipResumingAfterFailure = true;
+        continue;
+      }
+      if (!skipResumingAfterFailure && resumePath === null && prepared.bytes > 0 && prepared.bytes < this.maxBytes) {
+        resumePath = candidate.path;
+        resumeSize = prepared.bytes;
+        continue;
+      }
+      if (prepared.bytes > 0) await this.sealSpecificActive(candidate.path);
     }
 
     if (resumePath !== null) {
-      const handle = await open(resumePath, "r+", LOG_FILE_MODE);
+      const opened = await openRegularFileNoFollow(resumePath, "readwrite");
       try {
-        await handle.chmod(LOG_FILE_MODE);
+        await opened.handle.chmod(LOG_FILE_MODE);
       } catch {
         // best-effort
       }
-      this.activeHandle = handle;
+      this.activeHandle = opened.handle;
       this.activePath = resumePath;
       this.activeBytes = resumeSize;
       return;
@@ -1127,19 +1310,44 @@ class FileServiceLogger implements ServiceLogger {
     await this.openNewActive();
   }
 
+  private emitResidualFailureAlert(alert: Record<string, unknown>): void {
+    const nowMs = this.now().getTime();
+    if (nowMs - this.lastResidualAlertAt < 60_000) return;
+    this.lastResidualAlertAt = nowMs;
+    this.emitStderr(alert, false);
+    if (!this.ready) {
+      this.warningsToEmit.push(alert);
+    } else {
+      this.log(alert);
+    }
+  }
+
   /**
    * Inspect an active file left by a crash or restart. A trailing line without
    * newline is moved to a separate corrupt file and truncated away so the next
    * JSON record can never be concatenated onto a broken line.
    */
-  private async prepareActiveFile(path: string): Promise<number | null> {
-    const handle = await open(path, "r+", LOG_FILE_MODE);
+  private async prepareActiveFile(
+    path: string,
+  ): Promise<{ status: "ready"; bytes: number } | { status: "empty" } | { status: "skip" }> {
+    let opened: { handle: FileHandle; lstatInfo: Stats; fdStat: Stats };
+    try {
+      opened = await openRegularFileNoFollow(path, "readwrite");
+    } catch (error) {
+      if (isNonRegularError(error)) {
+        this.unisolatedActiveFiles.add(path);
+        this.emitSkippedArchiveAlert(path, "non_regular_active", !this.ready);
+        return { status: "skip" };
+      }
+      throw error;
+    }
+    const handle = opened.handle;
     try {
       const info = await handle.stat();
       if (info.size === 0) {
         await handle.close();
         await unlink(path).catch(() => undefined);
-        return null;
+        return { status: "empty" };
       }
       const last = Buffer.alloc(1);
       await handle.read(last, 0, 1, info.size - 1);
@@ -1165,24 +1373,47 @@ class FileServiceLogger implements ServiceLogger {
         if (fragmentLength > 0) await handle.read(fragment, 0, fragmentLength, completeBytes);
         const corruptBase = path.replace(/\.log$/, "");
         const corruptStem = join(this.dir, `${basename(corruptBase)}.corrupt-${compactLogTimestamp(this.now())}`);
-        for (let attempt = 0; attempt < 1000; attempt += 1) {
-          const corruptPath = attempt === 0 ? `${corruptStem}.log` : `${corruptStem}-${attempt}.log`;
-          try {
-            const corruptHandle = await open(corruptPath, "wx", LOG_FILE_MODE);
+        try {
+          let isolatedPath: string | null = null;
+          for (let attempt = 0; attempt < 1000; attempt += 1) {
+            const corruptPath = attempt === 0 ? `${corruptStem}.log` : `${corruptStem}-${attempt}.log`;
+            let corruptHandle: FileHandle;
             try {
-              await corruptHandle.write(fragment, 0, fragment.length, 0);
-              await corruptHandle.chmod(LOG_FILE_MODE).catch(() => undefined);
-              await corruptHandle.sync().catch(() => undefined);
-            } finally {
-              await corruptHandle.close();
+              corruptHandle = await open(corruptPath, "wx", LOG_FILE_MODE);
+            } catch (error) {
+              if (errorCode(error) === "EEXIST") continue;
+              throw error;
             }
-            break;
-          } catch (error) {
-            if (errorCode(error) !== "EEXIST") break;
+            try {
+              if (fragment.length > 0) await writeAll(corruptHandle, fragment, 0);
+              await corruptHandle.chmod(LOG_FILE_MODE).catch(() => undefined);
+              await corruptHandle.sync();
+              await corruptHandle.close();
+              isolatedPath = corruptPath;
+              break;
+            } catch (error) {
+              await corruptHandle.close().catch(() => undefined);
+              await unlink(corruptPath).catch(() => undefined);
+              throw error;
+            }
           }
+          if (isolatedPath === null) {
+            throw Object.assign(new Error("corrupt log sequence exhausted"), { code: "EEXIST" });
+          }
+          await handle.truncate(completeBytes);
+          await handle.sync();
+        } catch (error) {
+          this.unisolatedActiveFiles.add(path);
+          this.emitResidualFailureAlert({
+            level: "error",
+            event: "log_residual_isolate_failed",
+            file: basename(path),
+            bytes: fragmentLength,
+            error_code: errorCode(error),
+            message: error instanceof Error ? error.message : String(error),
+          });
+          return { status: "skip" };
         }
-        await handle.truncate(completeBytes);
-        await handle.sync().catch(() => undefined);
         this.warningsToEmit.push({
           level: "warn",
           event: "log_residual_isolated",
@@ -1192,11 +1423,11 @@ class FileServiceLogger implements ServiceLogger {
         if (completeBytes === 0) {
           await handle.close();
           await unlink(path).catch(() => undefined);
-          return null;
+          return { status: "empty" };
         }
-        return completeBytes;
+        return { status: "ready", bytes: completeBytes };
       }
-      return info.size;
+      return { status: "ready", bytes: info.size };
     } finally {
       await handle.close().catch(() => undefined);
     }
@@ -1275,7 +1506,11 @@ class FileServiceLogger implements ServiceLogger {
   }
 
   private async sealSpecificActive(path: string): Promise<void> {
-    const info = await stat(path);
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      this.emitSkippedArchiveAlert(path, info.isSymbolicLink() ? "non_regular_active_symlink" : "non_regular_active", !this.ready);
+      return;
+    }
     if (info.size === 0) {
       await unlink(path).catch(() => undefined);
       return;
@@ -1286,101 +1521,348 @@ class FileServiceLogger implements ServiceLogger {
   }
 
   private queueCompression(sourcePath: string): void {
+    if (this.closing || this.skippedArchivePaths.has(sourcePath)) return;
     if (!this.compressionQueue.includes(sourcePath)) this.compressionQueue.push(sourcePath);
     if (this.ready) this.scheduleCompression();
   }
 
-  private scheduleCompression(delayMs = 0): void {
-    if (this.closing || this.compressionRunning !== null || this.compressionRetryTimer !== null) return;
-    if (this.compressionQueue.length === 0) return;
-    if (delayMs > 0) {
+  private scheduleCompression(): void {
+    if (this.closing || this.compressionQueue.length === 0) return;
+    if (this.compressionRetryTimer !== null) {
+      clearTimeout(this.compressionRetryTimer);
+      this.compressionRetryTimer = null;
+    }
+    if (this.compressionRunning !== null) return;
+    const nowMs = Date.now();
+    let readyIndex = -1;
+    let earliestWaitMs = Infinity;
+    for (let index = 0; index < this.compressionQueue.length; index += 1) {
+      const filePath = this.compressionQueue[index]!;
+      const retry = this.compressionRetryState.get(filePath);
+      const nextRetryAtMs = retry ? retry.nextRetryAtMs : 0;
+      if (nextRetryAtMs <= nowMs) {
+        readyIndex = index;
+        break;
+      }
+      earliestWaitMs = Math.min(earliestWaitMs, nextRetryAtMs - nowMs);
+    }
+    if (readyIndex >= 0) {
+      const [sourcePath] = this.compressionQueue.splice(readyIndex, 1);
+      if (sourcePath === undefined) return;
+      this.compressionRunning = this.runNextCompression(sourcePath)
+        .catch(() => undefined)
+        .finally(() => {
+          this.compressionRunning = null;
+          if (!this.closing) this.scheduleCompression();
+        });
+      return;
+    }
+    if (Number.isFinite(earliestWaitMs)) {
+      const delay = Math.max(1, earliestWaitMs);
       this.compressionRetryTimer = setTimeout(() => {
         this.compressionRetryTimer = null;
-        this.scheduleCompression(0);
-      }, delayMs);
+        this.scheduleCompression();
+      }, delay);
       if (typeof this.compressionRetryTimer.unref === "function") this.compressionRetryTimer.unref();
-      return;
     }
-    this.compressionRunning = this.runNextCompression()
-      .catch(() => undefined)
-      .finally(() => {
-        this.compressionRunning = null;
-        if (!this.closing) this.scheduleCompression();
-      });
   }
 
-  private async runNextCompression(): Promise<void> {
-    const sourcePath = this.compressionQueue.shift();
-    if (sourcePath === undefined) return;
-    const archivePath = `${sourcePath}.gz`;
-    let sourceSize: number;
+  private emitCompressionAlert(entry: Record<string, unknown>, duringStartup: boolean): void {
+    if (duringStartup) {
+      this.warningsToEmit.push(entry);
+    } else {
+      this.log(entry);
+    }
+  }
+
+  private emitSkippedArchiveAlert(filePath: string, reason: string, duringStartup: boolean): void {
+    this.skippedArchivePaths.add(filePath);
+    this.compressionRetryState.delete(filePath);
+    const nowMs = this.now().getTime();
+    if (nowMs - this.lastSkipWarningAt < 60_000) return;
+    this.lastSkipWarningAt = nowMs;
+    const entry = {
+      level: "warn",
+      event: "log_archive_skipped",
+      file: basename(filePath),
+      reason,
+    };
+    this.emitStderr(entry, false);
+    this.emitCompressionAlert(entry, duringStartup);
+  }
+
+  private async unlinkVerifiedSource(sourcePath: string, expectedStat: Stats): Promise<"unlinked" | "changed" | "missing"> {
+    let currentInfo: Stats;
     try {
-      sourceSize = (await stat(sourcePath)).size;
+      currentInfo = await lstat(sourcePath);
     } catch (error) {
-      if (errorCode(error) === "ENOENT") {
-        this.compressionAttempts.delete(sourcePath);
-        return;
+      if (errorCode(error) === "ENOENT") return "missing";
+      throw error;
+    }
+    if (
+      currentInfo.isSymbolicLink() ||
+      !currentInfo.isFile() ||
+      currentInfo.dev !== expectedStat.dev ||
+      currentInfo.ino !== expectedStat.ino
+    ) {
+      return "changed";
+    }
+    await unlink(sourcePath);
+    return "unlinked";
+  }
+
+  private async quarantineConflictingArchive(archivePath: string): Promise<string> {
+    const info = await lstat(archivePath);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw Object.assign(new Error(`non-regular archive target: ${basename(archivePath)}`), { code: "ENONREGULAR" });
+    }
+    const stamp = compactLogTimestamp(this.now());
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = `${archivePath}.conflict-${stamp}-${randomBytes(4).toString("hex")}`;
+      try {
+        await link(archivePath, candidate);
+        await unlink(archivePath);
+        return candidate;
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "EEXIST") continue;
+        if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+          const exists = await lstat(candidate).then(() => true, () => false);
+          if (exists) continue;
+          await rename(archivePath, candidate);
+          return candidate;
+        }
+        throw error;
       }
-      this.scheduleCompressionFailure(sourcePath, error);
-      return;
+    }
+    throw new Error("failed to allocate unique conflict archive path");
+  }
+
+  private async reconcileExistingArchive(
+    sourcePath: string,
+    archivePath: string,
+    duringStartup: boolean,
+    verifiedSource?: { digest: FileDigest; fdStat: Stats },
+  ): Promise<"resolved" | "recompress" | "backoff" | "skip_non_regular"> {
+    let archiveInfo: Stats;
+    try {
+      archiveInfo = await lstat(archivePath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return "recompress";
+      this.recordCompressionFailure(sourcePath, error, duringStartup);
+      return "backoff";
+    }
+    if (archiveInfo.isSymbolicLink()) {
+      this.emitSkippedArchiveAlert(archivePath, "non_regular_archive_symlink", duringStartup);
+      this.skippedArchivePaths.add(sourcePath);
+      this.compressionRetryState.delete(sourcePath);
+      return "skip_non_regular";
+    }
+    if (!archiveInfo.isFile()) {
+      // Directory or special file blocking target publication: preserve untouched and retry with exponential backoff (UL-03/UL-06).
+      this.recordCompressionFailure(
+        sourcePath,
+        Object.assign(new Error(`archive path is not a regular file: ${basename(archivePath)}`), { code: "ENONREGULAR" }),
+        duringStartup,
+      );
+      return "backoff";
+    }
+
+    let sourceDigest: FileDigest;
+    let sourceStat: Stats;
+    if (verifiedSource !== undefined) {
+      sourceDigest = verifiedSource.digest;
+      sourceStat = verifiedSource.fdStat;
+    } else {
+      let opened: { handle: FileHandle; lstatInfo: Stats; fdStat: Stats };
+      try {
+        opened = await openRegularFileNoFollow(sourcePath, "read");
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === "ENOENT") {
+          this.compressionRetryState.delete(sourcePath);
+          return "resolved";
+        }
+        if (isNonRegularError(error)) {
+          this.emitSkippedArchiveAlert(sourcePath, "non_regular_source", duringStartup);
+          return "skip_non_regular";
+        }
+        this.recordCompressionFailure(sourcePath, error, duringStartup);
+        return "backoff";
+      }
+      try {
+        sourceDigest = await computeHandleDigest(opened.handle);
+        sourceStat = opened.fdStat;
+      } catch (error) {
+        this.recordCompressionFailure(sourcePath, error, duringStartup);
+        return "backoff";
+      } finally {
+        await opened.handle.close().catch(() => undefined);
+      }
+    }
+
+    const outcome = await verifyGzipMatchesDigest(archivePath, sourceDigest);
+    if (outcome.status === "match") {
+      try {
+        const unlinked = await this.unlinkVerifiedSource(sourcePath, sourceStat);
+        if (unlinked === "changed") {
+          this.emitSkippedArchiveAlert(sourcePath, "source_changed_before_unlink", duringStartup);
+          return "skip_non_regular";
+        }
+      } catch (error) {
+        this.recordCompressionFailure(sourcePath, error, duringStartup);
+        return "backoff";
+      }
+      this.compressionRetryState.delete(sourcePath);
+      this.archivedTotal += 1;
+      if (!duringStartup) await this.cleanupAfterArchive();
+      return "resolved";
+    }
+    if (outcome.status === "read_error") {
+      if (isNonRegularError(outcome.error)) {
+        this.emitSkippedArchiveAlert(archivePath, "non_regular_archive", duringStartup);
+        this.skippedArchivePaths.add(sourcePath);
+        this.compressionRetryState.delete(sourcePath);
+        return "skip_non_regular";
+      }
+      this.recordCompressionFailure(sourcePath, outcome.error, duringStartup);
+      return "backoff";
     }
     try {
-      const existingArchive = await lstat(archivePath).then(() => true, () => false);
-      if (existingArchive) {
-        if (await verifyGzipFile(archivePath, sourceSize)) {
-          await unlink(sourcePath);
-          this.compressionAttempts.delete(sourcePath);
-          this.archivedTotal += 1;
-          await this.cleanupAfterArchive();
-          return;
-        }
-        await unlink(archivePath).catch(() => undefined);
+      const quarantined = await this.quarantineConflictingArchive(archivePath);
+      this.emitCompressionAlert({
+        level: "warn",
+        event: "log_archive_conflict",
+        file: basename(archivePath),
+        quarantined: basename(quarantined),
+        reason: outcome.status,
+      }, duringStartup);
+      return "recompress";
+    } catch (error) {
+      if (isNonRegularError(error)) {
+        this.emitSkippedArchiveAlert(archivePath, "non_regular_archive", duringStartup);
+        this.skippedArchivePaths.add(sourcePath);
+        this.compressionRetryState.delete(sourcePath);
+        return "skip_non_regular";
       }
-      const tempPath = join(
-        this.dir,
-        `.${basename(archivePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
-      );
+      this.recordCompressionFailure(sourcePath, error, duringStartup);
+      return "backoff";
+    }
+  }
+
+  private async publishArchiveExclusively(tempPath: string, archivePath: string): Promise<"published" | "exists"> {
+    try {
+      await link(tempPath, archivePath);
+      await unlink(tempPath).catch(() => undefined);
+      return "published";
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "EEXIST") return "exists";
+      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+        const exists = await lstat(archivePath).then(() => true, (statErr) => errorCode(statErr) !== "ENOENT");
+        if (exists) return "exists";
+        await rename(tempPath, archivePath);
+        return "published";
+      }
+      throw error;
+    }
+  }
+
+  private async runNextCompression(sourcePath: string): Promise<void> {
+    if (this.skippedArchivePaths.has(sourcePath)) return;
+    const archivePath = `${sourcePath}.gz`;
+    let opened: { handle: FileHandle; lstatInfo: Stats; fdStat: Stats };
+    try {
+      opened = await openRegularFileNoFollow(sourcePath, "read");
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        this.compressionRetryState.delete(sourcePath);
+        return;
+      }
+      if (isNonRegularError(error)) {
+        this.emitSkippedArchiveAlert(sourcePath, "non_regular_source", false);
+        return;
+      }
+      this.recordCompressionFailure(sourcePath, error, false);
+      return;
+    }
+
+    try {
+      const sourceDigest = await computeHandleDigest(opened.handle);
+      const resolution = await this.reconcileExistingArchive(sourcePath, archivePath, false, {
+        digest: sourceDigest,
+        fdStat: opened.fdStat,
+      });
+      if (resolution === "resolved" || resolution === "backoff" || resolution === "skip_non_regular") {
+        return;
+      }
+      const tempPath = join(this.dir, buildArchiveTempFilename(basename(archivePath)));
+      ACTIVE_ARCHIVE_TEMP_PATHS.add(tempPath);
       try {
         await pipeline(
-          createReadStream(sourcePath),
+          Readable.from(readHandleChunks(opened.handle)),
           createGzip(),
           createWriteStream(tempPath, { flags: "wx", mode: LOG_FILE_MODE }),
         );
         await chmod(tempPath, LOG_FILE_MODE).catch(() => undefined);
-        if (!await verifyGzipFile(tempPath, sourceSize)) {
+        const verified = await verifyGzipMatchesDigest(tempPath, sourceDigest);
+        if (verified.status !== "match") {
           throw new Error("archive validation failed");
         }
-        await rename(tempPath, archivePath);
+        const pub = await this.publishArchiveExclusively(tempPath, archivePath);
+        if (pub === "exists") {
+          await unlink(tempPath).catch(() => undefined);
+          const rechecked = await this.reconcileExistingArchive(sourcePath, archivePath, false, {
+            digest: sourceDigest,
+            fdStat: opened.fdStat,
+          });
+          if (rechecked === "recompress") {
+            throw new Error("archive appeared concurrently with conflict");
+          }
+          return;
+        }
         await chmod(archivePath, LOG_FILE_MODE).catch(() => undefined);
-        await unlink(sourcePath);
+        const unlinked = await this.unlinkVerifiedSource(sourcePath, opened.fdStat);
+        if (unlinked === "changed") {
+          this.emitSkippedArchiveAlert(sourcePath, "source_changed_before_unlink", false);
+          return;
+        }
       } catch (error) {
         await unlink(tempPath).catch(() => undefined);
         throw error;
+      } finally {
+        ACTIVE_ARCHIVE_TEMP_PATHS.delete(tempPath);
       }
-      this.compressionAttempts.delete(sourcePath);
+      this.compressionRetryState.delete(sourcePath);
       this.archivedTotal += 1;
-      const now = this.now();
       this.log({
         level: "debug",
         event: "log_archived",
         file: basename(archivePath),
-        size: sourceSize,
+        size: sourceDigest.bytes,
       });
       await this.cleanupAfterArchive();
     } catch (error) {
-      this.scheduleCompressionFailure(sourcePath, error);
+      this.recordCompressionFailure(sourcePath, error, false);
+    } finally {
+      await opened.handle.close().catch(() => undefined);
     }
   }
 
-  private scheduleCompressionFailure(sourcePath: string, error: unknown): void {
+  private recordCompressionFailure(sourcePath: string, error: unknown, duringStartup: boolean): void {
     this.archiveFailuresTotal += 1;
-    const attempts = (this.compressionAttempts.get(sourcePath) ?? 0) + 1;
-    this.compressionAttempts.set(sourcePath, attempts);
-    if (!this.compressionQueue.includes(sourcePath)) this.compressionQueue.unshift(sourcePath);
+    const prev = this.compressionRetryState.get(sourcePath);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const delay = Math.min(60_000, this.compressionBackoffMs * 2 ** Math.min(6, attempts - 1));
+    this.compressionRetryState.set(sourcePath, {
+      attempts,
+      nextRetryAtMs: Date.now() + delay,
+    });
+    if (!this.compressionQueue.includes(sourcePath)) this.compressionQueue.push(sourcePath);
     const nowMs = this.now().getTime();
     if (nowMs - this.lastArchiveWarningAt >= 60_000) {
       this.lastArchiveWarningAt = nowMs;
-      this.log({
+      this.emitCompressionAlert({
         level: "error",
         event: "log_archive_failed",
         file: basename(sourcePath),
@@ -1388,10 +1870,8 @@ class FileServiceLogger implements ServiceLogger {
         message: error instanceof Error ? error.message : String(error),
         attempt: attempts,
         retry: true,
-      });
+      }, duringStartup);
     }
-    const delay = Math.min(60_000, this.compressionBackoffMs * 2 ** Math.min(5, attempts - 1));
-    this.scheduleCompression(delay);
   }
 
   private async cleanupAfterArchive(): Promise<void> {

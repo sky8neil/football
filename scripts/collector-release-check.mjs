@@ -4,13 +4,17 @@
  * 任一项失败返回非 0，并在输出中明确服务名；检查过程只读，不会停止健康进程。
  */
 import net from "node:net";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const exec = promisify(execFile);
 const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const HTTP_CHECK_TIMEOUT_MS = 5000;
+const HEALTHY_RELAY_STAGES = new Set(["monitoring", "recovered"]);
 
 function envValue(env, key, fallback = "") {
   const value = env[key];
@@ -32,19 +36,52 @@ async function defaultSystemctlState(unit) {
   }
 }
 
-async function defaultFetchReady(url, token) {
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-    redirect: "error",
-  });
-  let body = null;
+async function defaultSystemctlInvocationId(unit) {
   try {
-    body = await response.json();
+    const result = await exec("systemctl", ["show", unit, "--property=InvocationID", "--value"], { timeout: 5000 });
+    const value = String(result.stdout ?? "").trim().replace(/^InvocationID=/, "");
+    return value.length > 0 ? value : null;
   } catch {
-    body = null;
+    return null;
   }
-  return { status: response.status, body };
+}
+
+async function defaultFetchReady(url, token, timeoutMs = HTTP_CHECK_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: controller.signal,
+      redirect: "error",
+    });
+    let body = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { status: response.status, body };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchWithTotalTimeout(fetchReady, url, token, timeoutMs) {
+  let timer = null;
+  const callPromise = Promise.resolve().then(() => fetchReady(url, token, timeoutMs));
+  callPromise.catch(() => undefined);
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  try {
+    return await Promise.race([callPromise, timeoutPromise]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 function defaultTcpConnect(host, port, timeoutMs = 3000) {
@@ -66,10 +103,12 @@ function defaultTcpConnect(host, port, timeoutMs = 3000) {
 export async function runCollectorReleaseCheck(options = {}) {
   const env = options.env ?? process.env;
   const systemctlState = options.systemctlState ?? defaultSystemctlState;
+  const systemctlInvocationId = options.systemctlInvocationId ?? defaultSystemctlInvocationId;
   const fetchReady = options.fetchReady ?? defaultFetchReady;
   const tcpConnect = options.tcpConnect ?? defaultTcpConnect;
   const readStateFile = options.readStateFile ?? ((path) => readFile(path, "utf8"));
   const now = options.now ?? (() => new Date());
+  const httpTimeoutMs = positiveNumber(options.httpTimeoutMs, HTTP_CHECK_TIMEOUT_MS);
   const checks = [];
 
   for (const service of ["football-collector.service", "football-relay.service"]) {
@@ -93,7 +132,7 @@ export async function runCollectorReleaseCheck(options = {}) {
   const expectedNode = envValue(env, "NODE_ID", envValue(env, "COLLECTOR_NODE_ID", ""));
   try {
     if (collectorToken.length === 0) throw new Error("missing token");
-    const result = await fetchReady(readyUrl, collectorToken);
+    const result = await fetchWithTotalTimeout(fetchReady, readyUrl, collectorToken, httpTimeoutMs);
     const body = result.body;
     const ready = result.status === 200 && body !== null && body.ready === true;
     const nodeOk = expectedNode.length === 0 || (body !== null && body.node === expectedNode);
@@ -123,7 +162,7 @@ export async function runCollectorReleaseCheck(options = {}) {
   const aReadyToken = envValue(env, "A_READY_TOKEN");
   try {
     if (aReadyUrl.length === 0 || aReadyToken.length === 0) throw new Error("missing A ready config");
-    const result = await fetchReady(aReadyUrl, aReadyToken);
+    const result = await fetchWithTotalTimeout(fetchReady, aReadyUrl, aReadyToken, httpTimeoutMs);
     const body = result.body;
     const ok = result.status === 200 && body !== null && body.ready === true && body.node === "A";
     checks.push({
@@ -138,18 +177,34 @@ export async function runCollectorReleaseCheck(options = {}) {
 
   const stateFile = envValue(env, "RELAY_STATE_FILE", "/var/lib/football-relay/state.json");
   try {
-    const raw = await readStateFile(stateFile);
+    const [raw, expectedInvocationRaw] = await Promise.all([
+      readStateFile(stateFile),
+      Promise.resolve().then(() => systemctlInvocationId("football-relay.service")).catch(() => null),
+    ]);
     const state = JSON.parse(raw);
+    if (state === null || typeof state !== "object" || Array.isArray(state)) {
+      throw new Error("invalid state shape");
+    }
     const lastChecked = typeof state.last_checked_at === "string" ? state.last_checked_at : null;
     const lastMs = lastChecked !== null && TIMESTAMP_RE.test(lastChecked) ? Date.parse(lastChecked) : NaN;
     const intervalMs = positiveNumber(envValue(env, "RELAY_INTERVAL_MS", "15000"), 15000);
     const freshMs = Math.max(60_000, intervalMs * 3);
-    const fresh = Number.isFinite(lastMs) && now().getTime() - lastMs <= freshMs && now().getTime() - lastMs >= -60_000;
+    const nowMs = now().getTime();
+    const fresh = Number.isFinite(lastMs) && nowMs - lastMs <= freshMs && nowMs - lastMs >= -60_000;
+    const stageOk = typeof state.stage === "string" && HEALTHY_RELAY_STAGES.has(state.stage);
+    const failuresOk = Number.isInteger(state.consecutive_failures) && state.consecutive_failures === 0;
+    const successesOk = Number.isInteger(state.consecutive_successes) && state.consecutive_successes > 0;
+    const expectedInvocation = typeof expectedInvocationRaw === "string" ? expectedInvocationRaw.trim() : "";
+    const stateInvocation = typeof state.invocation_id === "string" ? state.invocation_id.trim() : "";
+    const invocationOk = expectedInvocation.length > 0 && stateInvocation.length > 0 && stateInvocation === expectedInvocation;
+    const stateHealthy = fresh && stageOk && failuresOk && successesOk && invocationOk;
     checks.push({
       name: "relay:reverse-probe-state",
       service: "football-relay.service",
-      ok: fresh,
-      detail: fresh ? `last_checked_at=${lastChecked} stage=${String(state.stage ?? "unknown")}` : "state stale or invalid",
+      ok: stateHealthy,
+      detail: stateHealthy
+        ? `last_checked_at=${lastChecked} stage=${state.stage} consecutive_successes=${state.consecutive_successes} invocation_id=${stateInvocation}`
+        : `fresh=${String(fresh)} stage=${String(state.stage ?? "unknown")} failures=${String(state.consecutive_failures ?? "missing")} successes=${String(state.consecutive_successes ?? "missing")} invocation_match=${String(invocationOk)}`,
     });
   } catch {
     checks.push({ name: "relay:reverse-probe-state", service: "football-relay.service", ok: false, detail: "state file unreadable" });
@@ -168,7 +223,9 @@ export function formatReleaseCheckReport(result) {
 }
 
 async function main(argv = process.argv.slice(2)) {
-  void argv;
+  if (argv.length > 0) {
+    throw new Error(`unexpected arguments: ${argv.join(" ")}`);
+  }
   const fileEnv = {};
   for (const file of ["/etc/football/logging.env", "/etc/football/collector.env", "/etc/football/relay.env"]) {
     try {
@@ -191,7 +248,32 @@ async function main(argv = process.argv.slice(2)) {
   return result.ok ? 0 : 1;
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+function isMainEntry(metaUrl, argv1 = process.argv[1]) {
+  if (typeof argv1 !== "string" || argv1.trim().length === 0) return false;
+  const modulePath = realpathSync(fileURLToPath(metaUrl));
+  let entryPath;
+  try {
+    entryPath = realpathSync(resolve(argv1));
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+  return modulePath === entryPath;
+}
+
+let invoked = false;
+try {
+  invoked = isMainEntry(import.meta.url);
+} catch (error) {
+  process.stderr.write(`${JSON.stringify({
+    timestamp: new Date().toISOString(),
+    level: "error",
+    service: "football-release-check",
+    event: "release_check_error",
+    message: error instanceof Error ? error.message : String(error),
+  })}\n`);
+  process.exitCode = 1;
+}
 if (invoked) {
   main()
     .then((code) => {

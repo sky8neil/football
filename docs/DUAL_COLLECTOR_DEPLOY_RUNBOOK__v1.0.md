@@ -29,7 +29,7 @@
 
 ## 验收与演练
 
-最低验收矩阵 T01–T21 见 `docs/DUAL_COLLECTOR_DEV_PLAN__v1.0.md` §9.2；每批运行 `npm run typecheck`、`npm run build`、`npm test`，并记录跳过的隔离 PG 集成项（缺少 PG 环境不得记为通过）。
+最低验收矩阵 T01–T21 见 `docs/DUAL_COLLECTOR_DEV_PLAN__v1.0.md` §9.2；每批运行 `npm run typecheck`、`npm run build`、`npm test`、`npm run test:integration`，并记录跳过的隔离 PG 集成项（缺少 PG 环境不得记为通过）。
 
 
 ## 实操命令清单
@@ -57,7 +57,7 @@ sudo systemctl restart caddy football.target
 sudo systemctl status football-collector.service football-relay.service --no-pager
 curl -sS -o /dev/null -w '%{http_code}\n' https://collector.example.com/healthz  # 外部应 404
 curl -sS -H "Authorization: Bearer $COLLECTOR_AUTH_TOKEN" https://collector.example.com/readyz
-sudo node /opt/football/current/scripts/collector-release-check.mjs
+sudo node /opt/football/current/scripts/collector-release-check.mjs  # 必须退出码为 0 且输出包含 RESULT PASS
 
 # B/C 查看新日志（目录 /var/log/football/collector 与 /var/log/football/relay，由程序独占切分压缩）
 sudo -u football ls -l /var/log/football/collector /var/log/football/relay

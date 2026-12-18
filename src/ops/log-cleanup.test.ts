@@ -65,4 +65,9 @@ describe("log cleanup CLI", () => {
     expect(summary.roots).toHaveLength(1);
     expect(summary.roots[0]?.service).toBe("relay");
   });
+
+  it("rejects unexpected CLI arguments in unit mode without touching dist", async () => {
+    const dir = tempDir();
+    await expect(main(["--bogus"], { roots: [{ service: "collector", dir }] })).rejects.toThrow("unexpected arguments: --bogus");
+  });
 });

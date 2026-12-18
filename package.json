@@ -30,6 +30,7 @@
     "remediate:demo-accounts": "node scripts/remediate-demo-account-consistency-20261211.mjs",
     "collector:check": "node scripts/collector-release-check.mjs",
     "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "monitor:live": "node scripts/football-live-monitor.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",

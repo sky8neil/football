@@ -1,11 +1,10 @@
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { pathToFileURL } from "node:url";
 import type { CollectorConfig } from "./config.js";
 import { loadCollectorConfig } from "./config.js";
 import { CollectorService } from "./service.js";
 import { COLLECTOR_MAX_REQUEST_BYTES, COLLECTOR_PROTOCOL_VERSION } from "../shared/collector-contract.js";
-import { createServiceLogger, writeSafeStartupFailure } from "../shared/service-logging.js";
+import { createServiceLogger, isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 import { newUuid } from "../domain/ids.js";
 
 const PUBLIC_PATHS = new Set(["/healthz"]);
@@ -320,10 +319,21 @@ export async function startCollectorServer(env: Record<string, string | undefine
   return handle;
 }
 
-const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+let invoked = false;
+try {
+  invoked = isMainModule(import.meta.url);
+} catch (error) {
+  writeSafeStartupFailure("collector", process.env, error);
+  process.exitCode = 1;
+}
 if (invoked) {
-  startCollectorServer().catch((error) => {
-    writeSafeStartupFailure("collector", process.env, error);
+  if (process.argv.slice(2).length > 0) {
+    writeSafeStartupFailure("collector", process.env, new Error(`unexpected arguments: ${process.argv.slice(2).join(" ")}`));
     process.exitCode = 1;
-  });
+  } else {
+    startCollectorServer().catch((error) => {
+      writeSafeStartupFailure("collector", process.env, error);
+      process.exitCode = 1;
+    });
+  }
 }

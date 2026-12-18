@@ -12,6 +12,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-LogsDirectory=collector relay
+LogsDirectory=football/collector football/relay
 LogsDirectoryMode=0750
 UMask=0027
