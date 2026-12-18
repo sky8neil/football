@@ -3,11 +3,17 @@
  * 本机 watchdog：每 15 秒检查 ops_process 心跳；超过 45 秒缺失输出告警。
  * 不调用外部数据源，不修改路由，只报告；ops 失联时直接发兜底邮件。
  */
+import { execFile } from "node:child_process";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { readFile, writeFile, mkdir, rename, chmod, unlink } from "node:fs/promises";
 import { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { evaluateOneshotSchedule, parseSystemdTimeMs } from "./periodic-schedule.mjs";
+
+const exec = promisify(execFile);
+export const PERIODIC_ALLOWANCE_MS = 610_000;
 
 export const HEARTBEAT_STALE_MS = 45_000;
 export const STARTUP_GRACE_MS = 120_000;
@@ -100,14 +106,91 @@ export function findStaleProcesses(processes, nowMs, staleMs = HEARTBEAT_STALE_M
   });
 }
 
+function parseSystemctlShow(stdout) {
+  const props = {};
+  for (const line of String(stdout ?? "").split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx <= 0) continue;
+    props[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  return props;
+}
+
+async function defaultLoadPeriodicSchedule({ timeoutMs = 4_000, signal } = {}) {
+  const [timerRes, serviceRes] = await Promise.all([
+    exec("systemctl", ["show", "football-periodic.timer", "--no-pager"], { timeout: timeoutMs, signal, maxBuffer: 512 * 1024 }),
+    exec("systemctl", ["show", "football-periodic.service", "--no-pager"], { timeout: timeoutMs, signal, maxBuffer: 512 * 1024 }),
+  ]);
+  return {
+    timerProps: parseSystemctlShow(timerRes.stdout),
+    serviceProps: parseSystemctlShow(serviceRes.stdout),
+  };
+}
+
 export function evaluateWatchdog(rows, nowMs, env = process.env, options = {}) {
   const staleMs = options.staleMs ?? HEARTBEAT_STALE_MS;
   const graceMs = options.graceMs ?? STARTUP_GRACE_MS;
   const bootAt = options.bootAtMs ?? null;
   const inGrace = bootAt !== null && nowMs - bootAt < graceMs;
+  const periodicSchedule = options.periodicSchedule;
   const alerts = [];
   const notes = [];
   for (const expected of expectedProcessRoles(env)) {
+    if (expected.role === "periodic" && periodicSchedule !== undefined) {
+      if (periodicSchedule.error !== undefined && periodicSchedule.error !== null) {
+        alerts.push({ ...expected, heartbeat_at: null, reason: "periodic_schedule_unavailable" });
+        continue;
+      }
+      const timerProps = periodicSchedule.timerProps ?? {};
+      const serviceProps = periodicSchedule.serviceProps ?? {};
+      const verdict = evaluateOneshotSchedule(timerProps, serviceProps, nowMs, PERIODIC_ALLOWANCE_MS);
+      const activeSince = parseSystemdTimeMs(timerProps.ActiveEnterTimestamp)
+        ?? parseSystemdTimeMs(timerProps.ActivatedTimestamp)
+        ?? parseSystemdTimeMs(timerProps.UnitFileStateChangeTimestamp);
+      const serviceInv = typeof serviceProps.InvocationID === "string" ? serviceProps.InvocationID.trim() : "";
+      const row = rows.find((item) => {
+        if (item.node !== expected.node || item.role !== "periodic") return false;
+        if (serviceInv.length > 0 && item.instance_id === serviceInv) return true;
+        if (activeSince !== null) {
+          const hbMs = new Date(item.heartbeat_at).getTime();
+          return Number.isFinite(hbMs) && hbMs >= activeSince - 1_000;
+        }
+        return serviceInv.length === 0;
+      });
+      if (verdict.status === "FAIL") {
+        alerts.push({ ...expected, heartbeat_at: row?.heartbeat_at ?? null, reason: verdict.reason });
+        continue;
+      }
+      if (verdict.status === "PENDING") {
+        if (verdict.reason === "first_execution_pending") {
+          notes.push({ ...expected, heartbeat_at: null, reason: "first_periodic_execution_pending" });
+          continue;
+        }
+        if (row !== undefined && row.tick_started_at != null) {
+          const hb = new Date(row.heartbeat_at).getTime();
+          if (!Number.isFinite(hb) || nowMs - hb >= staleMs) {
+            alerts.push({ ...expected, heartbeat_at: row.heartbeat_at, reason: "periodic_tick_stale" });
+            continue;
+          }
+        }
+        notes.push({ ...expected, heartbeat_at: row?.heartbeat_at ?? null, reason: verdict.reason });
+        continue;
+      }
+      if (row === undefined) {
+        alerts.push({ ...expected, heartbeat_at: null, reason: "periodic_heartbeat_missing" });
+        continue;
+      }
+      const wake = row.next_wake_at == null ? null : new Date(row.next_wake_at).getTime();
+      const sleeping = wake !== null && Number.isFinite(wake) && wake > nowMs && row.tick_started_at == null;
+      if (sleeping) continue;
+      const hb = new Date(row.heartbeat_at).getTime();
+      if (!Number.isFinite(hb) || nowMs - hb >= staleMs) {
+        const reason = row.tick_started_at != null ? "periodic_tick_stale" : "stale";
+        alerts.push({ ...expected, heartbeat_at: row.heartbeat_at, reason });
+      }
+      continue;
+    }
+
     const row = rows.find((item) => item.node === expected.node && item.role === expected.role);
     if (row === undefined) {
       const missing = { ...expected, heartbeat_at: null, reason: "missing" };
@@ -267,9 +350,11 @@ export function writeSafeWatchdogStderr(env, entry) {
       timestamp: new Date().toISOString(),
       level: entry.level ?? "error",
       service: "football-watchdog",
+      node: "A",
       event: entry.event,
       ...(entry.error_code === undefined ? {} : { error_code: entry.error_code }),
-      ...(entry.message === undefined ? {} : { message: redactLogMessage(env, entry.message) }),
+      ...(entry.stage === undefined ? {} : { stage: entry.stage }),
+      ...(entry.reason === undefined ? {} : { reason: redactLogMessage(env, String(entry.reason)) }),
     })}\n`);
   } catch {
     // ignore stderr failure
@@ -321,30 +406,48 @@ export async function main(env = process.env, now = new Date(), options = {}) {
   const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0
     ? options.timeoutMs
     : WATCHDOG_RUN_BUDGET_MS - 1000;
+  const controller = new AbortController();
+  const startedMonoMs = performance.now();
+  const remainingMs = () => Math.max(1, Math.round(startedMonoMs + timeoutMs - performance.now()));
   const pg = (await import("pg")).default;
-  const client = new pg.Client({ connectionString: url });
+  const client = new pg.Client({
+    connectionString: url,
+    connectionTimeoutMillis: Math.min(timeoutMs, 4_000),
+    query_timeout: Math.min(timeoutMs, 4_000),
+  });
   let timer;
   let timedOut = false;
   const budget = new Promise((_, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
+      controller.abort();
       void client.end().catch(() => undefined);
       reject(new Error(`watchdog run exceeded ${timeoutMs}ms`));
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
   });
   budget.catch(() => undefined);
+  const loadSchedule = options.loadPeriodicSchedule ?? defaultLoadPeriodicSchedule;
   try {
     await Promise.race([(async () => {
+      const periodicSchedulePromise = env.FOOTBALL_PERIODIC_ENABLED === "true"
+        ? Promise.resolve()
+            .then(() => loadSchedule({ timeoutMs: Math.min(4_000, remainingMs()), signal: controller.signal }))
+            .catch((error) => ({ error: error instanceof Error ? error.message : String(error) }))
+        : Promise.resolve(undefined);
       await client.connect();
-      const result = await client.query(
-        `SELECT DISTINCT ON (node, role) node, role, instance_id, heartbeat_at, next_wake_at, tick_started_at
-         FROM "${schema.replaceAll('"', '""')}"."ops_process"
-         ORDER BY node, role, heartbeat_at DESC`,
-      );
-      const bootAtMs = await resolveBootAtMs(env, now.getTime());
+      const [result, periodicSchedule, bootAtMs] = await Promise.all([
+        client.query(
+          `SELECT DISTINCT ON (node, role) node, role, instance_id, heartbeat_at, next_wake_at, tick_started_at
+           FROM "${schema.replaceAll('"', '""')}"."ops_process"
+           ORDER BY node, role, heartbeat_at DESC`,
+        ),
+        periodicSchedulePromise,
+        resolveBootAtMs(env, now.getTime()),
+      ]);
       const evaluated = evaluateWatchdog(result.rows, now.getTime(), env, {
         bootAtMs,
+        ...(periodicSchedule === undefined ? {} : { periodicSchedule }),
       });
       const stale = evaluated.alerts;
       const fallbackEmailSent = stale.some((row) => row.role === "ops") ? await sendFallbackEmail(env, stale) : false;
@@ -383,7 +486,7 @@ export async function main(env = process.env, now = new Date(), options = {}) {
   }
 }
 
-export async function loadWatchdogMainLogger(env) {
+export async function loadWatchdogMainLogger(env, loggerOptions = {}) {
   const raw = typeof env.FOOTBALL_LOG_SERVICE === "string" ? env.FOOTBALL_LOG_SERVICE.trim() : "";
   if (raw.length === 0) return { logger: null, configError: null };
   if (raw !== "watchdog") {
@@ -399,7 +502,7 @@ export async function loadWatchdogMainLogger(env) {
   try {
     const modulePath = resolve(dirname(fileURLToPath(import.meta.url)), "../dist/shared/main-logging.js");
     const mod = await import(pathToFileURL(modulePath).href);
-    const logger = await mod.createMainLogger({ role: "watchdog", env });
+    const logger = await mod.createMainLogger({ ...loggerOptions, role: "watchdog", env });
     return { logger, configError: null };
   } catch (error) {
     return {
@@ -419,6 +522,52 @@ function isDirectRun() {
   } catch {
     return false;
   }
+}
+
+export const WATCHDOG_LOG_CLOSE_BUDGET_MS = 1_000;
+
+export async function closeWatchdogLoggerBounded(logger, budgetMs = WATCHDOG_LOG_CLOSE_BUDGET_MS, env = process.env) {
+  if (logger === null || logger === undefined) {
+    return { status: "closed", ok: true, remainingQueued: 0 };
+  }
+  const effectiveBudget = Math.max(1, budgetMs);
+  const deadlineMs = performance.now() + effectiveBudget;
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    let timer = null;
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolvePromise(res);
+    };
+    timer = setTimeout(() => {
+      writeSafeWatchdogStderr(env, {
+        level: "error",
+        event: "log_close_failed",
+        error_code: "LOG_UNFLUSHED",
+      });
+      done({ status: "unflushed", ok: false, remainingQueued: logger.getStats?.()?.queued_records ?? 0, errorCode: "LOG_UNFLUSHED" });
+    }, effectiveBudget);
+    if (typeof timer.unref === "function") timer.unref();
+    Promise.resolve()
+      .then(async () => {
+        const res = await logger.close({ deadlineMs, timeoutMs: effectiveBudget });
+        if (res && typeof res === "object" && "ok" in res) return res;
+        return { status: "closed", ok: true, remainingQueued: 0 };
+      })
+      .then(
+        (res) => done(res),
+        () => {
+          writeSafeWatchdogStderr(env, {
+            level: "error",
+            event: "log_close_failed",
+            error_code: "LOG_CLOSE_FAILED",
+          });
+          done({ status: "failed", ok: false, remainingQueued: 0, errorCode: "LOG_CLOSE_FAILED" });
+        },
+      );
+  });
 }
 
 export async function runWatchdogEntrypoint(deps = {}) {
@@ -445,7 +594,6 @@ export async function runWatchdogEntrypoint(deps = {}) {
   const finish = async (code, error) => {
     if (finalized) return;
     finalized = true;
-    clearTimeout(forceTimer);
     if (error !== undefined) {
       writeSafeWatchdogStderr(env, {
         event: "watchdog_run_error",
@@ -453,11 +601,15 @@ export async function runWatchdogEntrypoint(deps = {}) {
         message: error instanceof Error ? error.message : String(error),
       });
     }
+    let finalCode = code;
     if (logger !== null) {
-      await logger.flush().catch(() => undefined);
-      await logger.close().catch(() => undefined);
+      const logRes = await closeWatchdogLoggerBounded(logger, WATCHDOG_LOG_CLOSE_BUDGET_MS, env);
+      if (!logRes.ok && finalCode === 0) {
+        finalCode = 1;
+      }
     }
-    exit(code);
+    clearTimeout(forceTimer);
+    exit(finalCode);
   };
   const onSignal = () => {
     if (signalReceived || finalized) return;

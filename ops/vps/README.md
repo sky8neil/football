@@ -34,6 +34,7 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 | `football-watchdog.service` / `.timer` | 本机看门狗，15 秒周期，`TimeoutStartSec=12` / `TimeoutStopSec=10`，保留独立邮件兜底；预上线/正式模式由 `main-mode-check.mjs` 控制 |
 | `football-log-cleanup.service` / `.timer` | A 独立小时清理（`--scope=main`），清理五个角色目录 240 小时前归档；仅此 timer 挂 `timers.target` |
 | `logging.env.example` | A 共享日志配置占位，仅 `FOOTBALL_LOG_LEVEL=info`；部署到 `/etc/football/logging.env`，root 持有、运行组可读 `0640` |
+| `rehearsal-db.json.example` | 预上线隔离演练库受控清单示例（无凭据）；部署人员手工核对后安装到 `/etc/football/rehearsal-db.json`（`0640`，root 持有） |
 | `football.target` | 唯一业务总入口：静态 `Wants=` 纳管 API、worker、ops、periodic timer、watchdog timer；`PropagatesStopTo=` 只向运行中的两个单次服务传播停止；子项无独立 `[Install]`，单次服务 `Requisite=football.target` + 模式检查 |
 | `football.logrotate` | 仅保留给历史顶层 `/var/log/football/*.log` 的旧规则；新的五个角色目录日志由程序内轮转、压缩和 `football-log-cleanup.timer` 管理，不交给旧 logrotate |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
@@ -96,8 +97,10 @@ node scripts/vps-db.mjs --apply
 node scripts/vps-admin.mjs --apply --openid <wechat-openid>
 node dist/jobs/tick.js --dry-run
 
-# 4. 安装共享日志配置与全部 A 单元（预上线示例：FOOTBALL_MAIN_MODE=rehearsal）
+# 4. 安装共享日志配置、预上线隔离库清单与全部 A 单元（预上线示例：FOOTBALL_MAIN_MODE=rehearsal）
 sudo install -o root -g neilxu -m 640 ops/vps/logging.env.example /etc/football/logging.env
+sudo install -o root -g neilxu -m 640 ops/vps/rehearsal-db.json.example /etc/football/rehearsal-db.json
+# 按实际隔离演练库核对 host / port / database / schema / namespace / allowed_server_addrs 后保存 /etc/football/rehearsal-db.json
 sudo cp ops/vps/football.target ops/vps/football-api.service ops/vps/football-worker.service \
   ops/vps/football-ops.service ops/vps/football-periodic.service ops/vps/football-periodic.timer \
   ops/vps/football-watchdog.service ops/vps/football-watchdog.timer \
@@ -129,7 +132,7 @@ node /home/neilxu/football/current/scripts/main-release-check.mjs --mode=rehears
 |查看状态|`systemctl status football.target football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer football-log-cleanup.timer`；旧 `football-jobs.timer` 必须 inactive+disabled|
 |故障恢复|先看 `main-release-check` 输出的故障单元与日志文件；单组件失败按原策略 `Restart=on-failure`/`OnFailure=football-failure@%n.service` 恢复并复查；总入口 active 但子项失败时发布检查必须 FAIL，修复后重跑。看门狗兜底邮件继续独立工作|
 |切换日志等级|编辑 `/etc/football/logging.env` 中 `FOOTBALL_LOG_LEVEL=debug`（或 `info`，非法值回退 info 并告警一次）；正式 A 重启总入口生效：`sudo systemctl restart football.target`；预上线仅重启已允许进程。不得在 `football.env` 写 `FOOTBALL_LOG_LEVEL`|
-|日志位置与规则|`/var/log/football/{api,worker,ops,periodic,watchdog}/football-<role>_<UTC时间戳>_<6位序号>.log`，每行 JSON，`0640`，目录 `0750`；10 MiB 按字节切分，封存后 gzip，成品按封存时间满 240 小时由独立清理 timer 扫描删除；单个角色一个写入者，隐藏状态文件 `.football-log-state.json` 记录活动文件与待压缩清单|
+|日志位置与规则|`/var/log/football/{api,worker,ops,periodic,watchdog}/football-<role>_<UTC时间戳>_<6位序号>.log`，每行 JSON，`0640`，目录 `0750`；10 MiB 按字节切分，仅以排他硬链接+校验解链封存、gzip 后由独立清理 timer 清理 240h 前归档；单写入者，`.football-log-state.json` 记活动/待办，`.last-log-evidence.json` 记录实际同步落盘启动/周期凭据，periodic 另由 `StateDirectory=football-periodic` 写入 `/var/lib/football-periodic/last-success.json`|
 |取消旧自启链接|`sudo systemctl disable --now football-jobs.timer`；`sudo systemctl disable football-api.service football-worker.service football-ops.service football-periodic.timer football-watchdog.timer 2>/dev/null || true`；核对 `ls -l /etc/systemd/system/multi-user.target.wants/ /etc/systemd/system/timers.target.wants/` 无上述子项残留，只有 `football.target` 与 `football-log-cleanup.timer` 应有自启链接|
 |回退|保持维护并 `sudo systemctl stop football.target`，确认无在途任务；恢复旧发布包、旧 systemd 单元与自启链接、`football.env`/旧日志规则（含 `football.logrotate`）和原 `FOOTBALL_MAIN_MODE`/日志配置；`sudo systemctl daemon-reload` 后按原运行模式启动，保留新旧日志；不需要迁移业务数据库。恢复旧独立自启链接前确认目标 systemd 与旧模板一致|
 

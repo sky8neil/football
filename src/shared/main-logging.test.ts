@@ -4,6 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const zlibFault = vi.hoisted(() => ({ failOnce: false }));
+vi.mock("node:zlib", async () => {
+  const actual = await vi.importActual<typeof import("node:zlib")>("node:zlib");
+  return {
+    ...actual,
+    createGzip: (...args: Parameters<typeof actual.createGzip>) => {
+      if (zlibFault.failOnce) {
+        zlibFault.failOnce = false;
+        throw Object.assign(new Error("simulated gzip failure"), { code: "EIO" });
+      }
+      return actual.createGzip(...args);
+    },
+  };
+});
 import {
   LOG_SERVICE_DIR,
   LOG_SERVICE_PREFIX,
@@ -128,7 +143,7 @@ describe("main logging registry and wrapper (MA-02/MA-03)", () => {
       mode: "debug",
       log: vi.fn(),
       flush: vi.fn(async () => undefined),
-      close: vi.fn(async () => undefined),
+      close: vi.fn(async () => ({ status: "closed" as const, ok: true, remainingQueued: 0 })),
       getStats: vi.fn(() => stats),
     };
     const logger = await createMainLogger({ role: "ops", env: {}, logger: injected });
@@ -260,21 +275,21 @@ describe("short task state fast path and recovery (MA-04)", () => {
       build: "b",
       stateFile,
       now,
-      maxBytes: 750,
+      maxBytes: 360,
       maxRecordBytes: 4096,
       compressionBackoffMs: 10,
       stderr: { write: () => undefined },
       inlineCleanup: false,
     };
     const run1 = await createServiceLogger(base);
-    run1.log({ level: "info", event: "periodic_started", task_id: "task-one", message: "a".repeat(450) });
+    run1.log({ level: "info", event: "periodic_started", task_id: "task-one", reason: "r".repeat(120) });
     await run1.close();
     const firstActive = activeFiles(dir)[0]!;
     expect(firstActive).toMatch(/_000001\.log$/);
 
-    // 第二轮封存第一份活动文件；目标 gzip 路径被目录占住，压缩失败保留待办与退避状态。
+    // 第二轮封存第一份活动文件；注入一次压缩失败，保留待办与退避状态。
     const pendingName = firstActive.replace(/\.log$/, "_end-20261218T090000000Z.log");
-    mkdirSync(`${join(dir, pendingName)}.gz`);
+    zlibFault.failOnce = true;
     const run2 = await createServiceLogger(base);
     run2.log({ level: "info", event: "periodic_completed", task_id: "task-two" });
     await run2.close();
@@ -284,12 +299,11 @@ describe("short task state fast path and recovery (MA-04)", () => {
     const secondActive = activeFiles(dir).find((name) => name.endsWith(".log") && name.includes("_000002"))!;
     expect(secondActive).toBeDefined();
 
-    // 第三轮：模拟上次压缩中断（dirty 状态 + 遗留临时包），移除障碍后应扫描恢复并压缩。
+    // 第三轮：模拟上次压缩中断（dirty 状态 + 遗留临时包），恢复后应扫描恢复并压缩。
     const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
     const staleTemp = `.${pendingName}.gz.${exited.pid}.deadbeef.tmp`;
     writeFileSync(join(dir, staleTemp), "partial");
     writeFileSync(stateFile, JSON.stringify({ ...state2, status: "dirty" }), { mode: 0o640 });
-    rmSync(`${join(dir, pendingName)}.gz`, { recursive: true });
 
     const run3 = await createServiceLogger(base);
     run3.log({ level: "info", event: "periodic_started", task_id: "task-three" });
@@ -303,5 +317,205 @@ describe("short task state fast path and recovery (MA-04)", () => {
     const remainingActive = linesOf(join(dir, secondActive));
     expect(remainingActive.filter((line) => line.task_id !== undefined).map((line) => line.task_id)).toEqual(["task-two", "task-three"]);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({ status: "clean", pending: [] });
+  });
+
+  it("MA-R20 publishes .last-log-evidence.json atomically only after target event is written & synced, survives rotation, and does not write on failure", async () => {
+    const dir = tempDir();
+    const evidenceFile = join(dir, ".last-log-evidence.json");
+    const logger = await createMainLogger({
+      role: "api",
+      dir,
+      env: { FOOTBALL_BUILD: "build-r20", FOOTBALL_LOG_LEVEL: "info" },
+      now: () => new Date("2026-12-18T09:05:00.000Z"),
+    });
+    logger.log({ level: "info", event: "api_started", instance_id: "inv-api-r20", host: "127.0.0.1", port: 8787 });
+    // 入队尚未 flush/sync 时不提前伪造成功凭据
+    expect(existsSync(evidenceFile)).toBe(false);
+    await logger.flush();
+    expect(existsSync(evidenceFile)).toBe(true);
+    const evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
+    expect(evidence).toEqual({
+      role: "api",
+      build: "build-r20",
+      instance_id: "inv-api-r20",
+      event: "api_started",
+      timestamp: "2026-12-18T09:05:00.000Z",
+    });
+    await logger.close();
+
+    // 写入失败（目录被普通文件占住）不得创建或更新凭据
+    const badBase = tempDir();
+    const blockedDir = join(badBase, "not-a-dir");
+    writeFileSync(blockedDir, "block");
+    const failing = await createMainLogger({
+      role: "ops",
+      dir: blockedDir,
+      env: { FOOTBALL_BUILD: "build-fail", FOOTBALL_LOG_LEVEL: "info" },
+      stderr: { write: () => undefined },
+    });
+    failing.log({ level: "info", event: "ops_started", instance_id: "inv-ops-fail" });
+    await failing.close();
+    expect(existsSync(join(badBase, ".last-log-evidence.json"))).toBe(false);
+  });
+
+  it("MA-R08 distinguishes closed, archive_deferred, unflushed and failed on close with deadline and preserves dirty state", async () => {
+    const dir = tempDir();
+    const stateFile = join(dir, MAIN_LOG_STATE_FILENAME);
+    const stderrChunks: string[] = [];
+    const slowInner = {
+      service: "watchdog" as const,
+      dir,
+      mode: "info" as const,
+      log: vi.fn(),
+      flush: () => new Promise<void>(() => undefined),
+      close: () => new Promise<never>(() => undefined),
+      getStats: () => ({
+        queued_records: 3,
+        queued_bytes: 128,
+        dropped_total: 0,
+        dropped_debug: 0,
+        dropped_other: 0,
+        dropped_info: 0,
+        dropped_warn: 0,
+        dropped_error: 0,
+        dropped_bytes: 0,
+        archived_total: 0,
+        archive_failures_total: 0,
+        write_failures_total: 0,
+      }),
+    };
+    const bounded = await createMainLogger({
+      role: "watchdog",
+      dir,
+      stateFile,
+      logger: slowInner,
+      stderr: { write: (chunk: string) => stderrChunks.push(chunk) },
+    });
+    const res = await bounded.close({ timeoutMs: 25 });
+    expect(res).toMatchObject({ status: "unflushed", ok: false });
+    expect(res.remainingQueued).toBe(3);
+
+    // 真实 FileServiceLogger 在已过期 deadline 下未排空时必须写入 dirty 状态并输出脱敏 stderr
+    const dir2 = tempDir();
+    const stateFile2 = join(dir2, MAIN_LOG_STATE_FILENAME);
+    const err2: string[] = [];
+    const real = await createServiceLogger({
+      service: "api",
+      dir: dir2,
+      node: "A",
+      build: "b",
+      stateFile: stateFile2,
+      stderr: { write: (chunk: string) => err2.push(chunk) },
+    });
+    real.log({ level: "info", event: "api_started", message: "first" });
+    const immediateAbort = new AbortController();
+    immediateAbort.abort();
+    const abortedClose = await real.close({ signal: immediateAbort.signal });
+    expect(abortedClose.ok).toBe(false);
+    expect(["unflushed", "failed"]).toContain(abortedClose.status);
+    expect(err2.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(readFileSync(stateFile2, "utf8")).status).toBe("dirty");
+  });
+
+  it("MA-R16 constructs A logs via event allowlist, scrubs nested/array/URL/stderr/startup-failure PII and keeps B diagnostics", async () => {
+    const { gunzipSync } = await import("node:zlib");
+    const { formatSafeStartupFailure } = await import("./service-logging.js");
+    const dir = tempDir();
+    const stderrChunks: string[] = [];
+    const tokens = [
+      "oUpBX6xOpenIdLeak999",
+      "wxCodeSecret09876",
+      "path-token-secret-42",
+      "https%3A%2F%2Flogin.example.com%2Fauth%3Fcode%3DwxCodeSecret09876",
+      "https://login.example.com/callback?ticket=magic123",
+      "prediction_home_2_0_secret",
+      "postgres://appuser:dbpass@10.0.0.5:5432/football_prod?sslmode=require",
+    ];
+    const logger = await createServiceLogger({
+      service: "api",
+      dir,
+      node: "A",
+      build: "b-r16",
+      maxBytes: 900,
+      env: { FOOTBALL_LOG_LEVEL: "debug", DATABASE_URL: tokens[6] },
+      now: () => new Date("2026-12-18T11:00:00.000Z"),
+      stderr: { write: (chunk: string) => stderrChunks.push(chunk) },
+    });
+    logger.log({
+      level: "error",
+      event: "api_request_completed",
+      request_id: "req-safe-1",
+      method: "POST",
+      route: "/v1/users/oUpBX6xOpenIdLeak999/https%3A%2F%2Flogin.example.com%2Fauth%3Fcode%3DwxCodeSecret09876",
+      status: 500,
+      error_code: "DB_QUERY_FAILED",
+      message: `openid=${tokens[0]} code=${tokens[1]} url=${tokens[4]} ${tokens[5]} ${tokens[6]}`,
+      stack: `Error: ${tokens[6]}\n    at /srv/${tokens[2]}/handler.ts:10:2`,
+      error_message: `failed for ${tokens[3]}`,
+      path: `/internal/${tokens[2]}`,
+      extra: {
+        openid: tokens[0],
+        nested_url: tokens[4],
+        nested_arr: [tokens[1], { prediction: tokens[5] }],
+      },
+      sources: [tokens[0], { token: tokens[2], db: tokens[6] }],
+    });
+    // 另一条已知合法路由 + 写入大 payload 触发轮转与压缩包生成
+    logger.log({
+      level: "info",
+      event: "api_request_completed",
+      request_id: "req-safe-2",
+      method: "GET",
+      route: "/v1/matches/:id",
+      status: 200,
+      duration_ms: 1.5,
+      message: tokens[5],
+    });
+    for (let i = 0; i < 6; i += 1) {
+      logger.log({ level: "info", event: "api_started", host: "127.0.0.1", port: 8787 + i, instance_id: `inst-${i}`, message: tokens[0] });
+    }
+    await logger.flush();
+    await logger.close();
+
+    const files = readdirSync(dir);
+    const activeAndPending = files.filter((f) => f.endsWith(".log")).map((f) => readFileSync(join(dir, f), "utf8")).join("\n");
+    const archived = files.filter((f) => f.endsWith(".log.gz")).map((f) => gunzipSync(readFileSync(join(dir, f))).toString("utf8")).join("\n");
+    const startupLine = formatSafeStartupFailure(
+      "api",
+      { FOOTBALL_BUILD: "b-r16", DATABASE_URL: tokens[6] },
+      Object.assign(new Error(`startup boom ${tokens[0]} ${tokens[1]} ${tokens[4]} ${tokens[6]}`), { code: "ECONNREFUSED" }),
+      new Date("2026-12-18T11:00:00.000Z"),
+    );
+    const allAOutput = [activeAndPending, archived, stderrChunks.join("\n"), startupLine].join("\n");
+    for (const token of tokens) {
+      expect(allAOutput).not.toContain(token);
+    }
+    const apiLines = [activeAndPending, archived].join("\n").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+    const firstCompleted = apiLines.find((r) => r.request_id === "req-safe-1");
+    expect(firstCompleted).toBeDefined();
+    expect(firstCompleted).not.toHaveProperty("message");
+    expect(firstCompleted).not.toHaveProperty("stack");
+    expect(firstCompleted).not.toHaveProperty("error_message");
+    expect(firstCompleted).not.toHaveProperty("path");
+    expect(firstCompleted?.route).toBe("unmatched");
+    expect(firstCompleted?.error_code).toBe("DB_QUERY_FAILED");
+    const startupParsed = JSON.parse(startupLine) as Record<string, unknown>;
+    expect(startupParsed).toMatchObject({ service: "football-api", event: "api_startup_error", error_code: "ECONNREFUSED" });
+    expect(startupParsed).not.toHaveProperty("message");
+
+    // 保留 B 的既有合法诊断字段
+    const bDir = tempDir();
+    const bLogger = await createServiceLogger({
+      service: "collector",
+      dir: bDir,
+      node: "B",
+      build: "b-r16",
+      env: {},
+      now: () => new Date("2026-12-18T11:00:00.000Z"),
+    });
+    bLogger.log({ level: "info", event: "collector_probe", message: "provider retry diagnostic", path: "/collect/matches" });
+    await bLogger.close();
+    const bLines = linesOf(join(bDir, activeFiles(bDir)[0]!));
+    expect(bLines[0]).toMatchObject({ event: "collector_probe", message: "provider retry diagnostic", path: "/collect/matches" });
   });
 });

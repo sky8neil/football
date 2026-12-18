@@ -95,10 +95,11 @@ describe("ops watchdog unified logging (MA-02/MA-03/MA-04)", () => {
     expect(mismatch.logger).toBeNull();
     expect(mismatch.configError).toMatchObject({ event: "watchdog_startup_error", error_code: "INVALID_LOG_SERVICE" });
     expect(mismatch.configError.message).not.toContain("worker");
-    const importFailed = await loadWatchdogMainLogger({ FOOTBALL_LOG_SERVICE: "watchdog" });
-    // 单元测试环境未构建 dist 时走降级；构建后也仍是合法对象，不抛异常。
+    const importFailed = await loadWatchdogMainLogger({ FOOTBALL_LOG_SERVICE: "watchdog" }, { dir: tempDir() });
+    // 单元测试环境未构建 dist 时走降级；构建后也仍是合法对象，不抛异常且隔离到临时目录。
     expect(importFailed.configError).toBeNull();
     expect(importFailed.logger === null || typeof importFailed.logger.log === "function").toBe(true);
+    await importFailed.logger?.close();
   });
 
   it("exits non-zero on role mismatch without touching database and keeps stderr sanitized", async () => {
@@ -117,5 +118,66 @@ describe("ops watchdog unified logging (MA-02/MA-03/MA-04)", () => {
     const record = JSON.parse(writes[0].trim());
     expect(record).toMatchObject({ level: "error", service: "football-watchdog", event: "watchdog_startup_error", error_code: "INVALID_LOG_SERVICE" });
     expect(writes.join("")).not.toContain("secret");
+  });
+
+  it("MA-R15 ignores historical periodic heartbeat before first scheduled execution in current timer activation and alerts on overdue/failure or ops stale", async () => {
+    const { evaluateWatchdog } = await import("./ops-watchdog.mjs");
+    const env = { FOOTBALL_PERIODIC_ENABLED: "true", FOOTBALL_WATCHDOG_COLLECTOR_NODES: "B" };
+    const bootAtMs = Date.parse("2026-12-18T08:00:00.000Z");
+    const now121s = Date.parse("2026-12-18T08:02:01.000Z");
+    const healthyBaseRows = [
+      { node: "A", role: "api", heartbeat_at: "2026-12-18T08:02:00.000Z" },
+      { node: "A", role: "worker", heartbeat_at: "2026-12-18T08:02:00.000Z" },
+      { node: "A", role: "ops", heartbeat_at: "2026-12-18T08:02:00.000Z" },
+      { node: "B", role: "collector", heartbeat_at: "2026-12-18T08:02:00.000Z" },
+      // 历史上一轮陈旧心跳，不应在当前 timer 首次计划未到期前误报
+      { node: "A", role: "periodic", heartbeat_at: "2026-12-18T07:45:00.000Z", next_wake_at: "2026-12-18T08:00:00.000Z", tick_started_at: null },
+    ];
+    const waiting = evaluateWatchdog(healthyBaseRows, now121s, env, {
+      bootAtMs,
+      periodicSchedule: {
+        timerProps: { ActiveState: "active", ActiveEnterTimestamp: "2026-12-18T08:00:00.000Z", NextElapseUSecRealtime: "2026-12-18T08:16:00.000Z" },
+        serviceProps: { ActiveState: "inactive", Result: "success", ExecMainStatus: "0", ExecMainExitTimestamp: "2026-12-18T07:45:05.000Z" },
+      },
+    });
+    expect(waiting.alerts).toEqual([]);
+    expect(waiting.notes.some((item) => item.role === "periodic")).toBe(true);
+
+    // 首次已逾期（触发时间 + 610s 已过）应明确告警
+    const overdue = evaluateWatchdog(healthyBaseRows, Date.parse("2026-12-18T08:27:00.000Z"), env, {
+      bootAtMs,
+      periodicSchedule: {
+        timerProps: { ActiveState: "active", ActiveEnterTimestamp: "2026-12-18T08:00:00.000Z", NextElapseUSecRealtime: "2026-12-18T08:16:00.000Z" },
+        serviceProps: {},
+      },
+    });
+    expect(overdue.alerts.some((item) => item.role === "periodic")).toBe(true);
+
+    // periodic 正常等待期间 ops 失联仍独立告警
+    const opsDown = evaluateWatchdog(
+      healthyBaseRows.map((row) => (row.role === "ops" ? { ...row, heartbeat_at: "2026-12-18T08:00:00.000Z" } : row)),
+      now121s,
+      env,
+      {
+        bootAtMs,
+        periodicSchedule: {
+          timerProps: { ActiveState: "active", ActiveEnterTimestamp: "2026-12-18T08:00:00.000Z", NextElapseUSecRealtime: "2026-12-18T08:16:00.000Z" },
+          serviceProps: {},
+        },
+      },
+    );
+    expect(opsDown.alerts.map((item) => item.role)).toEqual(["ops"]);
+  });
+
+  it("MA-R07 bounds hung watchdog logger close within 1s and sets non-zero exit when close fails", async () => {
+    const { closeWatchdogLoggerBounded } = await import("./ops-watchdog.mjs");
+    const hungLogger = {
+      flush: () => new Promise(() => undefined),
+      close: () => new Promise(() => undefined),
+    };
+    const started = Date.now();
+    const res = await closeWatchdogLoggerBounded(hungLogger, 50);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(res.ok).toBe(false);
   });
 });

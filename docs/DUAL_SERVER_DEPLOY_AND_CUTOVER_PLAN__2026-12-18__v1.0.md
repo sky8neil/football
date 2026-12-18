@@ -138,6 +138,7 @@ A 的内存很紧。接口上限 512MB，实时任务 256MB，运维进程 128MB
 3. 安装 systemd 与共享日志，并按预上线规则设置自启：
    - 业务 API、常驻实时 Worker、每 15 分钟周期任务定时器、ops 运维进程、每 15 秒 watchdog 定时器统一由 `football.target` 的静态 `Wants=` 纳管，子项不再保留独立自启链接；旧的每分钟任务定时器保持关闭并取消自启
    - `/etc/football/logging.env` 只放 `FOOTBALL_LOG_LEVEL=info`（root:运行组 `0640`），五个单元设置对应 `FOOTBALL_LOG_SERVICE` 和 `LogsDirectory=football/<role>`
+   - 安装并手工填写受控隔离演练库清单 `/etc/football/rehearsal-db.json`（参考 `ops/vps/rehearsal-db.json.example`，root 持有、运行组可读 `0640`，禁止由被检查环境文件自动生成），供 `main-release-check.mjs --mode=rehearsal` 核对真实演练库身份；periodic 周期状态通过 `StateDirectory=football-periodic` 原子落盘至 `/var/lib/football-periodic/last-success.json`
    - 预上线只启用独立 `football-log-cleanup.timer` 并手工执行一次 `dist/ops/log-cleanup.js --scope=main`；`football.target` 与两个业务 timer 保持 disabled+inactive，仅按需单独启动 API/ops
    - 取消旧独立自启：`systemctl disable --now football-jobs.timer`，并移除 API/worker/ops/两个业务 timer 的历史独立自启链接；云开发旧定时器继续只留在老生产，切流时再停
 4. 安装 A 的 Caddy：

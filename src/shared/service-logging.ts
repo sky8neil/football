@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { createGunzip, createGzip } from "node:zlib";
+import { isKnownRouteTemplate } from "../gateway/route-template.js";
 
 export function isMainModule(metaUrl: string, argv1: string | undefined = process.argv[1]): boolean {
   if (typeof argv1 !== "string" || argv1.trim().length === 0) return false;
@@ -406,6 +407,150 @@ const PROTECTED_FIELDS = new Set([
   "truncated",
 ]);
 
+const MAIN_COMMON_ALLOWED_FIELDS = new Set([
+  "request_id",
+  "task_id",
+  "instance_id",
+  "error_code",
+  "stage",
+  "reason",
+  "dropped_count",
+  "truncated",
+  "attempt_id",
+]);
+
+const MAIN_DEFAULT_SAFE_FIELDS = new Set([
+  "request_id",
+  "task_id",
+  "instance_id",
+  "error_code",
+  "stage",
+  "reason",
+  "status",
+  "exit_code",
+  "duration_ms",
+  "dropped_count",
+  "count",
+  "node",
+]);
+
+const MAIN_INTERNAL_FILE_ALLOWED_FIELDS = new Set([
+  "file",
+  "size",
+  "removed",
+  "kept",
+  "skipped",
+  "expected_seq",
+  "actual_bytes",
+  "original_bytes",
+  "quarantined",
+  "dropped_total",
+  "dropped_debug",
+  "dropped_other",
+  "dropped_info",
+  "dropped_warn",
+  "dropped_error",
+  "dropped_bytes",
+  "dropped_records",
+  "remaining",
+  "queue_bytes",
+  "queue_records",
+  "write_failures",
+]);
+
+const MAIN_EVENT_ALLOWED_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  api_started: new Set(["host", "port", "instance_id"]),
+  api_request_completed: new Set(["request_id", "method", "route", "status", "duration_ms", "error_code", "dropped_count"]),
+  api_request_aborted: new Set(["request_id", "method", "route", "status", "reason", "dropped_count"]),
+  api_stopped: new Set(["signal", "exit_code", "reason", "error_code"]),
+  api_request_stage: new Set(["request_id", "stage", "route", "status"]),
+  gateway_listening: new Set(["host", "port"]),
+  gateway_startup_error: new Set(["stage", "error_code"]),
+  gateway_close_error: new Set(["error_code"]),
+  jobs_worker_started: new Set(["instance_id", "mode"]),
+  jobs_worker_stopped: new Set(["signal", "exit_code", "reason", "error_code"]),
+  jobs_worker_heartbeat: new Set(["mode", "next_wake_in_ms", "next_wake_at"]),
+  jobs_worker_start_error: new Set(["error_code", "stage"]),
+  jobs_worker_schedule_error: new Set(["error_code", "stage"]),
+  jobs_worker_tick_error: new Set(["error_code", "task_id", "stage"]),
+  jobs_worker_tick_timeout: new Set(["timeout_ms", "task_id"]),
+  jobs_worker_tick_skipped: new Set(["reason"]),
+  jobs_worker_wake_query_error: new Set(["target", "error_code"]),
+  worker_tick_summary: new Set(["task_id", "status", "exit_code", "duration_ms", "worked", "db_ops"]),
+  worker_schedule_decision: new Set(["mode", "delay_ms", "reason"]),
+  worker_shutdown_timeout: new Set(["timeout_ms", "stage", "task_id", "active_task"]),
+  periodic_started: new Set(["task_id", "instance_id"]),
+  periodic_completed: new Set(["task_id", "instance_id", "exit_code", "duration_ms"]),
+  periodic_failed: new Set(["task_id", "instance_id", "error_code", "exit_code", "duration_ms", "stage", "reason"]),
+  periodic_task_stage: new Set(["task_id", "stage", "status", "reason"]),
+  scheduler_policy: new Set(["mode", "deploy_target", "sync_profile", "tick_minutes", "live_match_configured_minutes", "live_match_effective_minutes", "degraded_to_tick", "note"]),
+  jobs_tick_plan: new Set(["mode", "server_now", "wired_periodic_tasks", "unwired_periodic_tasks", "settlement_orchestration_tasks", "fifteen_items_complete"]),
+  jobs_tick_error: new Set(["task_id", "error_code", "stage"]),
+  jobs_tick_due_match_errors: new Set(["due_match_poll_errors", "due_match_recheck_errors", "due_match_second_confirm_errors"]),
+  timer_summary: new Set(["due_match_poll_errors", "due_match_recheck_errors", "due_match_second_confirm_errors", "checked", "ran", "skipped", "errors"]),
+  settlement_health: new Set(["settlement_todo_count", "checked", "status"]),
+  settlement_health_alert: new Set(["severity", "settlement_todo_count", "checked", "status"]),
+  settlement_health_error: new Set(["error_code", "stage"]),
+  ops_started: new Set(["instance_id"]),
+  ops_stopped: new Set(["signal", "exit_code", "error_code", "reason"]),
+  ops_loop_error: new Set(["loop", "error_code"]),
+  ops_route_lease_busy: new Set(["instance_id"]),
+  ops_route_switched: new Set(["from", "to", "reason", "epoch", "node"]),
+  ops_state_changed: new Set(["from", "to", "reason", "node"]),
+  ops_probe_summary: new Set(["count", "status", "duration_ms"]),
+  probe_cas_conflict_discarded: new Set(["node", "expected_seq"]),
+  collector_reconcile_failed: new Set(["error_code", "stage"]),
+  kickoff_followup_drain_failed: new Set(["error_code", "stage"]),
+  collected_result_replay_failed: new Set(["error_code", "stage"]),
+  collector_retention_prune_failed: new Set(["error_code", "stage"]),
+  ops_config_snapshot_refresh_failed: new Set(["error_code", "stage"]),
+  ops_key_bindings_load_failed: new Set(["error_code", "stage"]),
+  watchdog_stale: new Set(["count", "stale", "reason", "checked", "noted"]),
+  watchdog_recovered: new Set(["count", "recovered_alerts", "reason", "checked"]),
+  watchdog_summary: new Set(["checked", "count", "noted", "fallback_email_sent"]),
+  watchdog_checked: new Set(["checked", "count", "status", "reason", "stale_count", "noted_count", "missing_count", "recovered_count", "new_alerts", "pending"]),
+  watchdog_startup_error: new Set(["error_code", "stage"]),
+  watchdog_logging_init_failed: new Set(["error_code"]),
+  watchdog_run_error: new Set(["error_code", "stage"]),
+  watchdog_stopping: new Set(["error_code", "signal"]),
+  ops_watchdog_smtp_error: new Set(["error_code", "stage"]),
+  logging_level_invalid: new Set(["reason"]),
+  logging_level_missing: new Set(["reason"]),
+  log_init_failed: new Set(["error_code", "stage"]),
+  log_cleanup_error: new Set(["error_code", "file"]),
+  log_cleanup: new Set(["removed", "kept", "skipped"]),
+  log_close_failed: new Set(["error_code", "stage", "remaining"]),
+  log_state_failed: new Set(["error_code"]),
+  log_queue_dropped: new Set(["dropped_total", "dropped_debug", "dropped_other", "dropped_info", "dropped_warn", "dropped_error", "dropped_bytes", "dropped_records", "queue_bytes", "queue_records"]),
+  log_gap: new Set(["dropped_total", "dropped_debug", "dropped_other", "dropped_info", "dropped_warn", "dropped_error"]),
+  log_write_recovered: new Set(["recovered"]),
+  log_write_failed: new Set(["error_code", "write_failures", "queue_bytes", "queue_records"]),
+  log_residual_isolate_failed: new Set(["error_code", "file", "reason"]),
+  log_residual_isolated: new Set(["file", "reason"]),
+  log_archive_skipped: new Set(["file", "reason"]),
+  log_archive_conflict: new Set(["file", "reason"]),
+  log_archived: new Set(["file", "size"]),
+  log_archive_failed: new Set(["file", "error_code"]),
+};
+
+const MAIN_FORBIDDEN_FIELDS = new Set([
+  "message",
+  "error_message",
+  "error",
+  "stack",
+  "path",
+  "raw_url",
+  "url",
+  "query",
+  "body",
+  "headers",
+  "authorization",
+  "cookie",
+  "hint",
+  "configured",
+  "extra",
+]);
+
 function isLogLevel(value: unknown): value is LogLevel {
   return value === "debug" || value === "info" || value === "warn" || value === "error";
 }
@@ -485,12 +630,13 @@ function redactString(value: string, secrets: readonly string[], maxLength: numb
       return "[URL_REDACTED]";
     }
   });
+  out = out.replace(/https?%3A%2F%2F[^\s"'<>]+/gi, "[URL_REDACTED]");
   out = out.replace(/\b(postgres(?:ql)?:\/\/)[^\s"'<>]+/gi, "$1[REDACTED]");
   out = out.replace(/\bBearer\s+[A-Za-z0-9._~+\-/=]+/gi, "Bearer [REDACTED]");
   out = out.replace(/\bToken\s+[A-Za-z0-9._~+\-/=]+/gi, "Token [REDACTED]");
   out = out.replace(/\bbot\d+:[A-Za-z0-9_-]+\b/gi, "bot[REDACTED]");
   out = out.replace(
-    /("?(?:token|secret|password|pass|api[_-]?key|authorization|cookie|session)[^"=:\s]*"?\s*[:=]\s*"?)([^"\s,;}]+)/gi,
+    /("?(?:token|secret|password|pass|api[_-]?key|authorization|cookie|session|openid|code)"?\s*[:=]\s*"?)([^"\s,;}&]+)/gi,
     "$1[REDACTED]",
   );
   out = out.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[EMAIL_REDACTED]");
@@ -499,25 +645,120 @@ function redactString(value: string, secrets: readonly string[], maxLength: numb
   return out;
 }
 
-function sanitizeArray(value: readonly unknown[], secrets: readonly string[], maxLength: number): unknown[] {
-  return value.slice(0, maxLength).map((item) => {
-    if (typeof item === "string") return redactString(item, secrets, 512);
-    if (typeof item === "number" || typeof item === "boolean" || item === null) return item;
-    return redactString(String(item), secrets, 512);
-  });
+function redactMainString(value: string, secrets: readonly string[], maxLength: number): string {
+  let out = redactString(value, secrets, maxLength * 2);
+  out = out.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[URL_REDACTED]");
+  out = out.replace(/%3A%2F%2F|%3F|%3D/gi, "[ENC_REDACTED]");
+  if (out.length > maxLength) out = `${out.slice(0, maxLength)}...[truncated]`;
+  return out;
 }
 
-function sanitizeFieldValue(key: string, value: unknown, secrets: readonly string[]): unknown {
+function sanitizeMainFilename(value: string): string | undefined {
+  const base = basename(value.trim());
+  if (base.length === 0 || base.includes("?") || base.includes("=") || base.includes("://")) return undefined;
+  return /^[A-Za-z0-9._-]{1,180}$/.test(base) ? base : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeArray(
+  value: readonly unknown[],
+  secrets: readonly string[],
+  maxLength: number,
+  mainMode = false,
+  depth = 0,
+): unknown[] {
+  if (depth >= 4) return [];
+  const out: unknown[] = [];
+  for (const item of value.slice(0, maxLength)) {
+    if (typeof item === "string") {
+      out.push(mainMode ? redactMainString(item, secrets, 256) : redactString(item, secrets, 512));
+    } else if (typeof item === "number") {
+      if (Number.isFinite(item)) out.push(item);
+    } else if (typeof item === "boolean" || item === null) {
+      out.push(item);
+    } else if (Array.isArray(item)) {
+      out.push(sanitizeArray(item, secrets, 16, mainMode, depth + 1));
+    } else if (isPlainObject(item)) {
+      const nested = sanitizePlainObject(item, secrets, mainMode, depth + 1);
+      if (nested !== undefined) out.push(nested);
+    } else if (item instanceof Error) {
+      out.push(mainMode ? errorCode(item) : redactString(item.message, secrets, 512));
+    }
+  }
+  return out;
+}
+
+function sanitizePlainObject(
+  value: Record<string, unknown>,
+  secrets: readonly string[],
+  mainMode: boolean,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (depth >= 4) return undefined;
+  const out: Record<string, unknown> = {};
+  let hasKeys = false;
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue;
+    if (mainMode && MAIN_FORBIDDEN_FIELDS.has(k)) continue;
+    if (!ALLOWED_FIELDS.has(k) && !MAIN_DEFAULT_SAFE_FIELDS.has(k)) continue;
+    const sanitized = sanitizeFieldValue(k, v, secrets, mainMode, depth + 1);
+    if (sanitized !== undefined) {
+      out[k] = sanitized;
+      hasKeys = true;
+    }
+  }
+  return hasKeys ? out : undefined;
+}
+
+function sanitizeFieldValue(
+  key: string,
+  value: unknown,
+  secrets: readonly string[],
+  mainMode = false,
+  depth = 0,
+): unknown {
   if (value === null) return null;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "boolean") return value;
+  if (mainMode) {
+    if (key === "route") {
+      return typeof value === "string" && isKnownRouteTemplate(value) ? value : "unmatched";
+    }
+    if (key === "error_code") {
+      return typeof value === "string" && /^[A-Z0-9_.:-]{1,64}$/i.test(value.trim()) ? value.trim() : "UNKNOWN_ERROR";
+    }
+    if (key === "file") {
+      return typeof value === "string" ? sanitizeMainFilename(value) : undefined;
+    }
+    if (typeof value === "string") {
+      return redactMainString(value, secrets, 256);
+    }
+    if (Array.isArray(value)) {
+      return sanitizeArray(value, secrets, 32, true, depth);
+    }
+    if (value instanceof Error) {
+      return errorCode(value);
+    }
+    if (isPlainObject(value)) {
+      return sanitizePlainObject(value, secrets, true, depth);
+    }
+    return undefined;
+  }
   if (typeof value === "string") {
     const maxLength = key === "stack" ? 2048 : key === "path" ? 256 : 1024;
     return redactString(value, secrets, maxLength);
   }
-  if (Array.isArray(value)) return sanitizeArray(value, secrets, 32);
+  if (Array.isArray(value)) return sanitizeArray(value, secrets, 32, false, depth);
   if (value instanceof Error) {
     return redactString(value.message, secrets, 1024);
+  }
+  if (isPlainObject(value)) {
+    return sanitizePlainObject(value, secrets, false, depth);
   }
   return undefined;
 }
@@ -549,18 +790,31 @@ function makeRecord(
   const rawEvent = entry.event ?? entry.diag_code;
   const event = normalizeEventName(rawEvent);
   const level = inferLevel(event, entry.level);
+  const mainMode = isMainLogServiceKey(service);
   const record: Record<string, unknown> = {
     timestamp: formatLogTimestamp(now),
     level,
     service: LOG_SERVICE_PREFIX[service],
-    node: redactString(node, secrets, 64),
-    build: redactString(build, secrets, 128),
+    node: mainMode ? "A" : redactString(node, secrets, 64),
+    build: mainMode ? redactMainString(build, secrets, 128) : redactString(build, secrets, 128),
     event,
   };
+  const eventAllowedFields = mainMode
+    ? (MAIN_EVENT_ALLOWED_FIELDS[event] ?? MAIN_DEFAULT_SAFE_FIELDS)
+    : ALLOWED_FIELDS;
   for (const [key, value] of Object.entries(entry)) {
     if (key === "timestamp" || key === "level" || key === "service" || key === "node" || key === "build" || key === "event") continue;
-    if (!ALLOWED_FIELDS.has(key) || value === undefined) continue;
-    const sanitized = sanitizeFieldValue(key, value, secrets);
+    if (value === undefined) continue;
+    if (mainMode) {
+      if (MAIN_FORBIDDEN_FIELDS.has(key)) continue;
+      const inEventAllowlist = eventAllowedFields.has(key)
+        || (MAIN_COMMON_ALLOWED_FIELDS.has(key) && (event in MAIN_EVENT_ALLOWED_FIELDS || MAIN_DEFAULT_SAFE_FIELDS.has(key)))
+        || (event.startsWith("log_") && MAIN_INTERNAL_FILE_ALLOWED_FIELDS.has(key));
+      if (!inEventAllowlist) continue;
+    } else if (!ALLOWED_FIELDS.has(key)) {
+      continue;
+    }
+    const sanitized = sanitizeFieldValue(key, value, secrets, mainMode, 0);
     if (sanitized !== undefined) {
       record[key] = sanitized;
       if (typeof sanitized === "string" && sanitized.endsWith("...[truncated]")) record.truncated = true;
@@ -805,10 +1059,19 @@ async function verifyGzipMatchesDigest(path: string, expected: FileDigest): Prom
   return { status: "mismatch", actualBytes: bytes, actualSha256: sha256 };
 }
 
+type EvidenceReceipt = {
+  role: string;
+  build: string;
+  instance_id: string | null;
+  event: string;
+  timestamp: string;
+};
+
 type QueuedRecord = {
   line: string;
   bytes: number;
   level: LogLevel;
+  evidenceReceipt?: EvidenceReceipt;
 };
 
 export interface ServiceLoggerStats {
@@ -846,6 +1109,23 @@ export interface ServiceLoggerOptions {
   stateFile?: string;
   inlineCleanup?: boolean;
   warnMissingLevel?: boolean;
+  evidenceFile?: string;
+  evidenceEvents?: readonly string[];
+}
+
+export type LoggerCloseStatus = "closed" | "archive_deferred" | "unflushed" | "failed";
+
+export interface LoggerCloseResult {
+  status: LoggerCloseStatus;
+  ok: boolean;
+  remainingQueued: number;
+  errorCode?: string;
+}
+
+export interface LoggerCloseOptions {
+  deadlineMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface ServiceLogger {
@@ -854,7 +1134,7 @@ export interface ServiceLogger {
   readonly mode: LogMode;
   log(entry: Record<string, unknown>): void;
   flush(): Promise<void>;
-  close(): Promise<void>;
+  close(options?: LoggerCloseOptions): Promise<LoggerCloseResult>;
   getStats(): ServiceLoggerStats;
 }
 
@@ -893,6 +1173,8 @@ class FileServiceLogger implements ServiceLogger {
   private readonly prefix: string;
   private readonly roleStateFile: string | null;
   private readonly inlineCleanup: boolean;
+  private readonly evidenceFile: string | null;
+  private readonly evidenceEvents: ReadonlySet<string>;
   private readonly knownPendingNames = new Set<string>();
   private stateWriteChain: Promise<void> = Promise.resolve();
   private lastStateSignature: string | null = null;
@@ -904,6 +1186,7 @@ class FileServiceLogger implements ServiceLogger {
   private readonly queue: QueuedRecord[] = [];
   private queueBytes = 0;
   private drainPromise: Promise<void> | null = null;
+  private intakeClosed = false;
   private closing = false;
   private ready = false;
 
@@ -934,6 +1217,9 @@ class FileServiceLogger implements ServiceLogger {
   private readonly compressionQueue: string[] = [];
   private compressionRunning: Promise<void> | null = null;
   private compressionRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private compressionAbortController: AbortController | null = null;
+  private compressionDeferredOnClose = false;
+  private closePromise: Promise<LoggerCloseResult> | null = null;
   private readonly compressionRetryState = new Map<string, { attempts: number; nextRetryAtMs: number }>();
   private lastArchiveWarningAt = -Infinity;
   private lastSkipWarningAt = -Infinity;
@@ -969,6 +1255,8 @@ class FileServiceLogger implements ServiceLogger {
     this.stderrIntervalMs = options.stderrIntervalMs ?? 10_000;
     this.roleStateFile = options.stateFile ?? null;
     this.inlineCleanup = options.inlineCleanup ?? true;
+    this.evidenceFile = options.evidenceFile ?? null;
+    this.evidenceEvents = new Set(options.evidenceEvents ?? []);
   }
 
   async init(): Promise<void> {
@@ -1014,7 +1302,11 @@ class FileServiceLogger implements ServiceLogger {
     }
     this.ready = true;
     if (this.invalidLevelRaw !== null) {
-      this.log({ level: "warn", event: "logging_level_invalid", configured: this.invalidLevelRaw });
+      this.log(
+        isMainLogServiceKey(this.service)
+          ? { level: "warn", event: "logging_level_invalid", reason: "invalid_log_level" }
+          : { level: "warn", event: "logging_level_invalid", configured: this.invalidLevelRaw },
+      );
     } else if (this.missingLevelWarn) {
       this.log({ level: "warn", event: "logging_level_missing", reason: "missing" });
     }
@@ -1034,13 +1326,22 @@ class FileServiceLogger implements ServiceLogger {
 
   log = (entry: Record<string, unknown>): void => {
     try {
-      if (this.closing) return;
+      if (this.intakeClosed || this.closing) return;
       const record = makeRecord(this.service, this.node, this.build, entry, this.now(), this.secrets);
       const level = record.level as LogLevel;
       if (this.mode === "info" && level === "debug") return;
       const line = fitRecordLine(record, this.maxRecordBytes);
       const bytes = Buffer.byteLength(line, "utf8") + 1;
-      this.enqueue({ line, bytes, level });
+      const evidenceReceipt = this.evidenceFile !== null && typeof record.event === "string" && this.evidenceEvents.has(record.event)
+        ? {
+            role: this.service,
+            build: this.build,
+            instance_id: typeof record.instance_id === "string" && record.instance_id.trim().length > 0 ? record.instance_id.trim() : null,
+            event: record.event,
+            timestamp: String(record.timestamp),
+          }
+        : undefined;
+      this.enqueue({ line, bytes, level, ...(evidenceReceipt === undefined ? {} : { evidenceReceipt }) });
     } catch {
       // Logging failures must never break collection or alerting.
     }
@@ -1060,30 +1361,195 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closing) {
-      if (this.drainPromise !== null) await this.drainPromise;
-      return;
+  async close(options: LoggerCloseOptions = {}): Promise<LoggerCloseResult> {
+    if (this.closePromise !== null) return this.closePromise;
+    this.closePromise = this.performClose(options);
+    return this.closePromise;
+  }
+
+  private resolveCloseDeadline(options: LoggerCloseOptions): number | null {
+    const nowMono = performance.now();
+    let deadline: number | null = null;
+    if (typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)) {
+      deadline = options.deadlineMs;
     }
-    await this.flush();
+    if (typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)) {
+      const fromTimeout = nowMono + Math.max(0, options.timeoutMs);
+      deadline = deadline === null ? fromTimeout : Math.min(deadline, fromTimeout);
+    }
+    return deadline;
+  }
+
+  private async raceWithDeadline<T>(
+    operation: () => Promise<T>,
+    deadlineMonoMs: number | null,
+    signal?: AbortSignal,
+  ): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+    if (signal?.aborted || (deadlineMonoMs !== null && performance.now() >= deadlineMonoMs)) {
+      return { timedOut: true };
+    }
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer !== null) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ timedOut: true });
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (deadlineMonoMs !== null) {
+        const delayMs = Math.max(1, Math.ceil(deadlineMonoMs - performance.now()));
+        timer = setTimeout(onAbort, delayMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+      Promise.resolve().then(operation).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ timedOut: false, value });
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private emitCloseFailureStderr(stage: string, remainingQueued: number, code: string, message: string): void {
+    this.emitStderr({
+      level: "error",
+      event: "log_close_failed",
+      stage,
+      remaining_queued: remainingQueued,
+      error_code: code,
+      message,
+    }, true);
+  }
+
+  private async performClose(options: LoggerCloseOptions): Promise<LoggerCloseResult> {
+    // 1. 立即封闭新增日志入队，在截止时间内排空现有队列（保留排空期间触发的封存压缩）。
+    this.intakeClosed = true;
+    const deadlineMonoMs = this.resolveCloseDeadline(options);
+    const signal = options.signal;
+
+    let drainError: unknown = null;
+    let drainTimedOut = false;
+    try {
+      const drainOutcome = await this.raceWithDeadline(async () => {
+        while (this.queue.length > 0 || this.drainPromise !== null) {
+          if (this.drainPromise === null) this.scheduleDrain();
+          await this.drainPromise;
+        }
+      }, deadlineMonoMs, signal);
+      if (drainOutcome.timedOut) drainTimedOut = true;
+    } catch (error) {
+      drainError = error;
+    }
+
     this.closing = true;
     if (this.compressionRetryTimer !== null) {
       clearTimeout(this.compressionRetryTimer);
       this.compressionRetryTimer = null;
     }
-    if (this.compressionRunning !== null) {
-      await this.compressionRunning.catch(() => undefined);
+
+    const remainingQueued = this.queue.length;
+    if (drainTimedOut || remainingQueued > 0 || drainError !== null) {
+      this.compressionDeferredOnClose = true;
+      this.compressionAbortController?.abort();
+      if (this.activeHandle !== null) {
+        const handle = this.activeHandle;
+        this.activeHandle = null;
+        await handle.close().catch(() => undefined);
+      }
+      if (this.roleStateFile !== null) {
+        await this.persistState("dirty").catch(() => undefined);
+      }
+      const code = remainingQueued > 0 || drainTimedOut ? "LOG_UNFLUSHED" : errorCode(drainError);
+      const status: LoggerCloseStatus = remainingQueued > 0 || drainTimedOut ? "unflushed" : "failed";
+      this.emitCloseFailureStderr(
+        "drain",
+        remainingQueued,
+        code,
+        status === "unflushed" ? "log queue not drained before close deadline" : "log drain failed",
+      );
+      return { status, ok: false, remainingQueued, errorCode: code };
     }
-    await this.persistState("clean");
+
+    // 2. 对当前活动文件执行严格 sync（不得吞掉同步失败）。
+    let syncFailed: unknown = null;
+    if (this.activeHandle !== null) {
+      try {
+        const syncOutcome = await this.raceWithDeadline(() => this.activeHandle!.sync(), deadlineMonoMs, signal);
+        if (syncOutcome.timedOut) {
+          syncFailed = Object.assign(new Error("log sync timed out"), { code: "LOG_SYNC_TIMEOUT" });
+        }
+      } catch (error) {
+        syncFailed = error;
+      }
+    }
+
+    let handleCloseFailed: unknown = null;
     if (this.activeHandle !== null) {
       const handle = this.activeHandle;
       this.activeHandle = null;
       try {
         await handle.close();
-      } catch {
-        // Ignore close errors on shutdown; next start recovers from disk.
+      } catch (error) {
+        handleCloseFailed = error;
       }
     }
+
+    if (syncFailed !== null || handleCloseFailed !== null) {
+      this.compressionDeferredOnClose = true;
+      this.compressionAbortController?.abort();
+      if (this.roleStateFile !== null) {
+        await this.persistState("dirty").catch(() => undefined);
+      }
+      const err = syncFailed ?? handleCloseFailed;
+      const code = errorCode(err);
+      this.emitCloseFailureStderr(
+        syncFailed !== null ? "sync" : "handle_close",
+        0,
+        code,
+        syncFailed !== null ? "log sync failed during close" : "log handle close failed",
+      );
+      return { status: "failed", ok: false, remainingQueued: 0, errorCode: code };
+    }
+
+    // 3. 等待正在运行的压缩任务；超时则中止流与重试，并仅在源文件+状态可恢复时返回 archive_deferred。
+    let archiveDeferred = false;
+    if (this.compressionRunning !== null) {
+      const compOutcome = await this.raceWithDeadline(() => this.compressionRunning!, deadlineMonoMs, signal);
+      if (compOutcome.timedOut) {
+        archiveDeferred = true;
+        this.compressionDeferredOnClose = true;
+        this.compressionAbortController?.abort();
+      }
+    }
+
+    if (this.roleStateFile !== null) {
+      try {
+        await this.persistState(archiveDeferred ? "dirty" : "clean");
+      } catch (error) {
+        const code = errorCode(error);
+        this.emitCloseFailureStderr("state_save", 0, code, "log state persistence failed during close");
+        return { status: "failed", ok: false, remainingQueued: 0, errorCode: code };
+      }
+    }
+
+    if (archiveDeferred) {
+      return { status: "archive_deferred", ok: true, remainingQueued: 0 };
+    }
+    return { status: "closed", ok: true, remainingQueued: 0 };
   }
 
   getStats(): ServiceLoggerStats {
@@ -1190,25 +1656,30 @@ class FileServiceLogger implements ServiceLogger {
       }
     }
     if (state.active !== null) {
+      const pendingInodes = await this.collectPendingInodes();
       const activePath = join(this.dir, state.active);
       try {
         const info = await lstat(activePath);
         if (!info.isSymbolicLink() && info.isFile()) {
-          const prepared = await this.prepareActiveFile(activePath);
-          if (prepared.status === "ready") {
-            if (prepared.bytes >= this.maxBytes) {
-              await this.persistState("dirty");
-              await this.sealSpecificActive(activePath);
-            } else if (prepared.bytes > 0 || prepared.bytes === 0) {
-              const opened = await openRegularFileNoFollow(activePath, "readwrite");
-              try {
-                await opened.handle.chmod(LOG_FILE_MODE);
-              } catch {
-                // best-effort
+          if (pendingInodes.has(`${info.dev}:${info.ino}`)) {
+            await unlink(activePath).catch(() => undefined);
+          } else {
+            const prepared = await this.prepareActiveFile(activePath);
+            if (prepared.status === "ready") {
+              if (prepared.bytes >= this.maxBytes) {
+                await this.persistState("dirty");
+                await this.sealSpecificActive(activePath);
+              } else if (prepared.bytes > 0 || prepared.bytes === 0) {
+                const opened = await openRegularFileNoFollow(activePath, "readwrite");
+                try {
+                  await opened.handle.chmod(LOG_FILE_MODE);
+                } catch {
+                  // best-effort
+                }
+                this.activeHandle = opened.handle;
+                this.activePath = activePath;
+                this.activeBytes = prepared.bytes;
               }
-              this.activeHandle = opened.handle;
-              this.activePath = activePath;
-              this.activeBytes = prepared.bytes;
             }
           }
         }
@@ -1431,7 +1902,7 @@ class FileServiceLogger implements ServiceLogger {
       const item = this.queue.shift()!;
       this.queueBytes -= item.bytes;
       try {
-        await this.writeLine(item.line, item.bytes);
+        await this.writeLine(item.line, item.bytes, item.evidenceReceipt);
         if (this.writeFailureActive) {
           this.writeFailureActive = false;
           this.writeBackoffMs = 1000;
@@ -1510,7 +1981,29 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
-  private async writeLine(line: string, bytes: number): Promise<void> {
+  private async publishEvidenceReceipt(receipt: EvidenceReceipt): Promise<void> {
+    if (this.evidenceFile === null) return;
+    const temp = `${this.evidenceFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const payload = Buffer.from(`${JSON.stringify(receipt)}\n`, "utf8");
+    let tempHandle: FileHandle | null = null;
+    try {
+      tempHandle = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, LOG_FILE_MODE);
+      await writeAll(tempHandle, payload, 0);
+      await tempHandle.sync();
+      await tempHandle.close();
+      tempHandle = null;
+      await chmod(temp, LOG_FILE_MODE).catch(() => undefined);
+      await rename(temp, this.evidenceFile);
+    } catch (error) {
+      if (tempHandle !== null) {
+        await tempHandle.close().catch(() => undefined);
+      }
+      await unlink(temp).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async writeLine(line: string, bytes: number, evidenceReceipt?: EvidenceReceipt): Promise<void> {
     try {
       if (!this.startupRecoveryDone) {
         await this.ensureDir();
@@ -1527,6 +2020,10 @@ class FileServiceLogger implements ServiceLogger {
       if (handle === null) throw new Error("active log handle missing");
       await writeAll(handle, buffer, this.activeBytes);
       this.activeBytes += buffer.length;
+      if (evidenceReceipt !== undefined) {
+        await handle.sync();
+        await this.publishEvidenceReceipt(evidenceReceipt);
+      }
       if (this.activeBytes >= this.maxBytes) await this.sealActive();
     } catch (error) {
       await this.resetActiveAfterFailure();
@@ -1615,6 +2112,39 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
+  private async collectPendingInodes(): Promise<Map<string, string[]>> {
+    const byInode = new Map<string, string[]>();
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch {
+      return byInode;
+    }
+    for (const name of names) {
+      const pendingMatch = PENDING_FILE_RE.exec(name);
+      if (
+        pendingMatch === null ||
+        pendingMatch[1] !== this.prefix ||
+        parseCompactLogTimestamp(pendingMatch[2]!) === null ||
+        parseCompactLogTimestamp(pendingMatch[4]!) === null
+      ) {
+        continue;
+      }
+      const fullPath = join(this.dir, name);
+      try {
+        const info = await lstat(fullPath);
+        if (info.isSymbolicLink() || !info.isFile()) continue;
+        const key = `${info.dev}:${info.ino}`;
+        const list = byInode.get(key);
+        if (list !== undefined) list.push(fullPath);
+        else byInode.set(key, [fullPath]);
+      } catch {
+        // ignore concurrent unlink
+      }
+    }
+    return byInode;
+  }
+
   private async openOrResumeActive(createNewIfMissing: boolean): Promise<void> {
     await this.ensureDir();
     let names: string[];
@@ -1628,6 +2158,7 @@ class FileServiceLogger implements ServiceLogger {
         throw error;
       }
     }
+    const pendingInodes = await this.collectPendingInodes();
     const candidates: Array<{ path: string; mtimeMs: number }> = [];
     for (const name of names) {
       const match = ACTIVE_FILE_RE.exec(name);
@@ -1636,6 +2167,10 @@ class FileServiceLogger implements ServiceLogger {
       try {
         const info = await lstat(filePath);
         if (!info.isFile() || info.isSymbolicLink()) continue;
+        if (pendingInodes.has(`${info.dev}:${info.ino}`)) {
+          await unlink(filePath).catch(() => undefined);
+          continue;
+        }
         candidates.push({ path: filePath, mtimeMs: info.mtimeMs });
       } catch {
         // ignore files disappearing concurrently
@@ -1843,6 +2378,80 @@ class FileServiceLogger implements ServiceLogger {
     }
   }
 
+  private async sealRegularFileExclusively(path: string, initialInfo?: Stats): Promise<string> {
+    const activeInfo = initialInfo ?? await lstat(path);
+    if (activeInfo.isSymbolicLink() || !activeInfo.isFile()) {
+      throw Object.assign(new Error("non-regular active log file"), { code: "LOG_NON_REGULAR" });
+    }
+    const activeMatch = ACTIVE_FILE_RE.exec(basename(path));
+    if (activeMatch === null || activeMatch[1] !== this.prefix) {
+      throw Object.assign(new Error("invalid active log filename"), { code: "INVALID_ACTIVE_FILENAME" });
+    }
+    const createdStamp = activeMatch[2]!;
+    const originalSeq = Number(activeMatch[3]!);
+    const endStamp = compactLogTimestamp(this.now());
+    const dirNames = new Set(await readdir(this.dir).catch(() => [] as string[]));
+    await this.persistState("dirty");
+    let candidateSeq = originalSeq;
+    while (candidateSeq <= 999_999) {
+      const seqStr = String(candidateSeq).padStart(6, "0");
+      const stemPrefix = `${this.prefix}_${createdStamp}_${seqStr}`;
+      const pendingName = `${stemPrefix}_end-${endStamp}.log`;
+      const pendingPath = join(this.dir, pendingName);
+      const archivePath = `${pendingPath}.gz`;
+      let collides = false;
+      for (const existing of dirNames) {
+        if (existing.startsWith(`${stemPrefix}_end-`)) {
+          collides = true;
+          break;
+        }
+        if (candidateSeq !== originalSeq && existing === `${stemPrefix}.log`) {
+          collides = true;
+          break;
+        }
+      }
+      if (!collides) {
+        const [pendingStat, archiveStat] = await Promise.all([
+          lstat(pendingPath).catch((err) => (errorCode(err) === "ENOENT" ? null : err)),
+          lstat(archivePath).catch((err) => (errorCode(err) === "ENOENT" ? null : err)),
+        ]);
+        if (pendingStat !== null || archiveStat !== null) {
+          collides = true;
+        }
+      }
+      if (collides) {
+        candidateSeq += 1;
+        continue;
+      }
+      try {
+        await link(path, pendingPath);
+      } catch (error) {
+        if (errorCode(error) === "EEXIST") {
+          candidateSeq += 1;
+          continue;
+        }
+        throw error;
+      }
+      this.knownPendingNames.add(pendingName);
+      try {
+        const [curSrcInfo, dstInfo] = await Promise.all([lstat(path), lstat(pendingPath)]);
+        if (!curSrcInfo.isSymbolicLink() && curSrcInfo.isFile() && curSrcInfo.dev === dstInfo.dev && curSrcInfo.ino === dstInfo.ino) {
+          await unlink(path).catch((err) => {
+            if (errorCode(err) !== "ENOENT") throw err;
+          });
+        } else {
+          this.emitSkippedArchiveAlert(path, "source_changed_before_unlink", !this.ready);
+        }
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error;
+      }
+      this.queueCompression(pendingPath);
+      await this.persistState("clean");
+      return pendingPath;
+    }
+    throw Object.assign(new Error("log sequence exhausted"), { code: "LOG_SEQUENCE_EXHAUSTED" });
+  }
+
   private async sealActive(): Promise<void> {
     const path = this.activePath;
     const handle = this.activeHandle;
@@ -1863,23 +2472,23 @@ class FileServiceLogger implements ServiceLogger {
       await unlink(path).catch(() => undefined);
       return;
     }
-    const pendingPath = path.replace(/\.log$/, `_end-${compactLogTimestamp(this.now())}.log`);
-    await this.persistState("dirty");
     try {
-      await rename(path, pendingPath);
+      await this.sealRegularFileExclusively(path);
     } catch (error) {
-      const reopened = await open(path, "r+", LOG_FILE_MODE).catch(() => null);
-      if (reopened !== null) {
-        this.activeHandle = reopened;
-        this.activePath = path;
-        this.activeBytes = bytes;
+      const srcInfo = await lstat(path).catch(() => null);
+      const pendingInodes = await this.collectPendingInodes();
+      const alreadyLinked = srcInfo !== null && !srcInfo.isSymbolicLink() && srcInfo.isFile()
+        && pendingInodes.has(`${srcInfo.dev}:${srcInfo.ino}`);
+      if (!alreadyLinked) {
+        const reopened = await open(path, "r+", LOG_FILE_MODE).catch(() => null);
+        if (reopened !== null) {
+          this.activeHandle = reopened;
+          this.activePath = path;
+          this.activeBytes = bytes;
+        }
       }
-      await this.persistState("clean");
       throw error;
     }
-    this.knownPendingNames.add(basename(pendingPath));
-    this.queueCompression(pendingPath);
-    await this.persistState("clean");
   }
 
   private async sealSpecificActive(path: string): Promise<void> {
@@ -1892,12 +2501,7 @@ class FileServiceLogger implements ServiceLogger {
       await unlink(path).catch(() => undefined);
       return;
     }
-    const pendingPath = path.replace(/\.log$/, `_end-${compactLogTimestamp(this.now())}.log`);
-    await this.persistState("dirty");
-    await rename(path, pendingPath);
-    this.knownPendingNames.add(basename(pendingPath));
-    this.queueCompression(pendingPath);
-    await this.persistState("clean");
+    await this.sealRegularFileExclusively(path, info);
   }
 
   private queueCompression(sourcePath: string): void {
@@ -2141,12 +2745,6 @@ class FileServiceLogger implements ServiceLogger {
     } catch (error) {
       const code = errorCode(error);
       if (code === "EEXIST") return "exists";
-      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
-        const exists = await lstat(archivePath).then(() => true, (statErr) => errorCode(statErr) !== "ENOENT");
-        if (exists) return "exists";
-        await rename(tempPath, archivePath);
-        return "published";
-      }
       throw error;
     }
   }
@@ -2194,11 +2792,14 @@ class FileServiceLogger implements ServiceLogger {
       }
       const tempPath = join(this.dir, buildArchiveTempFilename(basename(archivePath)));
       ACTIVE_ARCHIVE_TEMP_PATHS.add(tempPath);
+      const compressionAbort = new AbortController();
+      this.compressionAbortController = compressionAbort;
       try {
         await pipeline(
           Readable.from(readHandleChunks(opened.handle)),
           createGzip(),
           createWriteStream(tempPath, { flags: "wx", mode: LOG_FILE_MODE }),
+          { signal: compressionAbort.signal },
         );
         await chmod(tempPath, LOG_FILE_MODE).catch(() => undefined);
         const verified = await verifyGzipMatchesDigest(tempPath, sourceDigest);
@@ -2241,10 +2842,17 @@ class FileServiceLogger implements ServiceLogger {
       });
       if (this.inlineCleanup) await this.cleanupAfterArchive();
     } catch (error) {
-      this.recordCompressionFailure(sourcePath, error, false);
+      if (!this.compressionDeferredOnClose) {
+        this.recordCompressionFailure(sourcePath, error, false);
+      }
     } finally {
+      if (this.compressionAbortController !== null) {
+        this.compressionAbortController = null;
+      }
       await opened.handle.close().catch(() => undefined);
-      await this.persistState("clean");
+      if (!this.compressionDeferredOnClose) {
+        await this.persistState("clean");
+      }
     }
   }
 
@@ -2338,10 +2946,21 @@ export function formatSafeStartupFailure(
   now: Date = new Date(),
 ): string {
   const secrets = collectEnvSecrets(env);
+  if (isMainLogServiceKey(service)) {
+    const build = env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev";
+    const record = {
+      timestamp: formatLogTimestamp(now),
+      level: "error",
+      service: LOG_SERVICE_PREFIX[service],
+      node: "A",
+      build: redactMainString(build, secrets, 128),
+      event: `${service}_startup_error`,
+      error_code: errorCode(error),
+    };
+    return JSON.stringify(record);
+  }
   const message = redactString(error instanceof Error ? error.message : String(error), secrets, 512);
-  const node = isMainLogServiceKey(service)
-    ? "A"
-    : env.NODE_ID?.trim() || env.COLLECTOR_NODE_ID?.trim() || "unknown";
+  const node = env.NODE_ID?.trim() || env.COLLECTOR_NODE_ID?.trim() || "unknown";
   const build = env.COLLECTOR_BUILD?.trim() || env.FOOTBALL_BUILD?.trim() || "dev";
   const record = {
     timestamp: formatLogTimestamp(now),

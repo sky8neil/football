@@ -48,7 +48,14 @@ import { settleRestoredUnbookedPredictions } from "../application/kickoff-supple
 import { buildCollectorRequest } from "../provider/remote-client.js";
 import { collectorLeagueMappingDigest, COLLECTOR_PARSER_VERSION } from "../collector/config.js";
 import { OPS_CONFIG_DEFAULTS as DEFAULTS } from "./config-defaults.js";
-import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import {
+  MAIN_LOG_QUEUE_LIMITS,
+  closeMainLoggerBounded,
+  createMainLogger,
+  formatMainLogConfigError,
+  resolveConfiguredMainLogService,
+  type MainLogger,
+} from "../shared/main-logging.js";
 import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export interface OpsDaemonOptions {
@@ -57,6 +64,7 @@ export interface OpsDaemonOptions {
   log?: (entry: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
   now?: () => Date;
+  monoNow?: () => number;
   sendEmail?: EmailSender;
   recheckMatch?: (matchId: string) => Promise<void>;
   rebuildAfterKickoff?: (input: { match_id: string; affected_user_ids: string[]; period_key: string | null; evidence_version?: number | null }) => Promise<void>;
@@ -76,6 +84,7 @@ export class OpsDaemon {
   private readonly log: (entry: Record<string, unknown>) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  private readonly monoNow: () => number;
   private readonly store: OpsStore;
   private readonly env: Record<string, string | undefined>;
   private readonly sendEmail: EmailSender | null;
@@ -112,9 +121,16 @@ export class OpsDaemon {
   constructor(options: OpsDaemonOptions) {
     this.store = options.store;
     this.env = options.env;
-    this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+    this.log = options.log ?? ((entry) => {
+      const safe = { ...entry };
+      delete safe.message;
+      delete safe.stack;
+      delete safe.error_message;
+      console.log(JSON.stringify(safe));
+    });
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => new Date());
+    this.monoNow = options.monoNow ?? (() => performance.now());
     this.instanceId = options.instanceId ?? (options.env.INVOCATION_ID?.trim() || newUuid());
     this.bootId = options.bootId ?? newUuid();
     this.build = options.build ?? options.env.FOOTBALL_BUILD ?? "dev";
@@ -271,7 +287,10 @@ export class OpsDaemon {
     if (!this.running || this.busy.has(key)) return;
     this.busy.add(key);
     void fn().catch((error) => {
-      this.log({ event: "ops_loop_error", loop: key, message: error instanceof Error ? error.message : String(error) });
+      const code = typeof error === "object" && error !== null && "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "OPS_LOOP_FAILED";
+      this.log({ level: "error", event: "ops_loop_error", loop: key, error_code: code });
     }).finally(() => {
       this.busy.delete(key);
     });
@@ -706,243 +725,265 @@ export class OpsDaemon {
   }
 
   private async probeNodes(now: Date): Promise<void> {
-    if (typeof this.store.releaseExpiredNodeBlocks === "function") {
-      await this.store.releaseExpiredNodeBlocks(now).catch(() => []);
-    }
-    await Promise.all((["B", "C"] as const).map(async (node) => {
-      if (this.abort.signal.aborted) return;
-      const token = node === "B"
-        ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
-        : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
-      const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
-      const allNodeHealth = typeof this.store.listHealthAll === "function"
-        ? await this.store.listHealthAll(node)
-        : await this.store.getHealth(node);
-      const existingRow = allNodeHealth.find((item) => item.scope === undefined || item.scope === "node");
-      const expectedNodeSeq = existingRow?.seq ?? 0;
-      const expectedKeySeqs = new Map<string, number>();
-      for (const item of allNodeHealth) {
-        if (item.scope !== undefined && item.scope.startsWith("key:")) {
-          expectedKeySeqs.set(item.scope, item.seq ?? 0);
-        }
+    const probeStartMonoMs = this.monoNow();
+    const probedNodes = new Set<"B" | "C">();
+    const outcomes = new Map<"B" | "C", "success" | "failed">();
+    try {
+      if (typeof this.store.releaseExpiredNodeBlocks === "function") {
+        await this.store.releaseExpiredNodeBlocks(now).catch(() => []);
       }
-      const existing: NodeHealth = existingRow ?? {
-        node,
-        state: "unknown" as const,
-        failure_count: 0,
-        healthy_since: null,
-        blocked_until: null,
-        trial_id: null,
-        last_success: null,
-        observed_at: null,
-      };
-      let success = false;
-      let errorSummary: Record<string, unknown> | null = null;
-      if (baseUrl && token) {
-        try {
-          const ready = this.fetchSignal(this.config.probe_timeout_s * 1000);
+      await Promise.all((["B", "C"] as const).map(async (node) => {
+        if (this.abort.signal.aborted) return;
+        const token = node === "B"
+          ? (this.env.COLLECTOR_B_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_B ?? "")
+          : (this.env.COLLECTOR_C_TOKEN ?? this.env.COLLECTOR_AUTH_TOKEN_C ?? "");
+        const baseUrl = node === "B" ? this.env.COLLECTOR_B_URL : this.env.COLLECTOR_C_URL;
+        const allNodeHealth = typeof this.store.listHealthAll === "function"
+          ? await this.store.listHealthAll(node)
+          : await this.store.getHealth(node);
+        const existingRow = allNodeHealth.find((item) => item.scope === undefined || item.scope === "node");
+        const expectedNodeSeq = existingRow?.seq ?? 0;
+        const expectedKeySeqs = new Map<string, number>();
+        for (const item of allNodeHealth) {
+          if (item.scope !== undefined && item.scope.startsWith("key:")) {
+            expectedKeySeqs.set(item.scope, item.seq ?? 0);
+          }
+        }
+        const existing: NodeHealth = existingRow ?? {
+          node,
+          state: "unknown" as const,
+          failure_count: 0,
+          healthy_since: null,
+          blocked_until: null,
+          trial_id: null,
+          last_success: null,
+          observed_at: null,
+        };
+        let success = false;
+        let errorSummary: Record<string, unknown> | null = null;
+        if (baseUrl && token) {
+          probedNodes.add(node);
           try {
-            const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
-              method: "GET",
-              headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-              signal: ready.signal,
-              redirect: "error",
-            });
-            if (response.ok) {
-              const body = await response.json() as { node?: string; protocol?: number; ready?: boolean };
-              success = body.ready === true && body.node === node && body.protocol === 1;
-              if (!success) errorSummary = { reason: "readyz_mismatch" };
-              if (success && !this.abort.signal.aborted) {
-                const statusSignal = this.fetchSignal(this.config.probe_timeout_s * 1000);
-                let statusResponse: Response | null = null;
-                try {
-                  statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
-                    method: "GET",
-                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-                    signal: statusSignal.signal,
-                    redirect: "error",
-                  });
-                } catch {
-                  statusResponse = null;
-                } finally {
-                  statusSignal.cancel();
-                }
-                if (statusResponse === null) {
-                  success = false;
-                  errorSummary = { reason: "status_unavailable" };
-                } else if (!statusResponse.ok) {
-                  success = false;
-                  errorSummary = { reason: "status_unavailable", status: statusResponse.status };
-                } else {
-                  const status = await statusResponse.json() as {
-                    node?: string;
-                    protocol?: number;
-                    build?: string;
-                    config_digest?: string;
-                    instance_id?: string;
-                    boot_id?: string;
-                    keys?: Array<{ key_ref?: string; fingerprint?: string }>;
-                    league_mapping_digest?: string;
-                    parser_version?: string;
-                  };
-                  const validIdentity = status.node === node && status.protocol === 1;
-                  const hasMappingDigest = typeof status.league_mapping_digest === "string" && status.league_mapping_digest.trim().length > 0;
-                  const hasParserVersion = typeof status.parser_version === "string" && status.parser_version.trim().length > 0;
-                  if (!validIdentity) {
-                    success = false;
-                    errorSummary = {
-                      reason: "status_identity_mismatch",
-                      expected_node: node,
-                      actual_node: status.node ?? null,
-                      actual_protocol: status.protocol ?? null,
-                    };
-                  } else if (!hasMappingDigest) {
-                    success = false;
-                    errorSummary = { reason: "league_mapping_missing" };
-                  } else if (!hasParserVersion) {
-                    success = false;
-                    errorSummary = { reason: "parser_version_missing" };
-                  } else {
-                    const receiveAt = this.now();
-                    const instanceId = typeof status.instance_id === "string" && status.instance_id.trim().length > 0
-                      ? status.instance_id.trim()
-                      : `remote-${node.toLowerCase()}`;
-                    const rawBootId = typeof status.boot_id === "string" ? status.boot_id.trim() : "";
-                    const bootId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawBootId)
-                      ? rawBootId
-                      : (node === "B" ? "00000000-0000-4000-8000-00000000000b" : "00000000-0000-4000-8000-00000000000c");
-                    await this.store.upsertProcess({
-                      node,
-                      role: "collector",
-                      instance_id: instanceId,
-                      boot_id: bootId,
-                      heartbeat_at: receiveAt,
-                      applied_version: null,
-                      next_wake_at: null,
-                      tick_started_at: null,
-                      build: typeof status.build === "string" && status.build.trim().length > 0 ? status.build : null,
-                      protocol: status.protocol ?? 1,
-                      config_digest: typeof status.config_digest === "string" && status.config_digest.trim().length > 0 ? status.config_digest : null,
-                      clock_offset_ms: null,
+            const ready = this.fetchSignal(this.config.probe_timeout_s * 1000);
+            try {
+              const response = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/readyz`, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                signal: ready.signal,
+                redirect: "error",
+              });
+              if (response.ok) {
+                const body = await response.json() as { node?: string; protocol?: number; ready?: boolean };
+                success = body.ready === true && body.node === node && body.protocol === 1;
+                if (!success) errorSummary = { reason: "readyz_mismatch" };
+                if (success && !this.abort.signal.aborted) {
+                  const statusSignal = this.fetchSignal(this.config.probe_timeout_s * 1000);
+                  let statusResponse: Response | null = null;
+                  try {
+                    statusResponse = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}/internal/v1/status`, {
+                      method: "GET",
+                      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                      signal: statusSignal.signal,
+                      redirect: "error",
                     });
-                    const expectedDigest = this.getExpectedMappingDigest();
-                    if (expectedDigest !== null && status.league_mapping_digest !== expectedDigest) {
+                  } catch {
+                    statusResponse = null;
+                  } finally {
+                    statusSignal.cancel();
+                  }
+                  if (statusResponse === null) {
+                    success = false;
+                    errorSummary = { reason: "status_unavailable" };
+                  } else if (!statusResponse.ok) {
+                    success = false;
+                    errorSummary = { reason: "status_unavailable", status: statusResponse.status };
+                  } else {
+                    const status = await statusResponse.json() as {
+                      node?: string;
+                      protocol?: number;
+                      build?: string;
+                      config_digest?: string;
+                      instance_id?: string;
+                      boot_id?: string;
+                      keys?: Array<{ key_ref?: string; fingerprint?: string }>;
+                      league_mapping_digest?: string;
+                      parser_version?: string;
+                    };
+                    const validIdentity = status.node === node && status.protocol === 1;
+                    const hasMappingDigest = typeof status.league_mapping_digest === "string" && status.league_mapping_digest.trim().length > 0;
+                    const hasParserVersion = typeof status.parser_version === "string" && status.parser_version.trim().length > 0;
+                    if (!validIdentity) {
                       success = false;
-                      errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
-                    }
-                    if (status.parser_version !== COLLECTOR_PARSER_VERSION) {
+                      errorSummary = {
+                        reason: "status_identity_mismatch",
+                        expected_node: node,
+                        actual_node: status.node ?? null,
+                        actual_protocol: status.protocol ?? null,
+                      };
+                    } else if (!hasMappingDigest) {
                       success = false;
-                      errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
-                    }
-                    const bindings = await this.store.getKeyBindings();
-                    const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
-                    const reported = new Map<string, string>();
-                    for (const key of status.keys ?? []) {
-                      if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
-                        reported.set(key.key_ref, key.fingerprint);
-                      }
-                    }
-                    for (const [keyRef, expectedFp] of expected) {
-                      const actualFp = reported.get(keyRef);
-                      const matched = actualFp !== undefined && actualFp === expectedFp;
-                      const keyScope = `key:${keyRef}`;
-                      const keyHealth: NodeHealth = {
+                      errorSummary = { reason: "league_mapping_missing" };
+                    } else if (!hasParserVersion) {
+                      success = false;
+                      errorSummary = { reason: "parser_version_missing" };
+                    } else {
+                      const receiveAt = this.now();
+                      const instanceId = typeof status.instance_id === "string" && status.instance_id.trim().length > 0
+                        ? status.instance_id.trim()
+                        : `remote-${node.toLowerCase()}`;
+                      const rawBootId = typeof status.boot_id === "string" ? status.boot_id.trim() : "";
+                      const bootId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawBootId)
+                        ? rawBootId
+                        : (node === "B" ? "00000000-0000-4000-8000-00000000000b" : "00000000-0000-4000-8000-00000000000c");
+                      await this.store.upsertProcess({
                         node,
-                        state: matched ? "healthy" : "config_mismatch",
-                        failure_count: matched ? 0 : 1,
-                        healthy_since: matched ? now : null,
-                        blocked_until: null,
-                        trial_id: null,
-                        last_success: matched ? now : null,
-                        observed_at: now,
-                      };
-                      const keyError = matched ? null : {
-                        reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
-                        key_ref: keyRef,
-                      };
-                      const expectedKeySeq = expectedKeySeqs.get(keyScope) ?? 0;
-                      const keyWrite = typeof this.store.updateProbeHealth === "function"
-                        ? await this.store.updateProbeHealth({ node, scope: keyScope, expectedSeq: expectedKeySeq, health: keyHealth, now, last_error: keyError })
-                        : { updated: await this.store.upsertHealth({ node, scope: keyScope, health: keyHealth, seq: await this.nextHealthSeq(node, keyScope), last_error: keyError }), current: null };
-                      if (keyWrite.updated && !matched) {
-                        await this.store.createEventWithDeliveries({
-                          kind: "node_isolated",
-                          target: `${node}:${keyRef}`,
-                          phase: "key_mismatch",
-                          severity: "error",
-                          summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
-                          channels: ["email", "telegram"],
-                          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
-                          now,
-                        });
+                        role: "collector",
+                        instance_id: instanceId,
+                        boot_id: bootId,
+                        heartbeat_at: receiveAt,
+                        applied_version: null,
+                        next_wake_at: null,
+                        tick_started_at: null,
+                        build: typeof status.build === "string" && status.build.trim().length > 0 ? status.build : null,
+                        protocol: status.protocol ?? 1,
+                        config_digest: typeof status.config_digest === "string" && status.config_digest.trim().length > 0 ? status.config_digest : null,
+                        clock_offset_ms: null,
+                      });
+                      const expectedDigest = this.getExpectedMappingDigest();
+                      if (expectedDigest !== null && status.league_mapping_digest !== expectedDigest) {
+                        success = false;
+                        errorSummary = { reason: "league_mapping_mismatch", expected: expectedDigest, actual: status.league_mapping_digest };
+                      }
+                      if (status.parser_version !== COLLECTOR_PARSER_VERSION) {
+                        success = false;
+                        errorSummary = { reason: "parser_version_mismatch", expected: COLLECTOR_PARSER_VERSION, actual: status.parser_version };
+                      }
+                      const bindings = await this.store.getKeyBindings();
+                      const expected = new Map(bindings.filter((item) => item.active).map((item) => [item.key_ref, item.expected_fingerprint]));
+                      const reported = new Map<string, string>();
+                      for (const key of status.keys ?? []) {
+                        if (typeof key.key_ref === "string" && typeof key.fingerprint === "string") {
+                          reported.set(key.key_ref, key.fingerprint);
+                        }
+                      }
+                      for (const [keyRef, expectedFp] of expected) {
+                        const actualFp = reported.get(keyRef);
+                        const matched = actualFp !== undefined && actualFp === expectedFp;
+                        const keyScope = `key:${keyRef}`;
+                        const keyHealth: NodeHealth = {
+                          node,
+                          state: matched ? "healthy" : "config_mismatch",
+                          failure_count: matched ? 0 : 1,
+                          healthy_since: matched ? now : null,
+                          blocked_until: null,
+                          trial_id: null,
+                          last_success: matched ? now : null,
+                          observed_at: now,
+                        };
+                        const keyError = matched ? null : {
+                          reason: actualFp === undefined ? "key_unknown" : "key_fingerprint_mismatch",
+                          key_ref: keyRef,
+                        };
+                        const expectedKeySeq = expectedKeySeqs.get(keyScope) ?? 0;
+                        const keyWrite = typeof this.store.updateProbeHealth === "function"
+                          ? await this.store.updateProbeHealth({ node, scope: keyScope, expectedSeq: expectedKeySeq, health: keyHealth, now, last_error: keyError })
+                          : { updated: await this.store.upsertHealth({ node, scope: keyScope, health: keyHealth, seq: await this.nextHealthSeq(node, keyScope), last_error: keyError }), current: null };
+                        if (keyWrite.updated && !matched) {
+                          await this.store.createEventWithDeliveries({
+                            kind: "node_isolated",
+                            target: `${node}:${keyRef}`,
+                            phase: "key_mismatch",
+                            severity: "error",
+                            summary: { node, reason: "key_fingerprint_mismatch", key_ref: keyRef, at: now.toISOString() },
+                            channels: ["email", "telegram"],
+                            destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+                            now,
+                          });
+                        }
                       }
                     }
                   }
                 }
+              } else {
+                errorSummary = { status: response.status };
               }
-            } else {
-              errorSummary = { status: response.status };
+            } finally {
+              ready.cancel();
             }
-          } finally {
-            ready.cancel();
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const aborted = error instanceof Error && (error.name === "AbortError" || /abort|timeout/i.test(message));
+            errorSummary = { ...redactError(error), ...(aborted ? { timeout: true, reason: "probe_timeout" } : {}) };
           }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const aborted = error instanceof Error && (error.name === "AbortError" || /abort|timeout/i.test(message));
-          errorSummary = { ...redactError(error), ...(aborted ? { timeout: true, reason: "probe_timeout" } : {}) };
+          outcomes.set(node, success ? "success" : "failed");
+        } else {
+          errorSummary = { reason: "config_missing" };
         }
-      } else {
-        errorSummary = { reason: "config_missing" };
-      }
-      const nextHealth = applyProbeOutcome({
-        health: existing,
-        success,
-        now,
-        config: this.config,
-      });
-      const probeWrite = typeof this.store.updateProbeHealth === "function"
-        ? await this.store.updateProbeHealth({
-            node,
-            scope: "node",
-            expectedSeq: expectedNodeSeq,
-            health: nextHealth,
-            now,
-            last_error: success ? null : errorSummary,
-          })
-        : {
-            updated: await this.store.upsertHealth({
-              node,
-              health: nextHealth,
-              seq: await this.nextHealthSeq(node, "node"),
-              last_error: success ? null : errorSummary,
-            }),
-            current: null,
-          };
-      if (!probeWrite.updated) {
-        this.log({ event: "probe_cas_conflict_discarded", node, expected_seq: expectedNodeSeq });
-        return;
-      }
-      this.regularTimedOut[node] = !success && errorSummary !== null && (
-        String(errorSummary.reason ?? "").includes("timeout") || String(errorSummary.message ?? "").toLowerCase().includes("abort")
-      );
-      if (success) this.slowMode = false;
-      if (nextHealth.state === "isolated" && existing.state !== "isolated") {
-        await this.store.createEventWithDeliveries({
-          kind: "node_isolated",
-          target: node,
-          phase: "isolated",
-          severity: "error",
-          summary: { node, reason: "probe_failures", at: now.toISOString() },
-          channels: ["email", "telegram"],
-          destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+        const nextHealth = applyProbeOutcome({
+          health: existing,
+          success,
           now,
+          config: this.config,
         });
+        const probeWrite = typeof this.store.updateProbeHealth === "function"
+          ? await this.store.updateProbeHealth({
+              node,
+              scope: "node",
+              expectedSeq: expectedNodeSeq,
+              health: nextHealth,
+              now,
+              last_error: success ? null : errorSummary,
+            })
+          : {
+              updated: await this.store.upsertHealth({
+                node,
+                health: nextHealth,
+                seq: await this.nextHealthSeq(node, "node"),
+                last_error: success ? null : errorSummary,
+              }),
+              current: null,
+            };
+        if (!probeWrite.updated) {
+          this.log({ event: "probe_cas_conflict_discarded", node, expected_seq: expectedNodeSeq });
+          return;
+        }
+        this.regularTimedOut[node] = !success && errorSummary !== null && (
+          String(errorSummary.reason ?? "").includes("timeout") || String(errorSummary.message ?? "").toLowerCase().includes("abort")
+        );
+        if (success) this.slowMode = false;
+        if (nextHealth.state === "isolated" && existing.state !== "isolated") {
+          await this.store.createEventWithDeliveries({
+            kind: "node_isolated",
+            target: node,
+            phase: "isolated",
+            severity: "error",
+            summary: { node, reason: "probe_failures", at: now.toISOString() },
+            channels: ["email", "telegram"],
+            destinations: { email: this.env.FOOTBALL_ALERT_RECIPIENT ?? "email", telegram: "telegram" },
+            now,
+          });
+        }
+        if (nextHealth.state === "healthy" && (existing.state === "isolated" || existing.state === "suspect")) {
+          await this.store.resolveEvent("node_isolated", node, { node, at: now.toISOString() }, now);
+        }
+      }));
+    } finally {
+      const count = probedNodes.size;
+      let successCount = 0;
+      for (const node of probedNodes) {
+        if (outcomes.get(node) === "success") successCount += 1;
       }
-      if (nextHealth.state === "healthy" && (existing.state === "isolated" || existing.state === "suspect")) {
-        await this.store.resolveEvent("node_isolated", node, { node, at: now.toISOString() }, now);
-      }
-    }));
-    this.log({ level: "debug", event: "ops_probe_summary", count: 2, status: "complete", duration_ms: 0 });
+      const failedCount = count - successCount;
+      const status = count === 0
+        ? "skipped"
+        : failedCount === 0
+          ? "complete"
+          : successCount > 0
+            ? "partial"
+            : "failed";
+      const durationMs = Math.max(0, Math.round((this.monoNow() - probeStartMonoMs) * 1000) / 1000);
+      this.log({ level: "debug", event: "ops_probe_summary", count, status, duration_ms: durationMs });
+    }
   }
 
   private async evaluateRecoveryTrials(now: Date): Promise<void> {
@@ -2134,7 +2175,7 @@ export async function startOpsDaemon(
     daemon,
     logger: mainLogger,
     close: async () => {
-      let failed = false;
+      let closeError: unknown = null;
       try {
         daemon.stop();
         const deadline = Date.now() + 5000;
@@ -2147,19 +2188,26 @@ export async function startOpsDaemon(
         await store.releaseRouteLease(daemon.instanceId).catch(() => undefined);
         await pool.end();
       } catch (error) {
-        failed = true;
-        throw error;
-      } finally {
-        runOpsLogger({
-          level: failed ? "error" : "info",
-          event: "ops_stopped",
-          exit_code: failed ? 1 : 0,
-          ...(failed ? { error_code: "SHUTDOWN_FAILED" } : {}),
-        });
-        if (mainLogger !== null) {
-          await mainLogger.flush().catch(() => undefined);
-          await mainLogger.close().catch(() => undefined);
+        closeError = error;
+      }
+      runOpsLogger({
+        level: closeError !== null ? "error" : "info",
+        event: "ops_stopped",
+        exit_code: closeError !== null ? 1 : 0,
+        ...(closeError !== null ? { error_code: "SHUTDOWN_FAILED" } : {}),
+      });
+      if (mainLogger !== null) {
+        const logCloseRes = await closeMainLoggerBounded(
+          mainLogger,
+          "ops",
+          { timeoutMs: MAIN_LOG_QUEUE_LIMITS.ops.closeBudgetMs },
+        );
+        if (closeError === null && !logCloseRes.ok) {
+          throw new Error(`ops log close failed: ${logCloseRes.status}`);
         }
+      }
+      if (closeError !== null) {
+        throw closeError;
       }
     },
   };

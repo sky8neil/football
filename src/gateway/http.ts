@@ -40,7 +40,14 @@ import type { ProviderSourcesConfig } from "../provider/sources.js";
 import type { ProviderRegistry } from "../provider/registry.js";
 import type { AdminOpsService } from "../application/admin-ops.js";
 import { matchRouteTemplate } from "./route-template.js";
-import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import {
+  MAIN_LOG_QUEUE_LIMITS,
+  closeMainLoggerBounded,
+  createMainLogger,
+  formatMainLogConfigError,
+  resolveConfiguredMainLogService,
+  type MainLogger,
+} from "../shared/main-logging.js";
 import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export const GATEWAY_LISTEN_HOST = "127.0.0.1";
@@ -296,12 +303,14 @@ export async function startGatewayServer(options: {
     logger = await createMainLogger({ role: "api", env });
   }
   const logStartupError = async (stage: string, err: unknown, event = "gateway_startup_error"): Promise<void> => {
-    const message = err instanceof Error ? err.message : String(err);
+    const code = typeof err === "object" && err !== null && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "STARTUP_FAILED";
     if (logger !== null) {
-      logger.log({ level: "error", event, stage, error_code: "STARTUP_FAILED", message });
+      logger.log({ level: "error", event, stage, error_code: code });
       await logger.close().catch(() => undefined);
     } else {
-      console.error(JSON.stringify({ event, stage, message }));
+      console.error(JSON.stringify({ event, stage, error_code: code }));
     }
   };
   let config: GatewayRuntimeConfig;
@@ -333,6 +342,7 @@ export async function startGatewayServer(options: {
   let healthCheck: () => Promise<boolean> = async () => true;
   let closeHandle: () => Promise<void>;
 
+  const apiInstanceId = (options.env ?? process.env).INVOCATION_ID?.trim() || randomUUID();
   if (config.repository_backend === "postgres") {
     if (config.postgres_repository === null) {
       await logStartupError("postgres_config", new Error("PostgreSQL repository configuration is required"));
@@ -354,7 +364,6 @@ export async function startGatewayServer(options: {
     ops = runtime.ops;
     businessReady = () => runtime.businessReady();
     healthCheck = () => runtime.healthCheck();
-    const apiInstanceId = (options.env ?? process.env).INVOCATION_ID?.trim() || randomUUID();
     const apiBootId = randomUUID();
     const apiHeartbeat = () => {
       void runtime.heartbeatProcess({
@@ -543,7 +552,7 @@ export async function startGatewayServer(options: {
       .then(() => undefined, (err: unknown) => {
         const message = err instanceof Error ? err.message : "failed to close gateway resources";
         if (logger !== null) {
-          logger.log({ level: "error", event: "gateway_close_error", error_code: "CLOSE_FAILED", message });
+          logger.log({ level: "error", event: "gateway_close_error", error_code: "CLOSE_FAILED" });
         } else {
           console.error(JSON.stringify({ event: "gateway_close_error", message }));
         }
@@ -565,7 +574,7 @@ export async function startGatewayServer(options: {
         const address = server.address();
         const port = address && typeof address !== "string" ? address.port : options.port ?? GATEWAY_LISTEN_PORT;
         if (logger !== null) {
-          logger.log({ level: "info", event: "api_started", host: listenHost, port });
+          logger.log({ level: "info", event: "api_started", host: listenHost, port, instance_id: apiInstanceId });
         } else {
           console.log(JSON.stringify({
             event: "gateway_listening",
@@ -595,6 +604,7 @@ export function shutdownGatewayServer(server: http.Server): Promise<void> {
 async function performGatewayShutdown(server: http.Server): Promise<void> {
   const logger = gatewayLoggers.get(server);
   let failed = false;
+  let loggerCloseRes = { status: "closed", ok: true, remainingQueued: 0 };
   try {
     server.closeIdleConnections();
     try {
@@ -612,19 +622,29 @@ async function performGatewayShutdown(server: http.Server): Promise<void> {
     }
   } catch (err) {
     failed = true;
-    throw err;
-  } finally {
     if (logger !== undefined) {
       logger.log({
-        level: failed ? "error" : "info",
+        level: "error",
         event: "api_stopped",
-        exit_code: failed ? 1 : 0,
-        ...(failed ? { error_code: "SHUTDOWN_FAILED" } : {}),
+        exit_code: 1,
+        error_code: "SHUTDOWN_FAILED",
       });
-      await logger.flush().catch(() => undefined);
-      await logger.close().catch(() => undefined);
+      await closeMainLoggerBounded(logger, "api", { timeoutMs: MAIN_LOG_QUEUE_LIMITS.api.closeBudgetMs });
+    }
+    throw err;
+  }
+  if (logger !== undefined) {
+    logger.log({
+      level: "info",
+      event: "api_stopped",
+      exit_code: 0,
+    });
+    loggerCloseRes = await closeMainLoggerBounded(logger, "api", { timeoutMs: MAIN_LOG_QUEUE_LIMITS.api.closeBudgetMs });
+    if (!loggerCloseRes.ok) {
+      throw new Error(`api log close failed: ${loggerCloseRes.status}`);
     }
   }
+  void failed;
 }
 
 interface GatewayEntrypoint {

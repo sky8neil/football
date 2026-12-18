@@ -7,6 +7,8 @@ import {
   isMainLogServiceKey,
   createServiceLogger,
   formatSafeStartupFailure,
+  type LoggerCloseOptions,
+  type LoggerCloseResult,
   type LogMode,
   type MainLogServiceKey,
   type ServiceLogger,
@@ -27,6 +29,14 @@ export const MAIN_LOG_QUEUE_LIMITS: Readonly<Record<MainLogServiceKey, {
 };
 
 export const MAIN_LOG_STATE_FILENAME = ".football-log-state.json";
+export const MAIN_LOG_EVIDENCE_FILENAME = ".last-log-evidence.json";
+export const MAIN_ROLE_EVIDENCE_EVENTS: Readonly<Record<MainLogServiceKey, readonly string[]>> = {
+  api: ["api_started"],
+  worker: ["jobs_worker_started"],
+  ops: ["ops_started"],
+  periodic: ["periodic_completed"],
+  watchdog: [],
+};
 
 export class MainLogConfigError extends Error {
   readonly code = "INVALID_LOG_SERVICE";
@@ -42,7 +52,7 @@ export interface MainLogger {
   readonly mode: LogMode;
   log(entry: Record<string, unknown>): void;
   flush(): Promise<void>;
-  close(): Promise<void>;
+  close(options?: LoggerCloseOptions): Promise<LoggerCloseResult>;
   getStats(): ServiceLoggerStats;
 }
 
@@ -51,7 +61,8 @@ export interface CreateMainLoggerOptions {
   env?: Record<string, string | undefined>;
   now?: () => Date;
   dir?: string;
-  stateFile?: string;
+    stateFile?: string;
+  evidenceFile?: string;
   inlineCleanup?: boolean;
   stderr?: { write(chunk: string): unknown };
   /** 测试可注入既有日志器；保留其 log/flush/close/getStats 行为。 */
@@ -85,10 +96,18 @@ export async function createMainLogger(options: CreateMainLoggerOptions): Promis
   const limits = MAIN_LOG_QUEUE_LIMITS[role];
   if (options.logger !== undefined) {
     const injected = options.logger;
-    let closePromise: Promise<void> | null = null;
-    const close = (): Promise<void> => {
+    let closePromise: Promise<LoggerCloseResult> | null = null;
+    const close = (closeOptions: LoggerCloseOptions = {}): Promise<LoggerCloseResult> => {
       if (closePromise !== null) return closePromise;
-      closePromise = closeWithBudget(() => injected.close(), limits.closeBudgetMs);
+      const effectiveDeadline = computeEffectiveDeadline(limits.closeBudgetMs, closeOptions);
+      closePromise = closeInjectedWithBudget(
+        role,
+        injected,
+        effectiveDeadline,
+        closeOptions.signal,
+        options.stderr ?? process.stderr,
+        options.env ?? process.env,
+      );
       return closePromise;
     };
     return {
@@ -115,15 +134,25 @@ export async function createMainLogger(options: CreateMainLoggerOptions): Promis
     queueMaxBytes: limits.queueMaxBytes,
     queueMaxRecords: limits.queueMaxRecords,
     stateFile: options.stateFile ?? join(dir, MAIN_LOG_STATE_FILENAME),
+    ...(MAIN_ROLE_EVIDENCE_EVENTS[role].length > 0
+      ? {
+          evidenceFile: options.evidenceFile ?? join(dir, MAIN_LOG_EVIDENCE_FILENAME),
+          evidenceEvents: MAIN_ROLE_EVIDENCE_EVENTS[role],
+        }
+      : {}),
     inlineCleanup: options.inlineCleanup ?? (role !== "periodic" && role !== "watchdog"),
     warnMissingLevel: true,
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.stderr === undefined ? {} : { stderr: options.stderr }),
   });
-  let closePromise: Promise<void> | null = null;
-  const close = (): Promise<void> => {
+  let closePromise: Promise<LoggerCloseResult> | null = null;
+  const close = (closeOptions: LoggerCloseOptions = {}): Promise<LoggerCloseResult> => {
     if (closePromise !== null) return closePromise;
-    closePromise = closeWithBudget(() => logger.close(), limits.closeBudgetMs);
+    const effectiveDeadline = computeEffectiveDeadline(limits.closeBudgetMs, closeOptions);
+    closePromise = logger.close({
+      deadlineMs: effectiveDeadline,
+      ...(closeOptions.signal === undefined ? {} : { signal: closeOptions.signal }),
+    });
     return closePromise;
   };
   return {
@@ -137,6 +166,85 @@ export async function createMainLogger(options: CreateMainLoggerOptions): Promis
   };
 }
 
+function computeEffectiveDeadline(roleBudgetMs: number, options: LoggerCloseOptions): number {
+  const nowMono = performance.now();
+  let deadline = nowMono + roleBudgetMs;
+  if (typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)) {
+    deadline = Math.min(deadline, options.deadlineMs);
+  }
+  if (typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)) {
+    deadline = Math.min(deadline, nowMono + Math.max(0, options.timeoutMs));
+  }
+  return deadline;
+}
+
+async function closeInjectedWithBudget(
+  role: MainLogServiceKey,
+  injected: ServiceLogger,
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+  stderr: { write(chunk: string): unknown },
+  env: Record<string, string | undefined>,
+): Promise<LoggerCloseResult> {
+  const remainingQueued = (): number => {
+    try {
+      const stats = injected.getStats?.();
+      return typeof stats?.queued_records === "number" ? stats.queued_records : 0;
+    } catch {
+      return 0;
+    }
+  };
+  if (signal?.aborted || performance.now() >= deadlineMs) {
+    const queued = remainingQueued();
+    try {
+      stderr.write(`${formatSafeStartupFailure(role, env, Object.assign(new Error("log close aborted"), { code: "LOG_UNFLUSHED" }), new Date())}\n`);
+    } catch {
+      // ignore stderr error
+    }
+    return { status: "unflushed", ok: false, remainingQueued: queued, errorCode: "LOG_UNFLUSHED" };
+  }
+  return await new Promise<LoggerCloseResult>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (res: LoggerCloseResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(res);
+    };
+    const onAbort = (): void => {
+      const queued = remainingQueued();
+      try {
+        stderr.write(`${formatSafeStartupFailure(role, env, Object.assign(new Error("log close deadline exceeded"), { code: "LOG_UNFLUSHED" }), new Date())}\n`);
+      } catch {
+        // ignore stderr error
+      }
+      finish({ status: "unflushed", ok: false, remainingQueued: queued, errorCode: "LOG_UNFLUSHED" });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(onAbort, Math.max(1, Math.ceil(deadlineMs - performance.now())));
+    if (typeof timer.unref === "function") timer.unref();
+    Promise.resolve()
+      .then(async () => {
+        const res = await injected.close({ deadlineMs, ...(signal === undefined ? {} : { signal }) });
+        if (res && typeof res === "object" && "status" in res) return res;
+        return { status: "closed" as const, ok: true, remainingQueued: 0 };
+      })
+      .then(
+        (res) => finish(res),
+        (error: unknown) => {
+          try {
+            stderr.write(`${formatSafeStartupFailure(role, env, error, new Date())}\n`);
+          } catch {
+            // ignore stderr error
+          }
+          finish({ status: "failed", ok: false, remainingQueued: remainingQueued(), errorCode: "LOG_CLOSE_FAILED" });
+        },
+      );
+  });
+}
+
 /** 解析角色环境并在 systemd 配置了 FOOTBALL_LOG_SERVICE 时创建文件日志器；手工运行返回 null。 */
 export async function resolveMainLogger(
   role: MainLogServiceKey,
@@ -148,29 +256,68 @@ export async function resolveMainLogger(
   return createMainLogger({ ...options, role, env });
 }
 
-function closeWithBudget(operation: () => Promise<void>, budgetMs: number): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
+export async function closeMainLoggerBounded(
+  logger: MainLogger | null | undefined,
+  role: MainLogServiceKey,
+  options: LoggerCloseOptions = {},
+  env: Record<string, string | undefined> = process.env,
+  stderr: { write(chunk: string): unknown } = process.stderr,
+): Promise<LoggerCloseResult> {
+  if (logger === null || logger === undefined) {
+    return { status: "closed", ok: true, remainingQueued: 0 };
+  }
+  const budgetMs = MAIN_LOG_QUEUE_LIMITS[role].closeBudgetMs;
+  const effectiveDeadline = computeEffectiveDeadline(budgetMs, options);
+  const remaining = Math.max(1, Math.ceil(effectiveDeadline - performance.now()));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let settled = false;
+  return await new Promise<LoggerCloseResult>((resolve) => {
+    const finish = (res: LoggerCloseResult) => {
       if (settled) return;
       settled = true;
-      // 归档/排空超出收尾预算时保留源文件，下一次启动继续恢复；不阻塞进程退出。
-      resolve();
-    }, Math.max(1, budgetMs));
+      if (timer !== null) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onTimeout);
+      resolve(res);
+    };
+    const onTimeout = () => {
+      let queued = 0;
+      try {
+        queued = logger.getStats?.()?.queued_records ?? 0;
+      } catch {
+        queued = 0;
+      }
+      try {
+        stderr.write(`${formatSafeStartupFailure(role, env, Object.assign(new Error("log close timed out"), { code: "LOG_UNFLUSHED" }), new Date())}\n`);
+      } catch {
+        // ignore
+      }
+      finish({ status: "unflushed", ok: false, remainingQueued: queued, errorCode: "LOG_UNFLUSHED" });
+    };
+    if (options.signal?.aborted) {
+      onTimeout();
+      return;
+    }
+    options.signal?.addEventListener("abort", onTimeout, { once: true });
+    timer = setTimeout(onTimeout, remaining);
     if (typeof timer.unref === "function") timer.unref();
-    Promise.resolve().then(operation).then(
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      },
-      (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+    Promise.resolve()
+      .then(() => logger.close({ deadlineMs: effectiveDeadline, ...(options.signal === undefined ? {} : { signal: options.signal }) }))
+      .then(
+        (res) => {
+          if (res && typeof res === "object" && "ok" in res) {
+            finish(res);
+          } else {
+            finish({ status: "closed", ok: true, remainingQueued: 0 });
+          }
+        },
+        (error: unknown) => {
+          try {
+            stderr.write(`${formatSafeStartupFailure(role, env, error, new Date())}\n`);
+          } catch {
+            // ignore
+          }
+          finish({ status: "failed", ok: false, remainingQueued: 0, errorCode: "LOG_CLOSE_FAILED" });
+        },
+      );
   });
 }

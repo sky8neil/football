@@ -38,7 +38,7 @@ describe("MA-01/MA-05 built main entrypoints integration", () => {
 
     copyFileSync(join(ROOT, "package.json"), join(isolatedRoot, "package.json"));
     mkdirSync(join(isolatedRoot, "scripts"), { recursive: true });
-    for (const script of ["main-mode-check.mjs", "main-release-check.mjs", "ops-watchdog.mjs"]) {
+    for (const script of ["main-mode-check.mjs", "main-release-check.mjs", "ops-watchdog.mjs", "periodic-schedule.mjs"]) {
       copyFileSync(join(ROOT, "scripts", script), join(isolatedRoot, "scripts", script));
     }
     symlinkSync(join(ROOT, "node_modules"), join(isolatedRoot, "node_modules"));
@@ -132,7 +132,9 @@ describe("MA-01/MA-05 built main entrypoints integration", () => {
     // 无 dist 的发布目录：动态导入失败走脱敏 stderr，并继续原检查（缺数据库配置时以原错误失败）。
     const scriptsOnly = makeTempDir("football-main-scripts-only-");
     mkdirSync(join(scriptsOnly, "scripts"), { recursive: true });
-    copyFileSync(join(ROOT, "scripts/ops-watchdog.mjs"), join(scriptsOnly, "scripts/ops-watchdog.mjs"));
+    for (const script of ["ops-watchdog.mjs", "periodic-schedule.mjs"]) {
+      copyFileSync(join(ROOT, "scripts", script), join(scriptsOnly, "scripts", script));
+    }
     const fallback = spawnSync(process.execPath, [join(scriptsOnly, "scripts/ops-watchdog.mjs")], {
       env: { PATH: process.env.PATH ?? "", FOOTBALL_LOG_SERVICE: "watchdog" },
       encoding: "utf8",

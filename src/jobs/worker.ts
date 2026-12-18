@@ -7,7 +7,14 @@ import {
 } from "./tick.js";
 import { createDedupLog } from "./log-dedup.js";
 import { randomUUID } from "node:crypto";
-import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import {
+  MAIN_LOG_QUEUE_LIMITS,
+  closeMainLoggerBounded,
+  createMainLogger,
+  formatMainLogConfigError,
+  resolveConfiguredMainLogService,
+  type MainLogger,
+} from "../shared/main-logging.js";
 import { formatSafeStartupFailure, isMainModule } from "../shared/service-logging.js";
 
 const MINUTE_MS = 60_000;
@@ -57,7 +64,12 @@ export interface JobsWorkerHandle {
 }
 
 function stdoutLog(entry: Record<string, unknown>): void {
-  console.log(JSON.stringify(entry));
+  const safe = { ...entry };
+  delete safe.message;
+  delete safe.stack;
+  delete safe.error_message;
+  delete safe.error;
+  console.log(JSON.stringify(safe));
 }
 
 /**
@@ -423,6 +435,8 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     if (stopPromise !== undefined) return stopPromise;
     stopPromise = (async () => {
       stopping = true;
+      const stopStartMonoMs = performance.now();
+      const businessDeadlineMs = stopStartMonoMs + stopTimeoutMs;
       if (timer !== undefined) {
         clearTimer(timer);
         timer = undefined;
@@ -431,15 +445,16 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         clearTimer(heartbeatTimer);
         heartbeatTimer = undefined;
       }
-      let timedOut = false;
+      let activeTimedOut = false;
       if (active !== undefined) {
+        const activeWaitMs = Math.max(1, businessDeadlineMs - performance.now());
         const waitResult = await new Promise<"done" | "timeout">((resolve) => {
           let settled = false;
           const timeout = setTimeout(() => {
             if (settled) return;
             settled = true;
             resolve("timeout");
-          }, stopTimeoutMs);
+          }, activeWaitMs);
           if (typeof timeout.unref === "function") timeout.unref();
           void active!.then(
             () => {
@@ -457,23 +472,61 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
           );
         });
         if (waitResult === "timeout") {
-          timedOut = true;
+          activeTimedOut = true;
           log({
             level: "warn",
             event: "worker_shutdown_timeout",
+            stage: "wait_active",
+            task_id: instanceId,
             timeout_ms: stopTimeoutMs,
           });
         }
       }
       let closeError: unknown = null;
+      let closeTimedOut = false;
+      const remainingForCloseMs = Math.max(1, businessDeadlineMs - performance.now());
       try {
-        await closeHandle();
+        await new Promise<void>((resolveClose, rejectClose) => {
+          let settled = false;
+          const closeTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            closeTimedOut = true;
+            resolveClose();
+          }, remainingForCloseMs);
+          if (typeof closeTimer.unref === "function") closeTimer.unref();
+          closeHandle().then(
+            () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(closeTimer);
+              resolveClose();
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(closeTimer);
+              rejectClose(err);
+            },
+          );
+        });
+        if (closeTimedOut) {
+          log({
+            level: "warn",
+            event: "worker_shutdown_timeout",
+            stage: activeTimedOut ? "wait_active_and_close_handle" : "close_handle",
+            task_id: instanceId,
+            timeout_ms: stopTimeoutMs,
+          });
+        }
       } catch (error) {
         closeError = error;
       }
       dedupLog.flush();
       log({ event: "jobs_worker_stopped" });
-      if (timedOut) throw new Error(`worker shutdown timed out after ${stopTimeoutMs}ms`);
+      if (activeTimedOut || closeTimedOut) {
+        throw new Error(`worker shutdown timed out after ${stopTimeoutMs}ms`);
+      }
       if (closeError !== null) throw closeError instanceof Error ? closeError : new Error("worker close failed");
     })();
     return stopPromise;
@@ -512,7 +565,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
     sendHeartbeat();
   }
   timer = setTimer(onTimer, minuteDelay(now().getTime()));
-  log({ event: "jobs_worker_started", mode: "realtime" });
+  log({ event: "jobs_worker_started", mode: "realtime", instance_id: instanceId });
   return { runOnce, stop };
 }
 
@@ -585,13 +638,21 @@ if (isDirectRun()) {
         return {
           runOnce: worker.runOnce,
           stop: async () => {
+            let stopError: unknown = null;
             try {
               await worker.stop();
-            } finally {
-              if (logger !== null) {
-                await logger.flush().catch(() => undefined);
-                await logger.close().catch(() => undefined);
-              }
+            } catch (error) {
+              stopError = error;
+            }
+            const closeRes = await closeMainLoggerBounded(
+              logger,
+              "worker",
+              { timeoutMs: MAIN_LOG_QUEUE_LIMITS.worker.closeBudgetMs },
+              env,
+            );
+            if (stopError !== null) throw stopError;
+            if (!closeRes.ok) {
+              throw new Error(`worker log close failed: ${closeRes.status}`);
             }
           },
         };

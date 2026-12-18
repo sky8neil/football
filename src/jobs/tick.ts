@@ -21,8 +21,18 @@ import { buildSettlementHealth } from "../application/settlement-health.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 import { createDedupLog } from "./log-dedup.js";
+import { constants } from "node:fs";
+import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import { createMainLogger, formatMainLogConfigError, resolveConfiguredMainLogService, type MainLogger } from "../shared/main-logging.js";
+import {
+  MAIN_LOG_QUEUE_LIMITS,
+  closeMainLoggerBounded,
+  createMainLogger,
+  formatMainLogConfigError,
+  resolveConfiguredMainLogService,
+  type MainLogger,
+} from "../shared/main-logging.js";
 import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
 export interface JobsTickHandle {
@@ -83,7 +93,12 @@ export interface JobsTickResult {
 }
 
 function stdoutLog(entry: Record<string, unknown>): void {
-  console.log(JSON.stringify(entry));
+  const safe = { ...entry };
+  delete safe.message;
+  delete safe.stack;
+  delete safe.error_message;
+  delete safe.error;
+  console.log(JSON.stringify(safe));
 }
 
 function hasFlag(argv: readonly string[], name: string): boolean {
@@ -194,6 +209,12 @@ export function createJobsTickHandle(
   };
 }
 
+export interface JobsTickStopContext {
+  signal: AbortSignal;
+  stopRequested: () => boolean;
+  deadlineMonoMs: () => number | null;
+}
+
 export interface JobsTickExecutionOptions {
   mode: TickMode;
   serverNow: Date;
@@ -201,6 +222,10 @@ export interface JobsTickExecutionOptions {
   dryRun?: boolean;
   quietWhenIdle?: boolean;
   settlementCheck?: SettlementCheckPolicy;
+  build?: string | null;
+  stopContext?: JobsTickStopContext;
+  onActiveTaskChange?: (taskName: string | null) => void;
+  onPeriodicFinishHeartbeat?: (saved: boolean, finishedAt: Date) => void;
 }
 
 export async function executeJobsTick(
@@ -214,7 +239,9 @@ export async function executeJobsTick(
   const periodicHeartbeat = mode === "periodic" && options.dryRun !== true
     ? handle.heartbeatProcess
     : undefined;
-  if (periodicHeartbeat !== undefined) {
+  const periodicBuild = options.build !== undefined ? options.build : (process.env.FOOTBALL_BUILD ?? null);
+  const shouldStop = () => Boolean(options.stopContext?.stopRequested() || options.stopContext?.signal.aborted);
+  if (periodicHeartbeat !== undefined && !shouldStop()) {
     await periodicHeartbeat({
       role: "periodic",
       instance_id: handle.periodic_instance_id ?? "periodic",
@@ -222,9 +249,12 @@ export async function executeJobsTick(
       heartbeat_at: serverNow,
       tick_started_at: serverNow,
       next_wake_at: new Date(serverNow.getTime() + 15 * 60_000),
-      build: process.env.FOOTBALL_BUILD ?? null,
+      build: periodicBuild,
       protocol: 1,
     }).catch(() => undefined);
+  }
+  if (shouldStop()) {
+    return { exitCode: 0 };
   }
   if (options.dryRun === true) {
     const planned = await planScheduledJobs({ runtime: handle.application, serverNow, mode });
@@ -259,6 +289,8 @@ export async function executeJobsTick(
         serverNow,
         mode,
         ...(options.settlementCheck === undefined ? {} : { settlementCheck: options.settlementCheck }),
+        shouldStop,
+        ...(options.onActiveTaskChange === undefined ? {} : { onTaskChange: options.onActiveTaskChange }),
       });
     } finally {
       dbOps = handle.counter.end();
@@ -299,7 +331,7 @@ export async function executeJobsTick(
         due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
       });
     }
-    if (mode === "periodic" && handle.application.repo.anomalies !== undefined) {
+    if (mode === "periodic" && !shouldStop() && handle.application.repo.anomalies !== undefined) {
       try {
         const repo = handle.application.repo;
         const anomalyRepo = repo.anomalies;
@@ -362,18 +394,64 @@ export async function executeJobsTick(
   } finally {
     if (periodicHeartbeat !== undefined) {
       const finishNow = new Date();
-      await periodicHeartbeat({
-        role: "periodic",
-        instance_id: handle.periodic_instance_id ?? "periodic",
-        boot_id: handle.periodic_boot_id ?? "periodic",
-        heartbeat_at: finishNow,
-        tick_started_at: null,
-        next_wake_at: new Date(finishNow.getTime() + 15 * 60_000),
-        build: process.env.FOOTBALL_BUILD ?? null,
-        protocol: 1,
-      }).catch(() => undefined);
+      let saved = false;
+      try {
+        await periodicHeartbeat({
+          role: "periodic",
+          instance_id: handle.periodic_instance_id ?? "periodic",
+          boot_id: handle.periodic_boot_id ?? "periodic",
+          heartbeat_at: finishNow,
+          tick_started_at: null,
+          next_wake_at: new Date(finishNow.getTime() + 15 * 60_000),
+          build: periodicBuild,
+          protocol: 1,
+        });
+        saved = true;
+      } catch {
+        saved = false;
+      }
+      options.onPeriodicFinishHeartbeat?.(saved, finishNow);
     }
   }
+}
+
+async function writePeriodicLastSuccess(
+  filePath: string,
+  payload: { instance_id: string; build: string | null; started_at: string; finished_at: string },
+): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o750 });
+  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  const data = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o640);
+    let offset = 0;
+    while (offset < data.length) {
+      const written = await handle.write(data, offset, data.length - offset);
+      if (written.bytesWritten <= 0) throw new Error("short write writing last-success.json");
+      offset += written.bytesWritten;
+    }
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await chmod(tempPath, 0o640).catch(() => undefined);
+    await rename(tempPath, filePath);
+  } catch (error) {
+    if (handle !== null) await handle.close().catch(() => undefined);
+    await unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+export interface JobsTickOptions {
+  env?: Record<string, string | undefined>;
+  argv?: string[];
+  now?: () => Date;
+  log?: (entry: Record<string, unknown>) => void;
+  logger?: MainLogger;
+  assemble?: (config: GatewayRuntimeConfig) => Promise<JobsTickHandle>;
+  stopContext?: JobsTickStopContext;
+  periodicStateFile?: string;
 }
 
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
@@ -383,15 +461,23 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
   const dedupLog = createDedupLog(options.log ?? (logger !== undefined ? logger.log : stdoutLog));
   const log = dedupLog;
   const tickTaskId = randomUUID();
+  const buildValue = env.FOOTBALL_BUILD?.trim() || null;
   const startedAtMs = Date.now();
   const dryRun = hasFlag(argv, "--dry-run");
   const serverNow = (options.now ?? (() => new Date()))();
+  const startedAtIso = new Date(startedAtMs).toISOString();
+  const periodicStateFile = options.periodicStateFile ?? env.FOOTBALL_PERIODIC_STATE_FILE?.trim() ?? "";
   let handle: JobsTickHandle | undefined;
   let result: JobsTickResult = { exitCode: 1 };
   let failureCode: string | null = null;
   let mode: TickMode = "all";
+  let finishHeartbeatSaved = false;
+  let finishHeartbeatAt = new Date();
+  let activePendingTask: string | null = null;
+  const stopContext = options.stopContext;
+  const initialInstanceId = env.INVOCATION_ID?.trim() || tickTaskId;
   if (logger !== undefined) {
-    logger.log({ level: "info", event: "periodic_started", task_id: tickTaskId, instance_id: env.INVOCATION_ID?.trim() || tickTaskId });
+    logger.log({ level: "info", event: "periodic_started", task_id: tickTaskId, instance_id: initialInstanceId });
     log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "start" });
   }
   try {
@@ -405,7 +491,55 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
     if (logger !== undefined) {
       log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "execute", status: mode });
     }
-    result = await executeJobsTick(handle, { mode, serverNow, log, dryRun });
+    const execPromise = executeJobsTick(handle, {
+      mode,
+      serverNow,
+      log,
+      dryRun,
+      build: buildValue,
+      ...(stopContext === undefined ? {} : { stopContext }),
+      onActiveTaskChange: (taskName) => {
+        activePendingTask = taskName;
+      },
+      onPeriodicFinishHeartbeat: (saved, finishedAt) => {
+        finishHeartbeatSaved = saved;
+        finishHeartbeatAt = finishedAt;
+      },
+    });
+    if (stopContext === undefined) {
+      result = await execPromise;
+    } else {
+      result = await new Promise<JobsTickResult>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          rejectPromise(Object.assign(
+            new Error(activePendingTask ? `periodic shutdown timed out during ${activePendingTask}` : "periodic shutdown timed out"),
+            { code: "SHUTDOWN_TIMEOUT" },
+          ));
+        };
+        if (stopContext.signal.aborted) {
+          onAbort();
+          return;
+        }
+        stopContext.signal.addEventListener("abort", onAbort, { once: true });
+        execPromise.then(
+          (val) => {
+            if (settled) return;
+            settled = true;
+            stopContext.signal.removeEventListener("abort", onAbort);
+            resolvePromise(val);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            stopContext.signal.removeEventListener("abort", onAbort);
+            rejectPromise(err);
+          },
+        );
+      });
+    }
     if (logger !== undefined) {
       log({ level: "debug", event: "periodic_task_stage", task_id: tickTaskId, stage: "complete", status: result.exitCode === 0 ? "ok" : "failed" });
     }
@@ -419,49 +553,116 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
       event: "jobs_tick_error",
       task_id: tickTaskId,
       error_code: failureCode,
-      message: error instanceof Error ? error.message : String(error),
+      ...(activePendingTask === null ? {} : { stage: activePendingTask }),
     });
     result = { exitCode: 1 };
     return result;
   } finally {
     let closeFailure: unknown = null;
     if (handle !== undefined) {
+      const closeDeadlineMs = stopContext?.deadlineMonoMs();
+      const closeTimeoutMs = closeDeadlineMs === null || closeDeadlineMs === undefined
+        ? 5_000
+        : Math.max(50, Math.min(5_000, Math.round(closeDeadlineMs - performance.now())));
       try {
-        await handle.close();
+        await new Promise<void>((resolveClose, rejectClose) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            rejectClose(Object.assign(new Error("periodic handle close timed out"), { code: "CLOSE_TIMEOUT" }));
+          }, closeTimeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+          handle!.close().then(
+            () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolveClose();
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              rejectClose(err);
+            },
+          );
+        });
+      } catch (error) {
+        closeFailure = error;
+      }
+    }
+    const effectiveInstanceId = env.INVOCATION_ID?.trim() || handle?.periodic_instance_id || initialInstanceId;
+    if (
+      mode === "periodic"
+      && !dryRun
+      && periodicStateFile.length > 0
+      && failureCode === null
+      && closeFailure === null
+      && result.exitCode === 0
+      && finishHeartbeatSaved
+    ) {
+      try {
+        await writePeriodicLastSuccess(periodicStateFile, {
+          instance_id: effectiveInstanceId,
+          build: buildValue,
+          started_at: startedAtIso,
+          finished_at: finishHeartbeatAt.toISOString(),
+        });
       } catch (error) {
         closeFailure = error;
       }
     }
     dedupLog.flush();
+    let loggerCloseFailed = false;
+    const isPeriodicFailed = failureCode !== null || closeFailure !== null || result.exitCode !== 0;
+    const resolvedErrorCode = failureCode !== null
+      ? failureCode
+      : result.exitCode !== 0
+        ? "PERIODIC_NONZERO"
+        : "CLOSE_FAILED";
     if (logger !== undefined) {
-      if (failureCode !== null || closeFailure !== null) {
+      if (isPeriodicFailed) {
         logger.log({
           level: "error",
           event: "periodic_failed",
           task_id: tickTaskId,
-          error_code: failureCode ?? "CLOSE_FAILED",
+          instance_id: effectiveInstanceId,
+          error_code: resolvedErrorCode,
+          ...(failureCode === null || result.exitCode !== 0 ? { exit_code: result.exitCode } : {}),
           duration_ms: Math.max(0, Date.now() - startedAtMs),
         });
       } else {
         logger.log({
-          level: result.exitCode === 0 ? "info" : "error",
+          level: "info",
           event: "periodic_completed",
           task_id: tickTaskId,
-          exit_code: result.exitCode,
+          instance_id: effectiveInstanceId,
+          exit_code: 0,
           duration_ms: Math.max(0, Date.now() - startedAtMs),
         });
       }
-      await logger.flush().catch(() => undefined);
-      await logger.close().catch(() => undefined);
+      const closeRes = await closeMainLoggerBounded(
+        logger,
+        "periodic",
+        { timeoutMs: MAIN_LOG_QUEUE_LIMITS.periodic.closeBudgetMs },
+        env,
+      );
+      if (!closeRes.ok) {
+        loggerCloseFailed = true;
+      }
     }
-    if (closeFailure !== null) {
+    if (loggerCloseFailed && result.exitCode === 0 && failureCode === null && closeFailure === null) {
+      result.exitCode = 1;
+    }
+    if (closeFailure !== null && failureCode === null && result.exitCode === 0) {
       throw closeFailure instanceof Error ? closeFailure : new Error("jobs tick close failed");
     }
   }
 }
 
 export interface JobsTickEntrypoint {
-  start: () => Promise<JobsTickResult>;
+  start: (stopContext?: JobsTickStopContext) => Promise<JobsTickResult>;
   onceSignal: (signal: NodeJS.Signals, listener: () => void) => void;
   exit: (code: number) => void;
   logError: (message: string) => void;
@@ -473,35 +674,43 @@ export function runJobsTickEntrypoint(deps: JobsTickEntrypoint): void {
   let finished = false;
   let exitStarted = false;
   let forceTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineMonoMs: number | null = null;
+  const abortController = new AbortController();
   const finish = (code: number): void => {
     if (exitStarted) return;
     exitStarted = true;
     if (forceTimer !== undefined) clearTimeout(forceTimer);
+    if (hardTimer !== undefined) clearTimeout(hardTimer);
     deps.exit(code);
   };
-  deps.onceSignal("SIGTERM", () => {
+  const onStopSignal = (): void => {
     if (stopRequested) return;
     stopRequested = true;
     const timeoutMs = deps.shutdownTimeoutMs ?? 114_000;
+    deadlineMonoMs = performance.now() + timeoutMs;
     forceTimer = setTimeout(() => {
       if (finished) return;
+      abortController.abort();
       deps.logError("periodic shutdown timed out");
       finish(1);
     }, timeoutMs);
     if (typeof forceTimer.unref === "function") forceTimer.unref();
-  });
-  deps.onceSignal("SIGINT", () => {
-    if (stopRequested) return;
-    stopRequested = true;
-    const timeoutMs = deps.shutdownTimeoutMs ?? 114_000;
-    forceTimer = setTimeout(() => {
+    // 保留 1s 退出余量：即便日志/关闭异常，整体也在 TimeoutStopSec=120 内硬退。
+    hardTimer = setTimeout(() => {
       if (finished) return;
-      deps.logError("periodic shutdown timed out");
       finish(1);
-    }, timeoutMs);
-    if (typeof forceTimer.unref === "function") forceTimer.unref();
-  });
-  void deps.start().then((result) => {
+    }, timeoutMs + MAIN_LOG_QUEUE_LIMITS.periodic.closeBudgetMs);
+    if (typeof hardTimer.unref === "function") hardTimer.unref();
+  };
+  deps.onceSignal("SIGTERM", onStopSignal);
+  deps.onceSignal("SIGINT", onStopSignal);
+  const stopContext: JobsTickStopContext = {
+    signal: abortController.signal,
+    stopRequested: () => stopRequested,
+    deadlineMonoMs: () => deadlineMonoMs,
+  };
+  void deps.start(stopContext).then((result) => {
     finished = true;
     finish(result.exitCode);
   }, (error: unknown) => {
@@ -533,9 +742,10 @@ if (isDirectRun()) {
   }
   if (process.exitCode !== 1) {
     runJobsTickEntrypoint({
-      start: () => runJobsTick({
+      start: (stopContext) => runJobsTick({
         env,
         ...(logger === null ? {} : { logger }),
+        ...(stopContext === undefined ? {} : { stopContext }),
       }),
       onceSignal: (signal, listener) => {
         process.once(signal, listener);

@@ -97,6 +97,8 @@ describe("VPS09 templates match compiled entries", () => {
     expect(periodicUnit).not.toContain("FOOTBALL_PG_POOL_MAX=5");
     expect(periodicUnit).toContain("TimeoutStartSec=600");
     expect(periodicUnit).toContain("TimeoutStopSec=120");
+    expect(periodicUnit).toContain("StateDirectory=football-periodic");
+    expect(periodicUnit).toContain("Environment=FOOTBALL_PERIODIC_STATE_FILE=/var/lib/football-periodic/last-success.json");
     expect(periodicUnit).toContain("Requisite=football.target");
     expect(periodicUnit).toContain("After=network-online.target football.target");
     expect(periodicUnit).not.toContain("PartOf=football.target");
@@ -160,6 +162,10 @@ describe("VPS09 templates match compiled entries", () => {
     expect(watchdogTimer).toContain("PartOf=football.target");
     expect(watchdogTimer).not.toContain("[Install]");
     expect(cleanupService).toContain("ExecStart=/usr/bin/node /home/neilxu/football/current/dist/ops/log-cleanup.js --scope=main");
+    expect(cleanupService).toContain("ProtectHome=read-only");
+    expect(cleanupService).not.toContain("ProtectHome=true");
+    expect(cleanupService).toContain("ProtectSystem=strict");
+    expect(cleanupService).toContain("UMask=0027");
     for (const role of ["api", "worker", "ops", "periodic", "watchdog"]) {
       expect(cleanupService).toContain(`football/${role}`);
     }

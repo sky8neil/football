@@ -85,4 +85,22 @@ describe("gateway API access summary logging (MA-03)", () => {
     expect(raw).not.toContain("session=secret");
     expect(lines.find((line) => line.event === "gateway_request")).toBeUndefined();
   });
+
+  it("MA-R07 bounds hung logger flush/close during shutdownGatewayServer and rejects instead of exiting 0", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "football-api-hung-log-"));
+    DIRS.push(dir);
+    const hungLogger = {
+      role: "api" as const,
+      dir,
+      mode: "info" as const,
+      log: () => undefined,
+      flush: () => new Promise<void>(() => undefined),
+      close: async () => ({ status: "unflushed" as const, ok: false, remainingQueued: 1, errorCode: "LOG_UNFLUSHED" }),
+      getStats: () => ({} as never),
+    };
+    const server = await startGatewayServer({ port: 0, env: ENV, logger: hungLogger });
+    const started = Date.now();
+    await expect(shutdownGatewayServer(server)).rejects.toThrow(/log/i);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
 });

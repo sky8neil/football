@@ -1113,6 +1113,8 @@ export async function runDuePeriodicJobs(input: {
   runtime: ApplicationRuntime;
   serverNow: Date;
   includeProviderJobs?: boolean;
+  shouldStop?: () => boolean;
+  onTaskChange?: (taskName: string | null) => void;
 }): Promise<Record<string, unknown>> {
   const skipped: ProviderJobSkipped[] = [];
   const ran: string[] = [];
@@ -1149,10 +1151,15 @@ export async function runDuePeriodicJobs(input: {
   errors.push(...backfill.errors);
   let leagueSeasonsOutcome: LeagueSeasonMaintenanceResult | null = null;
   for (const decision of decisions) {
+    if (input.shouldStop?.() === true) {
+      skipped.push({ task: decision.task, reason: "shutdown_requested" });
+      continue;
+    }
     if (decision.action === "skip") {
       skipped.push({ task: decision.task, reason: decision.reason });
       continue;
     }
+    input.onTaskChange?.(String(decision.task));
     try {
       if (decision.task === SyncJobType.PeriodFinalize) {
         const outcome = await runPeriodFinalizeJob(input.runtime, input.serverNow, decision.due_period_keys);
@@ -1227,9 +1234,13 @@ export async function runDuePeriodicJobs(input: {
     } catch (error) {
       errors.push(error);
       failed.push({ task: decision.task, reason: "exception" });
+    } finally {
+      input.onTaskChange?.(null);
     }
   }
-  if (providerDecisions.length > 0) {
+  if (providerDecisions.length > 0 && input.shouldStop?.() !== true) {
+    input.onTaskChange?.("periodic_provider_jobs");
+    try {
     const provider = await executeDueProviderJobDecisions({
       cloudDb: input.runtime.db,
       namespace: input.runtime.namespace,
@@ -1257,6 +1268,13 @@ export async function runDuePeriodicJobs(input: {
     failed.push(...providerFailed as ProviderJobFailed[]);
     const providerErrors = provider.errors;
     if (Array.isArray(providerErrors)) errors.push(...providerErrors);
+    } finally {
+      input.onTaskChange?.(null);
+    }
+  } else if (providerDecisions.length > 0) {
+    for (const decision of providerDecisions) {
+      skipped.push({ task: decision.task, reason: "shutdown_requested" });
+    }
   }
   return {
     outcome: errors.length > 0 || failed.length > 0 ? "failed" : "completed",
@@ -1297,6 +1315,8 @@ export async function runScheduledJobs(input: {
   serverNow: Date;
   mode?: TickMode;
   settlementCheck?: SettlementCheckPolicy;
+  shouldStop?: () => boolean;
+  onTaskChange?: (taskName: string | null) => void;
 }): Promise<{
   providerData: Record<string, unknown>;
   settlements: SettlementTimerOutcome[];
@@ -1508,13 +1528,15 @@ export async function runScheduledJobs(input: {
         }
       }
     }
-    if (runPeriodic) {
+    if (runPeriodic && input.shouldStop?.() !== true) {
       try {
         const periodic = await runDuePeriodicJobs({
           runtime,
           serverNow,
           // all 模式的慢速同步已在实时分支按基线顺序执行，这里只跑核心周期任务，避免重复。
           includeProviderJobs: mode !== "all",
+          ...(input.shouldStop === undefined ? {} : { shouldStop: input.shouldStop }),
+          ...(input.onTaskChange === undefined ? {} : { onTaskChange: input.onTaskChange }),
         });
         leagueSeasons = (periodic.league_seasons as LeagueSeasonMaintenanceResult | null | undefined) ?? null;
         const nested = periodic.errors;

@@ -18,6 +18,48 @@ const LOG_DIRS = {
   watchdog: "/tmp/football-check/watchdog",
 };
 
+const REHEARSAL_MANIFEST = {
+  host: "127.0.0.1",
+  port: 5432,
+  database: "football_rehearsal",
+  schema: "football_rehearsal",
+  namespace: "rehearsal",
+  allowed_server_addrs: ["127.0.0.1"],
+};
+
+const EXPECTED_ROLE_EVENTS = {
+  api: "api_started",
+  worker: "jobs_worker_started",
+  ops: "ops_started",
+  periodic: "periodic_completed",
+};
+
+function defaultFixtureReadTextFile(path) {
+  for (const role of ["api", "worker", "ops", "periodic"]) {
+    if (path === join(LOG_DIRS[role], ".last-log-evidence.json")) {
+      return JSON.stringify({
+        role,
+        build: BUILD,
+        instance_id: `inv-${role}`,
+        event: EXPECTED_ROLE_EVENTS[role],
+        timestamp: role === "periodic" ? "2026-12-18T08:45:05.000Z" : "2026-12-18T08:59:10.000Z",
+      });
+    }
+  }
+  if (path === "/var/lib/football-periodic/last-success.json") {
+    return JSON.stringify({
+      instance_id: "inv-periodic",
+      build: BUILD,
+      started_at: "2026-12-18T08:45:00.000Z",
+      finished_at: "2026-12-18T08:45:05.000Z",
+    });
+  }
+  if (path === "/etc/football/rehearsal-db.json") {
+    return JSON.stringify(REHEARSAL_MANIFEST);
+  }
+  return readFileSyncLocal(path);
+}
+
 function baseEnv(mode = "production") {
   return {
     FOOTBALL_MAIN_MODE: mode,
@@ -93,6 +135,9 @@ function productionFixture(overrides = {}) {
     mode: "production",
     env: baseEnv("production"),
     envFiles: [],
+    releaseRoot: "/home/neilxu/football/current",
+    realpathPath: async (p) => p,
+    bootLinkDirs: [],
     now: () => NOW,
     unitDir: join(ROOT, "ops/vps"),
     logDirs: LOG_DIRS,
@@ -103,7 +148,9 @@ function productionFixture(overrides = {}) {
     fetchHealth: async () => ({ status: 200, bodyOk: true }),
     loadOpsProcesses: async () => rows,
     resolveUserIds: async () => ({ uid: 1000, gid: 1000, groups: [] }),
-    statPath: async () => ({ isDirectory: true, isFile: false, uid: 1000, gid: 1000, mode: 0o750 }),
+    statPath: async () => ({ isDirectory: true, isFile: false, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o750 }),
+    lstatPath: async () => ({ isDirectory: false, isFile: true, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o640 }),
+    readTextFile: async (path) => defaultFixtureReadTextFile(path),
     readDir: async (dir) => [`football-${basename(dir)}_20261218T083045123Z_000001.log`],
     readTail: async (path) => {
       const match = /football-([a-z]+)_/.exec(path);
@@ -153,8 +200,16 @@ function rehearsalFixture(overrides = {}) {
   };
   return {
     mode: "rehearsal",
-    env: baseEnv("rehearsal"),
+    env: {
+      ...baseEnv("rehearsal"),
+      FOOTBALL_DATABASE_URL: "postgres://rehearsal:secret@127.0.0.1:5432/football_rehearsal",
+      FOOTBALL_DATABASE_SCHEMA: "football_rehearsal",
+      FOOTBALL_RESOURCE_NAMESPACE: "rehearsal",
+    },
     envFiles: [],
+    releaseRoot: "/home/neilxu/football/current",
+    realpathPath: async (p) => p,
+    bootLinkDirs: [],
     now: () => NOW,
     unitDir: join(ROOT, "ops/vps"),
     logDirs: LOG_DIRS,
@@ -163,10 +218,16 @@ function rehearsalFixture(overrides = {}) {
     systemctlEnabled: async (unit) => enabled[unit] ?? "disabled",
     systemctlProps: async (unit) => props[unit] ?? {},
     fetchHealth: async () => ({ status: 200, bodyOk: true }),
-    pingDatabase: async () => true,
+    verifyRehearsalDatabase: async () => ({
+      current_database: "football_rehearsal",
+      server_addr: "127.0.0.1",
+      server_port: 5432,
+    }),
     loadOpsProcesses: async () => rows,
     resolveUserIds: async () => ({ uid: 1000, gid: 1000, groups: [] }),
-    statPath: async () => ({ isDirectory: true, isFile: false, uid: 1000, gid: 1000, mode: 0o750 }),
+    statPath: async () => ({ isDirectory: true, isFile: false, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o750 }),
+    lstatPath: async () => ({ isDirectory: false, isFile: true, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o640 }),
+    readTextFile: async (path) => defaultFixtureReadTextFile(path),
     readDir: async (dir) => [`football-${basename(dir)}_20261218T083045123Z_000001.log`],
     readTail: async (path) => {
       const match = /football-([a-z]+)_/.exec(path);
@@ -309,12 +370,20 @@ describe("main release check production", () => {
     expect(byName(staleCleanup, "cleanup:recent_success")?.reason).toBe("cleanup_stale");
 
     const oldBuild = await runMainReleaseCheck(productionFixture({
-      readTail: async (path) => {
-        const match = /football-([a-z]+)_/.exec(path);
-        return `${JSON.stringify({ service: `football-${match?.[1] ?? "api"}`, build: "old-build", event: "started" })}\n`;
+      readTextFile: async (path) => {
+        if (path === join(LOG_DIRS.api, ".last-log-evidence.json")) {
+          return JSON.stringify({
+            role: "api",
+            build: "old-build",
+            instance_id: "inv-api",
+            event: "api_started",
+            timestamp: "2026-12-18T08:59:10.000Z",
+          });
+        }
+        return defaultFixtureReadTextFile(path);
       },
     }));
-    expect(byName(oldBuild, "logs:evidence:api")?.reason).toBe("build_evidence_missing");
+    expect(byName(oldBuild, "logs:evidence:api")?.reason).toBe("build_evidence_mismatch");
   });
 
   it("fails explicitly when config or unit files are unreadable/permission denied", async () => {
@@ -373,3 +442,372 @@ describe("main release check rehearsal", () => {
     expect(parsed.checks.every((check) => typeof check.name === "string" && typeof check.reason === "string" && typeof check.duration_ms === "number")).toBe(true);
   });
 });
+
+describe("Batch 1 regression: MA-R02, MA-R09, MA-R10, MA-R12, MA-R19", () => {
+  it("MA-R02 allows static timers in rehearsal without independent boot links and rejects enabled/runtime/links/missing/unreadable", async () => {
+    const okStatic = await runMainReleaseCheck(rehearsalFixture({
+      systemctlEnabled: async (unit) => {
+        if (unit === "football.target" || unit === "football-jobs.timer") return "disabled";
+        if (unit === "football-log-cleanup.timer") return "enabled";
+        return "static";
+      },
+    }));
+    expect(okStatic.result, JSON.stringify(okStatic.checks.filter((c) => c.status !== "PASS"), null, 2)).toBe("PASS");
+
+    for (const badState of ["enabled", "enabled-runtime", "not-found"]) {
+      const bad = await runMainReleaseCheck(rehearsalFixture({
+        systemctlEnabled: async (unit) => {
+          if (unit === "football-periodic.timer") return badState;
+          if (unit === "football.target" || unit === "football-jobs.timer") return "disabled";
+          if (unit === "football-log-cleanup.timer") return "enabled";
+          return "static";
+        },
+      }));
+      expect(bad.result).toBe("FAIL");
+      expect(byName(bad, "systemd:football-periodic.timer:independent_boot")?.status).toBe("FAIL");
+    }
+
+    const residualLink = await runMainReleaseCheck(rehearsalFixture({
+      systemctlEnabled: async (unit) => (unit === "football.target" || unit === "football-jobs.timer" ? "disabled" : unit === "football-log-cleanup.timer" ? "enabled" : "static"),
+      bootLinkDirs: ["/etc/systemd/system/timers.target.wants"],
+      readDir: async (dir) => {
+        if (dir === "/etc/systemd/system/timers.target.wants") return ["football-watchdog.timer"];
+        return [`football-${basename(dir)}_20261218T083045123Z_000001.log`];
+      },
+    }));
+    expect(residualLink.result).toBe("FAIL");
+    expect(byName(residualLink, "systemd:football-watchdog.timer:independent_boot")?.status).toBe("FAIL");
+  });
+
+  it("MA-R09 rejects systemctl failures/timeouts/permission-denied/missing-binary/empty-output instead of treating them as inactive or disabled", async () => {
+    const missingBinary = await runMainReleaseCheck(rehearsalFixture({
+      systemctlState: async (unit) => {
+        if (unit === "football-jobs.timer" || unit === "football-worker.service") {
+          throw Object.assign(new Error("spawn systemctl ENOENT"), { code: "ENOENT" });
+        }
+        return unit === "football-api.service" || unit === "football-ops.service" || unit === "football-log-cleanup.timer" ? "active" : "inactive";
+      },
+    }));
+    expect(missingBinary.result).toBe("FAIL");
+    expect(byName(missingBinary, "systemd:football-jobs.timer")?.status).toBe("FAIL");
+    expect(byName(missingBinary, "systemd:football-worker.service")?.status).toBe("FAIL");
+
+    const busTimeout = await runMainReleaseCheck(rehearsalFixture({
+      systemctlEnabled: async (unit) => {
+        if (unit === "football-periodic.timer") throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
+        return unit === "football.target" || unit === "football-jobs.timer" ? "disabled" : unit === "football-log-cleanup.timer" ? "enabled" : "static";
+      },
+    }));
+    expect(busTimeout.result).toBe("FAIL");
+    expect(byName(busTimeout, "systemd:football-periodic.timer:independent_boot")?.status).toBe("FAIL");
+
+    const emptyOutput = await runMainReleaseCheck(rehearsalFixture({
+      systemctlEnabled: async (unit) => {
+        if (unit === "football-watchdog.timer") return "";
+        return unit === "football.target" || unit === "football-jobs.timer" ? "disabled" : unit === "football-log-cleanup.timer" ? "enabled" : "static";
+      },
+    }));
+    expect(emptyOutput.result).toBe("FAIL");
+    expect(byName(emptyOutput, "systemd:football-watchdog.timer:independent_boot")?.status).toBe("FAIL");
+  });
+
+  it("MA-R10 ensures CLI ignores caller process.env overrides, checks per-role config consistency, and rejects post-start env changes without leaking secrets", async () => {
+    const originalMode = process.env.FOOTBALL_MAIN_MODE;
+    const originalBuild = process.env.FOOTBALL_BUILD;
+    const originalDb = process.env.FOOTBALL_DATABASE_URL;
+    process.env.FOOTBALL_MAIN_MODE = "rehearsal";
+    process.env.FOOTBALL_BUILD = "evil-shell-build";
+    process.env.FOOTBALL_DATABASE_URL = "postgres://evil:supersecret@127.0.0.1:5432/wrongdb";
+    try {
+      const { main } = await import("./main-release-check.mjs");
+      const stdout = { write: vi.fn() };
+      const stderr = { write: vi.fn() };
+      const fixture = productionFixture({
+        env: undefined,
+        envFiles: undefined,
+        readTextFile: async (path) => {
+          if (path === "/home/neilxu/football/shared/football.env") {
+            return `FOOTBALL_MAIN_MODE=production\nFOOTBALL_BUILD=${BUILD}\nFOOTBALL_WATCHDOG_COLLECTOR_NODES=B\nFOOTBALL_GATEWAY_HOST=127.0.0.1\nFOOTBALL_DATABASE_URL=postgres://user:topsecret@10.0.0.2:5432/prod\nFOOTBALL_DATABASE_SCHEMA=app\n`;
+          }
+          if (path === "/etc/football/logging.env") {
+            return "FOOTBALL_LOG_LEVEL=info\n";
+          }
+          return defaultFixtureReadTextFile(path);
+        },
+      });
+      const code = await main(["--json"], fixture, stdout, stderr);
+      expect(code).toBe(0);
+      const out = String(stdout.write.mock.calls[0]?.[0] ?? "");
+      expect(out).not.toContain("topsecret");
+      expect(out).not.toContain("supersecret");
+      expect(JSON.parse(out).result).toBe("PASS");
+    } finally {
+      if (originalMode === undefined) delete process.env.FOOTBALL_MAIN_MODE;
+      else process.env.FOOTBALL_MAIN_MODE = originalMode;
+      if (originalBuild === undefined) delete process.env.FOOTBALL_BUILD;
+      else process.env.FOOTBALL_BUILD = originalBuild;
+      if (originalDb === undefined) delete process.env.FOOTBALL_DATABASE_URL;
+      else process.env.FOOTBALL_DATABASE_URL = originalDb;
+    }
+
+    const postStartChanged = await runMainReleaseCheck(productionFixture({
+      env: undefined,
+      envFiles: undefined,
+      readTextFile: async (path) => {
+        if (path === "/home/neilxu/football/shared/football.env") {
+          return `FOOTBALL_MAIN_MODE=production\nFOOTBALL_BUILD=${BUILD}\nFOOTBALL_WATCHDOG_COLLECTOR_NODES=B\nFOOTBALL_GATEWAY_HOST=127.0.0.1\n`;
+        }
+        if (path === "/etc/football/logging.env") return "FOOTBALL_LOG_LEVEL=info\n";
+        return defaultFixtureReadTextFile(path);
+      },
+      statPath: async (path) => {
+        if (path === "/home/neilxu/football/shared/football.env") {
+          return { isDirectory: false, isFile: true, uid: 1000, gid: 1000, mode: 0o640, mtimeMs: Date.parse("2026-12-18T08:59:30.000Z") };
+        }
+        return { isDirectory: true, isFile: false, uid: 1000, gid: 1000, mode: 0o750, mtimeMs: Date.parse("2026-12-18T08:00:00.000Z") };
+      },
+    }));
+    expect(postStartChanged.result).toBe("FAIL");
+    expect(byName(postStartChanged, "config:env")?.status).toBe("FAIL");
+  });
+
+  it("MA-R12 validates ExecCondition across worker, periodic and watchdog, rejecting missing/reset/commented/old-path/ignore-error rules", async () => {
+    const workerMissingCond = await runMainReleaseCheck(productionFixture({
+      readTextFile: async (path) => {
+        const text = await readFileSyncLocal(path);
+        if (path.endsWith("football-worker.service")) {
+          return text.replace(/^ExecCondition=.*$/m, "# ExecCondition=/usr/bin/node /home/neilxu/football/current/scripts/main-mode-check.mjs");
+        }
+        return text;
+      },
+    }));
+    expect(workerMissingCond.result).toBe("FAIL");
+    expect(byName(workerMissingCond, "units:installed")?.reason).toContain("football-worker.service");
+
+    const dropInCleared = await runMainReleaseCheck(productionFixture({
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-worker.service") {
+          return { ...base, FragmentPath: join(ROOT, "ops/vps", unit), DropInPaths: "/etc/systemd/system/football-worker.service.d/override.conf" };
+        }
+        return base;
+      },
+      readTextFile: async (path) => {
+        if (path === "/etc/systemd/system/football-worker.service.d/override.conf") {
+          return "[Service]\nExecCondition=\nExecCondition=-/usr/bin/node /home/neilxu/football/old/scripts/main-mode-check.mjs\n";
+        }
+        return readFileSyncLocal(path);
+      },
+    }));
+    expect(dropInCleared.result).toBe("FAIL");
+    expect(byName(dropInCleared, "units:installed")?.status).toBe("FAIL");
+  });
+
+  it("MA-R19 supports custom deploy root, current symlink, custom runUser via unit User=, and rejects NeedDaemonReload or cross-version paths", async () => {
+    const customRoot = "/srv/football/current";
+    const realTarget = "/srv/football/releases/v20261218";
+    const renderCustomUnit = async (path) => {
+      const base = await readFileSyncLocal(join(ROOT, "ops/vps", basename(path)));
+      return base
+        .replaceAll("/home/neilxu/football/current", customRoot)
+        .replaceAll("/home/neilxu/football/shared", "/srv/football/shared")
+        .replaceAll("User=neilxu", "User=appuser");
+    };
+    const customOk = await runMainReleaseCheck(productionFixture({
+      releaseRoot: customRoot,
+      env: undefined,
+      envFiles: undefined,
+      realpathPath: async (p) => (p.startsWith(customRoot) ? `${realTarget}${p.slice(customRoot.length)}` : p),
+      readTextFile: async (path) => {
+        if (path === "/srv/football/shared/football.env") {
+          return `FOOTBALL_MAIN_MODE=production\nFOOTBALL_BUILD=${BUILD}\nFOOTBALL_WATCHDOG_COLLECTOR_NODES=B\nFOOTBALL_GATEWAY_HOST=127.0.0.1\n`;
+        }
+        if (path === "/etc/football/logging.env") return "FOOTBALL_LOG_LEVEL=info\n";
+        if (path.endsWith(".json")) return defaultFixtureReadTextFile(path);
+        return await renderCustomUnit(path);
+      },
+      resolveUserIds: async (user) => {
+        if (user !== "appuser") throw new Error("unexpected user fallback");
+        return { uid: 2001, gid: 2001, groups: [] };
+      },
+      statPath: async () => ({ isDirectory: true, isFile: false, isSymbolicLink: false, uid: 2001, gid: 2001, mode: 0o750, mtimeMs: Date.parse("2026-12-18T08:00:00.000Z") }),
+      lstatPath: async () => ({ isDirectory: false, isFile: true, isSymbolicLink: false, uid: 2001, gid: 2001, mode: 0o640 }),
+    }));
+    expect(customOk.result, JSON.stringify(customOk.checks.filter((c) => c.status !== "PASS"), null, 2)).toBe("PASS");
+
+    const reloadNeeded = await runMainReleaseCheck(productionFixture({
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        return unit === "football-api.service" ? { ...base, NeedDaemonReload: "yes" } : base;
+      },
+    }));
+    expect(reloadNeeded.result).toBe("FAIL");
+    expect(byName(reloadNeeded, "units:installed")?.reason).toContain("daemon_reload");
+  });
+});
+
+describe("Batch 2 regression: MA-R03, MA-R11, MA-R13, MA-R14, MA-R15, MA-R20", () => {
+  it("MA-R03 returns PENDING for logs:evidence:periodic only when first periodic execution is legitimately pending, and FAIL on unreadable dir or failure", async () => {
+    const pendingRes = await runMainReleaseCheck(productionFixture({
+      loadOpsProcesses: async () => [
+        { node: "A", role: "api", instance_id: "inv-api", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z" },
+        { node: "A", role: "worker", instance_id: "inv-worker", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z", next_wake_at: "2026-12-18T09:00:30.000Z" },
+        { node: "A", role: "ops", instance_id: "inv-ops", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z", next_wake_at: "2026-12-18T09:00:10.000Z" },
+        { node: "B", role: "collector", instance_id: "inv-b", build: BUILD, heartbeat_at: "2026-12-18T08:59:55.000Z" },
+      ],
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-periodic.timer") return { ActiveState: "active", ActiveEnterTimestamp: "2026-12-18T08:59:00.000Z", NextElapseUSecRealtime: "2026-12-18T09:01:00.000Z" };
+        if (unit === "football-periodic.service") return {};
+        return base;
+      },
+      readTextFile: async (path) => {
+        if (path.endsWith(".last-log-evidence.json")) {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }
+        return defaultFixtureReadTextFile(path);
+      },
+      readDir: async (dir) => {
+        if (dir === LOG_DIRS.periodic) return [];
+        return [`football-${basename(dir)}_20261218T083045123Z_000001.log`];
+      },
+    }));
+    expect(byName(pendingRes, "schedule:football-periodic")?.status).toBe("PENDING");
+    expect(byName(pendingRes, "logs:evidence:periodic")?.status).toBe("PENDING");
+    expect(byName(pendingRes, "logs:evidence:periodic")?.reason).toBe("first_periodic_execution_pending");
+
+    // 即使首轮尚在等待，如果目录不可读依然必须 FAIL
+    const badDir = await runMainReleaseCheck(productionFixture({
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-periodic.timer") return { ActiveState: "active", ActiveEnterTimestamp: "2026-12-18T08:59:00.000Z", NextElapseUSecRealtime: "2026-12-18T09:01:00.000Z" };
+        if (unit === "football-periodic.service") return {};
+        return base;
+      },
+      readDir: async (dir) => {
+        if (dir === LOG_DIRS.periodic) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return [`football-${basename(dir)}_20261218T083045123Z_000001.log`];
+      },
+    }));
+    expect(byName(badDir, "logs:evidence:periodic")?.status).toBe("FAIL");
+  });
+
+  it("MA-R11 validates rehearsal-db manifest against unit DB config and server query identity", async () => {
+    const prodLike = await runMainReleaseCheck(rehearsalFixture({
+      env: {
+        ...baseEnv("rehearsal"),
+        FOOTBALL_DATABASE_URL: "postgres://u:secret@10.0.0.99:5432/football_prod",
+        FOOTBALL_DATABASE_SCHEMA: "public",
+        FOOTBALL_RESOURCE_NAMESPACE: "prod",
+      },
+      verifyRehearsalDatabase: async () => ({
+        current_database: "football_prod",
+        server_addr: "10.0.0.99",
+        server_port: 5432,
+      }),
+    }));
+    expect(prodLike.result).toBe("FAIL");
+    expect(byName(prodLike, "db:rehearsal")?.status).toBe("FAIL");
+  });
+
+  it("MA-R13 uses /var/lib/football-periodic/last-success.json when oneshot InvocationID is empty, rejecting missing/old/mismatch", async () => {
+    const emptyInvMissingFile = await runMainReleaseCheck(productionFixture({
+      readTextFile: async (path) => {
+        if (path === "/var/lib/football-periodic/last-success.json") {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }
+        return defaultFixtureReadTextFile(path);
+      },
+      lstatPath: async (path) => {
+        if (path === "/var/lib/football-periodic/last-success.json") {
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }
+        return { isDirectory: false, isFile: true, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o640 };
+      },
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-periodic.service") {
+          return { Result: "success", ExecMainStatus: "0", ExecMainStartTimestamp: "2026-12-18T08:45:00.000Z", ExecMainExitTimestamp: "2026-12-18T08:45:05.000Z" };
+        }
+        return base;
+      },
+    }));
+    expect(emptyInvMissingFile.result).toBe("FAIL");
+    expect(byName(emptyInvMissingFile, "schedule:football-periodic")?.status).toBe("FAIL");
+
+    const emptyInvMatched = await runMainReleaseCheck(productionFixture({
+      systemctlProps: async (unit) => {
+        const base = await productionFixture().systemctlProps(unit);
+        if (unit === "football-periodic.service") {
+          return { Result: "success", ExecMainStatus: "0", ExecMainStartTimestamp: "2026-12-18T08:45:00.000Z", ExecMainExitTimestamp: "2026-12-18T08:45:05.000Z" };
+        }
+        return base;
+      },
+      readTextFile: async (path) => {
+        if (path === "/var/lib/football-periodic/last-success.json") {
+          return JSON.stringify({
+            instance_id: "inv-periodic",
+            build: BUILD,
+            started_at: "2026-12-18T08:45:00.000Z",
+            finished_at: "2026-12-18T08:45:05.000Z",
+          });
+        }
+        return defaultFixtureReadTextFile(path);
+      },
+    }));
+    expect(byName(emptyInvMatched, "schedule:football-periodic")?.status).toBe("PASS");
+  });
+
+  it("MA-R14 bounds preflight reads/id/systemctl/DB calls within monotonic total budget and aborts cleanly", async () => {
+    const hungUser = await runMainReleaseCheck(productionFixture({
+      itemTimeoutMs: 40,
+      totalTimeoutMs: 120,
+      resolveUserIds: () => new Promise(() => undefined),
+    }));
+    expect(hungUser.result).toBe("FAIL");
+    expect(byName(hungUser, "logs:permissions")?.reason).toMatch(/timeout/);
+
+    const hungUnit = await runMainReleaseCheck(productionFixture({
+      itemTimeoutMs: 40,
+      totalTimeoutMs: 120,
+      readTextFile: () => new Promise(() => undefined),
+    }));
+    expect(hungUnit.result).toBe("FAIL");
+    expect(hungUnit.checks.some((check) => check.status === "FAIL" && /timeout/.test(check.reason))).toBe(true);
+  });
+
+  it("MA-R20 checks regular .last-log-evidence.json against build, role, instance_id and start time, rejecting same-build stale evidence or symlinks", async () => {
+    const staleSameBuild = await runMainReleaseCheck(productionFixture({
+      readTextFile: async (path) => {
+        if (path === join(LOG_DIRS.api, ".last-log-evidence.json")) {
+          return JSON.stringify({
+            role: "api",
+            build: BUILD,
+            instance_id: "old-inv-before-restart",
+            event: "api_started",
+            timestamp: "2026-12-18T08:50:00.000Z",
+          });
+        }
+        return defaultFixtureReadTextFile(path);
+      },
+    }));
+    expect(staleSameBuild.result).toBe("FAIL");
+    expect(byName(staleSameBuild, "logs:evidence:api")?.status).toBe("FAIL");
+
+    const symlinkEvidence = await runMainReleaseCheck(productionFixture({
+      lstatPath: async (path) => {
+        if (path.endsWith(".last-log-evidence.json")) {
+          return { isDirectory: false, isFile: false, isSymbolicLink: true, uid: 1000, gid: 1000, mode: 0o777 };
+        }
+        return { isDirectory: false, isFile: true, isSymbolicLink: false, uid: 1000, gid: 1000, mode: 0o640 };
+      },
+    }));
+    expect(symlinkEvidence.result).toBe("FAIL");
+    expect(byName(symlinkEvidence, "logs:evidence:api")?.status).toBe("FAIL");
+  });
+});
+
+import { readFileSync as fsReadFileSync } from "node:fs";
+function readFileSyncLocal(path) {
+  return fsReadFileSync(path, "utf8");
+}

@@ -11,6 +11,9 @@ const faultState = vi.hoisted(() => ({
   corruptCloseError: null as NodeJS.ErrnoException | null,
   sourceSyncError: null as NodeJS.ErrnoException | null,
   swapBeforeUnlink: null as { path: string; replacementContent: string } | null,
+  linkError: null as { pattern: string; error: NodeJS.ErrnoException } | null,
+  unlinkError: null as { pattern: string; error: NodeJS.ErrnoException } | null,
+  renameCalls: 0,
   corruptWriteCalls: 0,
 }));
 
@@ -84,8 +87,12 @@ vi.mock("node:fs/promises", async () => {
       return handle;
     },
     link: async (...args: Parameters<typeof actual.link>) => {
-      await actual.link(...args);
+      const srcPath = String(args[0]);
       const destPath = String(args[1]);
+      if (faultState.linkError !== null && (srcPath.includes(faultState.linkError.pattern) || destPath.includes(faultState.linkError.pattern))) {
+        throw faultState.linkError.error;
+      }
+      await actual.link(...args);
       if (faultState.swapBeforeUnlink !== null && destPath.endsWith(".log.gz") && !destPath.includes(".conflict-")) {
         const swap = faultState.swapBeforeUnlink;
         faultState.swapBeforeUnlink = null;
@@ -93,7 +100,17 @@ vi.mock("node:fs/promises", async () => {
         await actual.writeFile(swap.path, swap.replacementContent, { mode: 0o640 });
       }
     },
-    unlink: actual.unlink,
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      faultState.renameCalls += 1;
+      return actual.rename(...args);
+    },
+    unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      const targetPath = String(args[0]);
+      if (faultState.unlinkError !== null && targetPath.includes(faultState.unlinkError.pattern)) {
+        throw faultState.unlinkError.error;
+      }
+      return actual.unlink(...args);
+    },
   };
 });
 
@@ -115,6 +132,9 @@ function resetFaults(): void {
   faultState.corruptCloseError = null;
   faultState.sourceSyncError = null;
   faultState.swapBeforeUnlink = null;
+  faultState.linkError = null;
+  faultState.unlinkError = null;
+  faultState.renameCalls = 0;
   faultState.corruptWriteCalls = 0;
 }
 
@@ -299,5 +319,116 @@ describe("UL-08 residual isolation fault injection & UL-06 swap guard", () => {
     expect(existsSync(`${pendingPath}.gz`)).toBe(true);
     expect(existsSync(pendingPath)).toBe(true);
     expect(readFileSync(pendingPath, "utf8")).toBe('{"event":"replaced_file_keep_me"}\n');
+  });
+
+  it("MA-R04 seals exclusively with link+unlink, bumps sequence preserving created/end on collision, never falls back to rename on EXDEV, and deduplicates shared-inode aliases", async () => {
+    const { linkSync, symlinkSync } = await import("node:fs");
+    const dir = tempDir();
+    const t0 = new Date("2026-12-18T10:00:00.000Z");
+    const createdStamp = compactLogTimestamp(t0);
+    // 预先占用 seq=000001_end-<createdStamp>.log，强制碰撞递进 seq=000002 且保留相同 created & end 时间戳
+    const collidingPending = `football-api_${createdStamp}_000001_end-${createdStamp}.log`;
+    writeFileSync(join(dir, collidingPending), '{"event":"keep_existing_pending"}\n', { mode: 0o640 });
+    const symlinkCollision = `football-api_${createdStamp}_000002_end-${createdStamp}.log`;
+    symlinkSync(join(dir, "nonexistent-target"), join(dir, symlinkCollision));
+
+    const logger = await createServiceLogger({
+      service: "api",
+      dir,
+      node: "A",
+      build: "b",
+      maxBytes: 120,
+      now: () => t0,
+      stderr: { write: () => undefined },
+    });
+    LOGGERS.push(logger);
+    const renameBefore = faultState.renameCalls;
+    logger.log({ level: "info", event: "api_started", host: "127.0.0.1", port: 8080 });
+    logger.log({ level: "info", event: "api_started", host: "127.0.0.1", port: 8081 });
+    await logger.flush();
+    await logger.close();
+
+    // 原碰撞文件被正常归档（未被 active 内容覆盖），软链接碰撞未被覆写，新日志序号递增且保留创建/结束时间戳
+    expect(gunzipSync(readFileSync(join(dir, `${collidingPending}.gz`))).toString("utf8")).toBe('{"event":"keep_existing_pending"}\n');
+    expect(faultState.renameCalls).toBe(renameBefore);
+    const archivesAndPending = readdirSync(dir).filter((name) => name.startsWith(`football-api_${createdStamp}_`));
+    expect(archivesAndPending.some((name) => name.includes(`_000003_end-${createdStamp}.log`))).toBe(true);
+
+    const dirSealCollision = tempDir();
+    const tSeal = new Date("2026-12-18T10:30:00.000Z");
+    const sealStamp = compactLogTimestamp(tSeal);
+    const sealLogger = await createServiceLogger({
+      service: "api",
+      dir: dirSealCollision,
+      node: "A",
+      build: "b",
+      maxBytes: 120,
+      now: () => tSeal,
+      stderr: { write: () => undefined },
+    });
+    LOGGERS.push(sealLogger);
+    // 在 000001.log 打开后再落入同名目标与软链接碰撞，验证 sealActive 内部碰撞只递增序号且不覆盖
+    const postOpenPending = `football-api_${sealStamp}_000001_end-${sealStamp}.log`;
+    writeFileSync(join(dirSealCollision, postOpenPending), '{"event":"existing_after_open"}\n', { mode: 0o640 });
+    symlinkSync(join(dirSealCollision, "nonexistent"), join(dirSealCollision, `football-api_${sealStamp}_000002_end-${sealStamp}.log`));
+    sealLogger.log({ level: "info", event: "api_started", host: "127.0.0.1", port: 9001 });
+    sealLogger.log({ level: "info", event: "api_started", host: "127.0.0.1", port: 9002 });
+    await sealLogger.flush();
+    await sealLogger.close();
+    expect(readFileSync(join(dirSealCollision, postOpenPending), "utf8")).toBe('{"event":"existing_after_open"}\n');
+    expect(faultState.renameCalls).toBe(renameBefore);
+    expect(readdirSync(dirSealCollision).some((name) => name.includes(`_000003_end-${sealStamp}.log`))).toBe(true);
+
+    // 验证 publishArchiveExclusively 在 EXDEV 下不回退 rename 且不覆盖现有 .log.gz
+    const dirExdev = tempDir();
+    const pendingExdev = `football-collector_${createdStamp}_000001_end-${createdStamp}.log`;
+    const pendingExdevPath = join(dirExdev, pendingExdev);
+    writeFileSync(pendingExdevPath, '{"event":"source_exdev"}\n', { mode: 0o640 });
+    faultState.linkError = { pattern: ".log.gz", error: Object.assign(new Error("cross-device link"), { code: "EXDEV" }) };
+    const exdevLogger = await createServiceLogger({
+      service: "collector",
+      dir: dirExdev,
+      node: "B",
+      build: "b",
+      now: () => t0,
+      stderr: { write: () => undefined },
+    });
+    LOGGERS.push(exdevLogger);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await exdevLogger.close({ timeoutMs: 200 });
+    expect(faultState.renameCalls).toBe(renameBefore);
+    expect(existsSync(`${pendingExdevPath}.gz`)).toBe(false);
+    expect(existsSync(pendingExdevPath)).toBe(true);
+
+    // 验证 link 与 unlink 之间崩溃（相同 (dev, ino)）以及不同 inode 两份文件在重启恢复时的区分处理
+    const dirInode = tempDir();
+    const stateFile = join(dirInode, ".football-log-state.json");
+    const activeSameInode = `football-api_${createdStamp}_000001.log`;
+    const pendingSameInode = `football-api_${createdStamp}_000001_end-${createdStamp}.log`;
+    writeFileSync(join(dirInode, activeSameInode), '{"event":"api_started","port":1}\n', { mode: 0o640 });
+    linkSync(join(dirInode, activeSameInode), join(dirInode, pendingSameInode));
+
+    const activeDistinct = `football-api_${createdStamp}_000002.log`;
+    writeFileSync(join(dirInode, activeDistinct), '{"event":"api_started","port":2}\n', { mode: 0o640 });
+    writeFileSync(stateFile, JSON.stringify({ version: 1, status: "dirty", active: activeSameInode, pending: [], updated_at: t0.toISOString() }), { mode: 0o600 });
+
+    const recovered = await createServiceLogger({
+      service: "api",
+      dir: dirInode,
+      node: "A",
+      build: "b",
+      stateFile,
+      now: () => t0,
+      stderr: { write: () => undefined },
+    });
+    LOGGERS.push(recovered);
+    await recovered.close();
+
+    // 同 inode 的重复 active 别名已被清理，而 distinct active 文件内容保留且未被当成重复丢失
+    expect(existsSync(join(dirInode, activeSameInode))).toBe(false);
+    const gzFiles = readdirSync(dirInode).filter((name) => name.endsWith(".log.gz")).map((name) => gunzipSync(readFileSync(join(dirInode, name))).toString("utf8"));
+    const allRecoveredText = gzFiles.join("\n") + readdirSync(dirInode).filter((name) => name.endsWith(".log")).map((name) => readFileSync(join(dirInode, name), "utf8")).join("\n");
+    expect(allRecoveredText).toContain('"port":1');
+    expect(allRecoveredText).toContain('"port":2');
   });
 });
