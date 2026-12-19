@@ -776,7 +776,11 @@ export class ProviderRegistry {
     }
     const trackLeagueInBudget = !(jobType === SyncJobType.LiveMatch && selected.source.source_id === "5d");
     const disableTransientRetry = query.disableTransientRetry === true;
-    const callOptions = this.callOptions(selected, jobType, now, trackLeagueInBudget, disableTransientRetry);
+    const isDateRange = !season && "dateFrom" in query && query.dateFrom !== undefined && query.dateTo !== undefined;
+    const rangeRemoteMaxUnits = isDateRange
+      ? Math.min(50, Math.max(10, inclusiveRangeDayCount(query.dateFrom!, query.dateTo!) + 2))
+      : 10;
+    const callOptions = this.callOptions(selected, jobType, now, trackLeagueInBudget, disableTransientRetry, rangeRemoteMaxUnits);
     const target = this.resolveTargetSeasonId(league, query, now);
     const requestLeague = this.buildRequestLeague(league, selected, target);
     const fetch = async (): Promise<readonly ApiFootballFixture[]> => {
@@ -938,7 +942,7 @@ export class ProviderRegistry {
           job_type: jobType,
           reason: fallbackReason,
         });
-        const fallbackOptions = this.callOptions(fallback, jobType, now, true, disableTransientRetry);
+        const fallbackOptions = this.callOptions(fallback, jobType, now, true, disableTransientRetry, rangeRemoteMaxUnits);
         const fallbackLeague = this.buildRequestLeague(league, fallback, target);
         try {
           const fallbackFixtures = await this.withRequest(fallback.source.source_id, jobType, now, () =>
@@ -1023,7 +1027,7 @@ export class ProviderRegistry {
       if (pool.isPersistencePaused() || this.isSourcePersistencePaused(sourceId)) {
         throw new ProviderStatePersistenceError("provider source paused due to persistence outage", { sourceId });
       }
-      const requested = Math.max(1, Math.min(10, Math.floor(units)));
+      const requested = Math.max(1, Math.min(50, Math.floor(units)));
       const currentNow = at ?? this.nowOption?.() ?? serverNow;
       const preferred = await this.budget.candidateKeys(sourceId, currentNow);
       const rawCandidates = await pool.candidates(currentNow, preferred);
@@ -1663,6 +1667,13 @@ function asBudgetJob(value: SyncJobType | undefined): ProviderBudgetJob {
     value === SyncJobType.ProviderReconcile || value === SyncJobType.StaleRecovery
     ? value
     : SyncJobType.FutureSchedule;
+}
+
+function inclusiveRangeDayCount(dateFrom: string, dateTo: string): number {
+  const fromMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
+  const toMs = Date.parse(`${dateTo}T00:00:00.000Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) return 10;
+  return Math.max(1, Math.min(50, Math.floor((toMs - fromMs) / 86_400_000) + 1));
 }
 
 function pickEarliestCandidateFailure(

@@ -2423,4 +2423,86 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
       registry.endTickCache();
     }
   });
+
+  it("future_schedule 15-day date range reserves >= 15 max_calls and completes 206 continuation without COLLECTOR_CALLS_EXHAUSTED", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-1",
+      FOOTBALL_COLLECTOR_MODE: "remote",
+      FOOTBALL_COLLECTOR_NODES: "B=https://collector-b.example.com",
+    });
+    const budget = new ProviderBudget(config.sources, new InMemoryProviderUsageStore());
+    const sentRequests: Array<{ max_calls: number; cursor: string | null }> = [];
+    const remoteFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body)) as {
+        request_id: string;
+        attempt_id: string;
+        node: "B";
+        provider: "bsd";
+        max_calls: number;
+        cursor: string | null;
+      };
+      sentRequests.push({ max_calls: req.max_calls, cursor: req.cursor });
+      if (req.cursor === null) {
+        return new Response(JSON.stringify({
+          protocol: 1,
+          request_id: req.request_id,
+          attempt_id: req.attempt_id,
+          node: req.node,
+          provider: req.provider,
+          ok: true,
+          execution: "started",
+          calls: 10,
+          observed_at: "2026-12-19T00:46:15.000Z",
+          elapsed_ms: 8900,
+          upstream_ms: 8900,
+          complete: false,
+          data: [],
+          error: null,
+          next_cursor: "day-10",
+          rate_limit: null,
+          cache_status: "fresh",
+        }), { status: 206, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        protocol: 1,
+        request_id: req.request_id,
+        attempt_id: req.attempt_id,
+        node: req.node,
+        provider: req.provider,
+        ok: true,
+        execution: "complete",
+        calls: 5,
+        observed_at: "2026-12-19T00:46:19.000Z",
+        elapsed_ms: 4000,
+        upstream_ms: 4000,
+        complete: true,
+        data: [],
+        error: null,
+        next_cursor: null,
+        rate_limit: null,
+        cache_status: "fresh",
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const now = new Date("2026-12-19T00:46:00.000Z");
+    const remoteClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok-b" }],
+      fetchImpl: remoteFetch,
+      now: () => now,
+    });
+    const registry = new ProviderRegistry({ config, budget, remoteClient, now: () => now });
+    await expect(registry.asClient().getFixtures({
+      leagueId: "169",
+      leagueKey: "chinese_super_league",
+      season: "2026",
+      dateFrom: "2026-12-19",
+      dateTo: "2027-01-02",
+      jobType: SyncJobType.FutureSchedule,
+      serverNow: now,
+    })).resolves.toEqual([]);
+    expect(sentRequests).toEqual([
+      { max_calls: 17, cursor: null },
+      { max_calls: 7, cursor: "day-10" },
+    ]);
+  });
 });

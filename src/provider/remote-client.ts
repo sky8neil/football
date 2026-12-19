@@ -903,6 +903,7 @@ export class RemoteCollectorClient {
   ): Promise<CollectorResponse> {
     const attemptWindow = timeouts.attemptMs;
     const connectTimeoutMs = timeouts.connectMs;
+    const minContinueWindowMs = Math.min(attemptWindow, Math.max(2_000, connectTimeoutMs + 1_000));
     let configVersion = configSnapshot.version;
     const startedMs = callOptions.startedAtMs ?? this.now().getTime();
     const deadlineMs = callOptions.deadlineMs ?? startedMs;
@@ -1722,7 +1723,7 @@ export class RemoteCollectorClient {
         attachMeta(new ProviderHttpError(504, "collector page usage unknown"), "unknown", null);
       }
       const remainingBefore = deadlineMs - this.now().getTime();
-      if (remainingBefore <= 0 || (segmentIndex > 0 && remainingBefore < attemptWindow)) {
+      if (remainingBefore <= 0 || (segmentIndex > 0 && remainingBefore < minContinueWindowMs)) {
         const sent = attemptCalls > 0 || recordedPageCalls > 0;
         const execution = sent ? "started" : "none";
         const calls = sent ? attemptCalls : 0;
@@ -1735,8 +1736,9 @@ export class RemoteCollectorClient {
       let result: RemotePostResult | null = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const remainingMs = deadlineMs - this.now().getTime();
-        if (remainingMs <= 0 || (segmentIndex > 0 && remainingMs < attemptWindow)) break;
+        if (remainingMs <= 0 || (segmentIndex > 0 && remainingMs < minContinueWindowMs)) break;
         const attemptTimeout = Math.min(attemptWindow, remainingMs);
+        const postTimeoutMs = Math.min(remainingMs, attemptTimeout + 1_000);
         const remainingCalls = attemptCalls === null ? 1 : Math.max(0, attemptReserved - attemptCalls);
         if (remainingCalls <= 0) {
           const execution = attemptCalls !== null && attemptCalls > 0 ? "started" : "none";
@@ -1804,7 +1806,7 @@ export class RemoteCollectorClient {
             node: currentNode,
             path,
             request: segmentRequest,
-            timeoutMs: attemptTimeout,
+            timeoutMs: postTimeoutMs,
             connectTimeoutMs,
           });
           break;
@@ -2010,7 +2012,7 @@ export class RemoteCollectorClient {
           await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
           attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), "started", totalCalls);
         }
-        if (deadlineMs - this.now().getTime() < attemptWindow) {
+        if (deadlineMs - this.now().getTime() < minContinueWindowMs) {
           await settleCurrent("started", attemptCalls);
           markEnd("COLLECTOR_CLIENT_TIMEOUT", true);
           await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);

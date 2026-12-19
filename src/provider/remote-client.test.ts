@@ -1618,4 +1618,64 @@ describe("RemoteCollectorClient", () => {
     );
     expect(requestLog.length).toBe(beforeCalls);
   });
+
+  it("206 续页时即便剩余任务时间略低于 attempt_timeout_s 仍继续拉取下一页并在 task_timeout_s 内完成", async () => {
+    let clockMs = Date.parse("2026-12-19T00:31:06.000Z");
+    const budgetsSent: number[] = [];
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(clockMs),
+      configSnapshotProvider: () => ({
+        version: 1,
+        body: { ...OPS_CONFIG_DEFAULTS, connect_timeout_s: 3, attempt_timeout_s: 12, task_timeout_s: 25 },
+        loadedAtMs: clockMs,
+        digest: "cfg-cont",
+      }),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        budgetsSent.push(parsed.budget_ms);
+        if (parsed.cursor === null) {
+          // Simulate page 1 running slightly past 12s (leaving ~11.8s < attemptWindow=12s) + 2ms serialization margin
+          clockMs += 13_200;
+          return new Response(JSON.stringify(responseFor(parsed, {
+            execution: "started",
+            complete: false,
+            calls: 4,
+            data: [{ fixture: { id: 1 } }],
+            next_cursor: "cursor-day-4",
+          })), { status: 206 });
+        }
+        clockMs += 3_000;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 2,
+          data: [{ fixture: { id: 2 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 25_000,
+      maxCalls: 17,
+      query: {
+        league: { league_id: "chinese_super_league", source_league_ref: "169", season_ref: "2026" },
+        mode: "range",
+        from: "2026-12-19",
+        to: "2027-01-02",
+      },
+    });
+    const res = await client.collect("B", "/internal/v1/fixtures", req, 25_000, {
+      startedAtMs: clockMs,
+      deadlineMs: clockMs + 25_000,
+    });
+    expect(res.complete).toBe(true);
+    expect(res.data).toEqual([{ fixture: { id: 1 } }, { fixture: { id: 2 } }]);
+    expect(budgetsSent).toEqual([12_000, 11_800]);
+  });
 });

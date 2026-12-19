@@ -844,7 +844,7 @@ export class ProviderBudget {
     if (source === undefined) return { allowed: false, reason: "source_unconfigured" };
     const key = source.api_keys.find((candidate) => candidate.key_id === keyId) ?? source.api_keys[0];
     if (key === undefined) return { allowed: false, reason: "source_unconfigured" };
-    const n = Math.max(1, Math.min(10, Math.floor(units)));
+    const n = Math.max(1, Math.min(50, Math.floor(units)));
     const stateKey = providerStateKey(sourceId, keyId);
     const inspection = await this.collectKeyBlocking(sourceId, jobType, now, keyId, leagueId, null);
     const latestBlock = pickLatestBlocking(inspection.blocking);
