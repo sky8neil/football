@@ -3,7 +3,7 @@ import { MatchStatus, Provider, SCHEMA_VERSION, SettlementStatus } from "../doma
 import type { Match, MatchProviderMapping } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { makeApiFixture } from "../provider/fixture-factory.js";
-import type { ApiFootballFixturesQuery } from "../provider/http.js";
+import { ProviderHttpError, type ApiFootballFixturesQuery } from "../provider/http.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { createDueMatchFallbackObserver, createDueMatchObserver } from "./due-match-observer.js";
@@ -885,5 +885,50 @@ describe("createDueMatchFallbackObserver", () => {
       reason: "day_limit",
       retry_at: retryAt.toISOString(),
     });
+  });
+
+  it("同联赛同日多场遭遇同一 504 错误时，仅记录一条 observe_failed / fallback 日志且每场均返回对应降级结果", async () => {
+    const repo = new InMemoryRepository();
+    const primaryLogs: Array<Record<string, unknown>> = [];
+    const observer = createDueMatchObserver({
+      repo,
+      client: {
+        getFixtures: async () => {
+          throw new ProviderHttpError(504, "gateway timeout");
+        },
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+      log: (entry) => primaryLogs.push(entry),
+    });
+
+    const m1 = makeMatch("m-504-1");
+    const m2 = makeMatch("m-504-2");
+    await expect(observer(m1)).resolves.toEqual({ primary_failure: "http_error" });
+    await expect(observer(m2)).resolves.toEqual({ primary_failure: "http_error" });
+    expect(primaryLogs.filter((entry) => entry.event === "due_match_poll_observe_failed")).toHaveLength(1);
+    expect(primaryLogs[0]).toMatchObject({
+      event: "due_match_poll_observe_failed",
+      match_id: "m-504-1",
+      league_id: "premier_league",
+      error_code: "PROVIDER_HTTP_504",
+    });
+
+    const fallbackLogs: Array<Record<string, unknown>> = [];
+    const observeFallback = createDueMatchFallbackObserver({
+      repo,
+      client: {
+        getResultComparisonSources: () => [{ sourceId: "bsd", role: "fallback" }],
+        getPrimaryResultSource: () => "5d",
+        getFixturesFromSource: async () => {
+          throw new ProviderHttpError(504, "gateway timeout");
+        },
+      },
+      serverNow: NOW,
+      log: (entry) => fallbackLogs.push(entry),
+    });
+    await expect(observeFallback!(m1)).resolves.toBeNull();
+    await expect(observeFallback!(m2)).resolves.toBeNull();
+    expect(fallbackLogs.filter((entry) => entry.event === "due_match_poll_fallback_observe_failed")).toHaveLength(1);
   });
 });

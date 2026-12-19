@@ -2372,4 +2372,55 @@ describe("ProviderRegistry 单场直查与球队拉取 (P1-1 / P0-3)", () => {
       registry.endTickCache();
     }
   });
+
+  it("getTeams checks unavailableSourcesForSlot and marks 504 unavailable across the slot/tick", async () => {
+    const config = loadProviderSources({
+      FOOTBALL_PROVIDER_SOURCES: "bsd",
+      FOOTBALL_PROVIDER_KEY_BSD: "bsd-key-only",
+      FOOTBALL_SYNC_LEAGUES: "chinese_super_league,fa_cup",
+    });
+    const fetchCalls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchCalls.push(url);
+      return new Response("gateway timeout", { status: 504 });
+    };
+    const registry = new ProviderRegistry({
+      config,
+      fetchImpl,
+      minimumGapMs: 0,
+      sleepImpl: async () => {},
+    });
+    const client = registry.asClient();
+    const now = new Date("2026-12-19T00:01:00.000Z");
+
+    registry.beginTickCache();
+    try {
+      // Disable transient retries so a single 504 from getFixtures triggers slot unavailability immediately.
+      await expect(client.getFixtures({
+        leagueId: "169",
+        leagueKey: "chinese_super_league",
+        season: "2026",
+        dateFrom: "2026-12-19",
+        dateTo: "2026-12-20",
+        jobType: SyncJobType.FutureSchedule,
+        disableTransientRetry: true,
+        serverNow: now,
+      })).rejects.toMatchObject({ status: 504 });
+      const callsAfterFixturesFailure = fetchCalls.length;
+      expect(callsAfterFixturesFailure).toBe(1);
+
+      // Next league in the same tick calling getTeams must short-circuit with the cached 504 without calling BSD again.
+      await expect(client.getTeams({
+        leagueId: "45",
+        leagueKey: "fa_cup",
+        season: "2026",
+        jobType: SyncJobType.FutureSchedule,
+        serverNow: now,
+      })).rejects.toMatchObject({ status: 504 });
+      expect(fetchCalls).toHaveLength(callsAfterFixturesFailure);
+    } finally {
+      registry.endTickCache();
+    }
+  });
 });

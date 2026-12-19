@@ -168,8 +168,11 @@ function classifyByCode(code: string): FailureClassification | null {
   if (TRANSIENT_ERRNO.has(upper)) {
     return result("transient", upper);
   }
-  if (upper === "PROVIDER_QUOTA_EXCEEDED") {
-    return result("quota_auth", "PROVIDER_QUOTA_EXCEEDED");
+  if (upper === "PROVIDER_QUOTA_EXCEEDED" || upper === "PROVIDER_BUDGET_DENIED") {
+    return result("quota_auth", upper);
+  }
+  if (upper === "PROVIDER_RETRY_EXHAUSTED") {
+    return result("transient", upper);
   }
   if (upper === "1010") {
     return result("quota_auth", "1010");

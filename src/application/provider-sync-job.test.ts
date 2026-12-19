@@ -1375,4 +1375,45 @@ describe("Slice 4 A-S3-02 / A-S3-10 调度收敛验证", () => {
     await expect(service.run(SyncJobType.NearMatch, singleBatch(async () => []), new Date(staleStartedAt.getTime() + 30 * 60_000)))
       .resolves.toMatchObject({ kind: "completed" });
   });
+
+  it("前次因 PROVIDER_BUDGET_DENIED 延后达到上限后，后续瞬时 504 从 retry_attempt=0 起算退避而非立即抛 PROVIDER_RETRY_EXHAUSTED", async () => {
+    const repo = new InMemoryRepository();
+    await repo.syncLogs.insert(makeDeferredLog({
+      job_type: SyncJobType.FutureSchedule,
+      league_id: "premier_league",
+      retry_attempt: 6,
+      last_error_code: "PROVIDER_BUDGET_DENIED",
+      last_error_message: "day_limit",
+      started_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const load = vi.fn(async () => {
+      throw new ProviderHttpError(504, "collector timeout");
+    });
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    const outcome = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(load),
+      NOW,
+      "premier_league",
+    );
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      job_type: SyncJobType.FutureSchedule,
+      retry_attempt: 0,
+      last_error_code: "PROVIDER_HTTP_504",
+    });
+    const latest = await repo.syncLogs.findLatestByJobType!(SyncJobType.FutureSchedule, {
+      leagueId: "premier_league",
+    });
+    expect(latest).toMatchObject({
+      status: "deferred",
+      retry_attempt: 0,
+      last_error_code: "PROVIDER_HTTP_504",
+    });
+  });
 });

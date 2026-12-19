@@ -601,7 +601,7 @@ const MAIN_EVENT_ALLOWED_FIELDS: Readonly<Record<string, ReadonlySet<string>>> =
   due_match_poll_skipped: new Set(["reason"]),
   provider_fixture_failure: new Set(["job_type", "sync_job_id", "provider", "provider_fixture_id", "stage", "outcome", "error_code", "error_name"]),
   provider_request: new Set(["source_id", "status", "duration_ms", "at", "provider_code", "quota_remaining", "quota_reset_at"]),
-  provider_schedule: new Set(["job_type", "league_id", "outcome"]),
+  provider_schedule: new Set(["job_type", "league_id", "outcome", "error_code"]),
   DIAG_PROVIDER_NO_DATA: new Set(["diag_code", "source_id", "league_id", "season_ref", "job_type"]),
   provider_stale_recovery_capped: new Set(["cap"]),
   provider_stale_recovery_exhausted: new Set(["remaining"]),

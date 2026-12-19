@@ -708,7 +708,7 @@ async function executeDueProviderJobDecisions(
       } catch (error) {
         errors.push(error);
         failed.push({ task: SyncJobType.ProviderReconcile, reason: "exception" });
-        input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: "failed" });
+        input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: "failed", error_code: providerScheduleErrorCode(error) });
       }
       continue;
     }
@@ -738,7 +738,7 @@ async function executeDueProviderJobDecisions(
       } catch (error) {
         errors.push(error);
         failed.push({ task: decision.task, reason: "exception" });
-        input.log({ event: "provider_schedule", job_type: decision.task, outcome: "failed" });
+        input.log({ event: "provider_schedule", job_type: decision.task, outcome: "failed", error_code: providerScheduleErrorCode(error) });
       }
       continue;
     }
@@ -792,6 +792,7 @@ async function executeDueProviderJobDecisions(
         job_type: decision.task,
         ...(decision.league_id === undefined ? {} : { league_id: decision.league_id }),
         outcome: "failed",
+        error_code: providerScheduleErrorCode(error),
       });
     }
   }
@@ -1592,4 +1593,18 @@ export async function runScheduledJobs(input: {
   } finally {
     runtime.providerRegistry.endTickCache();
   }
+}
+
+function providerScheduleErrorCode(error: unknown): string {
+  if (error instanceof DomainError) return error.code;
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    error.code.length > 0
+  ) {
+    return error.code;
+  }
+  return error instanceof Error ? error.name : "UNKNOWN_ERROR";
 }

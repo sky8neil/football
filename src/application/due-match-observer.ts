@@ -38,43 +38,66 @@ function extractObserverErrorCode(error: unknown): string {
   return error instanceof Error ? error.name : "UNKNOWN_ERROR";
 }
 
+function emitDeduplicatedObserverFailureLog(
+  log: ((entry: Record<string, unknown>) => void) | undefined,
+  loggedKeys: Set<string>,
+  event: "due_match_poll_observe_failed" | "due_match_poll_fallback_observe_failed",
+  match: Match,
+  error: unknown,
+): void {
+  if (log === undefined) return;
+  if (error instanceof ProviderBudgetDeferredError) {
+    const logKey = `${event}|${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${error.code}|${error.reason}`;
+    if (loggedKeys.has(logKey)) return;
+    loggedKeys.add(logKey);
+    log({
+      level: "warn",
+      event,
+      match_id: match.match_id,
+      league_id: match.league_id,
+      error_code: error.code,
+      reason: error.reason,
+      retry_at: error.retry_at.toISOString(),
+    });
+    return;
+  }
+  const code = extractObserverErrorCode(error);
+  const logKey = `${event}|${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${code}`;
+  if (loggedKeys.has(logKey)) return;
+  loggedKeys.add(logKey);
+  log({
+    event,
+    match_id: match.match_id,
+    league_id: match.league_id,
+    error_code: code,
+    error: error instanceof Error ? error.message : String(error),
+  });
+}
+
 export function createDueMatchObserver(
   deps: DueMatchObserverDeps,
 ): (match: Match) => Promise<MatchPollObservation | null> {
   const fixturesByLeagueDay = new Map<string, Promise<readonly ApiFootballFixture[]>>();
-  const loggedBudgetKeys = new Set<string>();
+  const loggedFailureKeys = new Set<string>();
 
   return async (match) => {
     try {
       return await observeDueMatch(deps, fixturesByLeagueDay, match);
     } catch (error) {
+      emitDeduplicatedObserverFailureLog(
+        deps.log,
+        loggedFailureKeys,
+        "due_match_poll_observe_failed",
+        match,
+        error,
+      );
       if (error instanceof ProviderBudgetDeferredError) {
-        const logKey = `${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${error.code}|${error.reason}`;
-        if (!loggedBudgetKeys.has(logKey)) {
-          loggedBudgetKeys.add(logKey);
-          deps.log?.({
-            level: "warn",
-            event: "due_match_poll_observe_failed",
-            match_id: match.match_id,
-            league_id: match.league_id,
-            error_code: error.code,
-            reason: error.reason,
-            retry_at: error.retry_at.toISOString(),
-          });
-        }
         return {
           primary_failure: "rate_limited",
           budget_retry_at: error.retry_at,
           budget_reason: error.reason,
         };
       }
-      deps.log?.({
-        event: "due_match_poll_observe_failed",
-        match_id: match.match_id,
-        league_id: match.league_id,
-        error_code: extractObserverErrorCode(error),
-        error: error instanceof Error ? error.message : String(error),
-      });
       return { primary_failure: "http_error" };
     }
   };
@@ -314,21 +337,20 @@ export function createDueMatchFallbackObserver(
   const getFixturesFromSource = deps.client.getFixturesFromSource?.bind(deps.client);
   if (getFixturesFromSource === undefined) return null;
   const fixturesByLeagueDay = new Map<string, Promise<readonly ApiFootballFixture[]>>();
+  const loggedFailureKeys = new Set<string>();
 
   const fn: DueMatchFallbackObserverFn = async (match) => {
     try {
       return await observeFallbackMatch(deps, fixturesByLeagueDay, getFixturesFromSource, match);
     } catch (error) {
+      emitDeduplicatedObserverFailureLog(
+        deps.log,
+        loggedFailureKeys,
+        "due_match_poll_fallback_observe_failed",
+        match,
+        error,
+      );
       if (error instanceof ProviderBudgetDeferredError) {
-        deps.log?.({
-          level: "warn",
-          event: "due_match_poll_fallback_observe_failed",
-          match_id: match.match_id,
-          league_id: match.league_id,
-          error_code: error.code,
-          reason: error.reason,
-          retry_at: error.retry_at.toISOString(),
-        });
         return {
           primary_failure: "rate_limited",
           fallback_source: true,
@@ -336,13 +358,6 @@ export function createDueMatchFallbackObserver(
           budget_reason: error.reason,
         };
       }
-      deps.log?.({
-        event: "due_match_poll_fallback_observe_failed",
-        match_id: match.match_id,
-        league_id: match.league_id,
-        error_code: extractObserverErrorCode(error),
-        error: error instanceof Error ? error.message : String(error),
-      });
       return null;
     }
   };

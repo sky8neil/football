@@ -132,4 +132,17 @@ describe("classifyFailure", () => {
       expect(benign.includes(classified.category)).toBe(skip);
     }
   });
+
+  it("classifies PROVIDER_RETRY_EXHAUSTED as transient and PROVIDER_BUDGET_DENIED as quota_auth", () => {
+    expectClass(new DomainError("PROVIDER_RETRY_EXHAUSTED", "retries exhausted"), {
+      category: "transient",
+      retryable: true,
+      code: "PROVIDER_RETRY_EXHAUSTED",
+    });
+    expectClass(new DomainError("PROVIDER_BUDGET_DENIED", "day_limit"), {
+      category: "quota_auth",
+      retryable: true,
+      code: "PROVIDER_BUDGET_DENIED",
+    });
+  });
 });

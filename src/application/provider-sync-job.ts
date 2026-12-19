@@ -403,17 +403,21 @@ export class ProviderFixtureSyncJobService {
     return true;
   }
 
-  /** RP07：跨轮累计重试序号。上一条 deferred 日志的 retry_attempt + 1；无则 0。 */
+  /** RP07：跨轮累计重试序号。上一条 deferred 日志的 retry_attempt + 1；无则 0。本地额度拒绝等待不挤占上游失败重试额度。 */
   private async priorRetryAttempt(
     jobType: SyncJobType,
     excludeSyncJobId: string,
     leagueId?: string,
+    isBudgetDeferral = false,
   ): Promise<number> {
     const latest = await this.repo.syncLogs?.findLatestByJobType?.(jobType, {
       excludeSyncJobId,
       ...(leagueId === undefined ? {} : { leagueId }),
     });
     if (!latest || latest.status !== SyncJobStatus.Deferred) return 0;
+    if (!isBudgetDeferral && latest.last_error_code === "PROVIDER_BUDGET_DENIED") {
+      return 0;
+    }
     return (latest.retry_attempt ?? 0) + 1;
   }
 
@@ -541,11 +545,17 @@ export class ProviderFixtureSyncJobService {
               break;
             } catch (error) {
               if (!isRetryableLoaderError(error)) throw error;
-              const retryAttempt = await this.priorRetryAttempt(jobType, runningLog.sync_job_id, leagueId);
+              const isBudgetDeferral = error instanceof ProviderBudgetDeferredError;
+              const retryAttempt = await this.priorRetryAttempt(
+                jobType,
+                runningLog.sync_job_id,
+                leagueId,
+                isBudgetDeferral,
+              );
               const delayMinutes = nextRetryDelayMinutes(retryAttempt);
               if (delayMinutes === null) {
                 // 本地额度拒绝不是业务失败：重试序号虽已耗尽，仍按额度重置时间写 deferred。
-                if (!(error instanceof ProviderBudgetDeferredError)) {
+                if (!isBudgetDeferral) {
                   throw new DomainError(
                     "PROVIDER_RETRY_EXHAUSTED",
                     `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,

@@ -684,9 +684,27 @@ export class ProviderRegistry {
         if (entry === null || entry === undefined) return this.legacyClient?.getTeams(query) ?? [];
         const now = query.serverNow ?? new Date();
         const jobType = asBudgetJob(query.jobType);
+        if (jobType !== SyncJobType.StaleRecovery) {
+          const unavailable = this.unavailableSourcesForSlot(jobType, now);
+          if (unavailable.has(entry.source.source_id)) {
+            throw await this.unavailableSourceError(entry.source.source_id, jobType, now);
+          }
+        }
         const target = this.resolveTargetSeasonId(league, query, now);
         const requestLeague = this.buildRequestLeague(league, entry, target);
-        return this.withRequest(entry.source.source_id, jobType, now, () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, now)), league.league_id);
+        try {
+          return await this.withRequest(entry.source.source_id, jobType, now, () => entry.adapter.fetchTeams(requestLeague, this.callOptions(entry, jobType, now)), league.league_id);
+        } catch (error) {
+          if (
+            !(error instanceof ProviderStatePersistenceError) &&
+            !this.isSourcePersistencePaused(entry.source.source_id) &&
+            !isInvalidCollectorQuery(error) &&
+            jobType !== SyncJobType.StaleRecovery
+          ) {
+            await this.recordSourceFailureIfUnavailable(entry.source.source_id, jobType, now, error);
+          }
+          throw error;
+        }
       },
       getFixturesFromSource: async (sourceId, query) => {
         const league = this.resolveLeague(query);
@@ -895,23 +913,7 @@ export class ProviderRegistry {
           reason: error.reason,
         });
       }
-      const fallbackReason = error instanceof ProviderBudgetDeniedError ? error.reason : "provider_unavailable";
-      const hasSpareKey =
-        error instanceof ProviderHttpError && (error.status === 401 || error.status === 403)
-          ? ((await this.pools.get(selected.source.source_id)?.candidates(now))?.length ?? 0) > 0
-          : false;
-      const isSourceLevelFailure = !(
-        error instanceof ProviderDataError ||
-        (error instanceof ProviderHttpError &&
-          error.status >= 400 &&
-          error.status < 500 &&
-          error.status !== 429 &&
-          ((error.status !== 401 && error.status !== 403) || hasSpareKey))
-      );
-      if (isSourceLevelFailure) {
-        this.markSourceUnavailable(jobType, now, selected.source.source_id, fallbackReason, error);
-        this.markCrossTickUnavailable(jobType, now, selected.source.source_id, fallbackReason, error);
-      }
+      const fallbackReason = await this.recordSourceFailureIfUnavailable(selected.source.source_id, jobType, now, error);
       const unavailable = this.unavailableSourcesForSlot(jobType, now);
       unavailable.set(selected.source.source_id, fallbackReason);
 
@@ -1529,6 +1531,32 @@ export class ProviderRegistry {
       }
     }
     return unavailable;
+  }
+
+  private async recordSourceFailureIfUnavailable(
+    sourceId: ProviderSourceId,
+    jobType: ProviderBudgetJob,
+    now: Date,
+    error: unknown,
+  ): Promise<string> {
+    const fallbackReason = error instanceof ProviderBudgetDeniedError ? error.reason : "provider_unavailable";
+    const hasSpareKey =
+      error instanceof ProviderHttpError && (error.status === 401 || error.status === 403)
+        ? ((await this.pools.get(sourceId)?.candidates(now))?.length ?? 0) > 0
+        : false;
+    const isSourceLevelFailure = !(
+      error instanceof ProviderDataError ||
+      (error instanceof ProviderHttpError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 429 &&
+        ((error.status !== 401 && error.status !== 403) || hasSpareKey))
+    );
+    if (isSourceLevelFailure) {
+      this.markSourceUnavailable(jobType, now, sourceId, fallbackReason, error);
+      this.markCrossTickUnavailable(jobType, now, sourceId, fallbackReason, error);
+    }
+    return fallbackReason;
   }
 
   private markCrossTickUnavailable(
