@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MatchStatus, SettlementStatus, SyncJobType } from "../domain/enums.js";
-import type { Match } from "../domain/types.js";
+import { AnomalyStatus, AnomalyType, MatchStatus, SettlementStatus, SyncJobType } from "../domain/enums.js";
+import type { Anomaly, Match } from "../domain/types.js";
 import { activeWindow } from "./provider-active-window.js";
 
 const NOW = new Date("2026-10-11T12:00:00.000Z");
@@ -94,5 +94,49 @@ describe("activeWindow", () => {
     expect(activeWindow([overdue], offMidnight, SyncJobType.PostFinishVerify)).toEqual([]);
     expect(activeWindow([overdue], offMidnight, SyncJobType.PostFinishVerify, { includeOverdueDailyFallback: true })).toEqual([overdue]);
     expect(activeWindow([overdue], offMidnight, SyncJobType.PostFinishVerify, { includeOverdueDailyFallback: false })).toEqual([]);
+  });
+
+  it("T3/A07 filters only matches with open blocking anomaly next_review_at > now while healthy and legacy matches remain eligible", () => {
+    const bad = { ...match(new Date(NOW.getTime() - 2 * 60 * 60_000), MatchStatus.Finished), match_id: "m-bad", finish_detected_at: NOW };
+    const good = { ...match(new Date(NOW.getTime() - 2 * 60 * 60_000), MatchStatus.Finished), match_id: "m-good", finish_detected_at: NOW };
+    const legacy = { ...match(new Date(NOW.getTime() - 2 * 60 * 60_000), MatchStatus.Finished), match_id: "m-legacy", finish_detected_at: NOW };
+    const futureReview = new Date(NOW.getTime() + 15 * 60_000);
+    const map = new Map<string, Anomaly[]>([
+      ["m-bad", [{
+        schema_version: 1,
+        anomaly_id: "a-bad",
+        anomaly_key: "m-bad:INVALID_FINAL_SCORE",
+        match_id: "m-bad",
+        type: AnomalyType.InvalidFinalScore,
+        blocking: true,
+        status: AnomalyStatus.Open,
+        first_seen_at: NOW,
+        last_seen_at: NOW,
+        occurrence_count: 2,
+        details: {},
+        resolved_at: null,
+        resolution: null,
+        next_review_at: futureReview,
+      }]],
+      ["m-legacy", [{
+        schema_version: 1,
+        anomaly_id: "a-legacy",
+        anomaly_key: "m-legacy:INVALID_FINAL_SCORE",
+        match_id: "m-legacy",
+        type: AnomalyType.InvalidFinalScore,
+        blocking: true,
+        status: AnomalyStatus.Open,
+        first_seen_at: NOW,
+        last_seen_at: NOW,
+        occurrence_count: 2,
+        details: {},
+        resolved_at: null,
+        resolution: null,
+      }]],
+    ]);
+    expect(activeWindow([bad, good, legacy], NOW, SyncJobType.PostFinishVerify, { openBlockingAnomaliesByMatch: map }))
+      .toEqual([good, legacy]);
+    expect(activeWindow([bad, good, legacy], futureReview, SyncJobType.PostFinishVerify, { openBlockingAnomaliesByMatch: map }))
+      .toEqual([bad, good, legacy]);
   });
 });

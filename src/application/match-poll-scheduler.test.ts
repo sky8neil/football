@@ -662,5 +662,33 @@ describe("computeNextPollAt", () => {
       });
       expect("finish_first_snapshot" in change).toBe(false);
     });
+
+    it("backs off 3m on fallback http_error without clearing finish_first_snapshot", () => {
+      const liveWaiting = scheduledMatch({
+        match_status: MatchStatus.Live,
+        finish_first_seen_at: baseNow,
+        finish_first_snapshot: snapshot(1, 0, "5dollar", baseNow),
+      });
+      const change = computeNextPollAt(liveWaiting, {
+        primary_failure: "http_error",
+        fallback_source: true,
+      }, baseNow);
+      expect(change).toEqual({
+        next_poll_at: new Date("2026-12-18T18:03:00.000Z"),
+      });
+      expect("finish_first_snapshot" in change).toBe(false);
+    });
+
+    it("uses max(now + 3m, retry_at) on fallback http_error with retry_at", () => {
+      const liveWaiting = scheduledMatch({ match_status: MatchStatus.Live });
+      const laterRetry = new Date("2026-12-18T18:05:30.000Z");
+      expect(computeNextPollAt(liveWaiting, {
+        primary_failure: "http_error",
+        fallback_source: true,
+        retry_at: laterRetry,
+      }, baseNow)).toEqual({
+        next_poll_at: laterRetry,
+      });
+    });
   });
 });

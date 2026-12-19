@@ -155,6 +155,7 @@ const ERROR_EVENTS = new Set([
   "periodic_failed",
   "log_state_failed",
   "main_release_check_error",
+  "scheduler_group_all_deferred_alert",
 ]);
 
 const WARN_EVENTS = new Set([
@@ -444,6 +445,21 @@ const ALLOWED_FIELDS = new Set([
   "scanned",
   "updated",
   "deadline_ms",
+  "effective_timeout_ms",
+  "partial_reason",
+  "days_completed",
+  "remaining_ms",
+  "remaining_budget_ms",
+  "abort_source",
+  "execution",
+  "group",
+  "invocation_id",
+  "consecutive_all_deferred",
+  "unrecovered_tasks",
+  "last_completed_at",
+  "http_failure_count",
+  "entity_failure_count",
+  "defer_reason",
 ]);
 
 const PROTECTED_FIELDS = new Set([
@@ -561,6 +577,11 @@ const MAIN_EVENT_ALLOWED_FIELDS: Readonly<Record<string, ReadonlySet<string>>> =
     "unwired_periodic_tasks",
     "settlement_orchestration_tasks",
     "fifteen_items_complete",
+    "progress",
+    "deferred_count",
+    "earliest_retry_at",
+    "oldest_due_age_ms",
+    "groups",
   ]),
   settlement_health: new Set([
     "settlement_todo_count",
@@ -594,14 +615,69 @@ const MAIN_EVENT_ALLOWED_FIELDS: Readonly<Record<string, ReadonlySet<string>>> =
     "alert_reasons",
   ]),
   settlement_health_error: new Set(["error_code", "stage"]),
-  due_match_poll_observe_failed: new Set(["match_id", "league_id", "source_id", "error_code", "reason", "retry_at"]),
-  due_match_poll_fallback_observe_failed: new Set(["match_id", "league_id", "source_id", "error_code", "reason", "retry_at"]),
+  scheduler_group_all_deferred_alert: new Set([
+    "event_id",
+    "group",
+    "invocation_id",
+    "round_seq",
+    "consecutive_all_deferred",
+    "unrecovered_tasks",
+    "deferred_count",
+    "last_completed_at",
+    "progress",
+    "defer_reason",
+    "http_failure_count",
+    "entity_failure_count",
+  ]),
+  scheduler_group_all_deferred_recovered: new Set([
+    "event_id",
+    "group",
+    "invocation_id",
+    "round_seq",
+    "unrecovered_tasks",
+    "last_completed_at",
+    "progress",
+    "defer_reason",
+    "http_failure_count",
+    "entity_failure_count",
+  ]),
+  due_match_poll_observe_failed: new Set(["match_id", "league_id", "source_id", "job", "error_code", "failure_origin", "reason", "retry_at"]),
+  due_match_poll_fallback_observe_failed: new Set(["match_id", "league_id", "source_id", "job", "error_code", "failure_origin", "reason", "retry_at"]),
   due_match_poll_deferred_by_deadline: new Set(["match_id", "deadline_ms"]),
   due_match_poll_collected_skipped: new Set(["match_id", "status"]),
   due_match_poll_skipped: new Set(["reason"]),
-  provider_fixture_failure: new Set(["job_type", "sync_job_id", "provider", "provider_fixture_id", "stage", "outcome", "error_code", "error_name"]),
-  provider_request: new Set(["source_id", "status", "duration_ms", "at", "provider_code", "quota_remaining", "quota_reset_at"]),
-  provider_schedule: new Set(["job_type", "league_id", "outcome", "error_code"]),
+  provider_fixture_failure: new Set([
+    "job_type",
+    "sync_job_id",
+    "provider",
+    "provider_fixture_id",
+    "stage",
+    "outcome",
+    "error_code",
+    "error_name",
+    "match_id",
+    "reason_codes",
+    "score_reason",
+    "raw_status",
+    "league_id",
+  ]),
+  provider_league_unconfigured: new Set(["league_id", "diag_code"]),
+  provider_request: new Set(["source_id", "status", "duration_ms", "at", "provider_code", "quota_remaining", "quota_reset_at", "defer_reason", "batch_id", "page_no"]),
+  provider_schedule: new Set([
+    "job_type",
+    "league_id",
+    "outcome",
+    "execution_kind",
+    "reason",
+    "items_failed",
+    "error_code",
+    "last_error_code",
+    "next_attempt_at",
+    "retry_attempt",
+    "defer_reason",
+    "http_failure_count",
+    "entity_failure_count",
+  ]),
   DIAG_PROVIDER_NO_DATA: new Set(["diag_code", "source_id", "league_id", "season_ref", "job_type"]),
   provider_stale_recovery_capped: new Set(["cap"]),
   provider_stale_recovery_exhausted: new Set(["remaining"]),
@@ -853,6 +929,25 @@ function sanitizeFieldValue(
     }
     if (key === "file") {
       return typeof value === "string" ? sanitizeMainFilename(value) : undefined;
+    }
+    if (key === "groups" && isPlainObject(value)) {
+      const out: Record<string, Record<string, number | string>> = {};
+      let hasGroups = false;
+      for (const [groupKey, groupVal] of Object.entries(value)) {
+        if (!/^[a-z0-9_:-]{1,64}$/i.test(groupKey) || !isPlainObject(groupVal)) continue;
+        const g: Record<string, number | string> = {};
+        if (typeof groupVal.ran === "number" && Number.isFinite(groupVal.ran)) g.ran = groupVal.ran;
+        if (typeof groupVal.failed === "number" && Number.isFinite(groupVal.failed)) g.failed = groupVal.failed;
+        if (typeof groupVal.deferred === "number" && Number.isFinite(groupVal.deferred)) g.deferred = groupVal.deferred;
+        if (typeof groupVal.skipped === "number" && Number.isFinite(groupVal.skipped)) g.skipped = groupVal.skipped;
+        if (typeof groupVal.progress === "string" && /^[a-z0-9_]{1,32}$/i.test(groupVal.progress)) g.progress = groupVal.progress;
+        if (typeof groupVal.consecutive_all_deferred === "number" && Number.isFinite(groupVal.consecutive_all_deferred)) {
+          g.consecutive_all_deferred = groupVal.consecutive_all_deferred;
+        }
+        out[groupKey] = g;
+        hasGroups = true;
+      }
+      return hasGroups ? out : undefined;
     }
     if (typeof value === "string") {
       return redactMainString(value, secrets, 256);

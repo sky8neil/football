@@ -544,6 +544,11 @@ describe("ProviderPostFinishVerifyService", () => {
     );
 
     await expect(service.run(missedTick)).resolves.toMatchObject({ kind: "deferred" });
+    expect(schedulerState.dailyDeferral).toEqual(expect.objectContaining({
+      scheduled_at: new Date("2026-08-12T00:00:00Z"),
+      last_executed_at: missedTick,
+      defer_reason: expect.any(String),
+    }));
     expect(await schedulerState.getPeriodicJobCycle(POST_FINISH_DAILY_FALLBACK_STATE_ID)).toBeNull();
 
     shouldFail = false;

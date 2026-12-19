@@ -8,11 +8,14 @@ import { weeklyEvalAsOf } from "../application/weekly-level-eval.js";
 import { UNWIRED_PERIODIC_TASKS, WIRED_PERIODIC_TASKS } from "../runtime/scheduled-jobs.js";
 import {
   PERIODIC_IN_TICK_HEARTBEAT_INTERVAL_MS,
+  evaluateGroupAlerts,
   executeJobsTick,
   parseTickMode,
   runJobsTick,
   runJobsTickEntrypoint,
+  type GroupAlertStore,
   type JobsTickHandle,
+  type PersistedGroupAlertState,
 } from "./tick.js";
 import { createCountingDb } from "../infrastructure/db-op-counter.js";
 import type { CloudBaseDb } from "../infrastructure/cloudbase-db.js";
@@ -1163,5 +1166,417 @@ describe("jobs tick entrypoint shutdown semantics", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("16.7 emits per-group progress so 1 succeeded maintenance job + 11 deferred future_schedule tasks yields global partial and groups.future_schedule all_deferred", async () => {
+    const startAt = new Date("2026-12-19T02:01:33.000Z");
+    const retryAt = new Date("2026-12-19T02:10:00.000Z");
+    const deferredLeagues = Array.from({ length: 11 }, (_, idx) => `league_${idx + 1}`);
+    const logs: Array<Record<string, unknown>> = [];
+    const periodicHandle = handleStub({
+      providerSources: {
+        sources: [{ source_id: "bsd", leagues: deferredLeagues.map((id) => ({ league_id: id })) }],
+        sync_leagues: new Set(deferredLeagues),
+        sync_profile: "test",
+      },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) =>
+          jobType === SyncJobType.FutureSchedule ? deferredLeagues : []
+        ),
+        commitPendingLeagueSuccess: vi.fn(async () => undefined),
+        discardPendingLeagueSuccess: vi.fn(),
+      },
+      providerDispatcher: {
+        run: vi.fn(async (jobType: SyncJobType) => ({
+          kind: "deferred" as const,
+          fixtures: {
+            kind: "deferred" as const,
+            job_type: jobType,
+            next_attempt_at: retryAt,
+            retry_attempt: 1,
+            last_error_code: "PROVIDER_HTTP_503",
+            defer_reason: "source_cooldown",
+          },
+        })),
+      },
+    });
+    const res = await executeJobsTick(periodicHandle, {
+      mode: "periodic",
+      serverNow: startAt,
+      log: (entry) => logs.push(entry),
+    });
+    expect(res.exitCode).toBe(0);
+    const summary = logs.find((entry) => entry.event === "timer_summary") as Record<string, unknown> | undefined;
+    expect(summary).toBeDefined();
+    expect(summary?.progress).toBe("partial");
+    expect((summary?.groups as Record<string, unknown>)?.future_schedule).toEqual({
+      ran: 0,
+      failed: 0,
+      deferred: 11,
+      skipped: 0,
+      progress: "all_deferred",
+    });
+  });
+
+  it("17.6 persists group all_deferred state across runs, preserves defer_reason & dual counts, alerts at round 2, is idempotent by invocation_id, preserves on idle/partial, and resets on completed", async () => {
+    let persisted: PersistedGroupAlertState = {};
+    const store: GroupAlertStore = {
+      load: async () => structuredClone(persisted),
+      save: async (state) => { persisted = structuredClone(state); },
+    };
+    const deferredLeagues = Array.from({ length: 11 }, (_, idx) => `league_${idx + 1}`);
+    const retryAt = new Date("2026-12-19T02:20:00.000Z");
+
+    const makePeriodicHandle = (behavior: (leagueId: string) => "deferred" | "completed") =>
+      handleStub({
+        providerSources: {
+          sources: [{ source_id: "bsd", leagues: deferredLeagues.map((id) => ({ league_id: id })) }],
+          sync_leagues: new Set(deferredLeagues),
+          sync_profile: "test",
+        },
+        providerRegistry: {
+          beginTickCache: vi.fn(),
+          endTickCache: vi.fn(),
+          dueLeagues: vi.fn(async (_leagueIds: readonly string[], jobType: SyncJobType) =>
+            jobType === SyncJobType.FutureSchedule ? deferredLeagues : []
+          ),
+          commitPendingLeagueSuccess: vi.fn(async () => undefined),
+          discardPendingLeagueSuccess: vi.fn(),
+        },
+        providerDispatcher: {
+          run: vi.fn(async (jobType: SyncJobType, _now: Date, leagueId: string) => {
+            if (behavior(leagueId) === "completed") {
+              return {
+                kind: "completed" as const,
+                fixtures: { kind: "completed" as const, job_type: jobType, items_read: 1, items_changed: 1, items_failed: 0 },
+              };
+            }
+            return {
+              kind: "deferred" as const,
+              fixtures: {
+                kind: "deferred" as const,
+                job_type: jobType,
+                next_attempt_at: retryAt,
+                retry_attempt: 1,
+                http_failure_count: 1,
+                entity_failure_count: 2,
+                defer_reason: "source_cooldown",
+                last_error_code: "PROVIDER_HTTP_503",
+              },
+            };
+          }),
+        },
+      });
+
+    // Round 1: all 11 deferred -> consecutive = 1, no alert yet, dual counts & defer_reason preserved in timer_summary.deferred
+    const logs1: Array<Record<string, unknown>> = [];
+    await executeJobsTick(makePeriodicHandle(() => "deferred"), {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:01:00.000Z"),
+      invocationId: "inv-1",
+      groupAlertStore: store,
+      log: (e) => logs1.push(e),
+    });
+    const summary1 = logs1.find((e) => e.event === "timer_summary") as Record<string, unknown>;
+    expect((summary1.deferred as Array<Record<string, unknown>>)[0]).toMatchObject({
+      defer_reason: "source_cooldown",
+      http_failure_count: 1,
+      entity_failure_count: 2,
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(1);
+    expect(logs1.filter((e) => e.event === "scheduler_group_all_deferred_alert")).toHaveLength(0);
+
+    // Replay same invocation_id -> idempotent, no double count
+    const logs1Replay: Array<Record<string, unknown>> = [];
+    await executeJobsTick(makePeriodicHandle(() => "deferred"), {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:01:00.000Z"),
+      invocationId: "inv-1",
+      groupAlertStore: store,
+      log: (e) => logs1Replay.push(e),
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(1);
+    expect(logs1Replay.filter((e) => e.event === "scheduler_group_all_deferred_alert")).toHaveLength(0);
+
+    // Round 2 (independent run): consecutive = 2 -> alert emitted with level="error"
+    const logs2: Array<Record<string, unknown>> = [];
+    await executeJobsTick(makePeriodicHandle(() => "deferred"), {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:16:00.000Z"),
+      invocationId: "inv-2",
+      groupAlertStore: store,
+      log: (e) => logs2.push(e),
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(2);
+    const alerts2 = logs2.filter((e) => e.event === "scheduler_group_all_deferred_alert");
+    expect(alerts2).toHaveLength(1);
+    expect(alerts2[0]).toMatchObject({
+      level: "error",
+      group: "future_schedule",
+      invocation_id: "inv-2",
+      defer_reason: "source_cooldown",
+      http_failure_count: 1,
+      entity_failure_count: 2,
+      consecutive_all_deferred: 2,
+      deferred_count: 11,
+    });
+
+    // Idle round: no future_schedule due -> consecutive_all_deferred preserved
+    const idleHandle = handleStub({
+      providerSources: { sources: [], sync_leagues: new Set(), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+      },
+    });
+    await executeJobsTick(idleHandle, {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:31:00.000Z"),
+      invocationId: "inv-3-idle",
+      groupAlertStore: store,
+      log: vi.fn(),
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(2);
+    expect(persisted.future_schedule?.unrecovered_tasks).toHaveLength(11);
+
+    // Partial recovery: league_1 succeeds, remaining 10 still deferred -> consecutive interrupted to 0, alert stays open, unrecovered_tasks shrunk to 10
+    await executeJobsTick(makePeriodicHandle((id) => (id === "league_1" ? "completed" : "deferred")), {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:46:00.000Z"),
+      invocationId: "inv-4-partial",
+      groupAlertStore: store,
+      log: vi.fn(),
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(0);
+    expect(persisted.future_schedule?.alert_open).toBe(true);
+    expect(persisted.future_schedule?.last_completed_at).toBeNull();
+    expect(persisted.future_schedule?.unrecovered_tasks).toHaveLength(10);
+    expect(persisted.future_schedule?.unrecovered_tasks).not.toContain("future_schedule:league_1");
+
+    // Full recovery: all 11 succeed -> consecutive reset to 0, alert closed, unrecovered_tasks cleared, last_completed_at updated, 1 recovery event emitted
+    const logs5: Array<Record<string, unknown>> = [];
+    await executeJobsTick(makePeriodicHandle(() => "completed"), {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T03:01:00.000Z"),
+      invocationId: "inv-5-ok",
+      groupAlertStore: store,
+      log: (e) => logs5.push(e),
+    });
+    expect(persisted.future_schedule?.consecutive_all_deferred).toBe(0);
+    expect(persisted.future_schedule?.alert_open).toBe(false);
+    expect(persisted.future_schedule?.unrecovered_tasks).toEqual([]);
+    expect(persisted.future_schedule?.last_completed_at).toBe("2026-12-19T03:01:00.000Z");
+    const recovered5 = logs5.filter((e) => e.event === "scheduler_group_all_deferred_recovered");
+    expect(recovered5).toHaveLength(1);
+    expect(recovered5[0]).toMatchObject({
+      level: "info",
+      group: "future_schedule",
+      last_completed_at: "2026-12-19T03:01:00.000Z",
+    });
+  });
+
+  it("T4/A09 enforces per-task unrecovered set across partial skip, new defer, idle, maintenance isolation, and single recovery event", () => {
+    const leagues = Array.from({ length: 11 }, (_, idx) => `future_schedule:l_${idx + 1}`);
+    const t1 = new Date("2026-12-19T02:01:00.000Z");
+    const t2 = new Date("2026-12-19T02:16:00.000Z");
+    const t3 = new Date("2026-12-19T02:31:00.000Z");
+    const t4 = new Date("2026-12-19T02:46:00.000Z");
+    const t4b = new Date("2026-12-19T03:01:00.000Z");
+    const t5 = new Date("2026-12-19T03:16:00.000Z");
+
+    // Round 1: 11 all_deferred -> no alert
+    const r1 = evaluateGroupAlerts({
+      prevState: {},
+      groups: {
+        future_schedule: { ran: 0, failed: 0, deferred: 11, skipped: 0, progress: "all_deferred" },
+        level_correction_reeval: { ran: 1, failed: 0, deferred: 0, skipped: 0, progress: "completed" },
+      },
+      deferredTasksByGroup: new Map([["future_schedule", leagues]]),
+      succeededTasksByGroup: new Map([["level_correction_reeval", ["level_correction_reeval"]]]),
+      invocationId: "a09-1",
+      roundSeq: 1,
+      serverNow: t1,
+    });
+    expect(r1.alerts).toHaveLength(0);
+    expect(r1.nextState.future_schedule?.unrecovered_tasks).toHaveLength(11);
+    expect(r1.nextState.future_schedule?.alert_open).toBe(false);
+
+    // Round 2: 11 all_deferred -> alert opens once (maintenance task success does not affect future_schedule)
+    const r2 = evaluateGroupAlerts({
+      prevState: r1.nextState,
+      groups: {
+        future_schedule: { ran: 0, failed: 0, deferred: 11, skipped: 0, progress: "all_deferred" },
+        level_correction_reeval: { ran: 1, failed: 0, deferred: 0, skipped: 0, progress: "completed" },
+      },
+      deferredTasksByGroup: new Map([["future_schedule", leagues]]),
+      succeededTasksByGroup: new Map([["level_correction_reeval", ["level_correction_reeval"]]]),
+      invocationId: "a09-2",
+      roundSeq: 2,
+      serverNow: t2,
+    });
+    expect(r2.alerts).toHaveLength(1);
+    expect(r2.nextState.future_schedule?.alert_open).toBe(true);
+    expect(r2.nextState.future_schedule?.consecutive_all_deferred).toBe(2);
+
+    // Round 3: 1 succeeds, 10 skipped -> 10 remain unrecovered, alert stays open, last_completed_at unchanged
+    const r3 = evaluateGroupAlerts({
+      prevState: r2.nextState,
+      groups: {
+        future_schedule: { ran: 1, failed: 0, deferred: 0, skipped: 10, progress: "completed" },
+      },
+      deferredTasksByGroup: new Map(),
+      succeededTasksByGroup: new Map([["future_schedule", ["future_schedule:l_1"]]]),
+      invocationId: "a09-3",
+      roundSeq: 3,
+      serverNow: t3,
+    });
+    expect(r3.recoveries).toHaveLength(0);
+    expect(r3.nextState.future_schedule).toMatchObject({
+      alert_open: true,
+      consecutive_all_deferred: 0,
+      last_completed_at: null,
+    });
+    expect(r3.nextState.future_schedule?.unrecovered_tasks).toHaveLength(10);
+    expect(r3.nextState.future_schedule?.unrecovered_tasks).not.toContain("future_schedule:l_1");
+
+    // Round 4: new defer (l_12) added -> 11 unrecovered, alert stays open (no duplicate open event)
+    const r4 = evaluateGroupAlerts({
+      prevState: r3.nextState,
+      groups: {
+        future_schedule: { ran: 0, failed: 0, deferred: 1, skipped: 10, progress: "all_deferred" },
+      },
+      deferredTasksByGroup: new Map([["future_schedule", ["future_schedule:l_12"]]]),
+      succeededTasksByGroup: new Map(),
+      invocationId: "a09-4",
+      roundSeq: 4,
+      serverNow: t4,
+    });
+    expect(r4.alerts).toHaveLength(0);
+    expect(r4.nextState.future_schedule?.alert_open).toBe(true);
+    expect(r4.nextState.future_schedule?.unrecovered_tasks).toHaveLength(11);
+    expect(r4.nextState.future_schedule?.unrecovered_tasks).toContain("future_schedule:l_12");
+
+    // Round 4b: idle preserves everything
+    const r4b = evaluateGroupAlerts({
+      prevState: r4.nextState,
+      groups: {
+        future_schedule: { ran: 0, failed: 0, deferred: 0, skipped: 11, progress: "idle" },
+      },
+      deferredTasksByGroup: new Map(),
+      succeededTasksByGroup: new Map(),
+      invocationId: "a09-4b",
+      roundSeq: 5,
+      serverNow: t4b,
+    });
+    expect(r4b.nextState.future_schedule).toMatchObject({
+      alert_open: true,
+      consecutive_all_deferred: 1,
+      last_completed_at: null,
+    });
+    expect(r4b.nextState.future_schedule?.unrecovered_tasks).toHaveLength(11);
+
+    // Round 5: remaining 11 succeed -> alert closes with 1 recovery event and last_completed_at updated
+    const remaining = r4b.nextState.future_schedule!.unrecovered_tasks;
+    const r5 = evaluateGroupAlerts({
+      prevState: r4b.nextState,
+      groups: {
+        future_schedule: { ran: remaining.length, failed: 0, deferred: 0, skipped: 0, progress: "completed" },
+      },
+      deferredTasksByGroup: new Map(),
+      succeededTasksByGroup: new Map([["future_schedule", remaining]]),
+      invocationId: "a09-5",
+      roundSeq: 6,
+      serverNow: t5,
+    });
+    expect(r5.recoveries).toHaveLength(1);
+    expect(r5.nextState.future_schedule).toMatchObject({
+      alert_open: false,
+      consecutive_all_deferred: 0,
+      unrecovered_tasks: [],
+      last_completed_at: t5.toISOString(),
+    });
+  });
+
+  it("T4/A10 rejects out-of-order round replay (1 -> 2 -> 1), dedupes invocation_id, and drains pending_events after crash before log", async () => {
+    const t1 = new Date("2026-12-19T02:01:00.000Z");
+    const t2 = new Date("2026-12-19T02:16:00.000Z");
+    const r1 = evaluateGroupAlerts({
+      prevState: {},
+      groups: { future_schedule: { ran: 0, failed: 0, deferred: 1, skipped: 0, progress: "all_deferred" } },
+      deferredTasksByGroup: new Map([["future_schedule", ["future_schedule:fa_cup"]]]),
+      invocationId: "seq-1",
+      roundSeq: 1,
+      serverNow: t1,
+    });
+    const r2 = evaluateGroupAlerts({
+      prevState: r1.nextState,
+      groups: { future_schedule: { ran: 0, failed: 0, deferred: 1, skipped: 0, progress: "all_deferred" } },
+      deferredTasksByGroup: new Map([["future_schedule", ["future_schedule:fa_cup"]]]),
+      invocationId: "seq-2",
+      roundSeq: 2,
+      serverNow: t2,
+    });
+    expect(r2.alerts).toHaveLength(1);
+    expect(r2.nextState.future_schedule?.last_round_seq).toBe(2);
+    expect(r2.nextState.future_schedule?.alert_open).toBe(true);
+
+    // Out-of-order replay of round 1 with different invocation_id must NOT regress state
+    const r1Late = evaluateGroupAlerts({
+      prevState: r2.nextState,
+      groups: { future_schedule: { ran: 1, failed: 0, deferred: 0, skipped: 0, progress: "completed" } },
+      deferredTasksByGroup: new Map(),
+      succeededTasksByGroup: new Map([["future_schedule", ["future_schedule:fa_cup"]]]),
+      invocationId: "seq-1-late",
+      roundSeq: 1,
+      serverNow: t1,
+    });
+    expect(r1Late.changed).toBe(false);
+    expect(r1Late.recoveries).toHaveLength(0);
+    expect(r1Late.nextState.future_schedule).toMatchObject({
+      last_round_seq: 2,
+      last_invocation_id: "seq-2",
+      consecutive_all_deferred: 2,
+      alert_open: true,
+      unrecovered_tasks: ["future_schedule:fa_cup"],
+    });
+
+    // Duplicate invocation_id replay must NOT double-count or double-emit
+    const r2Dup = evaluateGroupAlerts({
+      prevState: r2.nextState,
+      groups: { future_schedule: { ran: 0, failed: 0, deferred: 1, skipped: 0, progress: "all_deferred" } },
+      deferredTasksByGroup: new Map([["future_schedule", ["future_schedule:fa_cup"]]]),
+      invocationId: "seq-2",
+      roundSeq: 2,
+      serverNow: t2,
+    });
+    expect(r2Dup.changed).toBe(false);
+    expect(r2Dup.alerts).toHaveLength(0);
+    expect(r2Dup.nextState.future_schedule?.consecutive_all_deferred).toBe(2);
+
+    // Simulate crash after state+pending_events saved, before event emitted -> next run emits pending event once and clears it
+    let persisted: PersistedGroupAlertState = structuredClone(r2.nextState);
+    expect(persisted.future_schedule?.pending_events).toHaveLength(1);
+    const store: GroupAlertStore = {
+      load: async () => structuredClone(persisted),
+      save: async (state) => { persisted = structuredClone(state); },
+    };
+    const logs: Array<Record<string, unknown>> = [];
+    const idleHandle = handleStub({
+      providerSources: { sources: [], sync_leagues: new Set(), sync_profile: "test" },
+      providerRegistry: { beginTickCache: vi.fn(), endTickCache: vi.fn(), dueLeagues: vi.fn(async () => []) },
+    });
+    await executeJobsTick(idleHandle, {
+      mode: "periodic",
+      serverNow: new Date("2026-12-19T02:31:00.000Z"),
+      invocationId: "seq-3-drain",
+      roundSeq: 3,
+      groupAlertStore: store,
+      log: (e) => logs.push(e),
+    });
+    expect(logs.filter((e) => e.event === "scheduler_group_all_deferred_alert")).toHaveLength(1);
+    expect(persisted.future_schedule?.pending_events).toBeUndefined();
   });
 });

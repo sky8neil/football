@@ -26,6 +26,8 @@ const REGULAR_SCORE_MIN = 0;
 const REGULAR_SCORE_MAX = 99;
 export const BUDGET_BACKOFF_MIN_MS = MINUTE_MS;
 export const BUDGET_BACKOFF_MAX_MS = 15 * MINUTE_MS;
+/** 上游 5xx/超时且备源无结果/失败时的保护性退避间隔：3min，避免每分钟固定打满熔断。 */
+export const HTTP_ERROR_BACKOFF_MS = 3 * MINUTE_MS;
 
 export function computeBudgetBackoffNextPollAt(
   now: Date,
@@ -80,6 +82,8 @@ export interface MatchPollObservation {
   fallback_source?: boolean | null;
   budget_retry_at?: Date | null;
   budget_reason?: string | null;
+  failure_origin?: string | null;
+  retry_at?: Date | null;
   actual_start_evidence?: import("../provider/types.js").ActualStartEvidence | null;
   provider_match_id?: string | null;
   raw?: unknown;
@@ -147,6 +151,13 @@ export function computeNextPollAt(
   if (failure !== null) return { needs_bsd_fallback: failure };
   if (observed?.budget_retry_at != null) {
     return { next_poll_at: computeBudgetBackoffNextPollAt(now, observed.budget_retry_at) };
+  }
+  if (observed?.fallback_source === true && observed.primary_failure === "http_error") {
+    const floorMs = now.getTime() + HTTP_ERROR_BACKOFF_MS;
+    const retryMs = observed.retry_at instanceof Date && Number.isFinite(observed.retry_at.getTime())
+      ? observed.retry_at.getTime()
+      : floorMs;
+    return { next_poll_at: new Date(Math.max(floorMs, retryMs)) };
   }
   const kind = resolveKind(match, observed);
   if (kind === "finished") return scheduleFinishConfirmation(match, observed, now);

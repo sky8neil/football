@@ -35,6 +35,19 @@ export interface ActualStartEvidence {
   payload_digest: string;
 }
 
+export type ScoreDiagnosticReason =
+  | "missing_total"
+  | "missing_extra_time"
+  | "invalid_component"
+  | "inconsistent_periods"
+  | "invalid_fulltime"
+  | "unknown";
+
+export interface ScoreDiagnostic {
+  score_reason: ScoreDiagnosticReason;
+  raw_status: string;
+}
+
 export interface ApiFootballFixture {
   /** Source tag for fixtures normalized by the multi-provider adapters. */
   provider?: "api_football" | "football_data" | "bsd" | "5dollar" | "openfoot" | "sportapi";
@@ -77,6 +90,8 @@ export interface ApiFootballFixture {
     attempt_id: string;
     job: string;
   };
+  /** 仅当终场比分缺失或非法时记录受限诊断枚举，绝不包含原始响应或敏感字段。 */
+  score_diagnostic?: ScoreDiagnostic;
 }
 
 export interface ApiFootballTeam {

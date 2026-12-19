@@ -577,4 +577,81 @@ describe("FetchProviderHttpClient 瞬时故障重试 (P1-3)", () => {
     expect(calls).toBe(1);
     expect(sleepImpl).not.toHaveBeenCalled();
   });
+
+  it("reads split multi-byte UTF-8 JSON chunks cleanly via single reader and leaves stream unlocked", async () => {
+    const raw = new TextEncoder().encode(JSON.stringify({ name: "英超⚽测试" }));
+    const splitAt = raw.findIndex((b) => b >= 0xe0) + 1;
+    let bodyRef: ReadableStream<Uint8Array> | null = null;
+    const { fetchImpl } = createRecordingFetch(() => {
+      bodyRef = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(raw.subarray(0, splitAt));
+          controller.enqueue(raw.subarray(splitAt));
+          controller.close();
+        },
+      });
+      return new Response(bodyRef, { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const client = createClient(fetchImpl);
+    await expect(client.getJson("status", {})).resolves.toEqual({ name: "英超⚽测试" });
+    expect((bodyRef as ReadableStream<Uint8Array> | null)?.locked).toBe(false);
+  });
+
+  it.each([200, 429, 500])(
+    "[A11] HTTP %s timeout exits promptly when ReadableStream.cancel() never resolves, cancels once, and unlocks stream",
+    async (status) => {
+      let cancelCalls = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelCalls += 1;
+          return new Promise(() => {});
+        },
+      });
+      const client = new FetchProviderHttpClient({
+        apiKey: "test",
+        timeoutMs: 30,
+        fetchImpl: (async () => new Response(stream, { status })) as unknown as typeof fetch,
+      });
+
+      const result = await Promise.race([
+        client.getJsonResponse("fixtures", {}, {}, { disableTransientRetry: true }).catch((error: unknown) => error),
+        new Promise((resolve) => {
+          setTimeout(() => resolve("STILL_PENDING"), 250);
+        }),
+      ]);
+
+      expect(result).not.toBe("STILL_PENDING");
+      expect(result).toBeInstanceOf(Error);
+      expect((result as Error).message).toMatch(/provider timeout/i);
+      expect(cancelCalls).toBe(1);
+      expect(stream.locked).toBe(false);
+    },
+  );
+
+  it.each([200, 429, 500])(
+    "[A11] HTTP %s timeout exits promptly when ReadableStream.cancel() rejects without unhandled rejection",
+    async (status) => {
+      let cancelCalls = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelCalls += 1;
+          return Promise.reject(new Error("cancel failed"));
+        },
+      });
+      const client = new FetchProviderHttpClient({
+        apiKey: "test",
+        timeoutMs: 30,
+        fetchImpl: (async () => new Response(stream, { status })) as unknown as typeof fetch,
+      });
+
+      const result = await client
+        .getJsonResponse("fixtures", {}, {}, { disableTransientRetry: true })
+        .catch((error: unknown) => error);
+
+      expect(result).toBeInstanceOf(Error);
+      expect((result as Error).message).toMatch(/provider timeout/i);
+      expect(cancelCalls).toBe(1);
+      expect(stream.locked).toBe(false);
+    },
+  );
 });

@@ -167,6 +167,10 @@ function decodeCursor(raw: string): Record<string, unknown> | null {
   }
 }
 
+const COLLECTOR_RESPONSE_RESERVE_MS = 250;
+const COLLECTOR_MIN_CALL_WINDOW_MS = 1_000;
+const COLLECTOR_MIN_SAFE_REMAINING_MS = COLLECTOR_RESPONSE_RESERVE_MS + COLLECTOR_MIN_CALL_WINDOW_MS;
+
 function splitDates(from: string, to: string): string[] {
   const start = new Date(`${from}T00:00:00.000Z`);
   const end = new Date(`${to}T00:00:00.000Z`);
@@ -438,7 +442,7 @@ export class CollectorService {
     };
   }
 
-  private errorResult(
+  private buildErrorResult(
     request: CollectorRequest,
     code: CollectorErrorCode,
     stage: string,
@@ -471,6 +475,26 @@ export class CollectorService {
     if (!validated.ok) {
       throw new Error(`invalid collector error response: ${JSON.stringify(validated.issues)}`);
     }
+    return { status: httpStatus, response };
+  }
+
+  private errorResult(
+    request: CollectorRequest,
+    code: CollectorErrorCode,
+    stage: string,
+    startedAt: number,
+    extra: {
+      upstreamStatus?: number | null;
+      retryAfterMs?: number | null;
+      calls?: number | null;
+      httpStatus?: number;
+      execution?: CollectorExecution;
+      invalidFields?: string;
+      identityFallbackFields?: string;
+    } = {},
+  ): CollectorExecuteResult {
+    const result = this.buildErrorResult(request, code, stage, startedAt, extra);
+    const { status: httpStatus, response } = result;
     this.log({
       level: httpStatus >= 500 ? "error" : httpStatus >= 400 ? "warn" : "info",
       event: "collector_request",
@@ -489,7 +513,7 @@ export class CollectorService {
       ...(extra.invalidFields ? { invalid_fields: extra.invalidFields } : {}),
       ...(extra.identityFallbackFields ? { identity_fallback_fields: extra.identityFallbackFields } : {}),
     });
-    return { status: httpStatus, response };
+    return result;
   }
 
   private expectedJobForPath(path: string): readonly CollectorJob[] | null {
@@ -680,13 +704,13 @@ export class CollectorService {
   }
 
   private async execute(path: string, request: CollectorRequest, startedAt: number, signal?: AbortSignal): Promise<CollectorExecuteResult> {
-    const now = this.now();
     const deadlineMs = startedAt + Math.max(1, request.budget_ms);
-    const gate = new CollectorCallGate({ maxCalls: request.max_calls, deadlineMs, now: () => this.now().getTime() });
-    const tracker = new RateLimitTracker({ sourceId: request.provider, now: () => this.now() });
-    const keyId = request.key_ref ?? (request.provider === "wikidata" ? null : this.sources.get(request.provider)?.api_keys[0]?.key_id ?? null);
-    const statusKey = `${request.provider}|${keyId ?? ""}`;
-    const statusEntry = this.providerStatus.get(statusKey);
+    const meta: {
+      partial_reason?: string;
+      days_completed?: number;
+      error_code?: string;
+      stage?: string;
+    } = {};
     this.log({
       level: "debug",
       event: "collector_request_phase",
@@ -698,11 +722,63 @@ export class CollectorService {
       job: request.job,
       key_ref: request.key_ref,
     });
+    let outcome: CollectorExecuteResult;
+    try {
+      outcome = await this.executeInner(path, request, startedAt, deadlineMs, meta, signal);
+    } catch (error) {
+      const mapped = mapError(error, this.now());
+      outcome = this.buildErrorResult(request, mapped.code, mapped.stage, startedAt, {
+        upstreamStatus: mapped.upstreamStatus,
+        retryAfterMs: mapped.retryAfterMs,
+        httpStatus: mapped.httpStatus,
+        execution: "unknown",
+        calls: null,
+      });
+      meta.error_code = mapped.code;
+      meta.stage = mapped.stage;
+    }
+    const { status, response } = outcome;
+    const rows = Array.isArray(response.data) ? response.data.length : response.data === null ? 0 : 1;
+    const resultKind: "ok" | "partial" | "error" = !response.ok ? "error" : response.complete ? "ok" : "partial";
+    const errCode = meta.error_code ?? response.error?.code;
+    const errStage = meta.stage ?? response.error?.stage;
+    this.logExecuteDone(request, response, {
+      status,
+      result: resultKind,
+      rows,
+      ...(errCode === undefined ? {} : { error_code: errCode }),
+      ...(errStage === undefined ? {} : { stage: errStage }),
+      ...(meta.partial_reason === undefined ? {} : { partial_reason: meta.partial_reason }),
+      ...(meta.days_completed === undefined ? {} : { days_completed: meta.days_completed }),
+      remaining_ms: Math.max(0, deadlineMs - this.now().getTime()),
+    });
+    return outcome;
+  }
+
+  private async executeInner(
+    path: string,
+    request: CollectorRequest,
+    startedAt: number,
+    deadlineMs: number,
+    meta: {
+      partial_reason?: string;
+      days_completed?: number;
+      error_code?: string;
+      stage?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<CollectorExecuteResult> {
+    const now = this.now();
+    const gate = new CollectorCallGate({ maxCalls: request.max_calls, deadlineMs, now: () => this.now().getTime() });
+    const tracker = new RateLimitTracker({ sourceId: request.provider, now: () => this.now() });
+    const keyId = request.key_ref ?? (request.provider === "wikidata" ? null : this.sources.get(request.provider)?.api_keys[0]?.key_id ?? null);
+    const statusKey = `${request.provider}|${keyId ?? ""}`;
+    const statusEntry = this.providerStatus.get(statusKey);
 
     try {
       if (request.provider === "wikidata") {
         if (request.job !== "champion") {
-          return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
+          return this.buildErrorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
         }
         gate.beforeCall();
         const timeoutMs = Math.min(request.budget_ms, gate.remainingMs(), 40_000);
@@ -734,34 +810,41 @@ export class CollectorService {
 
       const source = this.sources.get(request.provider);
       if (source === undefined || keyId === null) {
-        return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
+        return this.buildErrorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
       }
       const key = source.api_keys.find((item) => item.key_id === keyId);
       const adapter = this.adapters.get(`${source.source_id}|${keyId}`);
       if (key === undefined || adapter === undefined) {
-        return this.errorResult(request, "COLLECTOR_CONFIG_ERROR", "config", startedAt, { httpStatus: 503 });
+        return this.buildErrorResult(request, "COLLECTOR_CONFIG_ERROR", "config", startedAt, { httpStatus: 503 });
       }
+      const effectiveUpstreamTimeoutMs = Math.min(this.config.upstreamTimeoutMs, request.budget_ms);
       const counting = new CountingProviderHttpClient({
         source,
         apiKey: key.api_key,
         gate,
         tracker,
-        upstreamTimeoutMs: Math.min(this.config.upstreamTimeoutMs, request.budget_ms),
+        upstreamTimeoutMs: effectiveUpstreamTimeoutMs,
         fetchImpl: this.fetchImpl,
         now: () => this.now(),
         log: this.log,
         ...(signal === undefined ? {} : { signal }),
+        requestContext: {
+          request_id: request.request_id,
+          attempt_id: request.attempt_id,
+          job: request.job,
+          effective_timeout_ms: effectiveUpstreamTimeoutMs,
+        },
       });
       const clients = new Map<string, CountingProviderHttpClient>([[keyId, counting]]);
 
       const result = await contextStorage.run({ clients }, async () => {
         if (request.job === "champion") {
-          return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
+          return this.buildErrorResult(request, "UNSUPPORTED_CAPABILITY", "job", startedAt, { httpStatus: 422 });
         }
         if (request.job === "search") {
           const searchLeague = this.resolveRequestAdapterLeague(request);
           if (request.query.type !== "team" || typeof request.query.name !== "string" || searchLeague === null) {
-            return this.errorResult(request, searchLeague === null ? "INVALID_REQUEST" : "UNSUPPORTED_CAPABILITY", "search", startedAt, {
+            return this.buildErrorResult(request, searchLeague === null ? "INVALID_REQUEST" : "UNSUPPORTED_CAPABILITY", "search", startedAt, {
               httpStatus: searchLeague === null ? 400 : 422,
             });
           }
@@ -781,7 +864,7 @@ export class CollectorService {
         if (request.job === "teams") {
           const teamsLeague = this.resolveRequestAdapterLeague(request);
           if (teamsLeague === null) {
-            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+            return this.buildErrorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
           }
           const teams = await adapter.fetchTeams(teamsLeague, {
             jobType: "future_schedule" as never,
@@ -793,10 +876,10 @@ export class CollectorService {
         if (path === "/internal/v1/match") {
           const matchLeague = this.resolveRequestAdapterLeague(request);
           if (matchLeague === null || typeof request.query.event_id !== "string") {
-            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+            return this.buildErrorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
           }
           if (adapter.fetchFixtureById === undefined) {
-            return this.errorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
+            return this.buildErrorResult(request, "UNSUPPORTED_CAPABILITY", "provider", startedAt, { httpStatus: 422 });
           }
           const fixture = await adapter.fetchFixtureById(request.query.event_id, matchLeague, {
             jobType: "future_schedule" as never,
@@ -807,22 +890,22 @@ export class CollectorService {
         }
         const league = this.resolveRequestAdapterLeague(request);
         if (league === null) {
-          return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+          return this.buildErrorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
         }
         if (request.query.mode === "range") {
           if (typeof request.query.from !== "string" || typeof request.query.to !== "string") {
-            return this.errorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
+            return this.buildErrorResult(request, "INVALID_REQUEST", "query", startedAt, { httpStatus: 400 });
           }
           const days = splitDates(request.query.from, request.query.to);
           let startIndex = 0;
           if (request.cursor !== null) {
             const decoded = decodeCursor(request.cursor);
             if (decoded === null || decoded.v !== 1 || !Number.isInteger(decoded.next_day) || (decoded.next_day as number) < 0) {
-              return this.errorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
+              return this.buildErrorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
             }
             startIndex = decoded.next_day as number;
             if (startIndex >= days.length) {
-              return this.errorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
+              return this.buildErrorResult(request, "CURSOR_INVALID", "cursor", startedAt, { httpStatus: 409 });
             }
           }
           const rows: ApiFootballFixture[] = [];
@@ -833,7 +916,23 @@ export class CollectorService {
                 data: rows,
                 complete: false,
                 nextCursor: encodeCursor({ v: 1, next_day: index }),
+                partialReason: "max_calls" as const,
+                daysCompleted: index - startIndex,
               };
+            }
+            const remainingBeforeDay = gate.remainingMs();
+            if (remainingBeforeDay < COLLECTOR_MIN_SAFE_REMAINING_MS) {
+              if (index > startIndex) {
+                return {
+                  kind: "partial" as const,
+                  data: rows,
+                  complete: false,
+                  nextCursor: encodeCursor({ v: 1, next_day: index }),
+                  partialReason: "budget_remaining_low" as const,
+                  daysCompleted: index - startIndex,
+                };
+              }
+              throw new CollectorCallLimitError("deadline");
             }
             const day = days[index]!;
             try {
@@ -851,6 +950,8 @@ export class CollectorService {
                   data: rows,
                   complete: false,
                   nextCursor: encodeCursor({ v: 1, next_day: index }),
+                  partialReason: "call_limit_error" as const,
+                  daysCompleted: index - startIndex,
                 };
               }
               throw error;
@@ -861,6 +962,8 @@ export class CollectorService {
                 data: rows,
                 complete: false,
                 nextCursor: encodeCursor({ v: 1, next_day: index + 1 }),
+                partialReason: "budget_exhausted" as const,
+                daysCompleted: (index - startIndex) + 1,
               };
             }
           }
@@ -897,35 +1000,12 @@ export class CollectorService {
       const validatedResponse = validateCollectorResponse(response);
       if (!validatedResponse.ok) throw new Error(`invalid collector response: ${JSON.stringify(validatedResponse.issues)}`);
       this.markSuccess(statusKey, gate.calls, observed.getTime() - startedAt);
-      this.log({
-        level: "info",
-        event: "collector_request",
-        request_id: request.request_id,
-        attempt_id: request.attempt_id,
-        node: this.config.node,
-        provider: request.provider,
-        source_id: request.provider,
-        job: request.job,
-        status: result.complete ? 200 : 206,
-        result: result.complete ? "ok" : "partial",
-        elapsed_ms: response.elapsed_ms,
-        calls: gate.calls,
-        rows: Array.isArray(result.data) ? result.data.length : result.data === null ? 0 : 1,
-      });
-      this.log({
-        level: "debug",
-        event: "collector_request_phase",
-        phase: "execute_done",
-        request_id: request.request_id,
-        attempt_id: request.attempt_id,
-        provider: request.provider,
-        source_id: request.provider,
-        job: request.job,
-        status: result.complete ? 200 : 206,
-        elapsed_ms: response.elapsed_ms,
-        calls: gate.calls,
-        rows: Array.isArray(result.data) ? result.data.length : result.data === null ? 0 : 1,
-      });
+      if ("partialReason" in result && result.partialReason !== undefined) {
+        meta.partial_reason = result.partialReason;
+      }
+      if ("daysCompleted" in result && result.daysCompleted !== undefined) {
+        meta.days_completed = result.daysCompleted;
+      }
       return { status: result.complete ? 200 : 206, response };
     } catch (error) {
       const errorAt = this.now();
@@ -970,8 +1050,68 @@ export class CollectorService {
         cache_status: mapped.code === "CACHE_MISS" ? "miss" : null,
       });
       void statusEntry;
+      meta.error_code = mapped.code;
+      meta.stage = mapped.stage;
       return { status: mapped.httpStatus, response };
     }
+  }
+
+  private logExecuteDone(
+    request: CollectorRequest,
+    response: CollectorResponse,
+    extra: {
+      status: number;
+      result: "ok" | "partial" | "error";
+      rows: number;
+      error_code?: string;
+      stage?: string;
+      partial_reason?: string;
+      days_completed?: number;
+      remaining_ms?: number;
+    },
+  ): void {
+    const level = extra.status >= 500 ? "error" : extra.status >= 400 || extra.status === 206 ? "warn" : "info";
+    this.log({
+      level,
+      event: "collector_request",
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      node: this.config.node,
+      provider: request.provider,
+      source_id: request.provider,
+      job: request.job,
+      status: extra.status,
+      result: extra.result,
+      execution: response.execution,
+      elapsed_ms: response.elapsed_ms,
+      calls: response.calls ?? null,
+      rows: extra.rows,
+      ...(extra.error_code === undefined ? {} : { error_code: extra.error_code }),
+      ...(extra.stage === undefined ? {} : { stage: extra.stage }),
+      ...(extra.partial_reason === undefined ? {} : { partial_reason: extra.partial_reason }),
+      ...(extra.days_completed === undefined ? {} : { days_completed: extra.days_completed }),
+      ...(extra.remaining_ms === undefined ? {} : { remaining_ms: extra.remaining_ms }),
+    });
+    this.log({
+      level: "debug",
+      event: "collector_request_phase",
+      phase: "execute_done",
+      request_id: request.request_id,
+      attempt_id: request.attempt_id,
+      provider: request.provider,
+      source_id: request.provider,
+      job: request.job,
+      status: extra.status,
+      execution: response.execution,
+      elapsed_ms: response.elapsed_ms,
+      calls: response.calls ?? 0,
+      rows: extra.rows,
+      ...(extra.error_code === undefined ? {} : { error_code: extra.error_code }),
+      ...(extra.stage === undefined ? {} : { stage: extra.stage }),
+      ...(extra.partial_reason === undefined ? {} : { partial_reason: extra.partial_reason }),
+      ...(extra.days_completed === undefined ? {} : { days_completed: extra.days_completed }),
+      ...(extra.remaining_ms === undefined ? {} : { remaining_ms: extra.remaining_ms }),
+    });
   }
 
   private markSuccess(statusKey: string, calls: number, elapsedMs: number): void {

@@ -182,10 +182,10 @@ describe("CollectorService", () => {
           status: 429,
           headers: { "content-type": "application/json", RateLimit: "30;r=0;t=10" },
         });
-        const originalClone = base.clone.bind(base);
-        (base as unknown as { clone: () => Response }).clone = () => {
+        const originalText = base.text.bind(base);
+        (base as unknown as { text: () => Promise<string> }).text = async () => {
           nowMs += 2_000;
-          return originalClone();
+          return originalText();
         };
         return base;
       }) as unknown as typeof fetch,
@@ -348,7 +348,7 @@ describe("CollectorService", () => {
       { fetchImpl },
     );
     const res = await service.handle("/internal/v1/fixtures", request({
-      budget_ms: 1000,
+      budget_ms: 2000,
       max_calls: 3,
       query: {
         league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" },
@@ -366,5 +366,97 @@ describe("CollectorService", () => {
       error: { code: "COLLECTOR_TIMEOUT", stage: "budget" },
     });
     expect(res.response.calls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("R6-02 剩余预算不足 1250ms 时首日零调用返回 504 none/0，后续日返回 206 partial", async () => {
+    let nowMs = Date.parse("2026-12-15T10:00:00.000Z");
+    const fetchImpl = vi.fn(async () => {
+      nowMs += 400;
+      return new Response(JSON.stringify({ matches: [fixture("2026-12-15")] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const logs: Array<Record<string, unknown>> = [];
+    const service = new CollectorService(loadCollectorConfig(env()), {
+      fetchImpl,
+      now: () => new Date(nowMs),
+      log: (entry) => logs.push(entry),
+    });
+
+    // 首日剩余 1000ms < 1250ms -> 零外呼 504
+    const firstDayShort = await service.handle("/internal/v1/fixtures", request({
+      budget_ms: 1000,
+      max_calls: 3,
+      query: { league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-16" },
+    }));
+    expect(firstDayShort.status).toBe(504);
+    expect(firstDayShort.response).toMatchObject({ ok: false, execution: "none", calls: 0 });
+    expect(fetchImpl).toHaveBeenCalledTimes(0);
+
+    // 预算 1500ms：第 1 日耗时 400ms 后剩余 1100ms < 1250ms -> 在发起第 2 日前收页返回 206 partial
+    const partialRes = await service.handle("/internal/v1/fixtures", request({
+      request_id: "d646dbc6-c225-4600-b971-df621312be7c",
+      attempt_id: "e8df65ee-d966-4a56-a897-60926c975925",
+      budget_ms: 1500,
+      max_calls: 3,
+      query: { league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-16" },
+    }));
+    expect(partialRes.status).toBe(206);
+    expect(partialRes.response).toMatchObject({ ok: true, complete: false, execution: "started", calls: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(logs.some((e) => e.event === "collector_request" && e.partial_reason === "budget_remaining_low")).toBe(true);
+    expect(logs.some((e) => e.event === "provider_http_attempt" && e.request_id === "d646dbc6-c225-4600-b971-df621312be7c" && e.job === "fixtures")).toBe(true);
+  });
+
+  it("16.8 emits exactly one collector_request per attempt_id for CURSOR_INVALID and pre-execute 422, and logs remaining_budget_ms + abort_source", async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal;
+      return await new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        }, { once: true });
+      });
+    }) as unknown as typeof fetch;
+
+    const service = new CollectorService(
+      { ...loadCollectorConfig(env()), upstreamTimeoutMs: 5000 },
+      { fetchImpl, log: (entry) => logs.push(entry) },
+    );
+
+    const pre422AttemptId = "11111111-1111-4111-8111-111111111111";
+    const pre422Res = await service.handle("/internal/v1/fixtures", request({
+      attempt_id: pre422AttemptId,
+      provider: "bsd",
+      key_ref: "bsd#1",
+    }));
+    expect(pre422Res.status).toBe(422);
+    expect(logs.filter((e) => e.event === "collector_request" && e.attempt_id === pre422AttemptId)).toHaveLength(1);
+    expect(logs.some((e) => e.event === "collector_request_phase" && e.attempt_id === pre422AttemptId)).toBe(false);
+
+    const badCursorAttemptId = "22222222-2222-4222-8222-222222222222";
+    const badCursorRes = await service.handle("/internal/v1/fixtures", request({
+      attempt_id: badCursorAttemptId,
+      cursor: "not-a-valid-cursor!!!",
+      query: { league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-16" },
+    }));
+    expect(badCursorRes.status).toBe(409);
+    expect(badCursorRes.response.error?.code).toBe("CURSOR_INVALID");
+    expect(logs.filter((e) => e.event === "collector_request" && e.attempt_id === badCursorAttemptId)).toHaveLength(1);
+
+    const abortAttemptId = "33333333-3333-4333-8333-333333333333";
+    const outerController = new AbortController();
+    setTimeout(() => outerController.abort(), 15);
+    await service.handle(
+      "/internal/v1/fixtures",
+      request({
+        attempt_id: abortAttemptId,
+        budget_ms: 5000,
+        max_calls: 2,
+        query: { league: { league_id: "premier_league", source_league_ref: "PL", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-15" },
+      }),
+      { signal: outerController.signal },
+    );
+    const httpAttempt = logs.find((e) => e.event === "provider_http_attempt" && e.attempt_id === abortAttemptId);
+    expect(httpAttempt?.abort_source).toBe("external_abort");
+    expect(typeof httpAttempt?.remaining_budget_ms).toBe("number");
   });
 });

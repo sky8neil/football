@@ -7,6 +7,10 @@ import {
   ProviderDataError,
   ProviderHttpError,
   ProviderError,
+  ProviderPartialProgressError,
+  isBatchExpiredError,
+  isPartialProgressError,
+  isStaleAttemptError,
 } from "../provider/http.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import { fixtureManifestTargetId, type CollectorLedger } from "../provider/collector-ledger.js";
@@ -53,6 +57,93 @@ export interface ProviderFixtureSyncLockOptions {
   dueIntervalMs?: number;
   /** RP08-2：续租/围栏参数；生产用默认值，测试注入时钟与校验窗口。 */
   renewal?: JobLockRenewalOptions;
+  /** 16.2：用于计算 finished_at 与退避起点的完成时钟；显式注入，不再使用 5 分钟启发式回退。 */
+  completionClock?: () => Date;
+  /** T2：实际调度触发规则（不硬编码 VPS 周期），返回不早于 earliest 的首个可派发时刻。 */
+  nextScheduledTriggerAt?: (earliest: Date) => Date;
+  /** T2：续传所需的最小执行窗口（毫秒）。 */
+  resumeMinWindowMs?: number;
+  /** T2：续传的安全余量（毫秒）。 */
+  resumeSafetyMarginMs?: number;
+}
+
+export interface BatchResumeDecisionInput {
+  now: Date;
+  backoffAt: Date;
+  explicitRetryAt?: Date | null;
+  quotaResetAt?: Date | null;
+  cooldownUntil?: Date | null;
+  pageExpiresAt: Date | null;
+  minExecutionWindowMs?: number;
+  safetyMarginMs?: number;
+  nextScheduledTriggerAt?: (earliest: Date) => Date;
+}
+
+export type BatchResumeDecision =
+  | {
+      decision: "RESUME";
+      reason: "ready";
+      nextEligibleAt: Date;
+      nextDispatchAt: Date;
+      keepOldBatch: true;
+    }
+  | {
+      decision: "DEFER";
+      reason: "waiting_eligibility";
+      nextEligibleAt: Date;
+      nextDispatchAt: Date;
+      keepOldBatch: true;
+    }
+  | {
+      decision: "RESTART";
+      reason: "resume_expired";
+      nextEligibleAt: Date;
+      nextDispatchAt: Date;
+      keepOldBatch: false;
+    };
+
+export function decideBatchResume(input: BatchResumeDecisionInput): BatchResumeDecision {
+  const candidates: number[] = [input.backoffAt.getTime()];
+  for (const dt of [input.explicitRetryAt, input.quotaResetAt, input.cooldownUntil]) {
+    if (dt instanceof Date && Number.isFinite(dt.getTime())) {
+      candidates.push(dt.getTime());
+    }
+  }
+  const earliestEligibleAt = new Date(Math.max(...candidates));
+  const firstDispatchAt = input.nextScheduledTriggerAt
+    ? input.nextScheduledTriggerAt(earliestEligibleAt)
+    : earliestEligibleAt;
+  const minWindow = Math.max(0, input.minExecutionWindowMs ?? 0);
+  const safetyMargin = Math.max(0, input.safetyMarginMs ?? 0);
+  if (
+    input.pageExpiresAt !== null
+    && Number.isFinite(input.pageExpiresAt.getTime())
+    && firstDispatchAt.getTime() + minWindow + safetyMargin >= input.pageExpiresAt.getTime()
+  ) {
+    return {
+      decision: "RESTART",
+      reason: "resume_expired",
+      nextEligibleAt: earliestEligibleAt,
+      nextDispatchAt: firstDispatchAt,
+      keepOldBatch: false,
+    };
+  }
+  if (firstDispatchAt.getTime() <= input.now.getTime()) {
+    return {
+      decision: "RESUME",
+      reason: "ready",
+      nextEligibleAt: earliestEligibleAt,
+      nextDispatchAt: firstDispatchAt,
+      keepOldBatch: true,
+    };
+  }
+  return {
+    decision: "DEFER",
+    reason: "waiting_eligibility",
+    nextEligibleAt: earliestEligibleAt,
+    nextDispatchAt: firstDispatchAt,
+    keepOldBatch: true,
+  };
 }
 
 export interface ProviderFixtureFailureDiagnostic {
@@ -66,6 +157,9 @@ export interface ProviderFixtureFailureDiagnostic {
   error_message: string;
   reason_codes: string[];
   match_id: string | null;
+  score_reason?: string | null;
+  raw_status?: string | null;
+  league_id?: string | null;
 }
 
 const MAX_FAILURE_DIAGNOSTICS = 100;
@@ -93,6 +187,9 @@ export type ProviderFixtureSyncJobOutcome =
       next_attempt_at: Date;
       retry_attempt: number;
       last_error_code: string | null;
+      defer_reason?: string | null;
+      http_failure_count?: number | null;
+      entity_failure_count?: number | null;
       items_read?: number;
       items_changed?: number;
       items_failed?: number;
@@ -179,9 +276,19 @@ function outcomeFailureDiagnostic(
   syncJobId: string,
   item: ProviderFixtureBatchItem,
   outcome: ProviderFixtureSyncOutcome,
+  leagueId?: string,
 ): ProviderFixtureFailureDiagnostic | null {
   if (!isFailed(outcome)) return null;
   const reasonCodes = failureReasonCodes(outcome);
+  const scoreReason = outcome.kind === "failed" && "score_reason" in outcome && typeof outcome.score_reason === "string"
+    ? safeDiagnosticText(outcome.score_reason, 40)
+    : null;
+  const rawStatus = outcome.kind === "failed" && "raw_status" in outcome && typeof outcome.raw_status === "string"
+    ? safeDiagnosticText(outcome.raw_status, 24)
+    : null;
+  const resolvedLeagueId = leagueId
+    ?? (typeof item.payload?.league_id === "string" && item.payload.league_id.length > 0 ? item.payload.league_id : undefined)
+    ?? (item.fixture?.league?.id !== undefined && String(item.fixture.league.id).length > 0 ? String(item.fixture.league.id) : undefined);
   return {
     ...diagnosticBase(syncJobId, item),
     outcome: outcome.kind,
@@ -190,6 +297,9 @@ function outcomeFailureDiagnostic(
     error_message: `fixture sync returned ${outcome.kind}`,
     reason_codes: reasonCodes,
     match_id: outcome.match_id,
+    ...(scoreReason === null ? {} : { score_reason: scoreReason }),
+    ...(rawStatus === null ? {} : { raw_status: rawStatus }),
+    ...(resolvedLeagueId === undefined ? {} : { league_id: resolvedLeagueId }),
   };
 }
 
@@ -219,31 +329,116 @@ function isFailed(
   return outcome.kind === "failed" || outcome.kind === "conflict";
 }
 
-function isRetryableLoaderError(error: unknown): boolean {
+interface LoaderErrorClassification {
+  retryable: boolean;
+  deferReason: string | null;
+  nonFailure: boolean;
+  retryAt: Date | null;
+  expiresAt: Date | null;
+}
+
+function classifyLoaderError(error: unknown): LoaderErrorClassification {
+  if (isPartialProgressError(error)) {
+    return {
+      retryable: true,
+      deferReason: "partial_progress",
+      nonFailure: true,
+      retryAt: Number.isFinite(error.retryAt.getTime()) ? error.retryAt : null,
+      expiresAt: Number.isFinite(error.expiresAt.getTime()) ? error.expiresAt : null,
+    };
+  }
+  if (isStaleAttemptError(error)) {
+    return {
+      retryable: true,
+      deferReason: "stale_attempt",
+      nonFailure: true,
+      retryAt: null,
+      expiresAt: null,
+    };
+  }
+  if (isBatchExpiredError(error)) {
+    return {
+      retryable: true,
+      deferReason: "batch_expired",
+      nonFailure: true,
+      retryAt: null,
+      expiresAt: null,
+    };
+  }
   if (error instanceof ProviderBudgetDeferredError) {
-    return true;
+    return {
+      retryable: true,
+      deferReason: "budget_wait",
+      nonFailure: true,
+      retryAt: error.retry_at instanceof Date && Number.isFinite(error.retry_at.getTime()) ? error.retry_at : null,
+      expiresAt: null,
+    };
   }
   if (
     error instanceof DomainError ||
     isQuotaExceededError(error) ||
     error instanceof ProviderDataError
   ) {
-    return false;
+    return { retryable: false, deferReason: null, nonFailure: false, retryAt: null, expiresAt: null };
   }
   if (error instanceof ProviderHttpError) {
-    return error.status === 408 || error.status >= 500;
+    const retryable = error.status === 408 || error.status >= 500;
+    const isVerifiedSourceCooldown =
+      retryable
+      && (error as { failureOrigin?: unknown }).failureOrigin === "source_cooldown"
+      && (error as { deferReason?: unknown }).deferReason === "source_cooldown";
+    const explicitRetry = (error as { retryAt?: unknown }).retryAt;
+    return {
+      retryable,
+      deferReason: isVerifiedSourceCooldown ? "source_cooldown" : null,
+      nonFailure: isVerifiedSourceCooldown,
+      retryAt: explicitRetry instanceof Date && Number.isFinite(explicitRetry.getTime()) ? explicitRetry : null,
+      expiresAt: null,
+    };
   }
   if (error instanceof ProviderError) {
-    return false;
+    return { retryable: false, deferReason: null, nonFailure: false, retryAt: null, expiresAt: null };
   }
-  return error instanceof Error;
+  return {
+    retryable: error instanceof Error,
+    deferReason: null,
+    nonFailure: false,
+    retryAt: null,
+    expiresAt: null,
+  };
 }
 
-function nextRetryAt(error: unknown, serverNow: Date, delayMs: number): Date {
-  const backoffAt = new Date(serverNow.getTime() + delayMs);
-  if (!(error instanceof ProviderBudgetDeferredError)) return backoffAt;
-  const resetAt = error.retry_at;
-  return resetAt.getTime() > backoffAt.getTime() ? resetAt : backoffAt;
+function nextRetryAt(
+  classification: LoaderErrorClassification,
+  completedAt: Date,
+  delayMs: number,
+  lockOptions?: ProviderFixtureSyncLockOptions,
+): { nextAttemptAt: Date; deferReason: string | null } {
+  const backoffAt = new Date(completedAt.getTime() + delayMs);
+  if (classification.deferReason === "partial_progress" && classification.expiresAt !== null) {
+    const decision = decideBatchResume({
+      now: completedAt,
+      backoffAt,
+      explicitRetryAt: classification.retryAt,
+      pageExpiresAt: classification.expiresAt,
+      ...(lockOptions?.resumeMinWindowMs !== undefined ? { minExecutionWindowMs: lockOptions.resumeMinWindowMs } : {}),
+      ...(lockOptions?.resumeSafetyMarginMs !== undefined ? { safetyMarginMs: lockOptions.resumeSafetyMarginMs } : {}),
+      ...(lockOptions?.nextScheduledTriggerAt !== undefined ? { nextScheduledTriggerAt: lockOptions.nextScheduledTriggerAt } : {}),
+    });
+    if (decision.decision === "RESTART") {
+      return {
+        nextAttemptAt: decision.nextEligibleAt,
+        deferReason: decision.reason,
+      };
+    }
+    return {
+      nextAttemptAt: decision.nextEligibleAt,
+      deferReason: classification.deferReason,
+    };
+  }
+  const explicit = classification.retryAt;
+  const candidate = explicit !== null && explicit.getTime() > backoffAt.getTime() ? explicit : backoffAt;
+  return { nextAttemptAt: candidate, deferReason: classification.deferReason };
 }
 
 /** R6-01：采集同步执行者租约 90 秒、每 30 秒续租，生产与重放共用。 */
@@ -403,22 +598,43 @@ export class ProviderFixtureSyncJobService {
     return true;
   }
 
-  /** RP07：跨轮累计重试序号。上一条 deferred 日志的 retry_attempt + 1；无则 0。本地额度拒绝等待不挤占上游失败重试额度。 */
-  private async priorRetryAttempt(
+  /** 16.1：读取上一条 deferred 日志的 HTTP 与实体连续失败计数，彼此独立并与非失败延期严格解耦。 */
+  private async priorFailureState(
     jobType: SyncJobType,
     excludeSyncJobId: string,
     leagueId?: string,
-    isBudgetDeferral = false,
-  ): Promise<number> {
+  ): Promise<{ httpFailureCount: number; entityFailureCount: number }> {
     const latest = await this.repo.syncLogs?.findLatestByJobType?.(jobType, {
       excludeSyncJobId,
       ...(leagueId === undefined ? {} : { leagueId }),
     });
-    if (!latest || latest.status !== SyncJobStatus.Deferred) return 0;
-    if (!isBudgetDeferral && latest.last_error_code === "PROVIDER_BUDGET_DENIED") {
-      return 0;
+    if (!latest || latest.status !== SyncJobStatus.Deferred) {
+      return { httpFailureCount: 0, entityFailureCount: 0 };
     }
-    return (latest.retry_attempt ?? 0) + 1;
+    const httpFailureCount =
+      typeof latest.http_failure_count === "number"
+      && Number.isFinite(latest.http_failure_count)
+      && latest.http_failure_count >= 0
+        ? Math.floor(latest.http_failure_count)
+        : (
+            latest.last_error_code === "PROVIDER_BUDGET_DENIED"
+            || latest.last_error_code === "PROVIDER_FIXTURE_FAILED"
+            || latest.defer_reason === "source_cooldown"
+            || latest.defer_reason === "partial_progress"
+            || latest.defer_reason === "budget_wait"
+            || latest.defer_reason === "resume_expired"
+          )
+          ? 0
+          : (latest.retry_attempt ?? 0) + 1;
+    const entityFailureCount =
+      typeof latest.entity_failure_count === "number"
+      && Number.isFinite(latest.entity_failure_count)
+      && latest.entity_failure_count >= 0
+        ? Math.floor(latest.entity_failure_count)
+        : latest.last_error_code === PROVIDER_FIXTURE_FAILED
+          ? (latest.retry_attempt ?? 0) + 1
+          : 0;
+    return { httpFailureCount, entityFailureCount };
   }
 
   async run(
@@ -488,6 +704,13 @@ export class ProviderFixtureSyncJobService {
       ?? Math.min(COLLECTOR_SYNC_RENEW_INTERVAL_MS, Math.max(1, Math.floor(leaseMs / 2)));
     const leaseNow = this.lockOptions.renewal?.now ?? (() => Math.max(Date.now(), serverNow.getTime()));
     const leaseGeneration = `${ownerId}:${serverNow.getTime()}:${newUuid().slice(0, 8)}`;
+    const resolveCompletedAt = (): Date => new Date(
+      this.lockOptions.renewal?.now !== undefined
+        ? Math.max(serverNow.getTime(), this.lockOptions.renewal.now())
+        : this.lockOptions.completionClock !== undefined
+          ? Math.max(serverNow.getTime(), this.lockOptions.completionClock().getTime())
+          : serverNow.getTime(),
+    );
     const lockRenewal = startJobLockRenewal(this.repo, lockKey, ownerId, {
       ...this.lockOptions.renewal,
       leaseMs,
@@ -533,6 +756,96 @@ export class ProviderFixtureSyncJobService {
           }
         };
 
+        const handleLoaderDeferral = async (error: unknown, afterBatchApply: boolean) => {
+          const classification = classifyLoaderError(error);
+          if (!classification.retryable) throw error;
+          const prior = await this.priorFailureState(
+            jobType,
+            runningLog.sync_job_id,
+            leagueId,
+          );
+          let retryAttempt: number;
+          let nextHttpFailureCount: number;
+          const nextEntityFailureCount = prior.entityFailureCount;
+          let delayMs: number;
+          if (classification.nonFailure) {
+            // 非失败延期不消耗真实 HTTP/实体失败计数；source_cooldown/partial_progress 不复用 30m HTTP 延迟
+            retryAttempt = prior.httpFailureCount;
+            nextHttpFailureCount = prior.httpFailureCount;
+            const budgetDelayMinutes = classification.deferReason === "budget_wait" ? nextRetryDelayMinutes(prior.httpFailureCount) : null;
+            delayMs = budgetDelayMinutes === null
+              ? 60_000
+              : applyJitter(budgetDelayMinutes * 60_000, SYNC_RETRY_V1.jitterPercent, this.random);
+          } else {
+            retryAttempt = prior.httpFailureCount;
+            const delayMinutes = nextRetryDelayMinutes(retryAttempt);
+            if (delayMinutes === null) {
+              throw new DomainError(
+                "PROVIDER_RETRY_EXHAUSTED",
+                `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
+              );
+            }
+            nextHttpFailureCount = prior.httpFailureCount + 1;
+            delayMs = applyJitter(
+              delayMinutes * 60_000,
+              SYNC_RETRY_V1.jitterPercent,
+              this.random,
+            );
+          }
+          if (afterBatchApply) {
+            await lockRenewal.assertHeld();
+            await flushCollectorContextResults(collectorCtx, acceptedTargets, serverNow, () => lockRenewal.assertHeld());
+          }
+          const completedAt = resolveCompletedAt();
+          const { nextAttemptAt, deferReason } = nextRetryAt(classification, completedAt, delayMs, this.lockOptions);
+          if (deferReason === "resume_expired" && isPartialProgressError(error)) {
+            const ledger = installedCollectedResultLedger();
+            if (ledger !== null && typeof ledger.expireBatchForRestart === "function") {
+              await ledger.expireBatchForRestart(error.batchId, completedAt).catch((expireErr) => {
+                console.warn(JSON.stringify({
+                  event: "collector_batch_restart_isolation_failed",
+                  batch_id: error.batchId,
+                  message: expireErr instanceof Error ? expireErr.message : String(expireErr),
+                }));
+              });
+            }
+          }
+          const partialFailureOutput = failureDiagnostics.length > 0 ? {
+            failure_diagnostics: failureDiagnostics,
+            failure_diagnostics_omitted: failureDiagnosticsOmitted,
+          } : {};
+          await lockRenewal.assertHeld();
+          await syncLogs.update({
+            ...runningLog,
+            status: SyncJobStatus.Deferred,
+            attempt_count: attemptCount,
+            finished_at: completedAt,
+            items_read: itemsRead,
+            items_changed: changed,
+            items_failed: failed,
+            retry_attempt: retryAttempt,
+            http_failure_count: nextHttpFailureCount,
+            entity_failure_count: nextEntityFailureCount,
+            defer_reason: deferReason,
+            next_attempt_at: nextAttemptAt,
+            last_error_code: errorCode(error),
+            last_error_message: errorMessage(error),
+            ...partialFailureOutput,
+          });
+          return {
+            kind: "deferred" as const,
+            job_type: jobType,
+            next_attempt_at: nextAttemptAt,
+            retry_attempt: retryAttempt,
+            http_failure_count: nextHttpFailureCount,
+            entity_failure_count: nextEntityFailureCount,
+            defer_reason: deferReason,
+            last_error_code: errorCode(error),
+            ...(afterBatchApply ? { items_read: itemsRead, items_changed: changed, items_failed: failed } : {}),
+            ...partialFailureOutput,
+          };
+        };
+
         const earlyOutcome = await runWithCollectorContext(collectorCtx, async () => {
           let iterator: AsyncIterator<readonly ProviderFixtureBatchItem[]>;
           let batch: IteratorResult<readonly ProviderFixtureBatchItem[]>;
@@ -544,50 +857,7 @@ export class ProviderFixtureSyncJobService {
               batch = await iterator.next();
               break;
             } catch (error) {
-              if (!isRetryableLoaderError(error)) throw error;
-              const isBudgetDeferral = error instanceof ProviderBudgetDeferredError;
-              const retryAttempt = await this.priorRetryAttempt(
-                jobType,
-                runningLog.sync_job_id,
-                leagueId,
-                isBudgetDeferral,
-              );
-              const delayMinutes = nextRetryDelayMinutes(retryAttempt);
-              if (delayMinutes === null) {
-                // 本地额度拒绝不是业务失败：重试序号虽已耗尽，仍按额度重置时间写 deferred。
-                if (!isBudgetDeferral) {
-                  throw new DomainError(
-                    "PROVIDER_RETRY_EXHAUSTED",
-                    `Provider 同步连续失败 ${attemptCount} 次（重试序号 ${retryAttempt}），已停止自动重试`,
-                  );
-                }
-              }
-              const delayMs = delayMinutes === null
-                ? 60_000
-                : applyJitter(
-                    delayMinutes * 60_000,
-                    SYNC_RETRY_V1.jitterPercent,
-                    this.random,
-                  );
-              const nextAttemptAt = nextRetryAt(error, serverNow, delayMs);
-              await lockRenewal.assertHeld();
-              await syncLogs.update({
-                ...runningLog,
-                status: SyncJobStatus.Deferred,
-                attempt_count: attemptCount,
-                finished_at: serverNow,
-                retry_attempt: retryAttempt,
-                next_attempt_at: nextAttemptAt,
-                last_error_code: errorCode(error),
-                last_error_message: errorMessage(error),
-              });
-              return {
-                kind: "deferred" as const,
-                job_type: jobType,
-                next_attempt_at: nextAttemptAt,
-                retry_attempt: retryAttempt,
-                last_error_code: errorCode(error),
-              };
+              return handleLoaderDeferral(error, false);
             }
           }
 
@@ -606,7 +876,7 @@ export class ProviderFixtureSyncJobService {
                 onOutcome: (item, outcome) => {
                   tally(outcome);
                   if (isFailed(outcome)) {
-                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome);
+                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome, leagueId);
                     if (diagnostic !== null) recordFailure(diagnostic);
                   }
                 },
@@ -627,7 +897,7 @@ export class ProviderFixtureSyncJobService {
                       : await this.fixtureSync.applyFixture(item.fixture, item.payload, serverNow, item.seasonId);
                   tally(outcome);
                   if (isFailed(outcome)) {
-                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome);
+                    const diagnostic = outcomeFailureDiagnostic(runningLog.sync_job_id, item, outcome, leagueId);
                     if (diagnostic !== null) recordFailure(diagnostic);
                   }
                 } catch (error) {
@@ -638,7 +908,11 @@ export class ProviderFixtureSyncJobService {
               }
             }
             await lockRenewal.assertHeld();
-            batch = await iterator.next();
+            try {
+              batch = await iterator.next();
+            } catch (error) {
+              return handleLoaderDeferral(error, true);
+            }
           }
 
           await lockRenewal.assertHeld();
@@ -659,22 +933,26 @@ export class ProviderFixtureSyncJobService {
             (jobType === SyncJobType.FullScheduleVerify ||
               (leagueId === undefined &&
                 (jobType === SyncJobType.LiveMatch || jobType === SyncJobType.PostFinishVerify)));
-          const retryAttempt = await this.priorRetryAttempt(
+          const prior = await this.priorFailureState(
             jobType,
             runningLog.sync_job_id,
             leagueId,
           );
+          const retryAttempt = prior.entityFailureCount;
           const delayMinutes = suppressEntityOnlyBackoff ? null : nextRetryDelayMinutes(retryAttempt);
           const failureMessage = `provider fixture sync failed for ${failed}/${itemsRead} item(s)`;
+          const completedAt = resolveCompletedAt();
           if (delayMinutes === null) {
             await syncLogs.update({
               ...runningLog,
               status: SyncJobStatus.Failed,
               attempt_count: attemptCount,
-              finished_at: serverNow,
+              finished_at: completedAt,
               items_read: itemsRead,
               items_changed: changed,
               items_failed: failed,
+              http_failure_count: 0,
+              entity_failure_count: retryAttempt,
               last_error_code: PROVIDER_FIXTURE_FAILED,
               last_error_message: failureMessage,
               ...failureOutput,
@@ -693,16 +971,18 @@ export class ProviderFixtureSyncJobService {
             SYNC_RETRY_V1.jitterPercent,
             this.random,
           );
-          const nextAttemptAt = new Date(serverNow.getTime() + delayMs);
+          const nextAttemptAt = new Date(completedAt.getTime() + delayMs);
           await syncLogs.update({
             ...runningLog,
             status: SyncJobStatus.Deferred,
             attempt_count: attemptCount,
-            finished_at: serverNow,
+            finished_at: completedAt,
             items_read: itemsRead,
             items_changed: changed,
             items_failed: failed,
             retry_attempt: retryAttempt,
+            http_failure_count: 0,
+            entity_failure_count: retryAttempt + 1,
             next_attempt_at: nextAttemptAt,
             last_error_code: PROVIDER_FIXTURE_FAILED,
             last_error_message: failureMessage,
@@ -713,6 +993,8 @@ export class ProviderFixtureSyncJobService {
             job_type: jobType,
             next_attempt_at: nextAttemptAt,
             retry_attempt: retryAttempt,
+            http_failure_count: 0,
+            entity_failure_count: retryAttempt + 1,
             last_error_code: PROVIDER_FIXTURE_FAILED,
             items_read: itemsRead,
             items_changed: changed,
@@ -720,11 +1002,12 @@ export class ProviderFixtureSyncJobService {
             ...failureOutput,
           };
         }
+        const completedAt = resolveCompletedAt();
         await syncLogs.update({
           ...runningLog,
           status: SyncJobStatus.Success,
           attempt_count: attemptCount,
-          finished_at: serverNow,
+          finished_at: completedAt,
           items_read: itemsRead,
           items_changed: changed,
           items_failed: failed,
@@ -741,11 +1024,12 @@ export class ProviderFixtureSyncJobService {
       } catch (error) {
         const stillHeld = await lockRenewal.assertHeld().then(() => true, () => false);
         if (stillHeld) {
+          const completedAt = resolveCompletedAt();
           await syncLogs.update({
             ...runningLog,
             status: SyncJobStatus.Failed,
             attempt_count: attemptCount,
-            finished_at: serverNow,
+            finished_at: completedAt,
             items_failed: 1,
             last_error_code: errorCode(error),
             last_error_message: errorMessage(error),

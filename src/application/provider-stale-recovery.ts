@@ -434,7 +434,7 @@ export class ProviderStaleRecoveryService {
     > = new InMemorySchedulerStateStore(),
     actualStartOps?: ActualStartOps,
   ) {
-    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps), retryOptions, lockOptions);
+    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps, lockOptions.completionClock), retryOptions, lockOptions);
     this.schedulerState = schedulerState;
   }
 

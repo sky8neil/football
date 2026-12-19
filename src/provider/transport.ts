@@ -234,9 +234,9 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     let attempt = 0;
     for (;;) {
       try {
-        return await this.getJsonResponseOnce(path, query, extraHeaders);
+        return await this.getJsonResponseOnce(path, query, extraHeaders, options.signal);
       } catch (error) {
-        if (!isTransientTransportError(error) || attempt >= maxRetries) throw error;
+        if (options.signal?.aborted || !isTransientTransportError(error) || attempt >= maxRetries) throw error;
         attempt += 1;
         this.onRetry?.({
           attempt,
@@ -253,67 +253,152 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     path: string,
     query: Record<string, string>,
     extraHeaders: Record<string, string>,
+    externalSignal?: AbortSignal,
   ): Promise<{ data: unknown; status: number; headers: Headers }> {
     const url = buildRequestUrl(this.baseUrl, path, query);
-    const response = await this.fetchResponse(url, extraHeaders);
-    // MR-01：收到响应头即固定接收时刻，后续读取响应体的耗时不得重复计入相对重置时间。
-    const receivedAt = this.now();
-    const status = response.status;
-    const metadata = responseMetadata(response);
-    this.onResponse?.(metadata);
-
-    if (status === 304) return { data: null, status, headers: response.headers };
-
-    if (status === 429) {
-      const details = await readQuotaDetails(response, receivedAt);
-      const explicitResetAt = this.sourceId === "bsd"
-        ? (parseProviderQuotaHeaders("bsd", metadata, receivedAt).reset_at ?? details.reset_at)
-        : readQuotaResetAt(response, details.reset_at, receivedAt);
-      const resetAt = resolveBsdTasterExhaustedResetAt(this.sourceId, details.code, explicitResetAt, receivedAt);
-      throw new ProviderQuotaExceededError(resetAt, details.code);
-    }
-    if (status < 200 || status >= 300) {
-      throw new ProviderHttpError(status, httpErrorMessage(status, response.statusText), await readProviderErrorCode(response));
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = await response.json();
-    } catch {
-      throw new ProviderDataError("provider response is not valid JSON");
-    }
-    if (!isJsonObject(parsed)) {
-      throw new ProviderDataError("provider response is not a JSON object");
-    }
-    return { data: parsed, status, headers: response.headers };
-  }
-
-  private async fetchResponse(url: string, extraHeaders: Record<string, string>): Promise<Response> {
     const controller = new AbortController();
+    let timedOut = false;
+    let externallyAborted = false;
+    const deadlineAtMs = Number.isFinite(this.timeoutMs) ? Date.now() + Math.max(0, this.timeoutMs) : Infinity;
+    const onExternalAbort = () => {
+      if (controller.signal.aborted) return;
+      externallyAborted = true;
+      controller.abort(externalSignal?.reason ?? new DOMException("The operation was aborted", "AbortError"));
+    };
+    if (externalSignal !== undefined) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => {
-      controller.abort();
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      controller.abort(new DOMException("The operation timed out", "AbortError"));
     }, this.timeoutMs);
     if (typeof timer.unref === "function") {
       timer.unref();
     }
 
+    const abortErrorFromSignal = (): Error => {
+      const reason = controller.signal.reason;
+      if (reason instanceof Error && isAbortOrTimeout(reason)) return reason;
+      return new DOMException(timedOut ? "The operation timed out" : "The operation was aborted", "AbortError");
+    };
+    const ensureNotAborted = (): void => {
+      if (!controller.signal.aborted && !externallyAborted && !timedOut && Date.now() >= deadlineAtMs && this.timeoutMs > 0) {
+        timedOut = true;
+        controller.abort(new DOMException("The operation timed out", "AbortError"));
+      }
+      if (controller.signal.aborted || externallyAborted || timedOut) {
+        throw wrapTransportFailure(abortErrorFromSignal());
+      }
+    };
+
+    let response: Response | undefined;
+    let bodyReadHandled = false;
     try {
-      return await this.fetchImpl(url, {
-        method: "GET",
-        headers: {
-          ...this.defaultHeaders,
-          ...extraHeaders,
-          [this.authHeaderName]: this.authScheme === "token"
-            ? `Token ${this.apiKey}`
-            : this.authScheme === "bearer" ? `Bearer ${this.apiKey}` : this.apiKey,
-          Accept: "application/json",
-        },
-        signal: controller.signal,
-      });
-    } catch (err) {
-      throw wrapTransportFailure(err);
+      ensureNotAborted();
+      try {
+        response = await this.fetchImpl(url, {
+          method: "GET",
+          headers: {
+            ...this.defaultHeaders,
+            ...extraHeaders,
+            [this.authHeaderName]: this.authScheme === "token"
+              ? `Token ${this.apiKey}`
+              : this.authScheme === "bearer" ? `Bearer ${this.apiKey}` : this.apiKey,
+            Accept: "application/json",
+          },
+          signal: controller.signal,
+        });
+      } catch (err) {
+        throw wrapTransportFailure(err);
+      }
+
+      // MR-01：收到响应头即固定接收时刻，后续读取响应体的耗时不得重复计入相对重置时间。
+      const receivedAt = this.now();
+      const status = response.status;
+      const metadata = responseMetadata(response);
+      this.onResponse?.(metadata);
+
+      if (status === 304) {
+        ensureNotAborted();
+        void response.body?.cancel().catch(() => {});
+        return { data: null, status, headers: response.headers };
+      }
+
+      if (status === 429) {
+        let bodyText = "";
+        bodyReadHandled = true;
+        try {
+          bodyText = await readResponseTextWithAbort(response, controller.signal);
+        } catch (err) {
+          if (controller.signal.aborted || isAbortOrTimeoutError(err)) {
+            throw wrapTransportFailure(controller.signal.aborted ? abortErrorFromSignal() : err);
+          }
+          bodyText = "";
+        }
+        ensureNotAborted();
+        const details = parseQuotaDetailsFromText(bodyText, receivedAt);
+        const explicitResetAt = this.sourceId === "bsd"
+          ? (parseProviderQuotaHeaders("bsd", metadata, receivedAt).reset_at ?? details.reset_at)
+          : readQuotaResetAt(response, details.reset_at, receivedAt);
+        const resetAt = resolveBsdTasterExhaustedResetAt(this.sourceId, details.code, explicitResetAt, receivedAt);
+        throw new ProviderQuotaExceededError(resetAt, details.code);
+      }
+      if (status < 200 || status >= 300) {
+        let bodyText = "";
+        bodyReadHandled = true;
+        try {
+          bodyText = await readResponseTextWithAbort(response, controller.signal);
+        } catch (err) {
+          if (controller.signal.aborted || isAbortOrTimeoutError(err)) {
+            throw wrapTransportFailure(controller.signal.aborted ? abortErrorFromSignal() : err);
+          }
+          bodyText = "";
+        }
+        ensureNotAborted();
+        throw new ProviderHttpError(
+          status,
+          httpErrorMessage(status, response.statusText),
+          extractProviderErrorCodeFromText(status, response.headers, bodyText),
+        );
+      }
+
+      let bodyText: string;
+      bodyReadHandled = true;
+      try {
+        bodyText = await readResponseTextWithAbort(response, controller.signal);
+      } catch (err) {
+        if (controller.signal.aborted || isAbortOrTimeoutError(err)) {
+          throw wrapTransportFailure(controller.signal.aborted ? abortErrorFromSignal() : err);
+        }
+        throw new ProviderDataError("provider response is not valid JSON");
+      }
+      ensureNotAborted();
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        // 中止/超时优先于无效 JSON 映射
+        ensureNotAborted();
+        throw new ProviderDataError("provider response is not valid JSON");
+      }
+      ensureNotAborted();
+      if (!isJsonObject(parsed)) {
+        throw new ProviderDataError("provider response is not a JSON object");
+      }
+      ensureNotAborted();
+      return { data: parsed, status, headers: response.headers };
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if ((controller.signal.aborted || externallyAborted || timedOut) && response !== undefined && !bodyReadHandled) {
+        void response.body?.cancel().catch(() => {});
+      }
     }
   }
 }
@@ -350,9 +435,119 @@ function responseMetadata(response: Response): ProviderResponseMetadata {
   };
 }
 
-async function readQuotaDetails(response: Response, receivedAt: Date): Promise<{ code: string | null; reset_at: Date | null }> {
+async function readResponseTextWithAbort(response: Response, signal: AbortSignal): Promise<string> {
+  const makeAbortError = (): Error => {
+    const reason = signal.reason;
+    return reason instanceof Error && isAbortOrTimeout(reason)
+      ? reason
+      : new DOMException("The operation was aborted", "AbortError");
+  };
+
+  if (response.body !== null && !Object.prototype.hasOwnProperty.call(response, "text")) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const chunks: string[] = [];
+    let cancelPromise: Promise<void> | null = null;
+    const cancelOnce = (): void => {
+      if (cancelPromise === null) {
+        cancelPromise = reader.cancel().catch(() => {});
+      }
+    };
+    const releaseReaderLock = (): void => {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+    };
+    if (signal.aborted) {
+      cancelOnce();
+      releaseReaderLock();
+      throw makeAbortError();
+    }
+    let aborted = false;
+    let rejectAbort!: (err: Error) => void;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      rejectAbort = reject;
+    });
+    abortPromise.catch(() => {});
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      cancelOnce();
+      rejectAbort(makeAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      for (;;) {
+        const readPromise = reader.read();
+        readPromise.catch(() => {});
+        const result = await Promise.race([readPromise, abortPromise]);
+        if (aborted || signal.aborted) {
+          cancelOnce();
+          throw makeAbortError();
+        }
+        if (result.done) break;
+        if (result.value !== undefined) {
+          chunks.push(decoder.decode(result.value, { stream: true }));
+        }
+      }
+      chunks.push(decoder.decode());
+      if (aborted || signal.aborted) {
+        cancelOnce();
+        throw makeAbortError();
+      }
+      return chunks.join("");
+    } catch (err) {
+      if (aborted || signal.aborted) {
+        cancelOnce();
+        throw makeAbortError();
+      }
+      throw err;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      releaseReaderLock();
+    }
+  }
+
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw makeAbortError();
+  }
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void response.body?.cancel().catch(() => {});
+      reject(makeAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    response.text().then(
+      (text) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(text);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  return err instanceof Error && isAbortOrTimeout(err);
+}
+
+function parseQuotaDetailsFromText(bodyText: string, receivedAt: Date): { code: string | null; reset_at: Date | null } {
+  if (bodyText.length === 0) return { code: null, reset_at: null };
   try {
-    const body: unknown = await response.clone().json();
+    const body: unknown = JSON.parse(bodyText);
     if (typeof body !== "object" || body === null || Array.isArray(body)) return { code: null, reset_at: null };
     const record = body as Record<string, unknown>;
     const rawCode = record.code ?? record.errorCode;
@@ -368,30 +563,27 @@ async function readQuotaDetails(response: Response, receivedAt: Date): Promise<{
   }
 }
 
-async function readProviderErrorCode(response: Response): Promise<string | null> {
-  try {
-    const body: unknown = await response.clone().json();
-    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
-      const record = body as Record<string, unknown>;
-      const value = record.errorCode ?? record.code ?? record.error;
-      if (typeof value === "string" || typeof value === "number") {
-        const text = String(value);
-        return /1010/.test(text) ? "1010" : text.slice(0, 40);
+function extractProviderErrorCodeFromText(status: number, headers: Headers, bodyText: string): string | null {
+  if (bodyText.length > 0) {
+    try {
+      const body: unknown = JSON.parse(bodyText);
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        const record = body as Record<string, unknown>;
+        const value = record.errorCode ?? record.code ?? record.error;
+        if (typeof value === "string" || typeof value === "number") {
+          const text = String(value);
+          return /1010/.test(text) ? "1010" : text.slice(0, 40);
+        }
       }
+    } catch {
+      // Some edge services return their diagnostic code as plain text.
     }
-  } catch {
-    // Some edge services return their diagnostic code as plain text.
-  }
-  try {
-    const bodyText = await response.clone().text();
     if (/1010/.test(bodyText)) return "1010";
-    if (response.status === 403 && isWafBlocked403(response.headers, bodyText)) {
-      return "waf_403";
-    }
-    return null;
-  } catch {
-    return response.status === 403 && isWafBlocked403(response.headers, "") ? "waf_403" : null;
   }
+  if (status === 403 && isWafBlocked403(headers, bodyText)) {
+    return "waf_403";
+  }
+  return null;
 }
 
 function isWafBlocked403(headers: Headers, bodyText: string): boolean {

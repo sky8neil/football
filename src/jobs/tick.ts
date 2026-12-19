@@ -1,8 +1,15 @@
 import { CloudBaseAppRepository } from "../infrastructure/cloudbase-app-repository.js";
+import { cloudBaseCollectionName, type CloudBaseDb } from "../infrastructure/cloudbase-db.js";
 import { createCountingDb, type DbOpCounter } from "../infrastructure/db-op-counter.js";
 import { loadGatewayRuntimeConfig, type GatewayRuntimeConfig } from "../gateway/config.js";
 import { buildTimerSummary } from "../cloud-function/timer-summary.js";
-import { createApplicationRuntime, type ApplicationRuntime } from "../runtime/application-runtime.js";
+import {
+  createApplicationRuntime,
+  nextVpsPeriodicTriggerAt,
+  VPS_RESUME_MIN_WINDOW_MS,
+  VPS_RESUME_SAFETY_MARGIN_MS,
+  type ApplicationRuntime,
+} from "../runtime/application-runtime.js";
 import {
   planScheduledJobs,
   providerScheduleSummary,
@@ -35,6 +42,410 @@ import {
 } from "../shared/main-logging.js";
 import { isMainModule, writeSafeStartupFailure } from "../shared/service-logging.js";
 
+export interface GroupAlertEventRecord {
+  event_id: string;
+  kind: "open" | "recovered";
+  payload: Record<string, unknown>;
+}
+
+export interface PersistedGroupAlertEntry {
+  last_invocation_id: string | null;
+  last_round_seq: number;
+  consecutive_all_deferred: number;
+  unrecovered_tasks: string[];
+  alert_open: boolean;
+  last_completed_at: string | null;
+  pending_events?: GroupAlertEventRecord[];
+}
+
+export type PersistedGroupAlertState = Record<string, PersistedGroupAlertEntry>;
+
+export interface GroupAlertStore {
+  load(): Promise<PersistedGroupAlertState>;
+  save(state: PersistedGroupAlertState): Promise<void>;
+  /** Atomically reads latest state, computes next state via updater, and commits (FOR UPDATE / transaction). */
+  mutate?(updater: (prev: PersistedGroupAlertState) => PersistedGroupAlertState): Promise<PersistedGroupAlertState>;
+  /** Atomically removes ONLY the specified delivered event IDs from pending_events without overwriting concurrent updates. */
+  acknowledgeEvents?(eventIdsByGroup: ReadonlyMap<string, ReadonlySet<string>>): Promise<void>;
+}
+
+const SCHEDULER_GROUP_ALERTS_STATE_ID = "scheduler_group_alerts";
+const GROUP_ALERT_MUTATE_MAX_RETRIES = 5;
+
+function parsePersistedGroupAlertState(row: Record<string, unknown> | null): PersistedGroupAlertState {
+  if (row === null || typeof row.groups !== "object" || row.groups === null || Array.isArray(row.groups)) {
+    return {};
+  }
+  const out: PersistedGroupAlertState = {};
+  for (const [key, value] of Object.entries(row.groups as Record<string, unknown>)) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+    const rec = value as Record<string, unknown>;
+    const pendingEvents = Array.isArray(rec.pending_events)
+      ? rec.pending_events.flatMap((ev): GroupAlertEventRecord[] => {
+          if (typeof ev !== "object" || ev === null || Array.isArray(ev)) return [];
+          const r = ev as Record<string, unknown>;
+          if (
+            typeof r.event_id === "string" &&
+            (r.kind === "open" || r.kind === "recovered") &&
+            typeof r.payload === "object" && r.payload !== null && !Array.isArray(r.payload)
+          ) {
+            return [{
+              event_id: r.event_id,
+              kind: r.kind,
+              payload: r.payload as Record<string, unknown>,
+            }];
+          }
+          return [];
+        })
+      : undefined;
+    out[key] = {
+      last_invocation_id: typeof rec.last_invocation_id === "string" ? rec.last_invocation_id : null,
+      last_round_seq: typeof rec.last_round_seq === "number" && Number.isFinite(rec.last_round_seq)
+        ? rec.last_round_seq
+        : 0,
+      consecutive_all_deferred: typeof rec.consecutive_all_deferred === "number" && Number.isFinite(rec.consecutive_all_deferred)
+        ? Math.max(0, Math.floor(rec.consecutive_all_deferred))
+        : 0,
+      unrecovered_tasks: Array.isArray(rec.unrecovered_tasks)
+        ? rec.unrecovered_tasks.filter((t): t is string => typeof t === "string")
+        : [],
+      alert_open: typeof rec.alert_open === "boolean" ? rec.alert_open : false,
+      last_completed_at: typeof rec.last_completed_at === "string" ? rec.last_completed_at : null,
+      ...(pendingEvents !== undefined && pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+    };
+  }
+  return out;
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "23505" || code === "E11000" || code === "DOCUMENT_EXISTS") return true;
+  const message = error instanceof Error ? error.message : "";
+  return /duplicate key|already exists|unique constraint/i.test(message);
+}
+
+type GroupAlertDb = Pick<CloudBaseDb, "get" | "add" | "update"> & {
+  getForUpdate?: (collection: string, id: string) => Promise<Record<string, unknown> | null>;
+  transaction?: <T>(work: (tx: GroupAlertDb) => Promise<T>) => Promise<T>;
+};
+
+export function createSchedulerStateGroupAlertStore(
+  db: GroupAlertDb,
+  namespace: string,
+): GroupAlertStore {
+  const collection = cloudBaseCollectionName(namespace, "scheduler_state");
+  const readRow = async (target: GroupAlertDb): Promise<Record<string, unknown> | null> => {
+    if (typeof target.getForUpdate === "function") {
+      return await target.getForUpdate(collection, SCHEDULER_GROUP_ALERTS_STATE_ID);
+    }
+    return await target.get(collection, SCHEDULER_GROUP_ALERTS_STATE_ID);
+  };
+  const writeRow = async (
+    target: GroupAlertDb,
+    existing: Record<string, unknown> | null,
+    state: PersistedGroupAlertState,
+  ): Promise<void> => {
+    const document = {
+      _id: SCHEDULER_GROUP_ALERTS_STATE_ID,
+      groups: state,
+      version: (typeof existing?.version === "number" && Number.isFinite(existing.version) ? existing.version : 0) + 1,
+      updated_at: new Date(),
+    };
+    if (existing !== null) {
+      await target.update(collection, SCHEDULER_GROUP_ALERTS_STATE_ID, document);
+    } else {
+      await target.add(collection, SCHEDULER_GROUP_ALERTS_STATE_ID, document);
+    }
+  };
+  const mutateInternal = async (
+    updater: (prev: PersistedGroupAlertState) => PersistedGroupAlertState,
+  ): Promise<PersistedGroupAlertState> => {
+    for (let attempt = 0; attempt < GROUP_ALERT_MUTATE_MAX_RETRIES; attempt += 1) {
+      try {
+        if (typeof db.transaction === "function") {
+          return await db.transaction(async (tx) => {
+            const existing = await readRow(tx);
+            const prev = parsePersistedGroupAlertState(existing);
+            const next = updater(prev);
+            if (next !== prev) {
+              await writeRow(tx, existing, next);
+            }
+            return next;
+          });
+        }
+        const existing = await db.get(collection, SCHEDULER_GROUP_ALERTS_STATE_ID);
+        const prev = parsePersistedGroupAlertState(existing);
+        const next = updater(prev);
+        if (next !== prev) {
+          await writeRow(db, existing, next);
+        }
+        return next;
+      } catch (error) {
+        if (attempt + 1 < GROUP_ALERT_MUTATE_MAX_RETRIES && isDuplicateKeyError(error)) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error("scheduler group alerts mutate exceeded retry limit");
+  };
+  return {
+    async load(): Promise<PersistedGroupAlertState> {
+      const row = await db.get(collection, SCHEDULER_GROUP_ALERTS_STATE_ID);
+      return parsePersistedGroupAlertState(row);
+    },
+    async save(state: PersistedGroupAlertState): Promise<void> {
+      const existing = await db.get(collection, SCHEDULER_GROUP_ALERTS_STATE_ID);
+      await writeRow(db, existing, state);
+    },
+    async mutate(updater: (prev: PersistedGroupAlertState) => PersistedGroupAlertState): Promise<PersistedGroupAlertState> {
+      return mutateInternal(updater);
+    },
+    async acknowledgeEvents(eventIdsByGroup: ReadonlyMap<string, ReadonlySet<string>>): Promise<void> {
+      if (eventIdsByGroup.size === 0) return;
+      await mutateInternal((prev) => {
+        let modified = false;
+        const next: PersistedGroupAlertState = {};
+        for (const [groupKey, entry] of Object.entries(prev)) {
+          const ackSet = eventIdsByGroup.get(groupKey);
+          const pending = entry.pending_events ?? [];
+          if (ackSet === undefined || ackSet.size === 0 || pending.length === 0) {
+            next[groupKey] = entry;
+            continue;
+          }
+          const remaining = pending.filter((ev) => !ackSet.has(ev.event_id));
+          if (remaining.length === pending.length) {
+            next[groupKey] = entry;
+            continue;
+          }
+          modified = true;
+          const { pending_events: _old, ...rest } = entry;
+          next[groupKey] = remaining.length > 0 ? { ...rest, pending_events: remaining } : rest;
+        }
+        return modified ? next : prev;
+      });
+    },
+  };
+}
+
+export interface GroupAlertEvaluationResult {
+  nextState: PersistedGroupAlertState;
+  changed: boolean;
+  alerts: Array<{
+    event_id: string;
+    group: string;
+    invocation_id: string | null;
+    round_seq: number;
+    consecutive_all_deferred: number;
+    unrecovered_tasks: string[];
+    deferred_count: number;
+    last_completed_at: string | null;
+    progress: string;
+  }>;
+  recoveries: Array<{
+    event_id: string;
+    group: string;
+    invocation_id: string | null;
+    round_seq: number;
+    unrecovered_tasks: string[];
+    last_completed_at: string;
+    progress: string;
+  }>;
+}
+
+function clonePendingEvents(events: readonly GroupAlertEventRecord[] | undefined): GroupAlertEventRecord[] {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  return events.map((ev) => ({ event_id: ev.event_id, kind: ev.kind, payload: { ...ev.payload } }));
+}
+
+function appendPendingEvent(
+  events: GroupAlertEventRecord[],
+  next: GroupAlertEventRecord,
+): GroupAlertEventRecord[] {
+  if (events.some((ev) => ev.event_id === next.event_id)) return events;
+  return [...events, next];
+}
+
+interface GroupDeferralDetails {
+  defer_reason: string | null;
+  http_failure_count: number | null;
+  entity_failure_count: number | null;
+}
+
+export function evaluateGroupAlerts(input: {
+  detailsByGroup?: ReadonlyMap<string, GroupDeferralDetails>;
+  prevState: PersistedGroupAlertState;
+  groups: Record<string, { ran: number; failed: number; deferred: number; skipped: number; progress: string }>;
+  deferredTasksByGroup: ReadonlyMap<string, readonly string[]>;
+  succeededTasksByGroup?: ReadonlyMap<string, readonly string[]>;
+  invocationId: string | null;
+  roundSeq?: number;
+  serverNow: Date;
+}): GroupAlertEvaluationResult {
+  const nextState: PersistedGroupAlertState = {};
+  for (const [key, entry] of Object.entries(input.prevState)) {
+    const pending = clonePendingEvents(entry.pending_events);
+    nextState[key] = {
+      last_invocation_id: entry.last_invocation_id,
+      last_round_seq: typeof entry.last_round_seq === "number" && Number.isFinite(entry.last_round_seq)
+        ? entry.last_round_seq
+        : 0,
+      consecutive_all_deferred: entry.consecutive_all_deferred,
+      unrecovered_tasks: [...entry.unrecovered_tasks],
+      alert_open: Boolean(entry.alert_open),
+      last_completed_at: entry.last_completed_at,
+      ...(pending.length > 0 ? { pending_events: pending } : {}),
+    };
+  }
+  const alerts: GroupAlertEvaluationResult["alerts"] = [];
+  const recoveries: GroupAlertEvaluationResult["recoveries"] = [];
+  let changed = false;
+  const incomingRoundSeq = typeof input.roundSeq === "number" && Number.isFinite(input.roundSeq)
+    ? input.roundSeq
+    : input.serverNow.getTime();
+
+  for (const [groupKey, group] of Object.entries(input.groups)) {
+    const prev: PersistedGroupAlertEntry = nextState[groupKey] ?? {
+      last_invocation_id: null,
+      last_round_seq: 0,
+      consecutive_all_deferred: 0,
+      unrecovered_tasks: [],
+      alert_open: false,
+      last_completed_at: null,
+    };
+    // T4/14.5：按 invocation_id 幂等，重放同一轮不得重复累加或重复告警。
+    if (input.invocationId !== null && prev.last_invocation_id === input.invocationId) {
+      continue;
+    }
+    // T4/14.5：按逻辑轮次单调递增保护，乱序重放 (1 -> 2 -> 1) 不得倒退状态。
+    if (incomingRoundSeq < prev.last_round_seq) {
+      continue;
+    }
+
+    const deferredSet = new Set(input.deferredTasksByGroup.get(groupKey) ?? []);
+    const succeededSet = new Set(input.succeededTasksByGroup?.get(groupKey) ?? []);
+    // 精确任务集恢复规则：nextUnrecovered = (prev ∪ thisRoundDeferred) \ thisRoundCleanlySucceeded
+    // skipped / failed / 本轮未到期任务均不得从 unrecovered_tasks 移除。
+    const nextUnrecoveredSet = new Set<string>(prev.unrecovered_tasks);
+    for (const task of deferredSet) {
+      nextUnrecoveredSet.add(task);
+    }
+    for (const task of succeededSet) {
+      if (!deferredSet.has(task)) {
+        nextUnrecoveredSet.delete(task);
+      }
+    }
+    const nextUnrecovered = [...nextUnrecoveredSet].sort();
+    let pendingEvents = clonePendingEvents(prev.pending_events);
+    let entry: PersistedGroupAlertEntry;
+
+    if (group.progress === "all_deferred") {
+      const consecutive = prev.consecutive_all_deferred + 1;
+      let alertOpen = prev.alert_open;
+      if (consecutive >= 2 && !prev.alert_open) {
+        alertOpen = true;
+        const eventId = `${groupKey}:open:${input.invocationId ?? incomingRoundSeq}`;
+        const alertPayload = {
+          ...input.detailsByGroup?.get(groupKey),
+          event_id: eventId,
+          group: groupKey,
+          invocation_id: input.invocationId,
+          round_seq: incomingRoundSeq,
+          consecutive_all_deferred: consecutive,
+          unrecovered_tasks: nextUnrecovered,
+          deferred_count: group.deferred,
+          last_completed_at: prev.last_completed_at,
+          progress: group.progress,
+        };
+        alerts.push(alertPayload);
+        pendingEvents = appendPendingEvent(pendingEvents, {
+          event_id: eventId,
+          kind: "open",
+          payload: alertPayload,
+        });
+      }
+      entry = {
+        last_invocation_id: input.invocationId,
+        last_round_seq: incomingRoundSeq,
+        consecutive_all_deferred: consecutive,
+        unrecovered_tasks: nextUnrecovered,
+        alert_open: alertOpen,
+        last_completed_at: prev.last_completed_at,
+        ...(pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+      };
+    } else if (group.progress === "idle") {
+      // idle 轮保持连续全延期次数、未恢复集合、告警开启状态与上次完成时间。
+      entry = {
+        last_invocation_id: input.invocationId,
+        last_round_seq: incomingRoundSeq,
+        consecutive_all_deferred: prev.consecutive_all_deferred,
+        unrecovered_tasks: [...prev.unrecovered_tasks],
+        alert_open: prev.alert_open,
+        last_completed_at: prev.last_completed_at,
+        ...(pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+      };
+    } else if (group.ran > 0 || group.failed > 0) {
+      // 非全延期且发生实际执行的轮次中断 consecutive_all_deferred。
+      if (nextUnrecovered.length === 0 && group.failed === 0) {
+        const completedAt = input.serverNow.toISOString();
+        if (prev.alert_open) {
+          const eventId = `${groupKey}:recovered:${input.invocationId ?? incomingRoundSeq}`;
+          const recoveryPayload = {
+            event_id: eventId,
+            group: groupKey,
+            invocation_id: input.invocationId,
+            round_seq: incomingRoundSeq,
+            unrecovered_tasks: [],
+            last_completed_at: completedAt,
+            progress: group.progress,
+          };
+          recoveries.push(recoveryPayload);
+          pendingEvents = appendPendingEvent(pendingEvents, {
+            event_id: eventId,
+            kind: "recovered",
+            payload: recoveryPayload,
+          });
+        }
+        entry = {
+          last_invocation_id: input.invocationId,
+          last_round_seq: incomingRoundSeq,
+          consecutive_all_deferred: 0,
+          unrecovered_tasks: [],
+          alert_open: false,
+          last_completed_at: completedAt,
+          ...(pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+        };
+      } else {
+        // 部分恢复或仍有未恢复/失败项：保留 alert_open 与 last_completed_at。
+        entry = {
+          last_invocation_id: input.invocationId,
+          last_round_seq: incomingRoundSeq,
+          consecutive_all_deferred: 0,
+          unrecovered_tasks: nextUnrecovered,
+          alert_open: prev.alert_open,
+          last_completed_at: prev.last_completed_at,
+          ...(pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+        };
+      }
+    } else {
+      entry = {
+        last_invocation_id: input.invocationId,
+        last_round_seq: incomingRoundSeq,
+        consecutive_all_deferred: prev.consecutive_all_deferred,
+        unrecovered_tasks: nextUnrecovered,
+        alert_open: prev.alert_open,
+        last_completed_at: prev.last_completed_at,
+        ...(pendingEvents.length > 0 ? { pending_events: pendingEvents } : {}),
+      };
+    }
+    nextState[groupKey] = entry;
+    changed = true;
+  }
+
+  return { nextState, changed, alerts, recoveries };
+}
+
 export interface JobsTickHandle {
   application: ApplicationRuntime;
   counter: DbOpCounter;
@@ -53,6 +464,7 @@ export interface JobsTickHandle {
   }) => Promise<void>;
   periodic_instance_id?: string;
   periodic_boot_id?: string;
+  groupAlertStore?: GroupAlertStore;
   replayCollectedResults?: () => Promise<void>;
   close(): Promise<void>;
 }
@@ -199,6 +611,11 @@ export function createJobsTickHandle(
       log,
       providerFactory: vps.providerFactory,
       ...(vps.actualStartOps === undefined ? {} : { actualStartOps: vps.actualStartOps }),
+      schedulePolicy: {
+        futureScheduleNextTriggerAt: nextVpsPeriodicTriggerAt,
+        resumeMinWindowMs: VPS_RESUME_MIN_WINDOW_MS,
+        resumeSafetyMarginMs: VPS_RESUME_SAFETY_MARGIN_MS,
+      },
     }),
     counter: counted.counter,
     heartbeatProcess: (input) => vps.heartbeatProcess(input),
@@ -223,6 +640,9 @@ export interface JobsTickExecutionOptions {
   quietWhenIdle?: boolean;
   settlementCheck?: SettlementCheckPolicy;
   build?: string | null;
+  invocationId?: string | null;
+  roundSeq?: number;
+  groupAlertStore?: GroupAlertStore;
   stopContext?: JobsTickStopContext;
   onActiveTaskChange?: (taskName: string | null) => void;
   onPeriodicFinishHeartbeat?: (saved: boolean, finishedAt: Date) => void;
@@ -344,8 +764,209 @@ export async function executeJobsTick(
     if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
       summary.outcome = "failed";
     }
+    const ranList = Array.isArray(summary.ran) ? summary.ran : [];
+    const failedList = Array.isArray(summary.failed) ? summary.failed : [];
+    const deferredList = Array.isArray(summary.deferred) ? summary.deferred : [];
+    const skippedList = Array.isArray(summary.skipped) ? summary.skipped : [];
+    const ranCount = ranList.length;
+    const failedCount = failedList.length;
+    const deferredCount = deferredList.length;
+    let earliestRetryAtMs: number | null = null;
+    for (const item of deferredList) {
+      if (item && typeof item === "object" && "next_attempt_at" in item && typeof item.next_attempt_at === "string") {
+        const ms = Date.parse(item.next_attempt_at);
+        if (Number.isFinite(ms) && (earliestRetryAtMs === null || ms < earliestRetryAtMs)) {
+          earliestRetryAtMs = ms;
+        }
+      }
+    }
+    const groups: Record<string, { ran: number; failed: number; deferred: number; skipped: number; progress: string }> = {};
+    const groupForTask = (task: string) => {
+      const colonIdx = task.indexOf(":");
+      const key = colonIdx > 0 ? task.slice(0, colonIdx) : task;
+      let group = groups[key];
+      if (group === undefined) {
+        group = { ran: 0, failed: 0, deferred: 0, skipped: 0, progress: "idle" };
+        groups[key] = group;
+      }
+      return group;
+    };
+    const succeededTasksByGroup = new Map<string, string[]>();
+    for (const task of ranList) {
+      if (typeof task === "string") {
+        const colonIdx = task.indexOf(":");
+        const groupKey = colonIdx > 0 ? task.slice(0, colonIdx) : task;
+        groupForTask(task).ran += 1;
+        const list = succeededTasksByGroup.get(groupKey) ?? [];
+        list.push(task);
+        succeededTasksByGroup.set(groupKey, list);
+      }
+    }
+    for (const item of failedList) {
+      if (item && typeof item === "object" && "task" in item && typeof item.task === "string") {
+        groupForTask(item.task).failed += 1;
+      }
+    }
+    const deferredTasksByGroup = new Map<string, string[]>();
+    const detailsByGroup = new Map<string, GroupDeferralDetails>();
+    for (const item of deferredList) {
+      if (item && typeof item === "object" && "task" in item && typeof item.task === "string") {
+        const colonIdx = item.task.indexOf(":");
+        const groupKey = colonIdx > 0 ? item.task.slice(0, colonIdx) : item.task;
+        groupForTask(item.task).deferred += 1;
+        const list = deferredTasksByGroup.get(groupKey) ?? [];
+        list.push(item.task);
+        deferredTasksByGroup.set(groupKey, list);
+        // Only publish common counters. Per-league values remain in timer_summary.
+        const prev = detailsByGroup.get(groupKey);
+        const reason = "defer_reason" in item && typeof item.defer_reason === "string" ? item.defer_reason : null;
+        const http = "http_failure_count" in item && typeof item.http_failure_count === "number" ? item.http_failure_count : null;
+        const entity = "entity_failure_count" in item && typeof item.entity_failure_count === "number" ? item.entity_failure_count : null;
+        detailsByGroup.set(groupKey, {
+          defer_reason: prev && prev.defer_reason !== reason ? "mixed" : reason,
+          http_failure_count: prev && prev.http_failure_count !== http ? null : http,
+          entity_failure_count: prev && prev.entity_failure_count !== entity ? null : entity,
+        });
+      }
+    }
+    for (const item of skippedList) {
+      if (item && typeof item === "object" && "task" in item && typeof item.task === "string") {
+        groupForTask(item.task).skipped += 1;
+      }
+    }
+    for (const group of Object.values(groups)) {
+      group.progress = group.failed > 0
+        ? "failed"
+        : group.deferred > 0 && group.ran > 0
+          ? "partial"
+          : group.deferred > 0
+            ? "all_deferred"
+            : group.ran > 0
+              ? "completed"
+              : "idle";
+    }
+    const progress: "idle" | "completed" | "partial" | "all_deferred" | "failed" =
+      failedCount > 0 || dueMatchErrorCount > 0
+        ? "failed"
+        : deferredCount > 0 && ranCount > 0
+          ? "partial"
+          : deferredCount > 0
+            ? "all_deferred"
+            : ranCount > 0
+              ? "completed"
+              : "idle";
+    const summaryWithProgress = {
+      ...summary,
+      progress,
+      deferred_count: deferredCount,
+      groups,
+      ...(earliestRetryAtMs === null ? {} : { earliest_retry_at: new Date(earliestRetryAtMs).toISOString() }),
+    };
     if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0) {
-      log({ event: "timer_summary", ...summary });
+      log({ event: "timer_summary", ...summaryWithProgress });
+    }
+    const maybeDb = handle.application.db as Partial<Pick<CloudBaseDb, "get" | "add" | "update">> | undefined;
+    const resolvedGroupAlertStore = options.groupAlertStore
+      ?? handle.groupAlertStore
+      ?? (
+        mode === "periodic"
+        && maybeDb !== undefined
+        && typeof maybeDb.get === "function"
+        && typeof maybeDb.add === "function"
+        && typeof maybeDb.update === "function"
+          ? createSchedulerStateGroupAlertStore(maybeDb as Pick<CloudBaseDb, "get" | "add" | "update">, handle.application.namespace)
+          : undefined
+      );
+    if (resolvedGroupAlertStore !== undefined && Object.keys(groups).length > 0) {
+      try {
+        const invocationId = options.invocationId ?? handle.periodic_instance_id ?? null;
+        const roundSeq = options.roundSeq ?? serverNow.getTime();
+        let nextState: PersistedGroupAlertState;
+        if (typeof resolvedGroupAlertStore.mutate === "function") {
+          nextState = await resolvedGroupAlertStore.mutate((prevState) => {
+            const evaluated = evaluateGroupAlerts({
+              prevState,
+              groups,
+              deferredTasksByGroup,
+              detailsByGroup,
+              succeededTasksByGroup,
+              invocationId,
+              roundSeq,
+              serverNow,
+            });
+            return evaluated.changed ? evaluated.nextState : prevState;
+          });
+        } else {
+          const prevState = await resolvedGroupAlertStore.load();
+          const evaluated = evaluateGroupAlerts({
+            prevState,
+            groups,
+            deferredTasksByGroup,
+            detailsByGroup,
+            succeededTasksByGroup,
+            invocationId,
+            roundSeq,
+            serverNow,
+          });
+          if (evaluated.changed) {
+            await resolvedGroupAlertStore.save(evaluated.nextState);
+          }
+          nextState = evaluated.nextState;
+        }
+        // 先在事务内原子持久化状态与 pending_events，再于事务外投递并仅确认对应 event_id。
+        const deliveredIdsByGroup = new Map<string, Set<string>>();
+        for (const [groupKey, entry] of Object.entries(nextState)) {
+          const pending = entry.pending_events ?? [];
+          if (pending.length === 0) continue;
+          const delivered = new Set<string>();
+          for (const ev of pending) {
+            if (ev.kind === "open") {
+              log({
+                level: "error",
+                event: "scheduler_group_all_deferred_alert",
+                ...ev.payload,
+              });
+            } else {
+              log({
+                level: "info",
+                event: "scheduler_group_all_deferred_recovered",
+                ...ev.payload,
+              });
+            }
+            delivered.add(ev.event_id);
+          }
+          if (delivered.size > 0) deliveredIdsByGroup.set(groupKey, delivered);
+        }
+        if (deliveredIdsByGroup.size > 0) {
+          if (typeof resolvedGroupAlertStore.acknowledgeEvents === "function") {
+            await resolvedGroupAlertStore.acknowledgeEvents(deliveredIdsByGroup);
+          } else {
+            const latest = await resolvedGroupAlertStore.load();
+            const patched: PersistedGroupAlertState = {};
+            for (const [groupKey, entry] of Object.entries(latest)) {
+              const ackSet = deliveredIdsByGroup.get(groupKey);
+              const pending = entry.pending_events ?? [];
+              if (ackSet === undefined || pending.length === 0) {
+                patched[groupKey] = entry;
+                continue;
+              }
+              const remaining = pending.filter((ev) => !ackSet.has(ev.event_id));
+              const { pending_events: _cleared, ...withoutPending } = entry;
+              patched[groupKey] = remaining.length > 0 ? { ...withoutPending, pending_events: remaining } : withoutPending;
+            }
+            await resolvedGroupAlertStore.save(patched);
+          }
+        }
+      } catch (error) {
+        log({
+          level: "error",
+          event: "settlement_health_error",
+          stage: "group_alert_state",
+          error_code: typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+            ? error.code
+            : "GROUP_ALERT_STATE_ERROR",
+        });
+      }
     }
     if (dueMatchErrorCount > 0) {
       log({
@@ -378,7 +999,7 @@ export async function executeJobsTick(
         });
         log({ event: "settlement_health", ...health });
         if (health.alert) {
-          log({ event: "settlement_health_alert", severity: "error", ...health });
+          log({ event: "settlement_health_alert", level: "error", severity: "error", ...health });
         }
       } catch (error) {
         log({
@@ -483,6 +1104,7 @@ export interface JobsTickOptions {
   assemble?: (config: GatewayRuntimeConfig) => Promise<JobsTickHandle>;
   stopContext?: JobsTickStopContext;
   periodicStateFile?: string;
+  groupAlertStore?: GroupAlertStore;
 }
 
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
@@ -528,6 +1150,8 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
       log,
       dryRun,
       build: buildValue,
+      invocationId: env.INVOCATION_ID?.trim() || handle.periodic_instance_id || initialInstanceId,
+      ...(options.groupAlertStore === undefined ? {} : { groupAlertStore: options.groupAlertStore }),
       ...(stopContext === undefined ? {} : { stopContext }),
       onActiveTaskChange: (taskName) => {
         activePendingTask = taskName;

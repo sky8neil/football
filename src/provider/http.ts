@@ -64,6 +64,90 @@ export class ProviderDataError extends ProviderError {
   }
 }
 
+export class ProviderPartialProgressError extends ProviderError {
+  readonly deferReason = "partial_progress" as const;
+  readonly collectorExecution = "started" as const;
+  readonly collectorCalls: number;
+  readonly batchId: string;
+  readonly pageNo: number;
+  readonly expiresAt: Date;
+  readonly retryAt: Date;
+  readonly calls: number;
+  readonly failureOrigin: "collector_deadline" | "call_limit";
+
+  constructor(params: {
+    message: string;
+    batchId: string;
+    pageNo: number;
+    expiresAt: Date;
+    retryAt: Date;
+    calls: number;
+    failureOrigin: "collector_deadline" | "call_limit";
+  }) {
+    super("PROVIDER_PARTIAL_PROGRESS", params.message);
+    this.name = "ProviderPartialProgressError";
+    this.collectorCalls = params.calls;
+    this.batchId = params.batchId;
+    this.pageNo = params.pageNo;
+    this.expiresAt = params.expiresAt;
+    this.retryAt = params.retryAt;
+    this.calls = params.calls;
+    this.failureOrigin = params.failureOrigin;
+  }
+}
+
+export function isPartialProgressError(error: unknown): error is ProviderPartialProgressError {
+  return error instanceof ProviderPartialProgressError;
+}
+
+export class ProviderBatchExpiredError extends ProviderError {
+  readonly deferReason = "batch_expired" as const;
+  readonly collectorExecution: "none" | "started" | "complete" | "unknown";
+  readonly collectorCalls: number | null;
+  readonly batchId: string | null;
+
+  constructor(params: {
+    message: string;
+    collectorExecution: "none" | "started" | "complete" | "unknown";
+    collectorCalls: number | null;
+    batchId: string | null;
+  }) {
+    super("PROVIDER_BATCH_EXPIRED", params.message);
+    this.name = "ProviderBatchExpiredError";
+    this.collectorExecution = params.collectorExecution;
+    this.collectorCalls = params.collectorCalls;
+    this.batchId = params.batchId;
+  }
+}
+
+export function isBatchExpiredError(error: unknown): error is ProviderBatchExpiredError {
+  return error instanceof ProviderBatchExpiredError;
+}
+
+export class ProviderStaleAttemptError extends ProviderError {
+  readonly deferReason = "stale_attempt" as const;
+  readonly collectorExecution: "none" | "started" | "complete" | "unknown";
+  readonly collectorCalls: number | null;
+  readonly batchId: string | null;
+
+  constructor(params: {
+    message: string;
+    collectorExecution: "none" | "started" | "complete" | "unknown";
+    collectorCalls: number | null;
+    batchId: string | null;
+  }) {
+    super("PROVIDER_STALE_ATTEMPT", params.message);
+    this.name = "ProviderStaleAttemptError";
+    this.collectorExecution = params.collectorExecution;
+    this.collectorCalls = params.collectorCalls;
+    this.batchId = params.batchId;
+  }
+}
+
+export function isStaleAttemptError(error: unknown): error is ProviderStaleAttemptError {
+  return error instanceof ProviderStaleAttemptError;
+}
+
 /** 只读端点白名单（31.1）。非白名单或含 odds/bookmaker/bet 一律拒绝。 */
 export function assertReadOnlyEndpoint(path: string): void {
   if (!READ_ONLY_ENDPOINTS.includes(path) || FORBIDDEN_PATH_PATTERN.test(path)) {

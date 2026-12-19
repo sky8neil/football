@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MatchStatus, Provider, SCHEMA_VERSION, SettlementStatus } from "../domain/enums.js";
+import { MatchStatus, Provider, SCHEMA_VERSION, SettlementStatus, SyncJobType } from "../domain/enums.js";
 import type { Match, MatchProviderMapping } from "../domain/types.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
 import { makeApiFixture } from "../provider/fixture-factory.js";
@@ -241,17 +241,22 @@ describe("createDueMatchObserver", () => {
     });
   });
 
-  it("client 抛错时返回 http_error 并写 log", async () => {
+  it("client 抛可重试 HTTP 错误时返回 http_error 并写 log", async () => {
     const log = vi.fn();
     const observe = createDueMatchObserver({
       repo: { matchProviderMappings: { findByMatchId: async () => [mapping("m1", "1100001")] } },
-      client: { getFixtures: async () => { throw new Error("down"); } },
+      client: { getFixtures: async () => { throw new ProviderHttpError(503, "down"); } },
       serverNow: NOW,
       log,
     });
 
     await expect(observe(makeMatch("m1"))).resolves.toMatchObject({ primary_failure: "http_error" });
     expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      event: "due_match_poll_observe_failed",
+      source_id: "unknown",
+      job: SyncJobType.LiveMatch,
+    }));
   });
 
   it("仅存 bsd 建档映射时，5d 到期观察可通过 team_provider_mappings + kickoff 回退匹配并回写映射 (CR-V03-07)", async () => {
@@ -930,5 +935,121 @@ describe("createDueMatchFallbackObserver", () => {
     await expect(observeFallback!(m1)).resolves.toBeNull();
     await expect(observeFallback!(m2)).resolves.toBeNull();
     expect(fallbackLogs.filter((entry) => entry.event === "due_match_poll_fallback_observe_failed")).toHaveLength(1);
+  });
+
+  it("熔断快失败 source_cooldown 在同 tick 跨联赛仅记录一条 warn 日志，真实 503 仍保持 error", async () => {
+    const repo = new InMemoryRepository();
+    const logs: Array<Record<string, unknown>> = [];
+    const cooldownObserver = createDueMatchObserver({
+      repo,
+      client: {
+        getFixtures: async () => {
+          throw Object.assign(new ProviderHttpError(503, "collector unavailable"), {
+            failureOrigin: "source_cooldown",
+            retryAt: new Date(NOW.getTime() + 60_000),
+          });
+        },
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+      log: (entry) => logs.push(entry),
+    });
+
+    const m1 = makeMatch("m-503-1");
+    const m2 = { ...makeMatch("m-503-2"), league_id: "coupe_de_france" as Match["league_id"] };
+    await expect(cooldownObserver(m1)).resolves.toEqual({
+      primary_failure: "http_error",
+      failure_origin: "source_cooldown",
+      retry_at: new Date(NOW.getTime() + 60_000),
+    });
+    await expect(cooldownObserver(m2)).resolves.toEqual({
+      primary_failure: "http_error",
+      failure_origin: "source_cooldown",
+      retry_at: new Date(NOW.getTime() + 60_000),
+    });
+    expect(logs.filter((entry) => entry.event === "due_match_poll_observe_failed")).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        event: "due_match_poll_observe_failed",
+        error_code: "PROVIDER_HTTP_503",
+        failure_origin: "source_cooldown",
+      }),
+    ]);
+
+    const realLogs: Array<Record<string, unknown>> = [];
+    const realObserver = createDueMatchObserver({
+      repo,
+      client: {
+        getFixtures: async () => {
+          throw new ProviderHttpError(503, "real upstream 503");
+        },
+        getPrimaryResultSource: () => "bsd",
+      },
+      serverNow: NOW,
+      log: (entry) => realLogs.push(entry),
+    });
+    await expect(realObserver(m1)).resolves.toEqual({ primary_failure: "http_error" });
+    await expect(realObserver(m2)).resolves.toEqual({ primary_failure: "http_error" });
+    expect(realLogs.filter((entry) => entry.event === "due_match_poll_observe_failed")).toHaveLength(2);
+    expect(realLogs.every((entry) => entry.level === undefined)).toBe(true);
+  });
+
+  it("16.6 allow-list: rethrows plain Error, unknown ProviderError, and TypeError; treats known network codes as transient", async () => {
+    const { ProviderError } = await import("../provider/http.js");
+    const repo = new InMemoryRepository();
+    const m = makeMatch("m-allowlist");
+
+    for (const err of [
+      new Error("unexpected plain error"),
+      new ProviderError("PROVIDER_WEIRD", "unknown provider error"),
+      new TypeError("cannot read property of undefined"),
+    ]) {
+      const obs = createDueMatchObserver({
+        repo,
+        client: { getFixtures: async () => { throw err; }, getPrimaryResultSource: () => "bsd" },
+        serverNow: NOW,
+      });
+      await expect(obs(m)).rejects.toBe(err);
+    }
+
+    const netErr = Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
+    const netObs = createDueMatchObserver({
+      repo,
+      client: { getFixtures: async () => { throw netErr; }, getPrimaryResultSource: () => "bsd" },
+      serverNow: NOW,
+    });
+    await expect(netObs(m)).resolves.toMatchObject({ primary_failure: "http_error" });
+  });
+
+  it("17.1 does not treat explicit external_abort AbortError as transient retryable http_error", async () => {
+    const repo = new InMemoryRepository();
+    const m = makeMatch("m-ext-abort");
+    const extAbortErr = Object.assign(new DOMException("aborted by caller", "AbortError"), {
+      abortSource: "external_abort",
+    });
+    const obs = createDueMatchObserver({
+      repo,
+      client: { getFixtures: async () => { throw extAbortErr; }, getPrimaryResultSource: () => "bsd" },
+      serverNow: NOW,
+    });
+    await expect(obs(m)).rejects.toBe(extAbortErr);
+
+    const originAbortErr = Object.assign(new DOMException("aborted by caller", "AbortError"), {
+      failureOrigin: "external_abort",
+    });
+    const obs2 = createDueMatchObserver({
+      repo,
+      client: { getFixtures: async () => { throw originAbortErr; }, getPrimaryResultSource: () => "bsd" },
+      serverNow: NOW,
+    });
+    await expect(obs2(m)).rejects.toBe(originAbortErr);
+
+    const timeoutErr = new DOMException("timed out", "TimeoutError");
+    const obs3 = createDueMatchObserver({
+      repo,
+      client: { getFixtures: async () => { throw timeoutErr; }, getPrimaryResultSource: () => "bsd" },
+      serverNow: NOW,
+    });
+    await expect(obs3(m)).resolves.toMatchObject({ primary_failure: "http_error" });
   });
 });

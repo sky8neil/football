@@ -90,6 +90,9 @@ export function createCloudFunctionRuntime(options: CloudFunctionRuntimeOptions)
       repo,
       matchCursorSecret: config.match_cursor_secret,
       log: logger,
+      schedulePolicy: {
+        futureScheduleNextTriggerAt: (earliest) => earliest,
+      },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";

@@ -874,6 +874,7 @@ describe("dual collector state machine acceptance", () => {
           end_reason: input.endReason ?? null,
           timed_out: input.timedOut === true,
         });
+        return input.ok ? "collected" as const : input.deferred ? "deferred" as const : "failed" as const;
       },
     } as unknown as CollectorLedger;
 

@@ -50,7 +50,7 @@ export class ProviderLiveMatchService {
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     actualStartOps?: ActualStartOps,
   ) {
-    this.fixtureSync = new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps);
+    this.fixtureSync = new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps, lockOptions.completionClock);
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
       this.fixtureSync,

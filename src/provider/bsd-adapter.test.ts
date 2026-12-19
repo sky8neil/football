@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SyncJobType } from "../domain/enums.js";
+import { AnomalyType, SyncJobType } from "../domain/enums.js";
 import { deriveMatchStage } from "../domain/match-stage.js";
 import type { ProviderHttpClient } from "./adapter.js";
 import { BsdAdapter } from "./bsd-adapter.js";
@@ -472,5 +472,263 @@ describe("BsdAdapter.fetchFixtureById", () => {
       date_from: "2026-06-30",
       date_to: "2026-07-01",
     }));
+  });
+});
+
+describe("BsdAdapter RV-01 score validation order and diagnostics", () => {
+  it.each([
+    {
+      name: "negative extra-time score",
+      raw: { status: "finished", home_score: 1, away_score: 2, extra_time_score: { home: -1, away: 0 } },
+      expectedStatus: "AET",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "fractional values whose difference is an integer",
+      raw: { status: "finished", home_score: 2.5, away_score: 1.5, extra_time_score: { home: 0.5, away: 0.5 } },
+      expectedStatus: "AET",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "total score above 99 even when difference is <= 99",
+      raw: { status: "finished", home_score: 100, away_score: 1, extra_time_score: { home: 1, away: 0 } },
+      expectedStatus: "AET",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "string score on FT",
+      raw: { status: "finished", home_score: "2", away_score: 1 },
+      expectedStatus: "FT",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "one-sided extra-time does not fall back to FT",
+      raw: { status: "finished", home_score: 2, away_score: 1, extra_time_score: { home: 1, away: null } },
+      expectedStatus: "AET",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "non-object extra-time does not fall back to FT",
+      raw: { status: "finished", home_score: 2, away_score: 1, extra_time_score: "bad" },
+      expectedStatus: "AET",
+      expectedReason: "invalid_component",
+    },
+    {
+      name: "extra-time exceeding total score",
+      raw: { status: "finished", home_score: 1, away_score: 1, extra_time_score: { home: 2, away: 0 } },
+      expectedStatus: "AET",
+      expectedReason: "inconsistent_periods",
+    },
+    {
+      name: "missing extra-time on AET period",
+      raw: { status: "finished", period: "ET", home_score: 2, away_score: 1, extra_time_score: { home: null, away: null } },
+      expectedStatus: "AET",
+      expectedReason: "missing_extra_time",
+    },
+    {
+      name: "missing total score on FT",
+      raw: { status: "finished", home_score: null, away_score: 1 },
+      expectedStatus: "FT",
+      expectedReason: "missing_total",
+    },
+  ])("rejects $name before subtraction and preserves score_diagnostic", async ({ raw, expectedStatus, expectedReason }) => {
+    const [fixture] = await new BsdAdapter(clientFor([event({
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      ...raw,
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixture?.fixture.status?.short).toBe(expectedStatus);
+    expect(fixture?.score?.fulltime).toEqual({ home: null, away: null });
+    expect(fixture?.score_diagnostic).toEqual({
+      score_reason: expectedReason,
+      raw_status: expectedStatus,
+    });
+
+    // Remote serialization preserves diagnostic
+    const roundTripped = JSON.parse(JSON.stringify(fixture));
+    expect(roundTripped.score_diagnostic).toEqual({
+      score_reason: expectedReason,
+      raw_status: expectedStatus,
+    });
+
+    // adapter -> normalizeFixture rejects invalid final score with diagnostic
+    const normalized = normalizeFixture(roundTripped, undefined, undefined, "2026_2027");
+    expect(normalized.entityFailed).toBe(true);
+    expect(normalized.anomalies.some((a) =>
+      a.type === AnomalyType.InvalidFinalScore
+      && a.details.score_reason === expectedReason
+      && a.details.raw_status === expectedStatus
+    )).toBe(true);
+  });
+
+  it("accepts valid 0 scores for FT, AET, and PEN without score_diagnostic", async () => {
+    const fixtures = await new BsdAdapter(clientFor([
+      event({ id: "ft0", league_id: 39, stage: "final", status: "finished", home_score: 0, away_score: 0, extra_time_score: { home: null, away: null } }),
+      event({ id: "aet0", league_id: 39, stage: "final", status: "finished", period: "ET", home_score: 0, away_score: 0, extra_time_score: { home: 0, away: 0 } }),
+      event({ id: "pen0", league_id: 39, stage: "final", status: "finished", period: "PEN", home_score: 0, away_score: 0, extra_time_score: { home: 0, away: 0 }, penalty_shootout: { home: 4, away: 3 } }),
+    ])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    expect(fixtures.map((f) => ({
+      id: f.fixture.id,
+      status: f.fixture.status?.short,
+      fulltime: f.score?.fulltime,
+      diag: f.score_diagnostic,
+    }))).toEqual([
+      { id: "ft0", status: "FT", fulltime: { home: 0, away: 0 }, diag: undefined },
+      { id: "aet0", status: "AET", fulltime: { home: 0, away: 0 }, diag: undefined },
+      { id: "pen0", status: "PEN", fulltime: { home: 0, away: 0 }, diag: undefined },
+    ]);
+  });
+
+  it("16.9 full apply chain: negative extra-time does not bump result_version or settle; subsequent valid score applies once", async () => {
+    const { InMemoryRepository } = await import("../infrastructure/repositories.js");
+    const { ProviderFixtureSyncService } = await import("../application/provider-fixture-sync.js");
+    const { MatchStatus, Provider, SettlementStatus } = await import("../domain/enums.js");
+    const { newUuid } = await import("../domain/ids.js");
+
+    const now = new Date("2026-08-09T00:00:00.000Z");
+    const repo = new InMemoryRepository();
+    const homeTeamId = newUuid();
+    const awayTeamId = newUuid();
+    const matchId = newUuid();
+    await repo.matches.insert({
+      schema_version: 1,
+      match_id: matchId,
+      canonical_match_id: matchId,
+      superseded_by: null,
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      round_id: "final",
+      home_team_id: homeTeamId,
+      away_team_id: awayTeamId,
+      kickoff_at: new Date("2026-08-08T14:00:00.000Z"),
+      kickoff_confirmed: true,
+      prediction_deadline_at: new Date("2026-08-08T13:50:00.000Z"),
+      prediction_closed_at: null,
+      period_anchor_at: null,
+      match_status: MatchStatus.Scheduled,
+      settlement_status: SettlementStatus.Pending,
+      regular_home_score: null,
+      regular_away_score: null,
+      extra_home_score: null,
+      extra_away_score: null,
+      penalty_home_score: null,
+      penalty_away_score: null,
+      result_version: 0,
+      settled_result_version: 0,
+      result_source: null,
+      scoring_rule_version: "scoring_v1",
+      finish_detected_at: null,
+      settled_at: null,
+      created_at: now,
+      updated_at: now,
+    });
+    await repo.matchProviderMappings.insert({
+      schema_version: 1,
+      match_id: matchId,
+      provider: Provider.Bsd,
+      provider_match_id: "656600",
+      created_at: now,
+      updated_at: now,
+    });
+
+    const fixtureSync = new ProviderFixtureSyncService(repo);
+    const [badFixture] = await new BsdAdapter(clientFor([event({
+      id: "656600",
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "finished",
+      home_score: 1,
+      away_score: 2,
+      extra_time_score: { home: -1, away: 0 },
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+    const badNormalized = normalizeFixture(badFixture!, undefined, now, "2026_2027");
+    expect(badNormalized.entityFailed).toBe(true);
+
+    const badOutcome = await fixtureSync.applyFixtureForJob(
+      badFixture!,
+      { raw: badFixture },
+      now,
+      "2026_2027",
+      SyncJobType.PostFinishVerify,
+    );
+    expect(badOutcome.kind).toBe("failed");
+    const afterBad = await repo.matches.findById(matchId);
+    expect(afterBad?.result_version).toBe(0);
+    expect(afterBad?.regular_home_score).toBeNull();
+    expect(afterBad?.regular_away_score).toBeNull();
+    expect(afterBad?.settled_at).toBeNull();
+
+    const later = new Date(now.getTime() + 60_000);
+    const [validFixture] = await new BsdAdapter(clientFor([event({
+      id: "656600",
+      league_id: 39,
+      stage: "final",
+      round_number: 7,
+      status: "finished",
+      period: "ET",
+      home_score: 2,
+      away_score: 1,
+      extra_time_score: { home: 1, away: 0 },
+    })])).fetchFixturesByDateRange(FA_CUP, "2026-08-08", "2026-08-08");
+
+    const okOutcome = await fixtureSync.applyFixtureForJob(
+      validFixture!,
+      { raw: validFixture },
+      later,
+      "2026_2027",
+      SyncJobType.PostFinishVerify,
+    );
+    expect(okOutcome.kind).toBe("pending");
+    const confirmAt = new Date(later.getTime() + 5 * 60_000);
+    const { pollDueMatches } = await import("../application/due-match-poll-run.js");
+    const { ProviderResultSyncService } = await import("../application/provider-result-sync.js");
+    const { MatchLivePhase } = await import("../domain/enums.js");
+    await pollDueMatches({
+      repo,
+      serverNow: confirmAt,
+      observe: async (match) => {
+        const snapshot = match.finish_first_snapshot;
+        if (snapshot == null) return null;
+        return {
+          live_phase: MatchLivePhase.Ft,
+          match_status: MatchStatus.Finished,
+          provider: snapshot.provider,
+          regular_home_score: snapshot.home_score,
+          regular_away_score: snapshot.away_score,
+        };
+      },
+      freeze: async ({ match, snapshot, now: freezeNow }) => {
+        await new ProviderResultSyncService(repo).applyFinishedFixture({
+          provider: snapshot.provider as typeof Provider.Bsd,
+          providerMatchId: "656600",
+          status: { kind: "finished" },
+          fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+          rawStatus: "AET",
+          resultProvider: snapshot.provider as typeof Provider.Bsd,
+          comparedProviders: [snapshot.provider as typeof Provider.Bsd],
+        }, { reason: "test_rv01_confirm" }, freezeNow);
+        return (await repo.matches.findById(match.match_id)) ?? match;
+      },
+    });
+    const afterConfirm = await repo.matches.findById(matchId);
+    expect(afterConfirm?.result_version).toBe(1);
+    expect(afterConfirm?.regular_home_score).toBe(1);
+    expect(afterConfirm?.regular_away_score).toBe(1);
+
+    // Replaying the same valid score does not bump result_version again
+    const replayOutcome = await fixtureSync.applyFixtureForJob(
+      validFixture!,
+      { raw: validFixture },
+      new Date(confirmAt.getTime() + 60_000),
+      "2026_2027",
+      SyncJobType.PostFinishVerify,
+    );
+    expect(["unchanged", "applied", "ignored", "pending"]).toContain(replayOutcome.kind);
+    const afterReplay = await repo.matches.findById(matchId);
+    expect(afterReplay?.result_version).toBe(1);
   });
 });

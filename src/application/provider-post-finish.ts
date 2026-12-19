@@ -77,14 +77,14 @@ export class ProviderPostFinishVerifyService {
     private readonly repo: AppRepository,
     private readonly client: ProviderPostFinishVerifyClient,
     retryOptions: ProviderFixtureSyncRetryOptions = {},
-    lockOptions: ProviderFixtureSyncLockOptions = {},
+    private readonly lockOptions: ProviderFixtureSyncLockOptions = {},
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
-    private readonly schedulerState?: Pick<SchedulerStateStore, "getPeriodicJobCycle" | "upsertPeriodicJobCycle">,
+    private readonly schedulerState?: Pick<SchedulerStateStore, "getPeriodicJobCycle" | "upsertPeriodicJobCycle" | "recordDailyFallbackDeferral">,
     actualStartOps?: ActualStartOps,
   ) {
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
-      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps),
+      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps, lockOptions.completionClock),
       retryOptions,
       lockOptions,
     );
@@ -119,6 +119,17 @@ export class ProviderPostFinishVerifyService {
     if (fixtures.kind === "skipped") {
       return { kind: "skipped", fixtures };
     }
+    const scheduled_at = new Date(serverNow);
+    scheduled_at.setUTCHours(0, 0, 0, 0);
+    const last_executed_at = new Date(Math.max(serverNow.getTime(), this.lockOptions.completionClock?.().getTime() ?? serverNow.getTime()));
+    if (includeOverdueDailyFallback && (fixtures.kind === "deferred" || !overdueStatus.allOverdueLeaguesSucceeded)) {
+      await this.schedulerState?.recordDailyFallbackDeferral?.({
+        scheduled_at, last_executed_at,
+        defer_reason: fixtures.kind === "deferred"
+          ? fixtures.defer_reason ?? fixtures.last_error_code ?? "deferred"
+          : "overdue_incomplete",
+      });
+    }
     if (fixtures.kind === "deferred") {
       return { kind: "deferred", fixtures };
     }
@@ -126,7 +137,8 @@ export class ProviderPostFinishVerifyService {
       await this.schedulerState.upsertPeriodicJobCycle({
         job_type: POST_FINISH_DAILY_FALLBACK_STATE_ID,
         completed_cycle_at: serverNow,
-        updated_at: serverNow,
+        scheduled_at, last_executed_at,
+        updated_at: last_executed_at,
       });
     }
     return {

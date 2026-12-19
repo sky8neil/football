@@ -57,7 +57,7 @@ export class ProviderFullScheduleVerifyService {
     this.teamSync = new ProviderTeamSyncService(repo, client);
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
-      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps),
+      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, actualStartOps, lockOptions.completionClock),
       retryOptions,
       lockOptions,
     );

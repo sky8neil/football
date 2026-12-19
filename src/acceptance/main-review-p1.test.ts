@@ -144,7 +144,8 @@ describe("[P1-04] 并发排队超时结清首次预留", () => {
               attempt_id: req.attempt_id,
             };
           },
-          recordFinish: async () => undefined,
+          recordFinish: async (input?: { ok?: boolean; deferred?: boolean }) =>
+            input?.ok ? "collected" as const : input?.deferred ? "deferred" as const : "failed" as const,
           markPageInFlight: async () => undefined,
         } as unknown as CollectorLedger
       : undefined;

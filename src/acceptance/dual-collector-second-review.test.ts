@@ -155,7 +155,8 @@ describe("复审 11.2/11.3/11.4 回归", () => {
       batchIdFor: () => "00000000-0000-4000-8000-000000000099",
       getPages: async () => [],
       recordPage: async () => undefined,
-      recordFinish: async () => undefined,
+      recordFinish: async (input?: { ok?: boolean; deferred?: boolean }) =>
+        input?.ok ? "collected" as const : input?.deferred ? "deferred" as const : "failed" as const,
       deletePages: async () => undefined,
       recordStart: vi.fn(async (req: CollectorRequest) => {
         if (requestIds.has(req.request_id)) throw new Error("duplicate key on collector_task_pkey");

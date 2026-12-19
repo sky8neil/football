@@ -12,7 +12,9 @@ import {
   ProviderDataError,
   ProviderError,
   ProviderHttpError,
+  ProviderPartialProgressError,
   ProviderQuotaExceededError,
+  ProviderStaleAttemptError,
 } from "../provider/http.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { applyJitter } from "../sync/config.js";
@@ -21,6 +23,7 @@ import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
 import { ProviderResultSyncService } from "./provider-result-sync.js";
 import { pollDueMatches } from "./due-match-poll-run.js";
 import {
+  decideBatchResume,
   ProviderFixtureSyncJobService,
   type ProviderFixtureBatchItem,
 } from "./provider-sync-job.js";
@@ -352,6 +355,9 @@ describe("ProviderFixtureSyncJobService", () => {
       kind: "deferred",
       job_type: SyncJobType.LiveMatch,
       retry_attempt: 0,
+      http_failure_count: 1,
+      entity_failure_count: 0,
+      defer_reason: null,
       next_attempt_at: new Date(NOW.getTime() + 60_000),
       last_error_code: "INTERNAL_ERROR",
     });
@@ -653,6 +659,8 @@ describe("ProviderFixtureSyncJobService", () => {
       job_type: SyncJobType.FutureSchedule,
       next_attempt_at: new Date(NOW.getTime() + 60_000),
       retry_attempt: 0,
+      http_failure_count: 0,
+      entity_failure_count: 1,
       last_error_code: "PROVIDER_FIXTURE_FAILED",
       items_read: 100,
       items_changed: 0,
@@ -708,6 +716,8 @@ describe("ProviderFixtureSyncJobService", () => {
       job_type: SyncJobType.FutureSchedule,
       next_attempt_at: new Date(NOW.getTime() + 60_000),
       retry_attempt: 0,
+      http_failure_count: 0,
+      entity_failure_count: 1,
       last_error_code: "PROVIDER_FIXTURE_FAILED",
       items_read: 2,
       items_changed: 1,
@@ -910,6 +920,8 @@ describe("ProviderFixtureSyncJobService", () => {
       job_type: SyncJobType.FullScheduleVerify,
       next_attempt_at: new Date(NOW.getTime() + 60_000),
       retry_attempt: 0,
+      http_failure_count: 0,
+      entity_failure_count: 1,
       last_error_code: "PROVIDER_FIXTURE_FAILED",
       items_read: 1,
       items_changed: 0,
@@ -1414,6 +1426,525 @@ describe("Slice 4 A-S3-02 / A-S3-10 调度收敛验证", () => {
       status: "deferred",
       retry_attempt: 0,
       last_error_code: "PROVIDER_HTTP_504",
+    });
+  });
+
+  it("RV-04 loops 5 rounds rebuilding service: source_cooldown keeps http_failure_count=0, respects retryAt, real 504 uses slot 0 then 1", async () => {
+    const repo = new InMemoryRepository();
+    let clockMs = NOW.getTime();
+    const makeService = () => new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    const runRound = async (errFactory: (now: Date) => Error) => {
+      const roundNow = new Date(clockMs);
+      const load = vi.fn(async () => {
+        throw errFactory(roundNow);
+      });
+      return makeService().run(SyncJobType.FutureSchedule, singleBatch(load), roundNow, "fa_cup");
+    };
+
+    // Round 1: zero history + source_cooldown -> http_failure_count stays 0
+    const r1 = await runRound(() => Object.assign(new ProviderHttpError(504, "cached 504"), {
+      failureOrigin: "source_cooldown",
+      deferReason: "source_cooldown",
+    }));
+    expect(r1).toMatchObject({ kind: "deferred", retry_attempt: 0, http_failure_count: 0, defer_reason: "source_cooldown" });
+    expect((r1 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(clockMs + 60_000);
+
+    // Round 2: source_cooldown with explicit far retryAt (10m) -> respected, http_failure_count stays 0
+    clockMs += 60_000;
+    const farRetry = new Date(clockMs + 10 * 60_000);
+    const r2 = await runRound(() => Object.assign(new ProviderHttpError(504, "cached 504"), {
+      failureOrigin: "source_cooldown",
+      deferReason: "source_cooldown",
+      retryAt: farRetry,
+    }));
+    expect(r2).toMatchObject({ kind: "deferred", retry_attempt: 0, http_failure_count: 0, defer_reason: "source_cooldown" });
+    expect((r2 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(farRetry.getTime());
+
+    // Round 3: first real 504 -> MUST use delay slot 0 (1m), NOT skip to slot 1!
+    clockMs = farRetry.getTime();
+    const r3 = await runRound(() => new ProviderHttpError(504, "real upstream timeout"));
+    expect(r3).toMatchObject({ kind: "deferred", retry_attempt: 0, http_failure_count: 1, defer_reason: null });
+    expect((r3 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(clockMs + 60_000);
+
+    // Round 4: interleaved source_cooldown -> preserves http_failure_count=1
+    clockMs += 60_000;
+    const r4 = await runRound(() => Object.assign(new ProviderHttpError(504, "cached 504"), {
+      failureOrigin: "source_cooldown",
+      deferReason: "source_cooldown",
+    }));
+    expect(r4).toMatchObject({ kind: "deferred", retry_attempt: 1, http_failure_count: 1, defer_reason: "source_cooldown" });
+    expect((r4 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(clockMs + 60_000);
+
+    // Round 5: second real 504 -> uses delay slot 1 (2m), http_failure_count=2
+    clockMs += 60_000;
+    const r5 = await runRound(() => new ProviderHttpError(504, "real upstream timeout 2"));
+    expect(r5).toMatchObject({ kind: "deferred", retry_attempt: 1, http_failure_count: 2, defer_reason: null });
+    expect((r5 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(clockMs + 2 * 60_000);
+
+    const latest = await repo.syncLogs.findLatestByJobType?.(SyncJobType.FutureSchedule, { leagueId: "fa_cup" });
+    expect(latest?.http_failure_count).toBe(2);
+    expect(latest?.defer_reason).toBeNull();
+  });
+
+  it("RV-04 unifies batch 2+ iterator.next() errors into the same defer handler and preserves applied counts", async () => {
+    const repo = new InMemoryRepository();
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+    const loader = () => ({
+      async *[Symbol.asyncIterator]() {
+        yield [];
+        throw new ProviderPartialProgressError({
+          message: "page 2 partial",
+          batchId: "batch-rv03-1",
+          pageNo: 2,
+          expiresAt: new Date(NOW.getTime() + 45 * 60_000),
+          retryAt: new Date(NOW.getTime() + 60_000),
+          calls: 14,
+          failureOrigin: "collector_deadline",
+        });
+      },
+    });
+    const outcome = await service.run(SyncJobType.FutureSchedule, loader, NOW, "fa_cup");
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      job_type: SyncJobType.FutureSchedule,
+      defer_reason: "partial_progress",
+      http_failure_count: 0,
+      last_error_code: "PROVIDER_PARTIAL_PROGRESS",
+      items_read: 0,
+      items_changed: 0,
+      items_failed: 0,
+    });
+  });
+
+  it("RV-03 accepts real ProviderPartialProgressError on batch 1 and marks resume_expired when next retry reaches expiresAt", async () => {
+    const repo = new InMemoryRepository();
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+
+    const b1 = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => {
+        throw new ProviderPartialProgressError({
+          message: "page 1 partial",
+          batchId: "batch-rv03-b1",
+          pageNo: 1,
+          expiresAt: new Date(NOW.getTime() + 45 * 60_000),
+          retryAt: new Date(NOW.getTime() + 2 * 60_000),
+          calls: 5,
+          failureOrigin: "call_limit",
+        });
+      }),
+      NOW,
+      "fa_cup",
+    );
+    expect(b1).toMatchObject({
+      kind: "deferred",
+      defer_reason: "partial_progress",
+      http_failure_count: 0,
+      last_error_code: "PROVIDER_PARTIAL_PROGRESS",
+    });
+    expect((b1 as { next_attempt_at: Date }).next_attempt_at.getTime()).toBe(NOW.getTime() + 2 * 60_000);
+
+    // When retryAt >= expiresAt, mark resume_expired (strict expires_at > now boundary)
+    const expNow = new Date(NOW.getTime() + 10 * 60_000);
+    const expired = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => {
+        throw new ProviderPartialProgressError({
+          message: "page 1 almost expired",
+          batchId: "batch-rv03-exp",
+          pageNo: 1,
+          expiresAt: new Date(expNow.getTime() + 30_000),
+          retryAt: new Date(expNow.getTime() + 60_000),
+          calls: 5,
+          failureOrigin: "collector_deadline",
+        });
+      }),
+      expNow,
+      "fa_cup",
+    );
+    expect(expired).toMatchObject({
+      kind: "deferred",
+      defer_reason: "resume_expired",
+      http_failure_count: 0,
+    });
+  });
+
+  it("RV-04 legacy PROVIDER_FIXTURE_FAILED does not count as HTTP failure for subsequent real 504", async () => {
+    const repo = new InMemoryRepository();
+    await repo.syncLogs.insert(makeDeferredLog({
+      job_type: SyncJobType.FutureSchedule,
+      league_id: "fa_cup",
+      retry_attempt: 3,
+      last_error_code: "PROVIDER_FIXTURE_FAILED",
+      last_error_message: "entity failed",
+      started_at: new Date(NOW.getTime() - 60_000),
+    }));
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+    );
+    const outcome = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => {
+        throw new ProviderHttpError(504, "first real network error");
+      }),
+      NOW,
+      "fa_cup",
+    );
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      retry_attempt: 0,
+      http_failure_count: 1,
+      defer_reason: null,
+      last_error_code: "PROVIDER_HTTP_504",
+    });
+  });
+
+  it("16.1 consecutive entity failures back off 1/2/5/10/30m then mark failed on round 6 (rebuilding service each round)", async () => {
+    const repo = new InMemoryRepository();
+    const fixtureItem = item(makeApiFixture({ fixtureId: 656600 }));
+    const applyFixtureForJob = vi.fn(async () => ({
+      kind: "failed" as const,
+      match_id: "m-bad-score",
+      anomaly_types: ["INVALID_FINAL_SCORE"],
+    }));
+
+    const expectedDelays = [1, 2, 5, 10, 30];
+    let nowMs = NOW.getTime();
+    for (let round = 0; round < 6; round += 1) {
+      const serverNow = new Date(nowMs);
+      const service = new ProviderFixtureSyncJobService(
+        { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+        { applyFixture: applyFixtureForJob as never, applyFixtureForJob: applyFixtureForJob as never },
+        { random: () => 0.5 },
+      );
+      const outcome = await service.run(
+        SyncJobType.FutureSchedule,
+        singleBatch(async () => [fixtureItem]),
+        serverNow,
+        "fa_cup",
+      );
+      if (round < 5) {
+        expect(outcome).toMatchObject({
+          kind: "deferred",
+          retry_attempt: round,
+          entity_failure_count: round + 1,
+          http_failure_count: 0,
+          last_error_code: "PROVIDER_FIXTURE_FAILED",
+          items_failed: 1,
+        });
+        if (outcome.kind === "deferred") {
+          const delayMinutes = (outcome.next_attempt_at.getTime() - serverNow.getTime()) / 60_000;
+          expect(delayMinutes).toBe(expectedDelays[round]);
+        }
+      } else {
+        expect(outcome).toMatchObject({
+          kind: "completed",
+          items_failed: 1,
+        });
+        const latest = await repo.syncLogs.findLatestByJobType?.(SyncJobType.FutureSchedule, { leagueId: "fa_cup" });
+        expect(latest?.status).toBe(SyncJobStatus.Failed);
+        expect(latest?.last_error_code).toBe("PROVIDER_FIXTURE_FAILED");
+      }
+      nowMs += 60 * 60_000;
+    }
+  });
+
+  it("16.1 entity failure isolation: interleaved source_cooldown preserves count, 504 starts at slot 0, success resets, leagues isolate", async () => {
+    const repo = new InMemoryRepository();
+    const fixtureItem = item(makeApiFixture({ fixtureId: 656601 }));
+    const makeSvc = () =>
+      new ProviderFixtureSyncJobService(
+        { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+        {
+          applyFixture: vi.fn(async () => ({
+            kind: "failed" as const,
+            match_id: "m-1",
+            anomaly_types: ["INVALID_FINAL_SCORE"],
+          })) as never,
+        },
+        { random: () => 0.5 },
+      );
+
+    // Round 1: entity failure on fa_cup -> entity_failure_count=1, http_failure_count=0
+    const r1 = await makeSvc().run(SyncJobType.FutureSchedule, singleBatch(async () => [fixtureItem]), NOW, "fa_cup");
+    expect(r1).toMatchObject({ kind: "deferred", retry_attempt: 0, entity_failure_count: 1, http_failure_count: 0 });
+
+    // Round 2: source_cooldown preserves entity_failure_count=1 and http_failure_count=0
+    const cooldownErr = Object.assign(new ProviderHttpError(503, "cooldown"), {
+      failureOrigin: "source_cooldown",
+      deferReason: "source_cooldown",
+    });
+    const r2 = await makeSvc().run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => { throw cooldownErr; }),
+      new Date(NOW.getTime() + 10 * 60_000),
+      "fa_cup",
+    );
+    expect(r2).toMatchObject({
+      kind: "deferred",
+      defer_reason: "source_cooldown",
+      entity_failure_count: 1,
+      http_failure_count: 0,
+    });
+
+    // Round 3: real 504 uses slot 0 (http_failure_count 0 -> 1) while preserving entity_failure_count=1
+    const r3 = await makeSvc().run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => { throw new ProviderHttpError(504, "timeout"); }),
+      new Date(NOW.getTime() + 20 * 60_000),
+      "fa_cup",
+    );
+    expect(r3).toMatchObject({
+      kind: "deferred",
+      retry_attempt: 0,
+      http_failure_count: 1,
+      entity_failure_count: 1,
+    });
+
+    // Other league la_liga is completely isolated -> entity_failure_count starts at 0
+    const otherLeague = await makeSvc().run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => [fixtureItem]),
+      new Date(NOW.getTime() + 20 * 60_000),
+      "la_liga",
+    );
+    expect(otherLeague).toMatchObject({
+      kind: "deferred",
+      retry_attempt: 0,
+      entity_failure_count: 1,
+      http_failure_count: 0,
+    });
+
+    // Round 4: success on fa_cup resets both counts on next failure
+    const okSvc = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      { applyFixture: vi.fn(async () => ({ kind: "applied" as const, match_id: "m-1" })) as never },
+      { random: () => 0.5 },
+    );
+    const okOutcome = await okSvc.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => [fixtureItem]),
+      new Date(NOW.getTime() + 30 * 60_000),
+      "fa_cup",
+    );
+    expect(okOutcome.kind).toBe("completed");
+
+    const afterReset = await makeSvc().run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => [fixtureItem]),
+      new Date(NOW.getTime() + 40 * 60_000),
+      "fa_cup",
+    );
+    expect(afterReset).toMatchObject({
+      kind: "deferred",
+      retry_attempt: 0,
+      entity_failure_count: 1,
+      http_failure_count: 0,
+    });
+  });
+
+  it("16.2 completionClock is honored at 299s / 300s / 301s elapsed and resume_expired keeps candidate >= explicit retryAt", async () => {
+    const repo = new InMemoryRepository();
+    for (const elapsedSec of [299, 300, 301]) {
+      const serverNow = new Date(NOW.getTime() + elapsedSec * 10_000);
+      const finished = new Date(serverNow.getTime() + elapsedSec * 1000);
+      const service = new ProviderFixtureSyncJobService(
+        { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+        new ProviderFixtureSyncService(repo),
+        { random: () => 0.5 },
+        { completionClock: () => finished },
+      );
+      const outcome = await service.run(
+        SyncJobType.FutureSchedule,
+        singleBatch(async () => {
+          throw new ProviderHttpError(504, "slow timeout");
+        }),
+        serverNow,
+        `league_${elapsedSec}`,
+      );
+      expect(outcome.kind).toBe("deferred");
+      if (outcome.kind === "deferred") {
+        expect(outcome.next_attempt_at.getTime()).toBe(finished.getTime() + 60_000);
+      }
+      const latest = await repo.syncLogs.findLatestByJobType?.(SyncJobType.FutureSchedule, { leagueId: `league_${elapsedSec}` });
+      expect(latest?.finished_at?.getTime()).toBe(finished.getTime());
+    }
+
+    // resume_expired must preserve candidate (explicit retryAt) instead of falling back to earlier backoffAt
+    const expNow = new Date(NOW.getTime() + 900_000);
+    const explicitRetryAt = new Date(expNow.getTime() + 180_000);
+    const expiresAt = new Date(expNow.getTime() + 120_000);
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      new ProviderFixtureSyncService(repo),
+      { random: () => 0.5 },
+      { completionClock: () => expNow },
+    );
+    const expired = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => {
+        throw new ProviderPartialProgressError({
+          message: "partial expired",
+          batchId: "b-exp",
+          pageNo: 1,
+          expiresAt,
+          retryAt: explicitRetryAt,
+          calls: 6,
+          failureOrigin: "collector_deadline",
+        });
+      }),
+      expNow,
+      "fa_cup",
+    );
+    expect(expired).toMatchObject({
+      kind: "deferred",
+      defer_reason: "resume_expired",
+    });
+    if (expired.kind === "deferred") {
+      expect(expired.next_attempt_at.getTime()).toBe(explicitRetryAt.getTime());
+    }
+  });
+
+  it("17.3 completionClock (+90s) governs finished_at and backoff base for entity INVALID_FINAL_SCORE failures", async () => {
+    const repo = new InMemoryRepository();
+    const serverNow = new Date("2026-12-19T02:00:00.000Z");
+    const completedAt = new Date(serverNow.getTime() + 90_000);
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      {
+        applyFixture: vi.fn(async () => ({
+          kind: "failed" as const,
+          match_id: "m-17-3",
+          anomaly_types: ["INVALID_FINAL_SCORE"],
+        })) as never,
+      },
+      { random: () => 0.5 },
+      { completionClock: () => completedAt },
+    );
+
+    const outcome = await service.run(
+      SyncJobType.FutureSchedule,
+      singleBatch(async () => [item(makeApiFixture({ fixtureId: 656600 }))]),
+      serverNow,
+      "fa_cup",
+    );
+
+    expect(outcome.kind).toBe("deferred");
+    if (outcome.kind === "deferred") {
+      expect(outcome.next_attempt_at.getTime()).toBe(serverNow.getTime() + 150_000);
+    }
+    const latest = await repo.syncLogs.findLatestByJobType?.(SyncJobType.FutureSchedule, { leagueId: "fa_cup" });
+    expect(latest?.finished_at?.getTime()).toBe(serverNow.getTime() + 90_000);
+    expect(latest?.next_attempt_at?.getTime()).toBe(serverNow.getTime() + 150_000);
+  });
+
+  it("[A05] decideBatchResume marks resume_expired when next VPS trigger reaches page expiry and preserves quota/cooldown lower bounds", async () => {
+    const now = new Date("2026-12-19T02:31:30.000Z");
+    const backoffAt = new Date("2026-12-19T02:32:30.000Z");
+    const quotaResetAt = new Date("2026-12-19T02:33:00.000Z");
+    const cooldownUntil = new Date("2026-12-19T02:32:45.000Z");
+    const pageExpiresAt = new Date("2026-12-19T02:46:00.000Z");
+    const vpsTrigger = () => new Date("2026-12-19T02:46:00.000Z");
+
+    const decision = decideBatchResume({
+      now,
+      backoffAt,
+      quotaResetAt,
+      cooldownUntil,
+      pageExpiresAt,
+      nextScheduledTriggerAt: vpsTrigger,
+    });
+    expect(decision).toEqual({
+      decision: "RESTART",
+      reason: "resume_expired",
+      nextEligibleAt: quotaResetAt,
+      nextDispatchAt: new Date("2026-12-19T02:46:00.000Z"),
+      keepOldBatch: false,
+    });
+
+    // When trigger lands before expiry with enough window, keep old batch and DEFER
+    const deferDecision = decideBatchResume({
+      now,
+      backoffAt,
+      pageExpiresAt: new Date("2026-12-19T02:50:00.000Z"),
+      minExecutionWindowMs: 2_000,
+      safetyMarginMs: 1_000,
+      nextScheduledTriggerAt: vpsTrigger,
+    });
+    expect(deferDecision).toEqual({
+      decision: "DEFER",
+      reason: "waiting_eligibility",
+      nextEligibleAt: backoffAt,
+      nextDispatchAt: new Date("2026-12-19T02:46:00.000Z"),
+      keepOldBatch: true,
+    });
+
+    // End-to-end via ProviderFixtureSyncJobService using lockOptions.nextScheduledTriggerAt
+    const repo = new InMemoryRepository();
+    const service = new ProviderFixtureSyncJobService(
+      { jobLocks: repo.jobLocks, syncLogs: repo.syncLogs },
+      { applyFixture: vi.fn() },
+      { random: () => 0.5 },
+      {
+        completionClock: () => now,
+        nextScheduledTriggerAt: vpsTrigger,
+      },
+    );
+    const outcome = await service.run(
+      SyncJobType.FutureSchedule,
+      async function* () {
+        throw new ProviderPartialProgressError({
+          message: "partial",
+          batchId: "batch-a05",
+          pageNo: 2,
+          expiresAt: pageExpiresAt,
+          retryAt: backoffAt,
+          calls: 6,
+          failureOrigin: "collector_deadline",
+        });
+      },
+      now,
+      "fa_cup",
+    );
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      defer_reason: "resume_expired",
+      next_attempt_at: backoffAt,
+    });
+
+    // ProviderStaleAttemptError is classified as non-failure retryable stale_attempt
+    const staleOutcome = await service.run(
+      SyncJobType.FutureSchedule,
+      async function* () {
+        throw new ProviderStaleAttemptError({
+          message: "stale",
+          collectorExecution: "started",
+          collectorCalls: 2,
+          batchId: "batch-a05",
+        });
+      },
+      now,
+      "premier_league",
+    );
+    expect(staleOutcome).toMatchObject({
+      kind: "deferred",
+      defer_reason: "stale_attempt",
+      http_failure_count: 0,
     });
   });
 });

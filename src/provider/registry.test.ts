@@ -1552,10 +1552,10 @@ describe("[R2-03] 本地 BSD 429 冷却使用接收时刻", () => {
       status: 429,
       headers: { "content-type": "application/json", RateLimit: header },
     });
-    const originalClone = base.clone.bind(base);
-    (base as unknown as { clone: () => Response }).clone = () => {
+    const originalText = base.text.bind(base);
+    (base as unknown as { text: () => Promise<string> }).text = async () => {
       nowState.ms += advanceMs;
-      return originalClone();
+      return originalText();
     };
     return base;
   }
@@ -1634,10 +1634,10 @@ describe("[R2-03] 本地 BSD 429 冷却使用接收时刻", () => {
         status: 429,
         headers: { "content-type": "application/json" },
       });
-      const originalClone = base.clone.bind(base);
-      (base as unknown as { clone: () => Response }).clone = () => {
+      const originalText = base.text.bind(base);
+      (base as unknown as { text: () => Promise<string> }).text = async () => {
         nowState.ms += 2_000;
-        return originalClone();
+        return originalText();
       };
       return base;
     });
@@ -1672,8 +1672,8 @@ describe("[R2-03] 本地 BSD 429 冷却使用接收时刻", () => {
         status: 429,
         headers: { "content-type": "application/json", RateLimit: "30;r=0;t=10" },
       });
-      const originalClone = base.clone.bind(base);
-      (base as unknown as { clone: () => Response }).clone = () => {
+      const originalText = base.text.bind(base);
+      (base as unknown as { text: () => Promise<string> }).text = async () => {
         nowState.ms += 2_000;
         storeRef!.save({
           key_id: "bsd#1",
@@ -1684,7 +1684,7 @@ describe("[R2-03] 本地 BSD 429 冷却使用接收时刻", () => {
           updated_at: startAt,
         });
         budgetRef!.pauseSource("bsd", longer, "existing_cooldown");
-        return originalClone();
+        return originalText();
       };
       return base;
     });

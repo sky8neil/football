@@ -2,7 +2,7 @@ import { SUPPORTED_LEAGUES } from "../domain/config.js";
 import { AnomalyType, SyncJobType, type MatchStatus, type Provider } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
-import { ProviderError } from "../provider/http.js";
+import { ProviderDataError, ProviderError, ProviderHttpError } from "../provider/http.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
@@ -28,6 +28,51 @@ export interface DueMatchObserverDeps {
   };
   serverNow: Date;
   log?: (entry: Record<string, unknown>) => void;
+}
+
+const TRANSIENT_NETWORK_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "FETCH_TIMEOUT",
+]);
+
+function isTransientObserverError(error: unknown): boolean {
+  const abortSource =
+    typeof error === "object" && error !== null && "abortSource" in error
+      ? (error as { abortSource?: unknown }).abortSource
+      : undefined;
+  const failureOrigin =
+    typeof error === "object" && error !== null && "failureOrigin" in error
+      ? (error as { failureOrigin?: unknown }).failureOrigin
+      : undefined;
+  if (abortSource === "external_abort" || failureOrigin === "external_abort") {
+    return false;
+  }
+  if (error instanceof ProviderHttpError) {
+    if (error.status === 408 || error.status === 429 || error.status >= 500) {
+      return true;
+    }
+    return false;
+  }
+  if (failureOrigin === "source_cooldown") {
+    return true;
+  }
+  if (error instanceof Error) {
+    if (error.name === "AbortError" || error.name === "TimeoutError") {
+      return true;
+    }
+    const code = "code" in error ? (error as { code?: unknown }).code : undefined;
+    if (typeof code === "string" && TRANSIENT_NETWORK_ERROR_CODES.has(code)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractObserverErrorCode(error: unknown): string {
@@ -62,14 +107,38 @@ function emitDeduplicatedObserverFailureLog(
     return;
   }
   const code = extractObserverErrorCode(error);
-  const logKey = `${event}|${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${code}`;
+  const failureOrigin =
+    typeof error === "object" && error !== null && "failureOrigin" in error && typeof error.failureOrigin === "string"
+      ? error.failureOrigin
+      : undefined;
+  const retryAt =
+    typeof error === "object" && error !== null && "retryAt" in error && error.retryAt instanceof Date && Number.isFinite(error.retryAt.getTime())
+      ? error.retryAt
+      : undefined;
+  const sourceId =
+    typeof error === "object" && error !== null && "sourceId" in error && typeof error.sourceId === "string"
+      ? error.sourceId
+      : "unknown";
+  const job =
+    typeof error === "object" && error !== null && "job" in error && typeof error.job === "string"
+      ? error.job
+      : SyncJobType.LiveMatch;
+  const isReusedCooldown = failureOrigin === "source_cooldown";
+  const logKey = isReusedCooldown
+    ? `${event}|${sourceId}|${job}|${code}|source_cooldown`
+    : `${event}|${match.league_id}|${match.season_id}|${formatUtcDate(match.kickoff_at)}|${sourceId}|${job}|${code}`;
   if (loggedKeys.has(logKey)) return;
   loggedKeys.add(logKey);
   log({
+    ...(isReusedCooldown ? { level: "warn" } : {}),
     event,
     match_id: match.match_id,
     league_id: match.league_id,
+    source_id: sourceId,
+    job,
     error_code: code,
+    ...(failureOrigin === undefined ? {} : { failure_origin: failureOrigin }),
+    ...(retryAt === undefined ? {} : { retry_at: retryAt.toISOString() }),
     error: error instanceof Error ? error.message : String(error),
   });
 }
@@ -98,7 +167,22 @@ export function createDueMatchObserver(
           budget_reason: error.reason,
         };
       }
-      return { primary_failure: "http_error" };
+      if (!isTransientObserverError(error)) {
+        throw error;
+      }
+      const failureOrigin =
+        typeof error === "object" && error !== null && "failureOrigin" in error && typeof error.failureOrigin === "string"
+          ? error.failureOrigin
+          : undefined;
+      const retryAt =
+        typeof error === "object" && error !== null && "retryAt" in error && error.retryAt instanceof Date && Number.isFinite(error.retryAt.getTime())
+          ? error.retryAt
+          : undefined;
+      return {
+        primary_failure: "http_error",
+        ...(failureOrigin === undefined ? {} : { failure_origin: failureOrigin }),
+        ...(retryAt === undefined ? {} : { retry_at: retryAt }),
+      };
     }
   };
 }

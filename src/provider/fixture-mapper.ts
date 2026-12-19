@@ -425,12 +425,19 @@ export function normalizeFixture(
     if (isValidFinalScore(fulltimeHome, fulltimeAway)) {
       fulltime = { home: fulltimeHome as number, away: fulltimeAway as number };
     } else {
+      const diag = raw.score_diagnostic;
+      const inferredReason = diag?.score_reason
+        ?? (fulltimeHome == null || fulltimeAway == null ? "missing_total" : "invalid_fulltime");
+      const diagStatus = diag?.raw_status
+        ?? (rawStatus === "FT" || rawStatus === "AET" || rawStatus === "PEN" ? rawStatus : "unknown");
       anomalies.push({
         type: AnomalyType.InvalidFinalScore,
         blocking: true,
         details: {
           fulltimeHome: fulltimeHome ?? null,
           fulltimeAway: fulltimeAway ?? null,
+          score_reason: inferredReason,
+          raw_status: diagStatus,
         },
       });
       entityFailed = true;

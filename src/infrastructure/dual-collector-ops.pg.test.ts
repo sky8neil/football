@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import pg from "pg";
@@ -286,7 +286,27 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
     expect(run().status).toBe(1);
     await beat("api", "A", fresh);
     await beat("periodic", "A", stale, { next_wake_at: new Date(now.getTime() + 60_000), tick_started_at: null });
-    expect(run({ FOOTBALL_PERIODIC_ENABLED: "true" }).status).toBe(0);
+    // Keep the real watchdog process and PG reads. Supply deterministic systemd output.
+    const bin = mkdtempSync("/tmp/football-watchdog-test-");
+    try {
+      const systemctl = bin + "/systemctl";
+      writeFileSync(systemctl, `#!/bin/sh
+case "$2" in
+  football-periodic.timer) echo "ActiveState=active
+ActiveEnterTimestamp=${new Date(now.getTime() - 7200000).toISOString()}
+NextElapseUSecRealtime=${new Date(now.getTime() + 60000).toISOString()}" ;;
+  football-periodic.service) echo "ActiveState=inactive
+Result=success
+ExecMainStatus=0
+ExecMainExitTimestamp=${fresh.toISOString()}" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+      const result = run({ FOOTBALL_PERIODIC_ENABLED: "true", PATH: bin + ":" + process.env.PATH });
+      expect(result.status, result.stderr + result.stdout).toBe(0);
+    } finally {
+      rmSync(bin, { recursive: true });
+    }
   });
 
   it("does not switch a drill when precheck or the route lease is not ready", async () => {
@@ -1167,7 +1187,7 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
     const query = createPostgresQueryFn(pool);
     const store = new OpsStore(query, SCHEMA, NAMESPACE);
     const ledger = new CollectorLedger(query, SCHEMA);
-    const now = new Date("2026-12-15T12:10:00.000Z");
+    const now = new Date();
     const cfg = await store.getLatestConfig();
     const route = await store.getRoute();
     const req = buildCollectorRequest({
@@ -3574,7 +3594,7 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
       adjustCounter: async () => 0,
     } as unknown as CloudBaseDb;
     const usageStore = new CloudBaseProviderUsageStore(pgCounterDb, NAMESPACE, SCHEMA);
-    const now = new Date("2026-12-17T10:00:00.000Z");
+    const now = new Date();
     const baseBsd = loadProviderSources({
       FOOTBALL_PROVIDER_SOURCES: "bsd",
       FOOTBALL_PROVIDER_KEY_BSD: "test-key",
@@ -3792,7 +3812,7 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
       }
 
       // 2) 空桶上限 1 两连接并发
-      const t2 = new Date("2026-12-17T10:05:00.000Z");
+      const t2 = new Date(now.getTime() + 300_000);
       const bsd1 = makeBsdSource(1, 100);
       const waitEmpty = createBarrier(2);
       let emptyHttp = 0;
@@ -3878,7 +3898,7 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
       expect(ofDayRow.rows[0]?.cnt).toBe(ofPoolLimit);
 
       // 4) 预留 3 后只剩 1：事务外重算一次按新 N=1 重建尝试并同步更新 max_calls 与 reserved
-      const t3 = new Date("2026-12-17T10:10:00.000Z");
+      const t3 = new Date(now.getTime() + 600_000);
       const bsd3 = makeBsdSource(10, 100);
       const budget3 = new ProviderBudget([bsd3], usageStore);
       const buckets3 = budget3.bucketsForRemote("bsd", SyncJobType.LiveMatch, t3, "bsd#1");
@@ -3944,6 +3964,470 @@ describe.skipIf(!ENABLED)("dual collector ops pg acceptance", () => {
     } finally {
       await pool1.end();
       await pool2.end();
+    }
+  }, 30_000);
+
+  it("[A02/A03 PG] enforces clock_timestamp() expiry across lock wait, earliest deadline, post-write crossing, and terminal replay checks", async () => {
+    const taskTable = qualifiedTable(SCHEMA, "collector_task");
+    const resultTable = qualifiedTable(SCHEMA, "collector_result");
+    const recoveryTable = qualifiedTable(SCHEMA, "collector_recovery_task");
+    const attemptTable = qualifiedTable(SCHEMA, "collector_attempt");
+    const itemTable = qualifiedTable(SCHEMA, "collector_consumption_item");
+
+    const baseNow = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+    const baseLedger = new CollectorLedger(createPostgresQueryFn(pool), SCHEMA);
+
+    // 1) Task lock wait crossing deadline (before deadline vs exact/after deadline)
+    {
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-20", to: "2026-12-20" },
+      });
+      const taskDeadline = new Date(baseNow.getTime() + 180);
+      const handle = await baseLedger.recordStart(req, {
+        scheduled_at: baseNow, start_page: 1, config_version: 1,
+        deadline: taskDeadline, reserved: 2, attempt_started_at: baseNow,
+      });
+
+      const locker = await pool.connect();
+      await locker.query("BEGIN");
+      await locker.query(`SELECT request_id FROM ${taskTable} WHERE request_id = $1 FOR UPDATE`, [handle.request_id]);
+
+      const finishPromise = baseLedger.recordFinish({
+        handle,
+        calls: 2,
+        execution: "complete",
+        ok: true,
+        complete: true,
+        resultDigest: "a02-lock-wait-digest",
+        resultPayload: [{ fixture: { id: 9001 } }],
+        expiresAt: new Date(baseNow.getTime() + 60_000), // result expires MUCH later than task deadline
+        consumer: "fixture_sync",
+        jobType: SyncJobType.NearMatch,
+        observedAt: baseNow,
+        now: baseNow, // caller captured now BEFORE lock wait!
+      });
+
+      // Hold lock until past task deadline
+      await new Promise((r) => setTimeout(r, 260));
+      await locker.query("COMMIT");
+      locker.release();
+
+      const outcome = await finishPromise;
+      expect(outcome).toBe("expired");
+      const taskRow = (await pool.query(`SELECT state, active_attempt FROM ${taskTable} WHERE request_id = $1`, [handle.request_id])).rows[0];
+      expect(taskRow).toEqual({ state: "expired", active_attempt: null });
+      const resCount = (await pool.query(`SELECT count(*)::int AS n FROM ${resultTable} WHERE request_id = $1`, [handle.request_id])).rows[0]?.n;
+      expect(resCount).toBe(0);
+      const recCount = (await pool.query(`SELECT count(*)::int AS n FROM ${recoveryTable} WHERE source_request_id = $1`, [handle.request_id])).rows[0]?.n;
+      expect(recCount).toBe(0);
+      const attRow = (await pool.query(`SELECT known_used FROM ${attemptTable} WHERE attempt_id = $1`, [handle.attempt_id])).rows[0];
+      expect(attRow?.known_used).toBe(2);
+    }
+
+    // 2) Earliest page expires_at earlier than result expiresAt -> must expire and leave no consumable result
+    {
+      const now2 = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-21", to: "2026-12-22" },
+      });
+      const handle = await baseLedger.recordStart(req, {
+        scheduled_at: now2, start_page: 1, config_version: 1,
+        deadline: new Date(now2.getTime() + 60_000), reserved: 3, attempt_started_at: now2,
+      });
+      await baseLedger.recordPage({
+        batch_id: handle.batch_id, page_no: 1, request: req,
+        next_cursor: "p2", verified_rows: [{ fixture: { id: 9002 } }],
+        expires_at: new Date(now2.getTime() - 1_000), // already expired page!
+        digest: "a02-page-expired", calls: 1, now: now2,
+      });
+      const outcome = await baseLedger.recordFinish({
+        handle,
+        calls: 2,
+        execution: "complete",
+        ok: true,
+        complete: true,
+        resultDigest: "a02-page-exp-res",
+        resultPayload: [{ fixture: { id: 9002 } }],
+        expiresAt: new Date(now2.getTime() + 60_000), // later than page expires_at
+        consumer: "fixture_sync",
+        jobType: SyncJobType.NearMatch,
+        observedAt: now2,
+        now: now2,
+      });
+      expect(outcome).toBe("expired");
+      const taskRow = (await pool.query(`SELECT state, active_attempt FROM ${taskTable} WHERE request_id = $1`, [handle.request_id])).rows[0];
+      expect(taskRow).toEqual({ state: "expired", active_attempt: null });
+      const resCount = (await pool.query(`SELECT count(*)::int AS n FROM ${resultTable} WHERE request_id = $1`, [handle.request_id])).rows[0]?.n;
+      expect(resCount).toBe(0);
+    }
+
+    // 3) Subsequent write crossing effectiveExpiresAt rolls back result/items/recovery via SAVEPOINT and preserves known_used
+    {
+      const now3 = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-23", to: "2026-12-23" },
+      });
+      const handle = await baseLedger.recordStart(req, {
+        scheduled_at: now3, start_page: 1, config_version: 1,
+        deadline: new Date(now3.getTime() + 60_000), reserved: 3, attempt_started_at: now3,
+      });
+      let delayed = false;
+      const baseQ = createPostgresQueryFn(pool);
+      const slowAfterResultInsert: typeof baseQ = async (text, params) => {
+        const res = await baseQ(text, params);
+        if (!delayed && text.includes("INSERT INTO") && text.includes("collector_result")) {
+          delayed = true;
+          await new Promise((r) => setTimeout(r, 320));
+        }
+        return res;
+      };
+      slowAfterResultInsert.withSession = async (fn) => baseQ.withSession!(async (sq) => {
+        const wrappedSq: typeof baseQ = async (text, params) => {
+          const res = await sq(text, params);
+          if (!delayed && text.includes("INSERT INTO") && text.includes("collector_result")) {
+            delayed = true;
+            await new Promise((r) => setTimeout(r, 320));
+          }
+          return res;
+        };
+        return fn(wrappedSq);
+      });
+      const slowLedger = new CollectorLedger(slowAfterResultInsert, SCHEMA);
+      const outcome = await slowLedger.recordFinish({
+        handle,
+        calls: 3,
+        execution: "complete",
+        ok: true,
+        complete: true,
+        resultDigest: "a02-slow-write",
+        resultPayload: [{ fixture: { id: 9003 } }],
+        expiresAt: new Date(now3.getTime() + 200),
+        consumer: "due_match_poll",
+        jobType: SyncJobType.PostFinishVerify,
+        observedAt: now3,
+        manifest: {
+          consumer: "due_match_poll",
+          complete: true,
+          items: [{ target_id: "bsd:9003", canonical_match_id: "m-9003", match_basis: {} }],
+        },
+        now: now3,
+      });
+      expect(outcome).toBe("expired");
+      const taskRow = (await pool.query(`SELECT state, active_attempt FROM ${taskTable} WHERE request_id = $1`, [handle.request_id])).rows[0];
+      expect(taskRow).toEqual({ state: "expired", active_attempt: null });
+      expect((await pool.query(`SELECT count(*)::int AS n FROM ${resultTable} WHERE request_id = $1`, [handle.request_id])).rows[0]?.n).toBe(0);
+      expect((await pool.query(`SELECT count(*)::int AS n FROM ${itemTable} WHERE request_id = $1`, [handle.request_id])).rows[0]?.n).toBe(0);
+      expect((await pool.query(`SELECT count(*)::int AS n FROM ${recoveryTable} WHERE source_request_id = $1`, [handle.request_id])).rows[0]?.n).toBe(0);
+      expect((await pool.query(`SELECT known_used FROM ${attemptTable} WHERE attempt_id = $1`, [handle.attempt_id])).rows[0]?.known_used).toBe(3);
+    }
+
+    // 4) Deferred 206 with expired page chain transitions task to 'expired' and clears active_attempt
+    {
+      const now4 = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-24", to: "2026-12-25" },
+      });
+      const handle = await baseLedger.recordStart(req, {
+        scheduled_at: now4, start_page: 1, config_version: 1,
+        deadline: new Date(now4.getTime() + 60_000), reserved: 2, attempt_started_at: now4,
+      });
+      await baseLedger.recordPage({
+        batch_id: handle.batch_id, page_no: 1, request: req,
+        next_cursor: "p2", verified_rows: [{ fixture: { id: 9004 } }],
+        expires_at: new Date(now4.getTime() - 1_000),
+        digest: "a02-def-expired", calls: 1, now: now4,
+      });
+      const outcome = await baseLedger.recordFinish({
+        handle, calls: 1, execution: "started", ok: true, complete: false, deferred: true, now: now4,
+      });
+      expect(outcome).toBe("expired");
+      const taskRow = (await pool.query(`SELECT state, active_attempt FROM ${taskTable} WHERE request_id = $1`, [handle.request_id])).rows[0];
+      expect(taskRow).toEqual({ state: "expired", active_attempt: null });
+    }
+
+    // 5) A03: task state='collected' with missing collector_result MUST NOT return 'collected'; expired result MUST return 'expired'
+    {
+      const now5 = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures",
+        query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-26", to: "2026-12-26" },
+      });
+      const handle = await baseLedger.recordStart(req, {
+        scheduled_at: now5, start_page: 1, config_version: 1,
+        deadline: new Date(now5.getTime() + 60_000), reserved: 1, attempt_started_at: now5,
+      });
+      await pool.query(`UPDATE ${taskTable} SET state = 'collected', active_attempt = NULL WHERE request_id = $1`, [handle.request_id]);
+      const missingResOutcome = await baseLedger.recordFinish({
+        handle, calls: 1, execution: "complete", ok: true, complete: true, resultDigest: "missing", now: now5,
+      });
+      expect(missingResOutcome).toBe("failed");
+
+      // Insert an already-expired collected result row
+      await pool.query(
+        `INSERT INTO ${resultTable}
+           (result_id, request_id, attempt_id, job, provider, query_hash, payload, digest, config_version, expires_at, state)
+         VALUES ($1, $2, $3, 'fixtures', 'bsd', $4, '[]'::jsonb, 'exp-digest', 1, $5, 'collected')`,
+        [newUuid(), handle.request_id, handle.attempt_id, baseLedger.queryHash(req), new Date(now5.getTime() - 1_000)],
+      );
+      const expiredResOutcome = await baseLedger.recordFinish({
+        handle, calls: 1, execution: "complete", ok: true, complete: true, resultDigest: "exp-digest", now: now5,
+      });
+      expect(expiredResOutcome).toBe("expired");
+      await pool.query(`UPDATE ${resultTable} SET expires_at = clock_timestamp() + interval '1 minute' WHERE request_id = $1`, [handle.request_id]);
+      await pool.query(`UPDATE ${taskTable} SET deadline = clock_timestamp() WHERE request_id = $1`, [handle.request_id]);
+      expect(await baseLedger.recordFinish({
+        handle, calls: 1, execution: "complete", ok: true, complete: true, resultDigest: "exp-digest", now: now5,
+      })).toBe("expired");
+    }
+  }, 30_000);
+
+  it("[A06 PG] persists mapping_version across process restarts with non-empty jsonb, rejects incompatible/missing versions, allows log changes, and handles node switch", async () => {
+    const pageTable = qualifiedTable(SCHEMA, "collector_page");
+    const taskTable = qualifiedTable(SCHEMA, "collector_task");
+    const baseNow = (await pool.query("SELECT clock_timestamp() AS db_now")).rows[0]!.db_now as Date;
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      maxCalls: 5,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-20", to: "2027-01-19" },
+    });
+    const makeResp = (parsed: CollectorRequest, opts: { status: 200 | 206; calls: number; data: unknown[]; nextCursor: string | null }) => new Response(JSON.stringify({
+      protocol: parsed.protocol,
+      request_id: parsed.request_id,
+      attempt_id: parsed.attempt_id,
+      node: parsed.node,
+      provider: parsed.provider,
+      ok: true,
+      execution: opts.status === 206 ? "started" : "complete",
+      calls: opts.calls,
+      observed_at: baseNow.toISOString(),
+      elapsed_ms: 100,
+      upstream_ms: 100,
+      complete: opts.status === 200,
+      data: opts.data,
+      error: null,
+      next_cursor: opts.nextCursor,
+      rate_limit: null,
+      cache_status: "miss",
+    }), { status: opts.status });
+
+    const makeClient = (mappingVersion: string, node: "B" | "C", nextCursor: string | null, sentCursors: Array<string | null>, logFn?: (e: Record<string, unknown>) => void) => {
+      const freshLedger = new CollectorLedger(createPostgresQueryFn(pool), SCHEMA);
+      return {
+        ledger: freshLedger,
+        client: new RemoteCollectorClient({
+          nodes: [
+            { node: "B", baseUrl: "https://collector-b.example.com", token: "tok" },
+            { node: "C", baseUrl: "https://collector-c.example.com", token: "tok" },
+          ],
+          now: () => baseNow,
+          mappingVersion,
+          ledger: freshLedger,
+          ...(logFn === undefined ? {} : { log: logFn }),
+          fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+            const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+            sentCursors.push(parsed.cursor);
+            if (nextCursor !== null && parsed.cursor === null) {
+              return makeResp(parsed, { status: 206, calls: 1, data: [{ fixture: { id: 101 }, meta: { ok: true } }], nextCursor });
+            }
+            return makeResp(parsed, { status: 200, calls: 1, data: [{ fixture: { id: 102 }, meta: { ok: true } }], nextCursor: null });
+          }) as unknown as typeof fetch,
+        }),
+      };
+    };
+
+    const seedOpenBatch = async (mappingVersion: string, node: "B" | "C" = "B") => {
+      const ledger = new CollectorLedger(createPostgresQueryFn(pool), SCHEMA);
+      const r = { ...req, node, request_id: newUuid(), attempt_id: newUuid() };
+      const writer = new RemoteCollectorClient({
+        nodes: [
+          { node: "B", baseUrl: "https://collector-b.example.com", token: "tok" },
+          { node: "C", baseUrl: "https://collector-c.example.com", token: "tok" },
+        ],
+        now: () => baseNow,
+        mappingVersion,
+        ledger,
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+          return makeResp(parsed, {
+            status: 206,
+            calls: 1,
+            data: [{ fixture: { id: 101 }, nested: { score: [1, 0], note: "non-empty" } }],
+            nextCursor: "cursor-p2",
+          });
+        }) as unknown as typeof fetch,
+      });
+      await expect(
+        writer.collect(node, "/internal/v1/fixtures", r, 20_000, {
+          startedAtMs: baseNow.getTime(),
+          deadlineMs: baseNow.getTime() + 1_500,
+        }),
+      ).rejects.toThrow();
+      const row = (await pool.query(`SELECT batch_id FROM ${taskTable} ORDER BY created_at DESC LIMIT 1`)).rows[0]!;
+      return { batch_id: String(row.batch_id) };
+    };
+
+    // 1) Same node + key + mapping_version across brand new ledger/client instance -> resumes from cursor-p2!
+    const h1 = await seedOpenBatch("map-v1");
+    const c1Cursors: Array<string | null> = [];
+    const { ledger: l1, client: c1 } = makeClient("map-v1", "B", null, c1Cursors, () => undefined);
+    const active1 = await l1.findActiveBatch(req.job, req.provider, l1.queryHash(req), baseNow);
+    expect(active1?.mapping_version).toBe("map-v1");
+    expect(active1?.pages[0]?.verified_rows).toEqual([{ fixture: { id: 101 }, nested: { score: [1, 0], note: "non-empty" } }]);
+    await c1.collect("B", "/internal/v1/fixtures", { ...req, request_id: newUuid(), attempt_id: newUuid() }, 20_000, { startedAtMs: baseNow.getTime(), deadlineMs: baseNow.getTime() + 20_000 });
+    expect(c1Cursors).toEqual(["cursor-p2"]);
+
+    // 2) Same node + key but mapping_version changed -> MUST reject old batch and restart from cursor=null!
+    await pool.query(`DELETE FROM ${pageTable}; DELETE FROM ${taskTable}`);
+    await seedOpenBatch("map-v1");
+    const c2Cursors: Array<string | null> = [];
+    const { client: c2 } = makeClient("map-v2", "B", null, c2Cursors);
+    await c2.collect("B", "/internal/v1/fixtures", { ...req, request_id: newUuid(), attempt_id: newUuid() }, 20_000, { startedAtMs: baseNow.getTime(), deadlineMs: baseNow.getTime() + 20_000 });
+    expect(c2Cursors).toEqual([null]);
+
+    // 3) Legacy batch missing mapping_version -> MUST fail closed and restart from cursor=null!
+    await pool.query(`DELETE FROM ${pageTable}; DELETE FROM ${taskTable}`);
+    await seedOpenBatch("map-v1");
+    await pool.query(`UPDATE ${pageTable} SET mapping_version = NULL`);
+    const c3Cursors: Array<string | null> = [];
+    const { client: c3 } = makeClient("map-v1", "B", null, c3Cursors);
+    await c3.collect("B", "/internal/v1/fixtures", { ...req, request_id: newUuid(), attempt_id: newUuid() }, 20_000, { startedAtMs: baseNow.getTime(), deadlineMs: baseNow.getTime() + 20_000 });
+    expect(c3Cursors).toEqual([null]);
+
+    // 4) Node switch (B -> C) -> restarts from cursor=null and can legitimately reuse cursor-p2
+    await pool.query(`DELETE FROM ${pageTable}; DELETE FROM ${taskTable}`);
+    await seedOpenBatch("map-v1", "B");
+    const c4Cursors: Array<string | null> = [];
+    const { client: c4 } = makeClient("map-v1", "C", "cursor-p2", c4Cursors);
+    await c4.collect("C", "/internal/v1/fixtures", { ...req, node: "C", request_id: newUuid(), attempt_id: newUuid() }, 20_000, { startedAtMs: baseNow.getTime(), deadlineMs: baseNow.getTime() + 20_000 });
+    expect(c4Cursors).toEqual([null, "cursor-p2"]);
+
+    // 5) expireBatchForRestart expires deferred batch without touching an active dispatched task
+    await pool.query(`DELETE FROM ${pageTable}; DELETE FROM ${taskTable}`);
+    const hDef = await seedOpenBatch("map-v1", "B");
+    const expiredCount = await l1.expireBatchForRestart(hDef.batch_id, baseNow);
+    expect(expiredCount).toBe(1);
+    expect(await l1.findActiveBatch(req.job, req.provider, l1.queryHash(req), baseNow)).toBeNull();
+    void h1;
+  }, 30_000);
+
+  it("[A10 PG] serializes concurrent group alert state mutations, deduplicates invocation_id, prevents out-of-order rollback, and acknowledges only delivered event_ids", async () => {
+    const { createSchedulerStateGroupAlertStore, evaluateGroupAlerts } = await import("../jobs/tick.js");
+    const poolA = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+    const poolB = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+    try {
+      const dbA = createPostgresDocumentDbFromPool(poolA, {
+        database_url: DATABASE_URL,
+        database_schema: SCHEMA,
+        resource_namespace: NAMESPACE,
+      });
+      const dbB = createPostgresDocumentDbFromPool(poolB, {
+        database_url: DATABASE_URL,
+        database_schema: SCHEMA,
+        resource_namespace: NAMESPACE,
+      });
+      const storeA = createSchedulerStateGroupAlertStore(dbA, NAMESPACE);
+      const storeB = createSchedulerStateGroupAlertStore(dbB, NAMESPACE);
+      const t1 = new Date("2026-12-19T02:01:00.000Z");
+      const t2 = new Date("2026-12-19T02:16:00.000Z");
+
+      // 1) Two independent pools racing on cold start for two different rounds (1 and 2)
+      const deferredTasks = new Map([["future_schedule", ["future_schedule:fa_cup"]]]);
+      const groups = { future_schedule: { ran: 0, failed: 0, deferred: 1, skipped: 0, progress: "all_deferred" } };
+      await Promise.all([
+        storeA.mutate!((prev) => evaluateGroupAlerts({
+          prevState: prev,
+          groups,
+          deferredTasksByGroup: deferredTasks,
+          invocationId: "inv-1",
+          roundSeq: 1,
+          serverNow: t1,
+        }).nextState),
+        storeB.mutate!((prev) => evaluateGroupAlerts({
+          prevState: prev,
+          groups,
+          deferredTasksByGroup: deferredTasks,
+          invocationId: "inv-2",
+          roundSeq: 2,
+          serverNow: t2,
+        }).nextState),
+      ]);
+      const afterRace = await storeA.load();
+      // Regardless of lock order, if round 2 landed after round 1 we have consecutive=2 & alert_open=true;
+      // if round 2 landed first, round 1 was rejected as out-of-order (consecutive=1, last_round_seq=2).
+      expect(afterRace.future_schedule?.last_round_seq).toBe(2);
+      expect(afterRace.future_schedule?.unrecovered_tasks).toEqual(["future_schedule:fa_cup"]);
+
+      // 2) Ensure alert is open with pending open event (round 3 if needed)
+      await storeA.mutate!((prev) => {
+        const res = evaluateGroupAlerts({
+          prevState: prev,
+          groups,
+          deferredTasksByGroup: deferredTasks,
+          invocationId: "inv-3",
+          roundSeq: 3,
+          serverNow: new Date("2026-12-19T02:31:00.000Z"),
+        });
+        return res.changed ? res.nextState : prev;
+      });
+      // Replaying inv-3 or stale round 1 MUST NOT increment or regress state
+      const beforeReplay = await storeA.load();
+      await storeB.mutate!((prev) => {
+        const dup = evaluateGroupAlerts({
+          prevState: prev,
+          groups,
+          deferredTasksByGroup: deferredTasks,
+          invocationId: "inv-3",
+          roundSeq: 3,
+          serverNow: new Date("2026-12-19T02:31:00.000Z"),
+        });
+        return dup.changed ? dup.nextState : prev;
+      });
+      await storeB.mutate!((prev) => {
+        const stale = evaluateGroupAlerts({
+          prevState: prev,
+          groups,
+          deferredTasksByGroup: deferredTasks,
+          invocationId: "inv-stale",
+          roundSeq: 1,
+          serverNow: t1,
+        });
+        return stale.changed ? stale.nextState : prev;
+      });
+      const afterReplay = await storeA.load();
+      expect(afterReplay.future_schedule?.alert_open).toBe(true);
+      expect(afterReplay.future_schedule?.last_round_seq).toBe(3);
+      expect(afterReplay.future_schedule?.consecutive_all_deferred).toBe(beforeReplay.future_schedule?.consecutive_all_deferred);
+      const openEventId = afterReplay.future_schedule?.pending_events?.[0]?.event_id;
+      expect(openEventId).toBeTruthy();
+
+      // 3) While A acknowledges ONLY openEventId, B appends a recovery event concurrently -> recovery event MUST survive!
+      await Promise.all([
+        storeB.mutate!((prev) => evaluateGroupAlerts({
+          prevState: prev,
+          groups: { future_schedule: { ran: 1, failed: 0, deferred: 0, skipped: 0, progress: "completed" } },
+          deferredTasksByGroup: new Map(),
+          succeededTasksByGroup: new Map([["future_schedule", ["future_schedule:fa_cup"]]]),
+          invocationId: "inv-4",
+          roundSeq: 4,
+          serverNow: new Date("2026-12-19T02:46:00.000Z"),
+        }).nextState),
+        storeA.acknowledgeEvents!(new Map([["future_schedule", new Set([openEventId!])]])),
+      ]);
+      const finalState = await storeA.load();
+      expect(finalState.future_schedule?.alert_open).toBe(false);
+      expect(finalState.future_schedule?.unrecovered_tasks).toEqual([]);
+      expect(finalState.future_schedule?.pending_events?.map((e) => e.kind)).toEqual(["recovered"]);
+      expect(finalState.future_schedule?.pending_events?.some((e) => e.event_id === openEventId)).toBe(false);
+    } finally {
+      await poolA.end();
+      await poolB.end();
     }
   }, 30_000);
 });

@@ -75,6 +75,8 @@ export interface ProviderFixtureFailure {
   kind: "failed";
   match_id: string | null;
   anomaly_types: AnomalyType[];
+  score_reason?: string | null;
+  raw_status?: string | null;
 }
 
 export interface ProviderFixturePending {
@@ -110,6 +112,8 @@ export interface ApplyFixtureOptions {
   allowHistoricalReverify?: boolean;
   /** 可选：仅放行指定的 match_id 集合（与 allowHistoricalReverify 独立）。 */
   reverifyMatchIds?: ReadonlySet<string>;
+  /** 可选：单场异常复核幂等事件 ID（缺省时若存在采集回执则使用 request_id:attempt_id）。 */
+  reviewEventId?: string | null;
 }
 
 export type ProviderFixtureSyncOutcome =
@@ -313,6 +317,8 @@ async function persistMapperFailure(
   provider: NormalizedFixture["provider"] = Provider.ApiFootball,
   isScheduleAuthority = true,
   allowHistoricalReverify = false,
+  reviewEventId: string | null = null,
+  reviewClock?: () => Date,
 ): Promise<ProviderFixtureFailure | ProviderFixtureIgnored> {
   return repo.withTransaction(async (tx) => {
     requireMapperFailurePorts(tx);
@@ -382,11 +388,31 @@ async function persistMapperFailure(
 
     if (match !== null) {
       for (const anomaly of uniqueAnomalies) {
+        const isScoreReviewAnomaly =
+          anomaly.type === AnomalyType.InvalidFinalScore ||
+          anomaly.type === AnomalyType.FinishedNoScore;
+        const reviewReason =
+          typeof anomaly.details?.score_reason === "string" && anomaly.details.score_reason.length > 0
+            ? anomaly.details.score_reason
+            : anomaly.type;
         await persistAnomalyInTransaction(
           tx,
           match.match_id,
           anomaly.type,
-          { open: true, blocking: anomaly.blocking },
+          {
+            open: true,
+            blocking: anomaly.blocking,
+            ...(isScoreReviewAnomaly
+              ? {
+                  review: {
+                    provider,
+                    reason: reviewReason,
+                    checkedAt: new Date(Math.max(serverNow.getTime(), reviewClock?.().getTime() ?? serverNow.getTime())),
+                    eventId: reviewEventId,
+                  },
+                }
+              : {}),
+          },
           anomalyDetails(providerMatchId, rawStatus, anomaly),
           serverNow,
         );
@@ -425,10 +451,19 @@ async function persistMapperFailure(
       }
     }
 
+    const invalidScoreAnomaly = uniqueAnomalies.find((anomaly) => anomaly.type === AnomalyType.InvalidFinalScore);
+    const scoreReason = typeof invalidScoreAnomaly?.details?.score_reason === "string"
+      ? invalidScoreAnomaly.details.score_reason
+      : null;
+    const scoreRawStatus = typeof invalidScoreAnomaly?.details?.raw_status === "string"
+      ? invalidScoreAnomaly.details.raw_status
+      : null;
     return {
       kind: "failed",
       match_id: match?.match_id ?? null,
       anomaly_types: uniqueAnomalies.map((anomaly) => anomaly.type),
+      ...(scoreReason === null ? {} : { score_reason: scoreReason }),
+      ...(scoreRawStatus === null ? {} : { raw_status: scoreRawStatus }),
     };
   });
 }
@@ -459,6 +494,7 @@ export class ProviderFixtureSyncService {
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly freezePolicy: HistoricalFreezePolicy = resolveHistoricalFreezePolicy(),
     actualStartOps?: ActualStartOps,
+    private readonly reviewClock?: () => Date,
   ) {
     this.statusSync = new ProviderStatusSyncService(rootRepo, actualStartOps);
     this.resultSync = new ProviderResultSyncService(rootRepo);
@@ -1176,6 +1212,12 @@ export class ProviderFixtureSyncService {
     if (normalized.entityFailed) {
       const allowHistoricalReverify =
         historicalReverifyReason(options, mapping, existingMatch) !== null;
+      const receiptForEvent = readCollectorReceipt(rawFixture) ?? readCollectorReceipt(payload.fixture);
+      const reviewEventId = options?.reviewEventId !== undefined
+        ? options.reviewEventId
+        : (receiptForEvent !== undefined
+            ? `${receiptForEvent.request_id}:${receiptForEvent.attempt_id}`
+            : null);
       const outcome = await persistMapperFailure(
         this.repo,
         normalized.fixture.providerMatchId,
@@ -1186,6 +1228,8 @@ export class ProviderFixtureSyncService {
         normalized.fixture.provider,
         isScheduleAuthority,
         allowHistoricalReverify,
+        reviewEventId,
+        this.reviewClock,
       );
       if (isScheduleAuthority && !isIgnoredOutcome(outcome)) {
         await this.evaluateAfterFixture(

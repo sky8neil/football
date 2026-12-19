@@ -7,7 +7,7 @@ import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague
 import { asArray, asIdentifier, asRecord, asText } from "./adapter.js";
 import { deriveBsdLivePhase } from "./bsd-live-phase.js";
 import { normalizeBsdPeriod } from "./bsd-period.js";
-import type { ApiFootballFixture, ApiFootballScorePeriod, ApiFootballTeam } from "./types.js";
+import type { ApiFootballFixture, ApiFootballScorePeriod, ApiFootballTeam, ScoreDiagnostic, ScoreDiagnosticReason } from "./types.js";
 
 function mapStatus(status: unknown): string {
   const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
@@ -110,6 +110,108 @@ function nextEventsUrl(value: string, baseUrl: string): string {
   return url.toString();
 }
 
+const KNOWN_RAW_STATUSES = new Set([
+  "NS", "DELAYED", "LIVE", "1H", "HT", "2H", "FT", "CANC", "PST", "TBD", "AET", "ET", "P", "PEN",
+]);
+
+const MIN_BSD_SCORE = 0;
+const MAX_BSD_SCORE = 99;
+
+function isValidBsdScoreInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= MIN_BSD_SCORE && value <= MAX_BSD_SCORE;
+}
+
+function hasMalformedExtraTimeField(rawExtraTime: unknown, record: Record<string, unknown> | null): boolean {
+  if (rawExtraTime === undefined || rawExtraTime === null) return false;
+  if (record === null) return true;
+  const hasHome = record.home !== undefined && record.home !== null;
+  const hasAway = record.away !== undefined && record.away !== null;
+  if (!hasHome && !hasAway) return false;
+  return !isValidBsdScoreInt(record.home) || !isValidBsdScoreInt(record.away);
+}
+
+function resolveBsdRegularScore(input: {
+  status: string;
+  rawHome: unknown;
+  rawAway: unknown;
+  rawExtraTime: unknown;
+  extraTimeScoreRecord: Record<string, unknown> | null;
+}): {
+  regularHome: number | null;
+  regularAway: number | null;
+  scoreDiagnostic: ScoreDiagnostic | undefined;
+} {
+  const { status, rawHome, rawAway, rawExtraTime, extraTimeScoreRecord } = input;
+  if (status !== "FT" && status !== "AET" && status !== "PEN") {
+    return {
+      regularHome: typeof rawHome === "number" ? rawHome : null,
+      regularAway: typeof rawAway === "number" ? rawAway : null,
+      scoreDiagnostic: undefined,
+    };
+  }
+
+  const rawStatus = KNOWN_RAW_STATUSES.has(status) ? status : "unknown";
+  const fail = (reason: ScoreDiagnosticReason) => ({
+    regularHome: null,
+    regularAway: null,
+    scoreDiagnostic: { score_reason: reason, raw_status: rawStatus },
+  });
+
+  // 1. Missing total score
+  if (rawHome == null || rawAway == null) {
+    return fail("missing_total");
+  }
+  // 2. Type & bounds (0..99 integer) on total score before any subtraction
+  if (!isValidBsdScoreInt(rawHome) || !isValidBsdScoreInt(rawAway)) {
+    return fail("invalid_component");
+  }
+  // Regular FT only depends on total score
+  if (status === "FT") {
+    return {
+      regularHome: rawHome,
+      regularAway: rawAway,
+      scoreDiagnostic: undefined,
+    };
+  }
+
+  // 3. AET/PEN: validate extra-time score before any subtraction
+  if (rawExtraTime == null) {
+    return fail("missing_extra_time");
+  }
+  if (extraTimeScoreRecord === null) {
+    return fail("invalid_component");
+  }
+  if (extraTimeScoreRecord.home == null && extraTimeScoreRecord.away == null) {
+    return fail("missing_extra_time");
+  }
+  if (extraTimeScoreRecord.home == null || extraTimeScoreRecord.away == null) {
+    return fail("invalid_component");
+  }
+  if (!isValidBsdScoreInt(extraTimeScoreRecord.home) || !isValidBsdScoreInt(extraTimeScoreRecord.away)) {
+    return fail("invalid_component");
+  }
+
+  // 4. Period relation: extra-time goals cannot exceed total goals
+  const extraHome = extraTimeScoreRecord.home;
+  const extraAway = extraTimeScoreRecord.away;
+  if (rawHome < extraHome || rawAway < extraAway) {
+    return fail("inconsistent_periods");
+  }
+
+  // 5. Difference check
+  const regularHome = rawHome - extraHome;
+  const regularAway = rawAway - extraAway;
+  if (!isValidBsdScoreInt(regularHome) || !isValidBsdScoreInt(regularAway)) {
+    return fail("invalid_fulltime");
+  }
+
+  return {
+    regularHome,
+    regularAway,
+    scoreDiagnostic: undefined,
+  };
+}
+
 function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFixture {
   const event = asRecord(value);
   if (event === null) return {} as ApiFootballFixture;
@@ -127,12 +229,13 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
   const hasExtraTimeScore = extraTimeScoreRecord !== null
     && typeof extraTimeScoreRecord.home === "number"
     && typeof extraTimeScoreRecord.away === "number";
+  const malformedExtraTime = hasMalformedExtraTimeField(event.extra_time_score, extraTimeScoreRecord);
 
   let status: string;
   if (rawStatusLower === "finished") {
     if (hasPenaltyShootout || period === "PEN") {
       status = "PEN";
-    } else if (period === "ET" || hasExtraTimeScore) {
+    } else if (period === "ET" || hasExtraTimeScore || malformedExtraTime) {
       status = "AET";
     } else {
       status = mapStatus(event.status);
@@ -159,27 +262,15 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
       ? event.injuryTime
       : null;
   // BSD 在 AET/PEN 终局返回的 home_score/away_score 是 120 分钟总分，
-  // extra_time_score 才是加时阶段净进球。这里换算成 90 分钟常规比分；
-  // 没有 extra_time_score（或数据明显不自洽）时置 null，绝不猜测。
-  const totalHome = typeof event.home_score === "number" ? event.home_score : null;
-  const totalAway = typeof event.away_score === "number" ? event.away_score : null;
-  let regularHome = totalHome;
-  let regularAway = totalAway;
-  if (status === "AET" || status === "PEN") {
-    if (
-      hasExtraTimeScore &&
-      regularHome !== null &&
-      regularAway !== null &&
-      regularHome >= (extraTimeScoreRecord!.home as number) &&
-      regularAway >= (extraTimeScoreRecord!.away as number)
-    ) {
-      regularHome -= extraTimeScoreRecord!.home as number;
-      regularAway -= extraTimeScoreRecord!.away as number;
-    } else {
-      regularHome = null;
-      regularAway = null;
-    }
-  }
+  // extra_time_score 才是加时阶段净进球。这里在任何减法前严格校验 0..99 整数，
+  // 没有 extra_time_score 或数据非法/畸形时双边置 null 并记录诊断原因。
+  const { regularHome, regularAway, scoreDiagnostic } = resolveBsdRegularScore({
+    status,
+    rawHome: event.home_score,
+    rawAway: event.away_score,
+    rawExtraTime: event.extra_time_score,
+    extraTimeScoreRecord,
+  });
   const livePhase = deriveBsdLivePhase({
     status: String(event.status ?? ""),
     period: typeof event.period === "string" ? event.period : null,
@@ -222,6 +313,7 @@ function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFix
     display_minute: livePhase.display_minute,
     stoppage_time: livePhase.stoppage_time,
     actual_start: actualStartFromEvent(event),
+    ...(scoreDiagnostic === undefined ? {} : { score_diagnostic: scoreDiagnostic }),
   };
 }
 

@@ -54,9 +54,10 @@ export interface ProviderAdapterCallOptions {
   disableTransientRetry?: boolean;
 }
 
-/** 传输层单次请求选项；目前仅用于按调用跳过瞬时故障重试。 */
+/** 传输层单次请求选项；支持跳过瞬时故障重试与传入外层生命周期 AbortSignal。 */
 export interface ProviderHttpRequestOptions {
   disableTransientRetry?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface ProviderAdapterLeague {

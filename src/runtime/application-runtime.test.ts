@@ -268,4 +268,59 @@ describe("createApplicationRuntime", () => {
     await runtime.leagueSeasons.run(now);
     expect(invalidateSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("[A05] real createApplicationRuntime injects VPS periodic schedule policy into FutureSchedule and marks resume_expired", async () => {
+    const startNow = new Date("2026-12-19T02:31:30.000Z");
+    const retryAt = new Date("2026-12-19T02:32:30.000Z");
+    const pageExpiresAt = new Date("2026-12-19T02:46:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(startNow);
+    try {
+      const repo = new InMemoryRepository();
+      const { ProviderPartialProgressError } = await import("../provider/http.js");
+      const { SyncJobType } = await import("../domain/enums.js");
+      const runtime = createApplicationRuntime({
+        env: {
+          FOOTBALL_ENVIRONMENT: "test",
+          FOOTBALL_MATCH_CURSOR_SECRET: "cursor-secret",
+        },
+        db: fakeDb(),
+        namespace: "football_test",
+        repo,
+        matchCursorSecret: "cursor-secret",
+        log: vi.fn(),
+        providerFactory: {
+          providerSources: { sync_profile: "prod", sources: [], league_refs: {} } as never,
+          providerBudget: {} as never,
+          providerRegistry: {} as never,
+          remoteClient: null,
+          providerClient: {
+            getTeams: async () => {
+              throw new ProviderPartialProgressError({
+                message: "collector partial task timeout",
+                batchId: "00000000-0000-4000-8000-00000000a051",
+                pageNo: 2,
+                expiresAt: pageExpiresAt,
+                retryAt,
+                calls: 6,
+                failureOrigin: "collector_deadline",
+              });
+            },
+            getFixtures: async () => [],
+            getSeasonFixtures: async () => [],
+          } as never,
+        },
+      });
+      const outcome = await runtime.providerDispatcher.run(SyncJobType.FutureSchedule, startNow, "fa_cup");
+      expect(outcome).toMatchObject({
+        kind: "deferred",
+        fixtures: {
+          defer_reason: "resume_expired",
+          next_attempt_at: retryAt,
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

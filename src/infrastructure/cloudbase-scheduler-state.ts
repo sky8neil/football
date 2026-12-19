@@ -19,13 +19,22 @@ export interface StaleRecoveryCursorState extends SettlementFallbackState {
   group_progress?: StaleRecoveryGroupProgress | null;
 }
 
+interface DailyFallbackEvidence {
+  scheduled_at: Date;
+  last_executed_at: Date;
+  defer_reason: string;
+}
+
 export interface PeriodicJobCycleState {
+  scheduled_at?: Date;
+  last_executed_at?: Date;
   job_type: string;
   completed_cycle_at: Date;
   updated_at: Date;
 }
 
 export interface SchedulerStateStore {
+  recordDailyFallbackDeferral?(evidence: DailyFallbackEvidence): Promise<void>;
   getSettlementFallback(): Promise<SettlementFallbackState | null>;
   upsertSettlementFallback(state: SettlementFallbackState): Promise<void>;
   getStaleRecoveryCursor(): Promise<StaleRecoveryCursorState | null>;
@@ -60,6 +69,10 @@ export function periodicJobStateId(jobType: string): string {
 }
 
 export class InMemorySchedulerStateStore implements SchedulerStateStore {
+  dailyDeferral?: DailyFallbackEvidence;
+  async recordDailyFallbackDeferral(evidence: DailyFallbackEvidence): Promise<void> {
+    this.dailyDeferral = evidence;
+  }
   private settlement: SettlementFallbackState | null = null;
   private staleRecoveryCursor: StaleRecoveryCursorState | null = null;
   private readonly cycles = new Map<string, PeriodicJobCycleState>();
@@ -174,9 +187,17 @@ export class CloudBaseSchedulerStateStore implements SchedulerStateStore {
       _id: id,
       job_type: state.job_type,
       completed_cycle_at: state.completed_cycle_at,
+      ...(state.scheduled_at && { scheduled_at: state.scheduled_at }),
+      ...(state.last_executed_at && { last_executed_at: state.last_executed_at }),
       updated_at: state.updated_at,
     };
     await this.upsert(id, document);
+  }
+
+  async recordDailyFallbackDeferral(evidence: DailyFallbackEvidence): Promise<void> {
+    // Separate evidence cannot replace or advance the completion cursor.
+    const id = "post_finish_daily_fallback_deferral";
+    await this.upsert(id, { _id: id, ...evidence, updated_at: evidence.last_executed_at });
   }
 
   private async upsert(id: string, document: CloudBaseDocument): Promise<void> {

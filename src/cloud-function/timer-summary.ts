@@ -14,6 +14,9 @@ export function buildTimerSummary(input: {
       next_attempt_at?: string;
       retry_attempt?: number;
       last_error_code?: string | null;
+      defer_reason?: string | null;
+      http_failure_count?: number | null;
+      entity_failure_count?: number | null;
     }[];
     failed?: readonly { task: string; reason: string; items_failed?: number }[];
   };
@@ -57,6 +60,9 @@ export function buildTimerSummary(input: {
     ...(row.next_attempt_at === undefined ? {} : { next_attempt_at: row.next_attempt_at }),
     ...(row.retry_attempt === undefined ? {} : { retry_attempt: row.retry_attempt }),
     ...(row.last_error_code === undefined ? {} : { last_error_code: row.last_error_code }),
+    ...(row.defer_reason === undefined ? {} : { defer_reason: row.defer_reason }),
+    ...(row.http_failure_count === undefined ? {} : { http_failure_count: row.http_failure_count }),
+    ...(row.entity_failure_count === undefined ? {} : { entity_failure_count: row.entity_failure_count }),
   }));
   const failedJobs = (input.provider.failed ?? []).map((row) => ({
     task: row.task,

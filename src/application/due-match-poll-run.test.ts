@@ -2454,4 +2454,46 @@ describe("R4-01 / R4-02 due match poll 事务与观测边界", () => {
       expect((await repo.matches.findById(id))?.next_poll_at).toEqual(expectedBackoff);
     }
   });
+
+  it("杯赛主源 http_error 且无备源或兜底返回 null 时退避 3m，避免每分钟重复轮询撞熔断", async () => {
+    const repo = new InMemoryRepository();
+    const dueAt = new Date(NOW.getTime() - 60_000);
+    const liveCupNoFallback = {
+      ...makeMatch("00000000-0000-4000-8000-000000000991", dueAt),
+      league_id: "coupe_de_france" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+      live_phase: MatchLivePhase.SecondHalf,
+    };
+    const liveCupNullFallback = {
+      ...makeMatch("00000000-0000-4000-8000-000000000992", dueAt),
+      league_id: "fa_cup" as Match["league_id"],
+      match_status: "live" as Match["match_status"],
+    };
+    await repo.matches.insert(liveCupNoFallback);
+    await repo.matches.insert(liveCupNullFallback);
+
+    const observeFallback = Object.assign(
+      async () => null,
+      {
+        listFallbackSources: (leagueId: string) =>
+          leagueId === "fa_cup" ? (["sp"] as const) : ([] as const),
+        observeFromSource: async () => {
+          throw new Error("fallback http failed");
+        },
+      },
+    );
+
+    const res = await pollDueMatches({
+      repo,
+      freeze: noopFreeze,
+      observe: async () => ({ primary_failure: "http_error" }),
+      observeFallback,
+      serverNow: NOW,
+    });
+
+    expect(res.errors).toEqual([]);
+    const expected3m = new Date(NOW.getTime() + 3 * 60_000);
+    expect((await repo.matches.findById(liveCupNoFallback.match_id))?.next_poll_at).toEqual(expected3m);
+    expect((await repo.matches.findById(liveCupNullFallback.match_id))?.next_poll_at).toEqual(expected3m);
+  });
 });

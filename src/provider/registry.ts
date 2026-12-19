@@ -1,7 +1,15 @@
 import { activeLeagueSeason, targetProviderSeasonRef, SUPPORTED_LEAGUES, type SupportedLeague } from "../domain/config.js";
 import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import type { ApiFootballFixturesQuery, ApiFootballSeasonFixturesQuery, ApiFootballTeamQuery, ProviderHttpClient as LegacyProviderHttpClient } from "./http.js";
-import { ApiFootballClient, ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
+import {
+  ApiFootballClient,
+  isBatchExpiredError,
+  isPartialProgressError,
+  isStaleAttemptError,
+  ProviderDataError,
+  ProviderHttpError,
+  ProviderQuotaExceededError,
+} from "./http.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
 import type { ProviderAdapter, ProviderAdapterLeague, ProviderHttpClient, ProviderHttpRequestOptions, ProviderHttpResponse } from "./adapter.js";
 import { BsdAdapter } from "./bsd-adapter.js";
@@ -308,7 +316,7 @@ export class ProviderRegistry {
   private tickUnavailableByJob: Map<ProviderBudgetJob, Map<ProviderSourceId, { reason: string; error?: unknown }>> | null = null;
   private readonly slotUnavailableByJob = new Map<string, Map<ProviderSourceId, { reason: string; error?: unknown }>>();
   /** 跨 tick 熔断：仅 5xx 服务端故障后 60s 内不再优先选中该源。 */
-  private readonly crossTickUnavailable = new Map<string, { reason: string; untilMs: number }>();
+  private readonly crossTickUnavailable = new Map<string, { reason: string; untilMs: number; status?: number; failureOrigin?: string }>();
   /** 跨 tick 熔断窗口。 */
   private static readonly CROSS_TICK_UNAVAILABLE_MS = 60_000;
   /** 请求成功只登记候选；批次满足完成条件后由 commitPendingLeagueSuccess 推进业务完成时间。 */
@@ -699,6 +707,9 @@ export class ProviderRegistry {
             !(error instanceof ProviderStatePersistenceError) &&
             !this.isSourcePersistencePaused(entry.source.source_id) &&
             !isInvalidCollectorQuery(error) &&
+            !isPartialProgressError(error) &&
+            !isBatchExpiredError(error) &&
+            !isStaleAttemptError(error) &&
             jobType !== SyncJobType.StaleRecovery
           ) {
             await this.recordSourceFailureIfUnavailable(entry.source.source_id, jobType, now, error);
@@ -904,7 +915,7 @@ export class ProviderRegistry {
         // 持久化故障期间禁止换出口重试。
         throw error;
       }
-      if (isInvalidCollectorQuery(error)) {
+      if (isInvalidCollectorQuery(error) || isPartialProgressError(error) || isBatchExpiredError(error) || isStaleAttemptError(error)) {
         throw error;
       }
       if (explicitSourceId) throw error;
@@ -964,7 +975,7 @@ export class ProviderRegistry {
           if (fallbackError instanceof ProviderStatePersistenceError || this.isSourcePersistencePaused(fallback.source.source_id)) {
             throw fallbackError;
           }
-          if (isInvalidCollectorQuery(fallbackError)) {
+          if (isInvalidCollectorQuery(fallbackError) || isPartialProgressError(fallbackError) || isBatchExpiredError(fallbackError) || isStaleAttemptError(fallbackError)) {
             throw fallbackError;
           }
           const reason = fallbackError instanceof ProviderBudgetDeniedError ? fallbackError.reason : "provider_unavailable";
@@ -1446,6 +1457,40 @@ export class ProviderRegistry {
         this.log?.({ event: "provider_request", source_id: sourceId, ...this.lastRequests.get(sourceId) });
         return value;
       } catch (error) {
+        if (isPartialProgressError(error)) {
+          this.lastRequests.set(sourceId, this.requestInfo(sourceId, 206, Date.now() - startedAt, now));
+          this.log?.({
+            event: "provider_request",
+            source_id: sourceId,
+            ...this.lastRequests.get(sourceId),
+            defer_reason: "partial_progress",
+            page_no: error.pageNo,
+            batch_id: error.batchId,
+          });
+          throw error;
+        }
+        if (isBatchExpiredError(error)) {
+          this.lastRequests.set(sourceId, this.requestInfo(sourceId, 0, Date.now() - startedAt, now));
+          this.log?.({
+            event: "provider_request",
+            source_id: sourceId,
+            ...this.lastRequests.get(sourceId),
+            defer_reason: "batch_expired",
+            ...(error.batchId === null ? {} : { batch_id: error.batchId }),
+          });
+          throw error;
+        }
+        if (isStaleAttemptError(error)) {
+          this.lastRequests.set(sourceId, this.requestInfo(sourceId, 0, Date.now() - startedAt, now));
+          this.log?.({
+            event: "provider_request",
+            source_id: sourceId,
+            ...this.lastRequests.get(sourceId),
+            defer_reason: "stale_attempt",
+            ...(error.batchId === null ? {} : { batch_id: error.batchId }),
+          });
+          throw error;
+        }
         if (error instanceof ProviderQuotaExceededError && this.sources.get(sourceId)?.remote !== true) {
           const responseNow = this.nowOption !== undefined
             ? this.nowOption()
@@ -1543,6 +1588,14 @@ export class ProviderRegistry {
     now: Date,
     error: unknown,
   ): Promise<string> {
+    if (isPartialProgressError(error)) return "partial_progress";
+    if (isBatchExpiredError(error)) return "batch_expired";
+    if (isStaleAttemptError(error)) return "stale_attempt";
+    const failureOrigin =
+      typeof error === "object" && error !== null && "failureOrigin" in error && typeof error.failureOrigin === "string"
+        ? error.failureOrigin
+        : undefined;
+    if (failureOrigin === "persistence") return "persistence";
     const fallbackReason = error instanceof ProviderBudgetDeniedError ? error.reason : "provider_unavailable";
     const hasSpareKey =
       error instanceof ProviderHttpError && (error.status === 401 || error.status === 403)
@@ -1572,9 +1625,16 @@ export class ProviderRegistry {
   ): void {
     // 仅对服务端级故障熔断；4xx/数据格式错误属于上游数据问题，重试意义不同。
     if (!(error instanceof ProviderHttpError) || error.status < 500) return;
+    const observedMs = (this.nowOption?.() ?? now).getTime();
+    const existingOrigin =
+      typeof error === "object" && error !== null && "failureOrigin" in error && typeof error.failureOrigin === "string"
+        ? error.failureOrigin
+        : undefined;
     this.crossTickUnavailable.set(`${jobType}:${sourceId}`, {
       reason,
-      untilMs: now.getTime() + ProviderRegistry.CROSS_TICK_UNAVAILABLE_MS,
+      untilMs: Math.max(now.getTime(), observedMs) + ProviderRegistry.CROSS_TICK_UNAVAILABLE_MS,
+      status: error.status,
+      ...(existingOrigin === undefined ? {} : { failureOrigin: existingOrigin }),
     });
   }
 
@@ -1610,6 +1670,7 @@ export class ProviderRegistry {
   ): Promise<unknown> {
     const recorded = this.slotUnavailableByJob.get(`${jobType}:${now.getTime()}`)?.get(sourceId)
       ?? this.tickUnavailableByJob?.get(jobType)?.get(sourceId);
+    const crossTick = this.crossTickUnavailable.get(`${jobType}:${sourceId}`);
     const poolRecovery = await this.pools.get(sourceId)?.nextRecoveryAt(now) ?? null;
     if (recorded?.error instanceof ProviderBudgetDeferredError) {
       return recorded.error;
@@ -1620,8 +1681,35 @@ export class ProviderRegistry {
     if (poolRecovery !== null) {
       return new ProviderBudgetDeferredError(recorded?.reason ?? "provider_cooldown", poolRecovery);
     }
+    if (recorded?.error instanceof ProviderHttpError) {
+      const retryAt = crossTick !== undefined && crossTick.untilMs > now.getTime()
+        ? new Date(crossTick.untilMs)
+        : undefined;
+      return Object.assign(
+        new ProviderHttpError(recorded.error.status, recorded.error.message, recorded.error.providerCode),
+        {
+          failureOrigin: "source_cooldown",
+          deferReason: "source_cooldown",
+          sourceId,
+          job: jobType,
+          ...(retryAt === undefined ? {} : { retryAt }),
+        },
+      );
+    }
     if (recorded?.error !== undefined) {
       return recorded.error;
+    }
+    if (crossTick !== undefined && crossTick.untilMs > now.getTime()) {
+      return Object.assign(
+        new ProviderHttpError(crossTick.status ?? 503, `source ${sourceId} in cooldown`),
+        {
+          failureOrigin: "source_cooldown",
+          deferReason: "source_cooldown",
+          sourceId,
+          job: jobType,
+          retryAt: new Date(crossTick.untilMs),
+        },
+      );
     }
     return new ProviderBudgetDeniedError(recorded?.reason ?? "provider_unavailable");
   }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import { describe, expect, it, vi } from "vitest";
@@ -185,7 +186,8 @@ describe("RemoteCollectorClient", () => {
       now: () => new Date(nowMs),
       fetchImpl: (async () => {
         upstream += 1;
-        if (upstream === 1) nowMs += 60_000;
+        // Advance within the 12s segment budget (leaving 1000ms < 1250ms safe call window) so day 1 succeeds and triggers 206 pagination.
+        if (upstream === 1) nowMs += 11_000;
         return new Response(JSON.stringify({
           matches: [{
             id: upstream,
@@ -377,6 +379,7 @@ describe("RemoteCollectorClient", () => {
       }),
       recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
         finishCalls.push(input);
+        return "collected" as const;
       }),
       settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
     } as unknown as CollectorLedger;
@@ -428,6 +431,7 @@ describe("RemoteCollectorClient", () => {
       }),
       recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
         finishCalls.push(input);
+        return "collected" as const;
       }),
       settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
     } as unknown as CollectorLedger;
@@ -478,7 +482,7 @@ describe("RemoteCollectorClient", () => {
       recordStart: async (req: CollectorRequest): Promise<CollectorTaskHandle> => ({
         request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000831", start_page: 1, ordinal: 1, attempt_id: req.attempt_id,
       }),
-      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishDirect.push(input); }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishDirect.push(input); return "collected" as const; }),
       markPageInFlight: vi.fn(async () => undefined),
     } as unknown as CollectorLedger;
     const clientDirect = new RemoteCollectorClient({
@@ -511,7 +515,7 @@ describe("RemoteCollectorClient", () => {
         request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000832", start_page: 1, ordinal: 1, attempt_id: req.attempt_id,
       }),
       recordPage: vi.fn(async () => undefined),
-      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishP2.push(input); }),
+      recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => { finishP2.push(input); return "collected" as const; }),
       markPageInFlight: vi.fn(async () => undefined),
     } as unknown as CollectorLedger;
     const clientP2 = new RemoteCollectorClient({
@@ -688,6 +692,7 @@ describe("RemoteCollectorClient", () => {
       },
       recordFinish: async () => {
         timeline.push("recordFinish");
+        return "collected" as const;
       },
     } as unknown as CollectorLedger;
     let page = 0;
@@ -865,7 +870,7 @@ describe("RemoteCollectorClient", () => {
           }
           return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000835", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
         },
-        recordFinish: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async () => "collected" as const),
         markPageInFlight: vi.fn(async () => undefined),
       } as unknown as CollectorLedger,
       fetchImpl: (async (_u: string, init?: RequestInit) => {
@@ -1167,7 +1172,7 @@ describe("RemoteCollectorClient", () => {
           return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000841", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
         },
         markPageInFlight: vi.fn(async () => undefined),
-        recordFinish: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async () => "collected" as const),
       } as unknown as CollectorLedger,
       fetchImpl: (async (_u: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as CollectorRequest;
@@ -1199,7 +1204,7 @@ describe("RemoteCollectorClient", () => {
           return { request_id: reqItem.request_id, batch_id: "00000000-0000-4000-8000-000000000842", start_page: 1, ordinal: 1, attempt_id: reqItem.attempt_id };
         },
         markPageInFlight: vi.fn(async () => undefined),
-        recordFinish: vi.fn(async () => undefined),
+        recordFinish: vi.fn(async () => "collected" as const),
       } as unknown as CollectorLedger,
       fetchImpl: (async (_u: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as CollectorRequest;
@@ -1567,6 +1572,7 @@ describe("RemoteCollectorClient", () => {
       }),
       recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
         finishCalls.push(input);
+        return "collected" as const;
       }),
       settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
     } as unknown as CollectorLedger;
@@ -1677,5 +1683,726 @@ describe("RemoteCollectorClient", () => {
     expect(res.complete).toBe(true);
     expect(res.data).toEqual([{ fixture: { id: 1 } }, { fixture: { id: 2 } }]);
     expect(budgetsSent).toEqual([12_000, 11_800]);
+  });
+
+  it("16.3 resets visitedCursors on node switch so restarting from page 1 can legitimately receive cursor C again, while same-batch loop still fails", async () => {
+    let clockMs = Date.parse("2026-12-19T02:00:00.000Z");
+    let bStep = 0;
+    const client = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "tok" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "tok" },
+      ],
+      now: () => new Date(clockMs),
+      configSnapshotProvider: () => ({
+        version: 1,
+        body: { ...OPS_CONFIG_DEFAULTS, connect_timeout_s: 1, attempt_timeout_s: 5, task_timeout_s: 20 },
+        loadedAtMs: clockMs,
+        digest: "cfg-switch",
+      }),
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        if (url.includes("collector-b")) {
+          bStep += 1;
+          if (bStep === 1) {
+            return new Response(JSON.stringify(responseFor(parsed, {
+              execution: "started",
+              complete: false,
+              calls: 1,
+              data: [{ fixture: { id: 1 } }],
+              next_cursor: "cursor-C",
+            })), { status: 206 });
+          }
+          return new Response(JSON.stringify(responseFor(parsed, {
+            ok: false,
+            complete: false,
+            execution: "none",
+            calls: 0,
+            data: null,
+            next_cursor: null,
+            error: { code: "COLLECTOR_BUSY", stage: "queue", upstream_status: null, retry_after_ms: null },
+          })), { status: 429 });
+        }
+        // Node C restarts from page 1 (cursor=null), legitimately returns cursor-C again, then finishes
+        if (parsed.cursor === null) {
+          return new Response(JSON.stringify(responseFor(parsed, {
+            execution: "started",
+            complete: false,
+            calls: 1,
+            data: [{ fixture: { id: 1 } }],
+            next_cursor: "cursor-C",
+          })), { status: 206 });
+        }
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 1,
+          data: [{ fixture: { id: 2 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 20_000,
+      maxCalls: 5,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-21" },
+    });
+    const res = await client.collect("B", "/internal/v1/fixtures", req, 20_000, {
+      startedAtMs: clockMs,
+      deadlineMs: clockMs + 20_000,
+    });
+    expect(res.complete).toBe(true);
+    expect(res.data).toEqual([{ fixture: { id: 1 } }, { fixture: { id: 2 } }]);
+
+    // Same-batch cursor loop C -> D -> C must still fail
+    let step = 0;
+    const loopClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(clockMs),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        step += 1;
+        const nextCursor = step === 1 ? "cursor-C" : step === 2 ? "cursor-D" : "cursor-C";
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "started",
+          complete: false,
+          calls: 1,
+          data: [],
+          next_cursor: nextCursor,
+        })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(
+      loopClient.collect("B", "/internal/v1/fixtures", req, 20_000, {
+        startedAtMs: clockMs,
+        deadlineMs: clockMs + 20_000,
+      }),
+    ).rejects.toThrow(/cursor loop/i);
+  });
+
+  it("16.2 rejects final response when completedAt >= pageExpiresAt and marks ledger failed without returning expired combined", async () => {
+    const startMs = Date.parse("2026-12-19T02:00:00.000Z");
+    let clockMs = startMs;
+    const finishCalls: Array<{ ok: boolean; complete: boolean }> = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000899",
+      queryHash: () => "qhash-exp",
+      findActiveBatch: async () => null,
+      recordStart: async (r: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: r.request_id,
+        batch_id: "00000000-0000-4000-8000-000000000899",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: r.attempt_id,
+      }),
+      recordPage: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async (input: { ok: boolean; complete: boolean }) => {
+        finishCalls.push({ ok: input.ok, complete: input.complete });
+        return "expired" as const;
+      }),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(clockMs),
+      ledger,
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        // Advance clock past the 10-minute page TTL before final completion
+        clockMs = startMs + 10 * 60_000;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 2,
+          data: [{ fixture: { id: 99 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 20_000,
+      maxCalls: 5,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+    });
+    await expect(
+      client.collect("B", "/internal/v1/fixtures", req, 20_000, {
+        startedAtMs: startMs,
+        deadlineMs: startMs + 20_000,
+      }),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof Error
+      && err.name === "ProviderBatchExpiredError"
+      && (err as { code?: string }).code === "PROVIDER_BATCH_EXPIRED"
+      && (err as { deferReason?: string }).deferReason === "batch_expired"
+      && err.message.includes("expired before completion")
+      && (err as { collectorCalls?: number }).collectorCalls === 2
+      && (err as { collectorExecution?: string }).collectorExecution === "complete"
+    );
+    expect(finishCalls.length).toBeGreaterThanOrEqual(1);
+    expect(finishCalls.every((c) => c.ok === false && c.complete === false)).toBe(true);
+  });
+
+  it("17.2 settleAttempt advancing clock across pageExpiresAt throws ProviderBatchExpiredError and settles calls once", async () => {
+    const startMs = Date.parse("2026-12-19T02:00:00.000Z");
+    let clockMs = startMs;
+    const settleAttempt = vi.fn(async () => {
+      // Simulate clock crossing the 10-minute batch expiry during quota settlement
+      clockMs = startMs + 10 * 60_000 + 1;
+    });
+    const finishCalls: Array<{ ok: boolean; complete: boolean; resultPayload?: unknown }> = [];
+    const ledger = {
+      batchIdFor: () => "00000000-0000-4000-8000-000000000901",
+      queryHash: () => "qhash-17-2",
+      findActiveBatch: async () => null,
+      recordStart: async (r: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: r.request_id,
+        batch_id: "00000000-0000-4000-8000-000000000901",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: r.attempt_id,
+      }),
+      recordPage: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async (input: { ok: boolean; complete: boolean; resultPayload?: unknown }) => {
+        finishCalls.push({ ok: input.ok, complete: input.complete, resultPayload: input.resultPayload });
+        return input.ok && input.complete ? "collected" as const : "expired" as const;
+      }),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+
+    const client = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(clockMs),
+      ledger,
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 3,
+          data: [{ fixture: { id: 123 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 20_000,
+      maxCalls: 5,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+    });
+
+    await expect(
+      client.collect("B", "/internal/v1/fixtures", req, 20_000, {
+        startedAtMs: startMs,
+        deadlineMs: startMs + 20_000,
+        initialAttempt: { handleId: "h-17-2", keyId: "bsd#1", reserved: 5 },
+        settleAttempt,
+      }),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof Error
+      && err.name === "ProviderBatchExpiredError"
+      && (err as { collectorCalls?: number }).collectorCalls === 3
+    );
+    expect(settleAttempt).toHaveBeenCalledTimes(1);
+    expect(settleAttempt).toHaveBeenCalledWith("h-17-2", { execution: "complete", calls: 3 });
+  });
+
+  it("17.4 resets scheduledAt to initialScheduledAt on batch restart after node switch", async () => {
+    const t0201 = new Date("2026-12-19T02:01:00.000Z");
+    const t0216Ms = Date.parse("2026-12-19T02:16:00.000Z");
+    const recordStartScheduledAts: Array<{ node: string; scheduledAt: string }> = [];
+    const reqHash = "hash-17-4";
+    const batchIdOld = "00000000-0000-4000-8000-000000000902";
+    const batchIdNew = "00000000-0000-4000-8000-000000000903";
+    const ledger = {
+      batchIdFor: (_r: CollectorRequest, scheduledAt: Date) =>
+        scheduledAt.getTime() === t0201.getTime() ? batchIdOld : batchIdNew,
+      queryHash: () => reqHash,
+      // Step 2: 02:16 adopts open batch from 02:01 page 1
+      findActiveBatch: async () => ({
+        batch_id: batchIdOld,
+        query_hash: reqHash,
+        job: "fixtures",
+        provider: "bsd",
+        max_page_no: 1,
+        scheduled_at: t0201,
+        mapping_version: "map-17-4",
+        pages: [{
+          request_id: "00000000-0000-4000-8000-000000000910",
+          page_no: 1,
+          verified_rows: [{ fixture: { id: 1 } }],
+          digest: createHash("sha256").update(JSON.stringify([{ fixture: { id: 1 } }])).digest("hex"),
+          next_cursor: "cursor-page-2",
+          node: "B",
+          key_ref: "bsd#1",
+          cursor_scope: "node_session",
+          expires_at: new Date(t0216Ms + 30 * 60_000),
+          mapping_version: "map-17-4",
+        }],
+      }),
+      recordStart: async (r: CollectorRequest, opts: { scheduled_at: Date; batch_id: string }): Promise<CollectorTaskHandle> => {
+        recordStartScheduledAts.push({ node: r.node, scheduledAt: opts.scheduled_at.toISOString() });
+        return {
+          request_id: r.request_id,
+          batch_id: opts.batch_id,
+          start_page: 1,
+          ordinal: recordStartScheduledAts.length,
+          attempt_id: r.attempt_id,
+        };
+      },
+      deletePages: vi.fn(async () => undefined),
+      recordPage: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async () => "collected" as const),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    } as unknown as CollectorLedger;
+
+    let callIndex = 0;
+    const client = new RemoteCollectorClient({
+      nodes: [
+        { node: "B", baseUrl: "https://collector-b.example.com", token: "tok" },
+        { node: "C", baseUrl: "https://collector-c.example.com", token: "tok" },
+      ],
+      now: () => new Date(t0216Ms),
+      mappingVersion: "map-17-4",
+      ledger,
+      configSnapshotProvider: () => ({
+        version: 1,
+        body: { ...OPS_CONFIG_DEFAULTS, connect_timeout_s: 1, attempt_timeout_s: 5, task_timeout_s: 20 },
+        loadedAtMs: t0216Ms,
+        digest: "cfg-17-4",
+      }),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        callIndex += 1;
+        // Step 3: B returns COLLECTOR_BUSY (execution=none) -> switch to C and resetBatchState
+        if (callIndex === 1) {
+          return new Response(JSON.stringify(responseFor(parsed, {
+            ok: false,
+            execution: "none",
+            complete: false,
+            calls: 0,
+            data: null,
+            next_cursor: null,
+            error: { code: "COLLECTOR_BUSY", stage: "queue", upstream_status: null, retry_after_ms: null },
+          })), { status: 429 });
+        }
+        // Step 4: C restarts from page 1 and completes
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 1,
+          data: [{ fixture: { id: 2 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 20_000,
+      maxCalls: 5,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+    });
+    const res = await client.collect("B", "/internal/v1/fixtures", req, 20_000, {
+      startedAtMs: t0216Ms,
+      deadlineMs: t0216Ms + 20_000,
+    });
+    expect(res.complete).toBe(true);
+    // Adopted segment used 02:01; restarted batch on node C MUST use 02:16 (NOT 02:01)
+    expect(recordStartScheduledAts).toEqual([
+      { node: "B", scheduledAt: "2026-12-19T02:01:00.000Z" },
+      { node: "C", scheduledAt: "2026-12-19T02:16:00.000Z" },
+    ]);
+  });
+
+  it("[A01] stale attempt losing ownership gets ProviderStaleAttemptError on both 200 and 206 without delivering or claiming resumable", async () => {
+    const startMs = Date.parse("2026-12-19T02:00:00.000Z");
+    const makeLedger = (finishOutcome: "stale_attempt" | "failed" | "unknown" | "partial") => ({
+      batchIdFor: () => "00000000-0000-4000-8000-00000000a011",
+      queryHash: () => "qhash-a01",
+      findActiveBatch: async () => null,
+      recordStart: async (r: CollectorRequest): Promise<CollectorTaskHandle> => ({
+        request_id: r.request_id,
+        batch_id: "00000000-0000-4000-8000-00000000a011",
+        start_page: 1,
+        ordinal: 1,
+        attempt_id: r.attempt_id,
+      }),
+      recordPage: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async () => finishOutcome),
+      settleQuotaHandle: vi.fn(async () => ({ already: false, missing: true, settlementState: "settled", releaseUnits: 0 })),
+    }) as unknown as CollectorLedger;
+
+    const req = buildCollectorRequest({
+      node: "B",
+      provider: "bsd",
+      keyRef: "bsd#1",
+      job: "fixtures",
+      budgetMs: 20_000,
+      maxCalls: 1,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+    });
+
+    // 1) Final 200 returning stale_attempt -> throws ProviderStaleAttemptError, does NOT deliver
+    const client200 = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(startMs),
+      ledger: makeLedger("stale_attempt"),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete",
+          complete: true,
+          calls: 1,
+          data: [{ fixture: { id: 1 } }],
+          next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(
+      client200.collect("B", "/internal/v1/fixtures", req, 20_000, { startedAtMs: startMs, deadlineMs: startMs + 20_000 }),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof Error
+      && err.name === "ProviderStaleAttemptError"
+      && (err as { code?: string }).code === "PROVIDER_STALE_ATTEMPT"
+      && (err as { deferReason?: string }).deferReason === "stale_attempt"
+      && (err as { collectorCalls?: number }).collectorCalls === 1,
+    );
+
+    // 2) Final 200 returning unconfirmed outcomes (failed/unknown/partial) -> blocks delivery
+    for (const outcome of ["failed", "unknown", "partial"] as const) {
+      const clientUnconfirmed = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+        now: () => new Date(startMs),
+        ledger: makeLedger(outcome),
+        fetchImpl: (async (_url: string, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+          return new Response(JSON.stringify(responseFor(parsed, {
+            execution: "complete",
+            complete: true,
+            calls: 1,
+            data: [{ fixture: { id: 1 } }],
+            next_cursor: null,
+          })), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      await expect(
+        clientUnconfirmed.collect("B", "/internal/v1/fixtures", req, 20_000, { startedAtMs: startMs, deadlineMs: startMs + 20_000 }),
+      ).rejects.toThrow(/finish unconfirmed/);
+    }
+
+    // 3) 206 partial exit returning stale_attempt -> throws ProviderStaleAttemptError (NOT ProviderPartialProgressError)
+    const client206 = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(startMs),
+      ledger: makeLedger("stale_attempt"),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "started",
+          complete: false,
+          calls: 1,
+          data: [{ fixture: { id: 2 } }],
+          next_cursor: "next-cursor-a01",
+        })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(
+      client206.collect("B", "/internal/v1/fixtures", req, 20_000, { startedAtMs: startMs, deadlineMs: startMs + 20_000 }),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof Error
+      && err.name === "ProviderStaleAttemptError"
+      && (err as { code?: string }).code === "PROVIDER_STALE_ATTEMPT"
+      && (err as { deferReason?: string }).deferReason === "stale_attempt",
+    );
+
+    // 4) 206 partial exit returning non-deferred ("partial") -> MUST NOT emit ProviderPartialProgressError
+    const client206Partial = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => new Date(startMs),
+      ledger: makeLedger("partial"),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "started",
+          complete: false,
+          calls: 1,
+          data: [{ fixture: { id: 3 } }],
+          next_cursor: "next-cursor-a01-b",
+        })), { status: 206 });
+      }) as unknown as typeof fetch,
+    });
+    await expect(
+      client206Partial.collect("B", "/internal/v1/fixtures", req, 20_000, { startedAtMs: startMs, deadlineMs: startMs + 20_000 }),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof Error && err.name !== "ProviderPartialProgressError",
+    );
+  });
+
+  it("[A03] CollectorLedger.recordFinish distinguishes applied vs collected, protects winner from late attempt, and rejects digest mismatch", async () => {
+    const now = new Date("2026-12-19T02:00:00.000Z");
+    const taskState = {
+      request_id: "00000000-0000-4000-8000-00000000a031",
+      job: "fixtures",
+      active_attempt: "attempt-b",
+      state: "collected",
+      batch_id: "batch-a03",
+      deadline: new Date(now.getTime() + 60_000),
+      start_page: 1,
+    };
+    let resultRow: { attempt_id: string; state: "collected" | "applied"; digest: string; expires_at: Date } = {
+      attempt_id: "attempt-b",
+      state: "collected",
+      digest: "digest-b",
+      expires_at: new Date(now.getTime() + 60_000),
+    };
+    const attemptUpdates: Array<{ attemptId: string; calls: number | null }> = [];
+    const makeLedger = () => {
+      const fn = (async (sql: string, params?: unknown[]) => {
+        const s = sql.replace(/\s+/g, " ").trim();
+        if (s.includes("SELECT clock_timestamp()")) return { rows: [{ db_now: now }], rowCount: 1 };
+        if (s.includes("collector_task") && s.includes("FOR UPDATE")) {
+          return { rows: [{ ...taskState }], rowCount: 1 };
+        }
+        if (s.includes("UPDATE") && s.includes("collector_attempt")) {
+          attemptUpdates.push({ attemptId: String(params?.[0]), calls: (params?.[1] ?? null) as number | null });
+          return { rows: [], rowCount: 1 };
+        }
+        if (s.includes("SELECT attempt_id, state, digest") && s.includes("collector_result")) {
+          return { rows: [{ ...resultRow }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }) as PostgresQueryFn;
+      fn.withSession = async <T>(run: (sq: PostgresQueryFn) => Promise<T>) => run(fn);
+      return new CollectorLedger(fn, "test");
+    };
+
+    const ledger = makeLedger();
+    // Late attempt A loses to winner B -> returns stale_attempt while recording A's own calls
+    const lateA = await ledger.recordFinish({
+      handle: { request_id: taskState.request_id, batch_id: taskState.batch_id, start_page: 1, ordinal: 1, attempt_id: "attempt-a" },
+      calls: 4, execution: "complete", ok: true, complete: true, resultDigest: "digest-a", now,
+    });
+    expect(lateA).toBe("stale_attempt");
+    expect(attemptUpdates[0]).toEqual({ attemptId: "attempt-a", calls: 4 });
+
+    // Winner B replay with same digest -> collected
+    const replayB = await ledger.recordFinish({
+      handle: { request_id: taskState.request_id, batch_id: taskState.batch_id, start_page: 1, ordinal: 1, attempt_id: "attempt-b" },
+      calls: 2, execution: "complete", ok: true, complete: true, resultDigest: "digest-b", now,
+    });
+    expect(replayB).toBe("collected");
+
+    // Winner B replay with different digest -> rejected (failed)
+    const mismatchB = await ledger.recordFinish({
+      handle: { request_id: taskState.request_id, batch_id: taskState.batch_id, start_page: 1, ordinal: 1, attempt_id: "attempt-b" },
+      calls: 2, execution: "complete", ok: true, complete: true, resultDigest: "digest-wrong", now,
+    });
+    expect(mismatchB).toBe("failed");
+
+    // When B is already applied -> returns "applied" and late A still gets "stale_attempt"
+    taskState.state = "applied";
+    resultRow = { attempt_id: "attempt-b", state: "applied", digest: "digest-b", expires_at: new Date(now.getTime() + 60_000) };
+    const appliedB = await ledger.recordFinish({
+      handle: { request_id: taskState.request_id, batch_id: taskState.batch_id, start_page: 1, ordinal: 1, attempt_id: "attempt-b" },
+      calls: 2, execution: "complete", ok: true, complete: true, resultDigest: "digest-b", now,
+    });
+    expect(appliedB).toBe("applied");
+
+    // RemoteCollectorClient marks final 200 with finishOutcome="applied" as collector_cache_state="applied"
+    const appliedClient = new RemoteCollectorClient({
+      nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+      now: () => now,
+      ledger: {
+        batchIdFor: () => taskState.batch_id,
+        queryHash: () => "qhash-a03",
+        findActiveBatch: async () => null,
+        recordStart: async (r: CollectorRequest): Promise<CollectorTaskHandle> => ({
+          request_id: r.request_id, batch_id: taskState.batch_id, start_page: 1, ordinal: 1, attempt_id: r.attempt_id,
+        }),
+        recordFinish: vi.fn(async () => "applied" as const),
+      } as unknown as CollectorLedger,
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+        return new Response(JSON.stringify(responseFor(parsed, {
+          execution: "complete", complete: true, calls: 1, data: [{ fixture: { id: 1 } }], next_cursor: null,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const req = buildCollectorRequest({
+      node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 1,
+      query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+    });
+    const appliedRes = await appliedClient.collect("B", "/internal/v1/fixtures", req, 20_000, { startedAtMs: now.getTime(), deadlineMs: now.getTime() + 20_000 });
+    expect((appliedRes as unknown as { collector_cache_state?: string }).collector_cache_state).toBe("applied");
+  });
+
+  it("[A04] accounts 6+8=14 calls identically on legacy callback and new settle path, and keeps unknown usage null", async () => {
+    const startMs = Date.parse("2026-12-19T02:00:00.000Z");
+    const run6Plus8 = async (useUnknown: boolean) => {
+      const settled: Array<{ handleId: string; execution: string; calls: number | null }> = [];
+      const finishCalls: Array<{ execution: string; calls: number | null }> = [];
+      let callIdx = 0;
+      const client = new RemoteCollectorClient({
+        nodes: [{ node: "B", baseUrl: "https://collector-b.example.com", token: "tok" }],
+        now: () => new Date(startMs),
+        ledger: {
+          batchIdFor: () => "00000000-0000-4000-8000-00000000a041",
+          queryHash: () => "qhash-a04",
+          findActiveBatch: async () => null,
+          recordStart: async (r: CollectorRequest): Promise<CollectorTaskHandle> => ({
+            request_id: r.request_id, batch_id: "00000000-0000-4000-8000-00000000a041", start_page: 1, ordinal: 1, attempt_id: r.attempt_id,
+          }),
+          recordPage: vi.fn(async () => undefined),
+          recordFinish: vi.fn(async (input: Parameters<CollectorLedger["recordFinish"]>[0]) => {
+            finishCalls.push({ execution: input.execution, calls: input.calls });
+            return "collected" as const;
+          }),
+        } as unknown as CollectorLedger,
+        fetchImpl: (async (_url: string, init?: RequestInit) => {
+          callIdx += 1;
+          const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+          if (callIdx === 1) {
+            return new Response(JSON.stringify(responseFor(parsed, {
+              execution: "started", complete: false, calls: 6, data: [{ fixture: { id: 1 } }], next_cursor: "page-2",
+            })), { status: 206 });
+          }
+          return new Response(JSON.stringify(responseFor(parsed, {
+            execution: "complete", complete: true, calls: useUnknown ? null : 8, data: [{ fixture: { id: 2 } }], next_cursor: null,
+          })), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const req = buildCollectorRequest({
+        node: "B", provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 20,
+        query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+      });
+      const res = await client.collect("B", "/internal/v1/fixtures", req, 25_000, {
+        startedAtMs: startMs,
+        deadlineMs: startMs + 25_000,
+        initialAttempt: { handleId: "h-a04", keyId: "bsd#1", reserved: 20 },
+        settleAttempt: async (handleId, outcome) => { settled.push({ handleId, ...outcome }); },
+      });
+      return { res, settled, finishCalls };
+    };
+
+    const known = await run6Plus8(false);
+    expect(known.res.calls).toBe(14);
+    expect(known.settled).toEqual([{ handleId: "h-a04", execution: "complete", calls: 14 }]);
+    expect(known.finishCalls).toEqual([{ execution: "complete", calls: 14 }]);
+
+    const unknown = await run6Plus8(true);
+    expect(unknown.res.calls).toBeNull();
+    expect(unknown.settled).toEqual([{ handleId: "h-a04", execution: "unknown", calls: null }]);
+    expect(unknown.finishCalls).toEqual([{ execution: "unknown", calls: null }]);
+  });
+
+  it("[A06] batch reuse enforces digest/mapping/session compatibility while ignoring unrelated config fields, and rejects same-batch cursor loop", async () => {
+    const t0 = new Date("2026-12-19T02:00:00.000Z");
+    const rows = [{ fixture: { id: 10 } }];
+    const goodDigest = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+    const makeBatch = (overrides: Record<string, unknown> = {}) => {
+      const mappingVersion = typeof overrides.mapping_version === "string" || overrides.mapping_version === null
+        ? overrides.mapping_version
+        : "map-v1";
+      return {
+        batch_id: "00000000-0000-4000-8000-00000000a061",
+        max_page_no: 1,
+        scheduled_at: t0,
+        mapping_version: mappingVersion,
+        pages: [{
+          page_no: 1,
+          request_id: "00000000-0000-4000-8000-00000000a062",
+          next_cursor: "cursor-p2",
+          verified_rows: rows,
+          digest: goodDigest,
+          expires_at: new Date(t0.getTime() + 30 * 60_000),
+          cursor_scope: "node_session",
+          node: "B",
+          key_ref: "bsd#1",
+          mapping_version: mappingVersion,
+          ...overrides,
+        }],
+      };
+    };
+
+    const runWithBatch = async (
+      batch: ReturnType<typeof makeBatch>,
+      node: "B" | "C",
+      mappingVersion: string,
+      nextCursor: string | null = null,
+    ) => {
+      const sentCursors: Array<string | null> = [];
+      const client = new RemoteCollectorClient({
+        nodes: [
+          { node: "B", baseUrl: "https://collector-b.example.com", token: "tok" },
+          { node: "C", baseUrl: "https://collector-c.example.com", token: "tok" },
+        ],
+        now: () => t0,
+        mappingVersion,
+        ledger: {
+          batchIdFor: () => "00000000-0000-4000-8000-00000000a069",
+          queryHash: () => "qhash-a06",
+          findActiveBatch: async () => batch,
+          recordStart: async (r: CollectorRequest, opts: { batch_id: string }): Promise<CollectorTaskHandle> => ({
+            request_id: r.request_id, batch_id: opts.batch_id, start_page: 1, ordinal: 1, attempt_id: r.attempt_id,
+          }),
+          recordPage: vi.fn(async () => undefined),
+          recordFinish: vi.fn(async () => "collected" as const),
+        } as unknown as CollectorLedger,
+        fetchImpl: (async (_url: string, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body)) as CollectorRequest;
+          sentCursors.push(parsed.cursor);
+          if (nextCursor !== null) {
+            return new Response(JSON.stringify(responseFor(parsed, {
+              execution: "started", complete: false, calls: 1, data: [{ fixture: { id: 11 } }], next_cursor: nextCursor,
+            })), { status: 206 });
+          }
+          return new Response(JSON.stringify(responseFor(parsed, {
+            execution: "complete", complete: true, calls: 1, data: [{ fixture: { id: 11 } }], next_cursor: null,
+          })), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const req = buildCollectorRequest({
+        node, provider: "bsd", keyRef: "bsd#1", job: "fixtures", maxCalls: 5,
+        query: { league: { league_id: "fa_cup", source_league_ref: "39", season_ref: "2026" }, mode: "range", from: "2026-12-19", to: "2026-12-19" },
+      });
+      const res = await client.collect(node, "/internal/v1/fixtures", req, 20_000, { startedAtMs: t0.getTime(), deadlineMs: t0.getTime() + 20_000 });
+      return { sentCursors, res };
+    };
+
+    // Compatible batch on same node/mapping reuses page 1 and resumes from cursor-p2
+    const reused = await runWithBatch(makeBatch({ mapping_version: "map-v1" }), "B", "map-v1");
+    expect(reused.sentCursors).toEqual(["cursor-p2"]);
+
+    // Missing digest isolates old batch (restarts with cursor=null)
+    const missingDigest = await runWithBatch(makeBatch({ digest: "" }), "B", "map-v1");
+    expect(missingDigest.sentCursors).toEqual([null]);
+
+    // Mapping version change isolates old batch
+    const mappingChanged = await runWithBatch(makeBatch({ mapping_version: "map-v1" }), "B", "map-v2");
+    expect(mappingChanged.sentCursors).toEqual([null]);
+
+    // Session/node change isolates old batch
+    const nodeChanged = await runWithBatch(makeBatch({ mapping_version: "map-v1" }), "C", "map-v1");
+    expect(nodeChanged.sentCursors).toEqual([null]);
+
+    // Same-batch cursor loop rejected
+    await expect(runWithBatch(makeBatch({ mapping_version: "map-v1" }), "B", "map-v1", "cursor-p2")).rejects.toThrow(/cursor loop/i);
   });
 });

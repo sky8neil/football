@@ -481,6 +481,17 @@ function deterministicUuid(seed: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+export type CollectorFinishOutcome =
+  | "collected"
+  | "deferred"
+  | "partial"
+  | "expired"
+  | "stale_attempt"
+  | "applied"
+  | "failed"
+  | "unknown"
+  | "not_executed";
+
 export interface CollectorTaskHandle {
   request_id: string;
   batch_id: string;
@@ -624,7 +635,7 @@ export class CollectorLedger {
     queryHash: string,
     now: Date,
     query: PostgresQueryFn = this.query,
-  ): Promise<{ batch_id: string; max_page_no: number; scheduled_at: Date | null; pages: Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null; node: string | null; key_ref: string | null }> } | null> {
+  ): Promise<{ batch_id: string; max_page_no: number; scheduled_at: Date | null; mapping_version: string | null; pages: Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null; node: string | null; key_ref: string | null; mapping_version: string | null }> } | null> {
     const result = await query(
       `SELECT p.batch_id, MAX(p.page_no)::int AS max_page_no, MIN(t.scheduled_at) AS scheduled_at
        FROM ${this.table("collector_page")} p
@@ -650,6 +661,12 @@ export class CollectorLedger {
     const contiguous = pages.every((page, index) => page.page_no === index + 1);
     if (!contiguous) return null;
     if (pages.some((page) => page.expires_at.getTime() <= now.getTime())) return null;
+    const firstMapping = pages[0]!.mapping_version;
+    const mappingVersion = typeof firstMapping === "string"
+      && firstMapping.length > 0
+      && pages.every((page) => page.mapping_version === firstMapping)
+      ? firstMapping
+      : null;
     const scheduledAtRaw = row.scheduled_at;
     const scheduledAt = scheduledAtRaw === null || scheduledAtRaw === undefined
       ? null
@@ -658,8 +675,37 @@ export class CollectorLedger {
       batch_id: batchId,
       max_page_no: Number(row.max_page_no),
       scheduled_at: scheduledAt !== null && Number.isFinite(scheduledAt.getTime()) ? scheduledAt : null,
+      mapping_version: mappingVersion,
       pages,
     };
+  }
+
+  /** T2: Isolate an abandoned deferred batch without affecting active dispatched/collected/applied tasks. */
+  async expireBatchForRestart(batchId: string, now?: Date, statementTimeoutMs?: number): Promise<number> {
+    return this.inTransaction(async (q) => {
+      const tasksRes = await q(
+        `SELECT request_id, state
+         FROM ${this.table("collector_task")}
+         WHERE batch_id = $1
+         ORDER BY request_id ASC
+         FOR UPDATE`,
+        [batchId],
+      );
+      if (tasksRes.rows.length === 0) return 0;
+      const hasProtected = tasksRes.rows.some((r) => {
+        const state = String(r.state);
+        return state === "dispatched" || state === "collected" || state === "applied";
+      });
+      if (hasProtected) return 0;
+      const updated = await q(
+        `UPDATE ${this.table("collector_task")}
+         SET state = 'expired', active_attempt = NULL, updated_at = COALESCE(clock_timestamp(), $2::timestamptz)
+         WHERE batch_id = $1 AND state = 'deferred'`,
+        [batchId, now ?? null],
+      );
+      await q(`DELETE FROM ${this.table("collector_page")} WHERE batch_id = $1`, [batchId]);
+      return updated.rowCount ?? 0;
+    }, statementTimeoutMs);
   }
 
   private async inTransaction<T>(fn: (query: PostgresQueryFn) => Promise<T>, statementTimeoutMs?: number): Promise<T> {
@@ -869,9 +915,13 @@ export class CollectorLedger {
           [input.replace_batch_id, now],
         );
         await q(`DELETE FROM ${table("collector_page")} WHERE batch_id = $1`, [input.replace_batch_id]);
+        if (request.cursor === null && input.start_page === 1 && batchId === input.replace_batch_id) {
+          batchId = newUuid();
+        }
       }
       if (
-        request.cursor === null
+        input.replace_batch_id === undefined
+        && request.cursor === null
         && input.start_page === 1
         && (input.batch_id === undefined || input.batch_id === defaultBatchId)
       ) {
@@ -1214,9 +1264,9 @@ export class CollectorLedger {
     return true;
   }
 
-  async getPages(batchId: string, query: PostgresQueryFn = this.query): Promise<Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null; node: string | null; key_ref: string | null }>> {
+  async getPages(batchId: string, query: PostgresQueryFn = this.query): Promise<Array<{ page_no: number; request_id: string; next_cursor: string | null; verified_rows: unknown; digest: string; expires_at: Date; cursor_scope: string | null; node: string | null; key_ref: string | null; mapping_version: string | null }>> {
     const result = await query(
-      `SELECT page_no, request_id, next_cursor, verified_rows, digest, expires_at, cursor_scope, node, key_ref
+      `SELECT page_no, request_id, next_cursor, verified_rows, digest, expires_at, cursor_scope, node, key_ref, mapping_version
        FROM ${this.table("collector_page")} WHERE batch_id = $1 ORDER BY page_no ASC`,
       [batchId],
     );
@@ -1230,6 +1280,7 @@ export class CollectorLedger {
       cursor_scope: row.cursor_scope === null ? null : String(row.cursor_scope),
       node: row.node === null || row.node === undefined ? null : String(row.node),
       key_ref: row.key_ref === null || row.key_ref === undefined ? null : String(row.key_ref),
+      mapping_version: row.mapping_version === null || row.mapping_version === undefined ? null : String(row.mapping_version),
     }));
   }
 
@@ -1275,6 +1326,7 @@ export class CollectorLedger {
     digest: string;
     calls?: number | null;
     handle_id?: string | null;
+    mapping_version?: string | null;
     now?: Date;
     statement_timeout_ms?: number;
   }): Promise<void> {
@@ -1288,8 +1340,10 @@ export class CollectorLedger {
       );
       const row = task.rows[0];
       if (row === undefined) throw new Error("COLLECTOR_ATTEMPT_STALE");
+      const dbNow = await this.currentClockTimestamp(q, now);
+      const effectiveNow = new Date(Math.max(now.getTime(), dbNow.getTime()));
       const currentAttempt = row.active_attempt === null || row.active_attempt === undefined ? null : String(row.active_attempt);
-      if (currentAttempt !== input.request.attempt_id || String(row.batch_id) !== input.batch_id || new Date(String(row.deadline)).getTime() < now.getTime()) {
+      if (currentAttempt !== input.request.attempt_id || String(row.batch_id) !== input.batch_id || new Date(String(row.deadline)).getTime() <= effectiveNow.getTime()) {
         const existing = await q(
           `SELECT digest FROM ${this.table("collector_page")} WHERE batch_id = $1 AND page_no = $2 AND request_id = $3`,
           [input.batch_id, input.page_no, input.request.request_id],
@@ -1338,12 +1392,12 @@ export class CollectorLedger {
       const expiresAt = prior !== null && prior.getTime() < input.expires_at.getTime() ? prior : input.expires_at;
       await q(
         `INSERT INTO ${this.table("collector_page")}
-           (batch_id, page_no, request_id, query_hash, node, key_ref, cursor_scope, next_cursor, verified_rows, digest, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+           (batch_id, page_no, request_id, query_hash, node, key_ref, cursor_scope, next_cursor, verified_rows, digest, expires_at, mapping_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)`,
         [
           input.batch_id, input.page_no, input.request.request_id, queryHash, input.request.node,
           input.request.key_ref, "node_session", input.next_cursor, JSON.stringify(input.verified_rows),
-          input.digest, expiresAt,
+          input.digest, expiresAt, input.mapping_version ?? null,
         ],
       );
       const validCalls = input.calls !== undefined && input.calls !== null && Number.isInteger(input.calls) && input.calls >= 0
@@ -1432,18 +1486,30 @@ export class CollectorLedger {
       fallbackSourcePriority?: number | null;
       nextFallbackSources?: readonly string[] | null;
     };
-  }): Promise<void> {
+  }): Promise<CollectorFinishOutcome> {
     const now = input.now ?? new Date();
-    const resultClass = input.ok && input.complete
-      ? "collected"
-      : input.execution === "none"
-        ? "not_executed"
-        : input.ok
-          ? "partial"
-          : input.execution === "unknown"
-            ? "unknown"
-            : "failed";
-    await this.inTransaction(async (q) => {
+    const isResultExpired =
+      input.resultPayload !== undefined
+      && input.ok
+      && input.complete
+      && input.expiresAt !== undefined
+      && input.expiresAt.getTime() <= now.getTime();
+    const isBatchExpiredReason = input.endReason === "COLLECTOR_BATCH_EXPIRED" && !input.ok;
+    const resultClass = isResultExpired || isBatchExpiredReason
+      ? "failed"
+      : input.ok && input.complete
+        ? "collected"
+        : input.execution === "none"
+          ? "not_executed"
+          : input.ok
+            ? "partial"
+            : input.execution === "unknown"
+              ? "unknown"
+              : "failed";
+    const effectiveEndReason = isResultExpired
+      ? (input.endReason ?? "COLLECTOR_BATCH_EXPIRED")
+      : (input.endReason ?? null);
+    return await this.inTransaction(async (q) => {
       const task = await q(
         `SELECT request_id, job, active_attempt, state, batch_id, deadline, start_page FROM ${this.table("collector_task")}
          WHERE request_id = $1 FOR UPDATE`,
@@ -1472,36 +1538,170 @@ export class CollectorLedger {
           resultClass !== "unknown",
           input.handle.request_id,
           input.execution,
-          input.endReason ?? null,
+          effectiveEndReason,
           input.timedOut ?? false,
         ],
       );
-      if (resultClass === "partial" && input.deferred !== true) return;
       const row = task.rows[0];
-      if (row === undefined) return;
-      if (String(row.state) === "applied" || String(row.state) === "collected" || String(row.state) === "expired") return;
-      const activeAttempt = row.active_attempt === null || row.active_attempt === undefined ? null : String(row.active_attempt);
-      if (activeAttempt !== input.handle.attempt_id) return;
-      if (String(row.batch_id) !== input.handle.batch_id) return;
-      if (Number(row.start_page) !== input.handle.start_page) return;
-      if (input.deferred === true && input.ok) {
-        const validPages = await q(
-          `SELECT 1 FROM ${this.table("collector_page")} WHERE batch_id = $1 AND expires_at > $2 LIMIT 1`,
-          [row.batch_id, now],
+      if (row === undefined) return "stale_attempt" as const;
+      const currentState = String(row.state);
+      if (currentState === "expired") return "expired" as const;
+      const inRealTx = this.query.withSession !== undefined;
+      const dbNow = await this.currentClockTimestamp(q, now);
+      const effectiveNow = new Date(Math.max(now.getTime(), dbNow.getTime()));
+      if (currentState === "applied" || currentState === "collected") {
+        if (String(row.batch_id) !== input.handle.batch_id || Number(row.start_page) !== input.handle.start_page) {
+          return "stale_attempt" as const;
+        }
+        const resLookup = await q(
+          `SELECT attempt_id, state, digest, expires_at FROM ${this.table("collector_result")}
+           WHERE request_id = $1 AND state IN ('applied', 'collected')
+           ORDER BY CASE WHEN state = 'applied' THEN 0 ELSE 1 END, updated_at DESC
+           LIMIT 1`,
+          [input.handle.request_id],
         );
-        if (validPages.rows.length === 0) return;
+        const resRow = resLookup.rows[0];
+        if (resRow !== undefined) {
+          const winnerAttempt = String(resRow.attempt_id);
+          if (winnerAttempt !== input.handle.attempt_id) {
+            return "stale_attempt" as const;
+          }
+          const expectedDigest = input.resultDigest
+            ?? (input.resultPayload !== undefined
+              ? createHash("sha256").update(JSON.stringify(input.resultPayload ?? null)).digest("hex")
+              : null);
+          const storedDigest = resRow.digest === null || resRow.digest === undefined ? null : String(resRow.digest);
+          if (expectedDigest !== null && storedDigest !== null && expectedDigest !== storedDigest) {
+            return "failed" as const;
+          }
+          if (String(resRow.state) === "applied") {
+            return "applied" as const;
+          }
+          const replayDeadline = row.deadline instanceof Date ? row.deadline : new Date(String(row.deadline));
+          if (!Number.isFinite(replayDeadline.getTime()) || replayDeadline <= effectiveNow) return "expired" as const;
+          const storedExpiresRaw = resRow.expires_at;
+          if (storedExpiresRaw === null || storedExpiresRaw === undefined) {
+            return "expired" as const;
+          }
+          const storedExpiresAt = storedExpiresRaw instanceof Date ? storedExpiresRaw : new Date(String(storedExpiresRaw));
+          if (!Number.isFinite(storedExpiresAt.getTime()) || storedExpiresAt.getTime() <= effectiveNow.getTime()) {
+            return "expired" as const;
+          }
+          return "collected" as const;
+        }
+        if (currentState === "collected") {
+          return "failed" as const;
+        }
+        const anyRes = await q(
+          `SELECT attempt_id, state FROM ${this.table("collector_result")}
+           WHERE request_id = $1
+           ORDER BY updated_at DESC
+           LIMIT 1`,
+          [input.handle.request_id],
+        );
+        const anyResRow = anyRes.rows[0];
+        if (anyResRow !== undefined && String(anyResRow.attempt_id) !== input.handle.attempt_id) {
+          return "stale_attempt" as const;
+        }
+        return "applied" as const;
+      }
+      const activeAttempt = row.active_attempt === null || row.active_attempt === undefined ? null : String(row.active_attempt);
+      if (activeAttempt !== input.handle.attempt_id) return "stale_attempt" as const;
+      if (String(row.batch_id) !== input.handle.batch_id) return "stale_attempt" as const;
+      if (Number(row.start_page) !== input.handle.start_page) return "stale_attempt" as const;
+      if (resultClass === "partial" && input.deferred !== true) return "partial" as const;
+      const expireOwnedTask = async (): Promise<void> => {
+        await q(
+          `UPDATE ${this.table("collector_attempt")}
+           SET result_class = CASE WHEN result_class = 'collected' THEN 'failed' ELSE COALESCE(result_class, 'failed') END,
+               end_reason = COALESCE(end_reason, 'COLLECTOR_BATCH_EXPIRED')
+           WHERE attempt_id = $1 AND request_id = $2`,
+          [input.handle.attempt_id, input.handle.request_id],
+        );
         await q(
           `UPDATE ${this.table("collector_task")}
-           SET state = 'deferred',
+           SET state = 'expired',
                active_attempt = NULL,
-               updated_at = now()
+               updated_at = clock_timestamp()
            WHERE request_id = $1 AND active_attempt = $2 AND state NOT IN ('applied', 'collected', 'expired')`,
           [input.handle.request_id, input.handle.attempt_id],
         );
-        return;
+      };
+      if (input.deferred === true && input.ok) {
+        const pageExpiryRes = await q(
+          `SELECT COUNT(*)::int AS page_count, MIN(expires_at) AS min_expires_at
+           FROM ${this.table("collector_page")} WHERE batch_id = $1`,
+          [row.batch_id],
+        );
+        const pageCount = Number(pageExpiryRes.rows[0]?.page_count ?? 0);
+        const minPageRaw = pageExpiryRes.rows[0]?.min_expires_at;
+        const minPageExpiresAt = minPageRaw === null || minPageRaw === undefined ? null : new Date(String(minPageRaw));
+        const pageChainValid = pageCount > 0
+          && minPageExpiresAt !== null
+          && Number.isFinite(minPageExpiresAt.getTime())
+          && minPageExpiresAt.getTime() > effectiveNow.getTime();
+        if (!pageChainValid) {
+          await expireOwnedTask();
+          return "expired" as const;
+        }
+        const deferUpdate = await q(
+          `UPDATE ${this.table("collector_task")}
+           SET state = 'deferred',
+               active_attempt = NULL,
+               updated_at = clock_timestamp()
+           WHERE request_id = $1 AND active_attempt = $2 AND state NOT IN ('applied', 'collected', 'expired')
+           RETURNING request_id`,
+          [input.handle.request_id, input.handle.attempt_id],
+        );
+        if (deferUpdate.rows.length === 0 && (deferUpdate.rowCount === undefined || deferUpdate.rowCount === 0)) {
+          return "stale_attempt" as const;
+        }
+        return "deferred" as const;
       }
-      if (new Date(String(row.deadline)).getTime() < now.getTime()) return;
       const hasResultPayload = input.resultPayload !== undefined && resultClass === "collected";
+      const taskDeadline = row.deadline instanceof Date ? row.deadline : new Date(String(row.deadline));
+      let minPageExpiresAt: Date | null = null;
+      if (hasResultPayload) {
+        const pageExpiryRes = await q(
+          `SELECT MIN(expires_at) AS min_expires_at FROM ${this.table("collector_page")} WHERE batch_id = $1`,
+          [row.batch_id],
+        );
+        const minPageRaw = pageExpiryRes.rows[0]?.min_expires_at;
+        if (minPageRaw !== null && minPageRaw !== undefined) {
+          const parsed = minPageRaw instanceof Date ? minPageRaw : new Date(String(minPageRaw));
+          if (Number.isFinite(parsed.getTime())) minPageExpiresAt = parsed;
+        }
+      }
+      const rawResultExpiresAt = input.expiresAt ?? new Date(effectiveNow.getTime() + 10 * 60_000);
+      const effectiveResultExpiresAt = hasResultPayload
+        ? new Date(
+            Math.min(
+              rawResultExpiresAt.getTime(),
+              ...(minPageExpiresAt !== null ? [minPageExpiresAt.getTime()] : []),
+            ),
+          )
+        : rawResultExpiresAt;
+      const effectiveExpiresAt = hasResultPayload
+        ? new Date(
+            Math.min(
+              effectiveResultExpiresAt.getTime(),
+              ...(Number.isFinite(taskDeadline.getTime()) ? [taskDeadline.getTime()] : []),
+            ),
+          )
+        : taskDeadline;
+      const isExpiredAtPublish =
+        isResultExpired
+        || isBatchExpiredReason
+        || (hasResultPayload
+          ? effectiveExpiresAt.getTime() <= effectiveNow.getTime()
+          : (Number.isFinite(taskDeadline.getTime())
+            && taskDeadline.getTime() <= effectiveNow.getTime()
+            && resultClass !== "not_executed"
+            && resultClass !== "unknown"));
+      if (isExpiredAtPublish) {
+        await expireOwnedTask();
+        return "expired" as const;
+      }
       const state = hasResultPayload
         ? "collected"
         : resultClass === "not_executed"
@@ -1509,19 +1709,52 @@ export class CollectorLedger {
           : resultClass === "unknown"
             ? "dispatched"
             : "failed";
-      await q(
+      if (hasResultPayload && inRealTx) {
+        await q("SAVEPOINT sp_publish_result");
+      }
+      const publishUpdate = await q(
         `UPDATE ${this.table("collector_task")}
          SET state = $2,
              result_digest = COALESCE($3, result_digest),
              result_payload = CASE WHEN $5::boolean THEN $6::jsonb ELSE result_payload END,
              active_attempt = NULL,
-             updated_at = now()
-         WHERE request_id = $1 AND active_attempt = $4 AND state <> 'applied' AND state <> 'collected'`,
-        [
-          input.handle.request_id, state, input.resultDigest ?? null, input.handle.attempt_id,
-          hasResultPayload, hasResultPayload ? JSON.stringify(input.resultPayload) : null,
-        ],
+             updated_at = clock_timestamp()
+         WHERE request_id = $1
+           AND active_attempt = $4
+           AND state NOT IN ('applied', 'collected', 'expired')
+           ${hasResultPayload ? "AND clock_timestamp() < $7::timestamptz" : ""}
+         RETURNING request_id`,
+        hasResultPayload
+          ? [
+              input.handle.request_id,
+              state,
+              input.resultDigest ?? null,
+              input.handle.attempt_id,
+              hasResultPayload,
+              JSON.stringify(input.resultPayload),
+              effectiveExpiresAt,
+            ]
+          : [
+              input.handle.request_id,
+              state,
+              input.resultDigest ?? null,
+              input.handle.attempt_id,
+              hasResultPayload,
+              hasResultPayload ? JSON.stringify(input.resultPayload) : null,
+            ],
       );
+      if (publishUpdate.rows.length === 0 && (publishUpdate.rowCount === undefined || publishUpdate.rowCount === 0)) {
+        if (hasResultPayload && inRealTx) {
+          await q("ROLLBACK TO SAVEPOINT sp_publish_result");
+          await q("RELEASE SAVEPOINT sp_publish_result");
+        }
+        const postClock = await this.currentClockTimestamp(q, effectiveNow);
+        if (hasResultPayload && effectiveExpiresAt.getTime() <= postClock.getTime()) {
+          await expireOwnedTask();
+          return "expired" as const;
+        }
+        return "stale_attempt" as const;
+      }
       if (hasResultPayload) {
         const resultId = deterministicUuid(`collector_result|${input.handle.request_id}|${input.handle.attempt_id}`);
         const replayable = input.replayable ?? !isPureQueryJob(String(row.job));
@@ -1537,6 +1770,7 @@ export class CollectorLedger {
            ON CONFLICT (request_id, attempt_id) DO UPDATE SET
              payload = EXCLUDED.payload,
              digest = EXCLUDED.digest,
+             expires_at = LEAST(collector_result.expires_at, EXCLUDED.expires_at),
              consumer = COALESCE(EXCLUDED.consumer, collector_result.consumer),
              observed_at = COALESCE(EXCLUDED.observed_at, collector_result.observed_at),
              job_type = COALESCE(EXCLUDED.job_type, collector_result.job_type),
@@ -1546,7 +1780,7 @@ export class CollectorLedger {
              manifest = COALESCE(EXCLUDED.manifest, collector_result.manifest),
              normalized_digest = COALESCE(EXCLUDED.normalized_digest, collector_result.normalized_digest),
              replayable = EXCLUDED.replayable,
-             updated_at = now()
+             updated_at = clock_timestamp()
            WHERE collector_result.state = 'collected'`,
           [
             resultId,
@@ -1555,7 +1789,7 @@ export class CollectorLedger {
             input.resultDigest ?? null,
             createHash("sha256").update(JSON.stringify(input.resultPayload ?? null)).digest("hex"),
             input.configVersion ?? 0,
-            input.expiresAt ?? new Date(now.getTime() + 10 * 60_000),
+            effectiveResultExpiresAt,
             input.handle.request_id,
             input.consumer ?? null,
             input.observedAt ?? null,
@@ -1581,7 +1815,6 @@ export class CollectorLedger {
             });
           }
         }
-        const effectiveExpiresAt = input.expiresAt ?? new Date(now.getTime() + 10 * 60_000);
         const isEmptyPayload = Array.isArray(input.resultPayload) && input.resultPayload.length === 0;
         const recoveryConsumer =
           input.consumer === "due_match_poll" || input.consumer === "fixture_sync"
@@ -1602,7 +1835,7 @@ export class CollectorLedger {
           const recoveryId = deterministicUuid(
             `collector_recovery_task|${input.handle.request_id}|${input.handle.attempt_id}|${recoveryConsumer}`,
           );
-          const recoveryObservedAt = input.observedAt ?? now;
+          const recoveryObservedAt = input.observedAt ?? effectiveNow;
           await q(
             `INSERT INTO ${this.table("collector_recovery_task")}
                (recovery_id, source_request_id, source_attempt_id, consumer, business_lock_key,
@@ -1626,8 +1859,8 @@ export class CollectorLedger {
               input.producerLeaseOwner ?? null,
               input.producerLeaseGeneration ?? null,
               recoveryObservedAt,
-              effectiveExpiresAt,
-              now,
+              effectiveResultExpiresAt,
+              effectiveNow,
             ],
           );
         }
@@ -1641,14 +1874,36 @@ export class CollectorLedger {
           targets: input.duePollCorrelation.targets,
           status: input.duePollCorrelation.status,
           awaitingFallback: input.duePollCorrelation.awaitingFallback,
-          deadlineAt: input.duePollCorrelation.deadlineAt ?? new Date(String(row.deadline)),
+          deadlineAt: input.duePollCorrelation.deadlineAt ?? taskDeadline,
           observedAt: input.observedAt ?? null,
-          now,
+          now: effectiveNow,
           ...(input.duePollCorrelation.fallbackSourceId === undefined ? {} : { fallbackSourceId: input.duePollCorrelation.fallbackSourceId }),
           ...(input.duePollCorrelation.fallbackSourcePriority === undefined ? {} : { fallbackSourcePriority: input.duePollCorrelation.fallbackSourcePriority }),
           ...(input.duePollCorrelation.nextFallbackSources === undefined ? {} : { nextFallbackSources: input.duePollCorrelation.nextFallbackSources }),
         });
       }
+      if (hasResultPayload) {
+        // Final post-write deadline verification so writes crossing effectiveExpiresAt roll back cleanly.
+        const finalClock = await this.currentClockTimestamp(q, effectiveNow);
+        if (finalClock.getTime() >= effectiveExpiresAt.getTime()) {
+          if (inRealTx) {
+            await q("ROLLBACK TO SAVEPOINT sp_publish_result");
+            await q("RELEASE SAVEPOINT sp_publish_result");
+          }
+          await expireOwnedTask();
+          return "expired" as const;
+        }
+        if (inRealTx) {
+          await q("RELEASE SAVEPOINT sp_publish_result");
+        }
+      }
+      return hasResultPayload
+        ? ("collected" as const)
+        : resultClass === "not_executed"
+          ? ("not_executed" as const)
+          : resultClass === "unknown"
+            ? ("unknown" as const)
+            : ("failed" as const);
     }, input.statement_timeout_ms);
   }
 

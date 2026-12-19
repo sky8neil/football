@@ -56,7 +56,7 @@ class FakeCollectorPgHarness {
   recoveryTasks = new Map<string, Record<string, unknown>>();
   evidences = new Map<string, Record<string, unknown>>();
   followups = new Map<string, Record<string, unknown>>();
-  private activeTx: { snapshot: string } | null = null;
+  private activeTx: { snapshot: string; savepoints: Map<string, string> } | null = null;
   onClockCheckAfterLock?: () => void;
   lockedTaskIds = new Set<string>();
   sqlLog: string[] = [];
@@ -115,7 +115,7 @@ class FakeCollectorPgHarness {
       const normalized = sql.replace(/"/g, "").replace(/\s+/g, " ").trim();
       this.sqlLog.push(normalized);
       if (normalized === "BEGIN") {
-        this.activeTx = { snapshot: this.cloneState() };
+        this.activeTx = { snapshot: this.cloneState(), savepoints: new Map() };
         return { rows: [], rowCount: 0 };
       }
       if (normalized === "COMMIT") {
@@ -125,6 +125,22 @@ class FakeCollectorPgHarness {
       if (normalized === "ROLLBACK") {
         if (this.activeTx !== null) this.restoreState(this.activeTx.snapshot);
         this.activeTx = null;
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith("SAVEPOINT ")) {
+        const name = normalized.slice("SAVEPOINT ".length).trim();
+        this.activeTx?.savepoints.set(name, this.cloneState());
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith("ROLLBACK TO SAVEPOINT ")) {
+        const name = normalized.slice("ROLLBACK TO SAVEPOINT ".length).trim();
+        const snap = this.activeTx?.savepoints.get(name);
+        if (snap !== undefined) this.restoreState(snap);
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith("RELEASE SAVEPOINT ")) {
+        const name = normalized.slice("RELEASE SAVEPOINT ".length).trim();
+        this.activeTx?.savepoints.delete(name);
         return { rows: [], rowCount: 0 };
       }
       if (normalized.startsWith("SELECT set_config(")) {
@@ -488,6 +504,11 @@ class FakeCollectorPgHarness {
             a.result_class ??= String(params[2]);
             a.finished_at ??= this.toDate(params[3]);
             if (params[4] === true) a.reconciled_at ??= this.toDate(params[3]);
+          } else if (normalized.includes("SET result_class = CASE WHEN result_class = 'collected'")) {
+            if (a.result_class === "collected" || a.result_class === null || a.result_class === undefined) {
+              a.result_class = "failed";
+            }
+            a.end_reason ??= "COLLECTOR_BATCH_EXPIRED";
           } else if (normalized.includes("SET known_used = COALESCE(known_used, 0) + $2")) {
             a.known_used = (Number(a.known_used ?? 0)) + Number(params[1]);
           }
@@ -562,6 +583,18 @@ class FakeCollectorPgHarness {
       }
 
       // collector_page
+      if (normalized.startsWith("SELECT COUNT(*)::int AS page_count, MIN(expires_at) AS min_expires_at FROM test.collector_page WHERE batch_id = $1")) {
+        const pages = [...this.pages.values()].filter((p) => p.batch_id === params[0]);
+        if (pages.length === 0) return { rows: [{ page_count: 0, min_expires_at: null }], rowCount: 1 };
+        const min = pages.map((p) => this.toDate(p.expires_at)).sort((l, r) => l.getTime() - r.getTime())[0]!;
+        return { rows: [{ page_count: pages.length, min_expires_at: min }], rowCount: 1 };
+      }
+      if (normalized.startsWith("SELECT MIN(expires_at) AS min_expires_at FROM test.collector_page WHERE batch_id = $1")) {
+        const pages = [...this.pages.values()].filter((p) => p.batch_id === params[0]);
+        if (pages.length === 0) return { rows: [{ min_expires_at: null }], rowCount: 1 };
+        const min = pages.map((p) => this.toDate(p.expires_at)).sort((l, r) => l.getTime() - r.getTime())[0]!;
+        return { rows: [{ min_expires_at: min }], rowCount: 1 };
+      }
       if (normalized.startsWith("SELECT 1 FROM test.collector_page WHERE batch_id = $1 AND expires_at > $2")) {
         const now = this.toDate(params[1]);
         const any = [...this.pages.values()].some((p) => p.batch_id === params[0] && this.toDate(p.expires_at).getTime() > now.getTime());
@@ -570,7 +603,7 @@ class FakeCollectorPgHarness {
       if (normalized.includes("FROM test.collector_page WHERE batch_id = $1 ORDER BY page_no ASC")) {
         const rows = [...this.pages.values()].filter((p) => p.batch_id === params[0])
           .sort((l, r) => Number(l.page_no) - Number(r.page_no));
-        return { rows: rows.map((r) => ({ ...r })), rowCount: rows.length };
+        return { rows: rows.map((r) => ({ ...r, mapping_version: r.mapping_version ?? null })), rowCount: rows.length };
       }
       if (normalized.includes("FROM test.collector_page p JOIN test.collector_task t")) {
         const now = this.toDate(params[1]);
@@ -619,6 +652,7 @@ class FakeCollectorPgHarness {
           verified_rows: JSON.parse(String(params[8])),
           digest: String(params[9]),
           expires_at: this.toDate(params[10]),
+          mapping_version: params[11] === undefined || params[11] === null ? null : String(params[11]),
         });
         return { rows: [], rowCount: 1 };
       }
@@ -2324,6 +2358,7 @@ describe("Batch B1 SQL & Application 联动验收 (R4-01/R4-02/R4-03/R4-11)", ()
     expect(harness.pages.size).toBe(0);
 
     // 另一批超过 10 分钟窗口未续采完的 deferred 任务：周期对账必须将其标 expired 并清页
+    harness.dbClock = t0;
     const reqStale = buildCollectorRequest({
       node: "B",
       provider: "bsd",
@@ -4559,9 +4594,11 @@ describe("R5 主评审联动验收 (R5-01 / R5-02 / R5-04 / R5-05)", () => {
         });
 
         expect((await baseRepo.matches.findById(m1.match_id))?.live_home_score).toBe(1);
-        // 第 2 组超期结果标为 expired 且比赛保持 due 未写入业务变更
+        // 第 2 组超期在 recordFinish 发布阶段已被 clock_timestamp() 拦下：无过期可消费结果入库，任务直接置 expired 且比赛保持 due 未写入业务变更
         const rStates = [...harness.results.values()].map((r) => r.state).sort();
-        expect(rStates).toEqual(["applied", "expired"]);
+        expect(rStates).toEqual(["applied"]);
+        const tStates = [...harness.tasks.values()].map((t) => t.state).sort();
+        expect(tStates).toEqual(["applied", "expired"]);
         expect(await baseRepo.matches.findById(m2.match_id)).toEqual(m2Before);
       } finally {
         installCollectedResultLedger(null);
@@ -5251,6 +5288,7 @@ describe("R5 主评审联动验收 (R5-01 / R5-02 / R5-04 / R5-05)", () => {
         job: "live",
         query: { league: { league_id: "premier_league", source_league_ref: "1", season_ref: "2026" }, mode: "range", from: "2026-12-15", to: "2026-12-15" },
       });
+      harness.dbClock = t2;
       const hSync = await ledger.recordStart(reqSync, {
         scheduled_at: baseNow,
         start_page: 1,
@@ -5321,6 +5359,7 @@ describe("R5 主评审联动验收 (R5-01 / R5-02 / R5-04 / R5-05)", () => {
         job: "verify",
         query: { league: { league_id: "premier_league", source_league_ref: "2", season_ref: "2026" }, mode: "range", from: "2026-12-16", to: "2026-12-16" },
       });
+      harness.dbClock = t2;
       const hStale = await ledger.recordStart(reqStale, {
         scheduled_at: baseNow,
         start_page: 1,
@@ -5380,6 +5419,7 @@ describe("R5 主评审联动验收 (R5-01 / R5-02 / R5-04 / R5-05)", () => {
         job: "verify",
         query: { league: { league_id: "premier_league", source_league_ref: "3", season_ref: "2026" }, mode: "range", from: "2026-12-17", to: "2026-12-17" },
       });
+      harness.dbClock = t2;
       const hPayloadExp = await ledger.recordStart(reqPayloadExp, {
         scheduled_at: baseNow,
         start_page: 1,

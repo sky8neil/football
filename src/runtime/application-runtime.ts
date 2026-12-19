@@ -35,7 +35,36 @@ import { ProviderBudget } from "../provider/budget.js";
 import { ProviderRegistry } from "../provider/registry.js";
 import type { ProviderSourcesConfig } from "../provider/sources.js";
 import { providerJobIntervalMs } from "../sync/config.js";
+import { OPS_CONFIG_DEFAULTS } from "../ops/config-defaults.js";
 import type { ActualStartOps } from "../application/actual-start-gate.js";
+
+/** Matches ops/vps/football-periodic.timer: OnCalendar=*-*-* *:01/15:00 (UTC minutes 01, 16, 31, 46). */
+export function nextVpsPeriodicTriggerAt(earliest: Date): Date {
+  const triggerMinutes = [1, 16, 31, 46] as const;
+  const ms = earliest.getTime();
+  const base = new Date(ms);
+  const year = base.getUTCFullYear();
+  const month = base.getUTCMonth();
+  const day = base.getUTCDate();
+  const hour = base.getUTCHours();
+  for (const minute of triggerMinutes) {
+    const candidate = Date.UTC(year, month, day, hour, minute, 0, 0);
+    if (candidate >= ms) return new Date(candidate);
+  }
+  return new Date(Date.UTC(year, month, day, hour + 1, triggerMinutes[0], 0, 0));
+}
+
+export const VPS_RESUME_MIN_WINDOW_MS = Math.min(
+  OPS_CONFIG_DEFAULTS.attempt_timeout_s * 1_000,
+  Math.max(2_000, OPS_CONFIG_DEFAULTS.connect_timeout_s * 1_000 + 1_000),
+);
+export const VPS_RESUME_SAFETY_MARGIN_MS = 10_000;
+
+export interface PeriodicSchedulePolicy {
+  futureScheduleNextTriggerAt?: (earliest: Date) => Date;
+  resumeMinWindowMs?: number;
+  resumeSafetyMarginMs?: number;
+}
 
 export interface ApplicationRuntimeInput {
   env: Record<string, string | undefined>;
@@ -48,6 +77,8 @@ export interface ApplicationRuntimeInput {
   /** 可选：复用已构造的 provider 工厂产物，避免 tick 重复创建 registry。 */
   providerFactory?: ProviderFactoryResult;
   actualStartOps?: ActualStartOps;
+  /** 可选：注入周期任务续传调度策略（默认使用 VPS football-periodic.timer 规则与 OPS_CONFIG_DEFAULTS 窗口）。 */
+  schedulePolicy?: PeriodicSchedulePolicy;
 }
 
 export interface ApplicationRuntime {
@@ -106,26 +137,42 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
   const providerClient = factory.providerClient;
   const profile = providerSources.sync_profile;
   const actualStartOps = input.actualStartOps;
+  const completionClock = () => new Date();
+  const futureScheduleNextTriggerAt = input.schedulePolicy?.futureScheduleNextTriggerAt ?? nextVpsPeriodicTriggerAt;
+  const resumeMinWindowMs = input.schedulePolicy?.resumeMinWindowMs ?? VPS_RESUME_MIN_WINDOW_MS;
+  const resumeSafetyMarginMs = input.schedulePolicy?.resumeSafetyMarginMs ?? VPS_RESUME_SAFETY_MARGIN_MS;
   const providerDispatcher = new ProviderSyncDispatcher({
     [SyncJobType.FutureSchedule]: (now, leagueId) => new ProviderFutureScheduleService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.FutureSchedule, profile),
+      completionClock,
+      nextScheduledTriggerAt: futureScheduleNextTriggerAt,
+      resumeMinWindowMs,
+      resumeSafetyMarginMs,
     }, providerLeagueRefs, actualStartOps).run(now, leagueId),
     [SyncJobType.FullScheduleVerify]: (now, leagueId) => new ProviderFullScheduleVerifyService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.FullScheduleVerify, profile),
+      completionClock,
+      nextScheduledTriggerAt: futureScheduleNextTriggerAt,
+      resumeMinWindowMs,
+      resumeSafetyMarginMs,
     }, providerLeagueRefs, actualStartOps).run(now, leagueId),
     [SyncJobType.NearMatch]: (now) => new ProviderNearMatchService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.NearMatch, profile),
+      completionClock,
     }, providerLeagueRefs, actualStartOps).run(now),
     [SyncJobType.LiveMatch]: (now) => new ProviderLiveMatchService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.LiveMatch, profile),
+      completionClock,
     }, providerLeagueRefs, actualStartOps).run(now),
     [SyncJobType.PostFinishVerify]: (now) => new ProviderPostFinishVerifyService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.PostFinishVerify, profile),
+      completionClock,
     }, providerLeagueRefs, schedulerState, actualStartOps).run(now),
   });
   const providerReconcile = new ProviderReconcileService(input.repo, providerClient, providerLeagueRefs);
   const providerStaleRecovery = new ProviderStaleRecoveryService(input.repo, providerClient, {}, {
     dueIntervalMs: providerJobIntervalMs(SyncJobType.StaleRecovery, profile),
+    completionClock,
   }, providerLeagueRefs, logger, schedulerState, actualStartOps);
   const levelFirstEvalAsOf = parseLevelFirstEvalAsOf(input.env, input.env.FOOTBALL_ENVIRONMENT);
   const periodFinalize = new PeriodFinalizeService(input.repo);

@@ -11,7 +11,7 @@ import { newUuid } from "../domain/ids.js";
 import type { PostgresQueryFn } from "../infrastructure/postgres-schema.js";
 import type { ProviderAdapter, ProviderAdapterCallOptions, ProviderAdapterLeague, RemoteAttemptReservation, RemoteResponseObservation } from "./adapter.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
-import { ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
+import { ProviderBatchExpiredError, ProviderDataError, ProviderHttpError, ProviderPartialProgressError, ProviderQuotaExceededError, ProviderStaleAttemptError } from "./http.js";
 import { ProviderBudgetDeferredError, ProviderQuotaConflictError } from "./budget.js";
 import {
   ALLOWED_REMOTE_ERROR_BY_STATUS,
@@ -33,6 +33,25 @@ import {
   type CollectorResponse,
 } from "../shared/collector-contract.js";
 import { fetchWikidataChampion, type WikidataChampionResult } from "./wikidata-champion-client.js";
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : stableJsonStringify(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter((k) => record[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(record[k])}`).join(",")}}`;
+}
+
+function pageRowsDigest(rows: readonly unknown[]): string {
+  return createHash("sha256").update(stableJsonStringify(rows)).digest("hex");
+}
 import { SyncJobType } from "../domain/enums.js";
 import { SUPPORTED_LEAGUES, activeLeagueSeason, findSupportedLeagueById } from "../domain/config.js";
 import type { ProviderSourceId } from "./sources.js";
@@ -44,6 +63,7 @@ import {
   isPureQueryJob,
   normalizeConsumptionManifestItems,
   recordEmptyCollectorReceipt,
+  type CollectorFinishOutcome,
   type CollectorLedger,
   type CollectorSyncContext,
   type CollectorTaskHandle,
@@ -536,10 +556,12 @@ export class RemoteCollectorClient {
     }
     if (this.selectRouteFn !== undefined) {
       const res = await this.selectRouteFn(provider, job, options);
-      if (res === null || res === undefined) throw new ProviderHttpError(503, "collector unavailable");
+      if (res === null || res === undefined) {
+        throw Object.assign(new ProviderHttpError(503, "collector unavailable"), { failureOrigin: "no_route" });
+      }
       if (!this.nodes.has(res.node)) {
         await this.settleUnenteredDispatch(res.node, res.token, "not_executed").catch(() => undefined);
-        throw new ProviderHttpError(503, "collector unavailable");
+        throw Object.assign(new ProviderHttpError(503, "collector unavailable"), { failureOrigin: "no_route" });
       }
       if (options.dispatch !== undefined) {
         options.dispatch.token = res.token;
@@ -926,7 +948,15 @@ export class RemoteCollectorClient {
     let totalCalls: number | null = 0;
     let attemptCalls: number | null = 0;
     let recordedPageCalls = 0;
-    let pageExpiresAt = new Date(startedMs + 10 * 60_000);
+    const isResumableFutureScheduleRange =
+      request.job === "fixtures"
+      && request.query.mode === "range"
+      && request.query.from !== undefined
+      && request.query.to !== undefined
+      && request.query.from !== request.query.to
+      && callOptions.jobType === SyncJobType.FutureSchedule;
+    const pageTtlMs = isResumableFutureScheduleRange ? 45 * 60_000 : 10 * 60_000;
+    let pageExpiresAt = new Date(startedMs + pageTtlMs);
     let replaceBatchId: string | null = null;
     let supersedeAttemptId: string | null = null;
     let supersedeAs: "unknown" | "not_executed" | null = null;
@@ -936,6 +966,9 @@ export class RemoteCollectorClient {
     let attemptTimedOut = false;
     let ledgerHandle: CollectorTaskHandle | null = null;
     let ledgerBatchId: string | null = null;
+    let lastPersistedPageNo = 0;
+    let entryPageNo = 0;
+    let earliestPageObservedAt: Date | null = null;
     let batchIdOverride: string | null = null;
     let currentHandle: RemoteAttemptReservation | null = callOptions.initialAttempt ?? null;
     let currentHandleClientMs = this.now().getTime();
@@ -948,9 +981,24 @@ export class RemoteCollectorClient {
       max_calls: attemptReserved,
     };
     const reservedBeforeLookup = currentHandle !== null;
-    let scheduledAt = new Date(Math.floor(startedMs / 60_000) * 60_000);
+    const initialScheduledAt = new Date(Math.floor(startedMs / 60_000) * 60_000);
+    let scheduledAt = initialScheduledAt;
     const visitedCursors = new Set<string>();
     if (request.cursor !== null) visitedCursors.add(request.cursor);
+    const resetBatchState = (): void => {
+      visitedCursors.clear();
+      if (request.cursor !== null) visitedCursors.add(request.cursor);
+      accumulated = null;
+      cursor = request.cursor;
+      pageNo = request.cursor === null ? 1 : 2;
+      ledgerBatchId = null;
+      lastPersistedPageNo = 0;
+      entryPageNo = 0;
+      earliestPageObservedAt = null;
+      batchIdOverride = null;
+      scheduledAt = initialScheduledAt;
+      pageExpiresAt = new Date(startedMs + pageTtlMs);
+    };
     const dispatchCtx = activeCollectorContext();
     const pureQuery = isPureQueryJob(request.job);
     const effectiveConsumer = pureQuery ? "query" : (callOptions.consumer ?? dispatchCtx?.consumer ?? "fixture_sync");
@@ -1052,8 +1100,8 @@ export class RemoteCollectorClient {
       ledgerCalls: number | null = attemptCalls,
       resultMeta?: { resultPayload: unknown; expiresAt: Date; configVersion: number; observedAt: Date },
       deferred = false,
-    ) => {
-      if (this.ledger === undefined || ledgerHandle === null) return;
+    ): Promise<CollectorFinishOutcome | undefined> => {
+      if (this.ledger === undefined || ledgerHandle === null) return undefined;
       const digest = createHash("sha256").update(JSON.stringify(data ?? null)).digest("hex");
       const isDuePollEmpty = resultMeta !== undefined
         && Array.isArray(resultMeta.resultPayload)
@@ -1121,7 +1169,7 @@ export class RemoteCollectorClient {
             ...(effectiveDuePollNextFallbackSources !== null ? { nextFallbackSources: effectiveDuePollNextFallbackSources } : {}),
           }
         : undefined;
-      await this.ledger.recordFinish({
+      return await this.ledger.recordFinish({
         handle: ledgerHandle,
         calls: ledgerCalls,
         execution,
@@ -1281,12 +1329,62 @@ export class RemoteCollectorClient {
       batch.pages.some((page) =>
         page.cursor_scope === "node_session"
         && (page.node !== currentNode || (page.key_ref ?? null) !== keyRefNow()));
+    const compatMismatch = (batch: NonNullable<Awaited<ReturnType<CollectorLedger["findActiveBatch"]>>>): boolean => {
+      if (typeof batch.mapping_version !== "string" || batch.mapping_version.length === 0) {
+        return true;
+      }
+      if (batch.mapping_version !== effectiveMappingVersion) {
+        return true;
+      }
+      return batch.pages.some(
+        (page) => typeof page.mapping_version !== "string"
+          || page.mapping_version.length === 0
+          || page.mapping_version !== effectiveMappingVersion,
+      );
+    };
     let activeBatch: Awaited<ReturnType<CollectorLedger["findActiveBatch"]>> = null;
     const batchRows = (): unknown[] => activeBatch === null
       ? []
       : activeBatch.pages.flatMap((page) => Array.isArray(page.verified_rows) ? page.verified_rows : []);
+    const batchIntegrityOk = (batch: NonNullable<Awaited<ReturnType<CollectorLedger["findActiveBatch"]>>>): boolean => {
+      for (const page of batch.pages) {
+        if (!Array.isArray(page.verified_rows)) {
+          this.log?.({
+            level: "warn",
+            event: "collector_batch_digest_mismatch",
+            batch_id: batch.batch_id,
+            page_no: page.page_no,
+            reason: "verified_rows_not_array",
+          });
+          return false;
+        }
+        const expectedDigest = (page as { digest?: unknown }).digest;
+        if (typeof expectedDigest !== "string" || expectedDigest.length === 0) {
+          this.log?.({
+            level: "warn",
+            event: "collector_batch_digest_mismatch",
+            batch_id: batch.batch_id,
+            page_no: page.page_no,
+            reason: "digest_missing",
+          });
+          return false;
+        }
+        const actual = pageRowsDigest(page.verified_rows);
+        if (actual !== expectedDigest) {
+          this.log?.({
+            level: "warn",
+            event: "collector_batch_digest_mismatch",
+            batch_id: batch.batch_id,
+            page_no: page.page_no,
+            reason: "digest_mismatch",
+          });
+          return false;
+        }
+      }
+      return true;
+    };
     const batchIsCompleteCache = (): boolean => {
-      if (activeBatch === null || sessionMismatch(activeBatch)) return false;
+      if (activeBatch === null || sessionMismatch(activeBatch) || compatMismatch(activeBatch) || !batchIntegrityOk(activeBatch)) return false;
       const last = activeBatch.pages[activeBatch.pages.length - 1];
       return last !== undefined && last.next_cursor === null;
     };
@@ -1301,19 +1399,34 @@ export class RemoteCollectorClient {
     };
     const adoptOpenBatch = (): void => {
       if (activeBatch === null || batchIsCompleteCache()) return;
-      if (!sessionMismatch(activeBatch)) {
+      if (!sessionMismatch(activeBatch) && !compatMismatch(activeBatch) && batchIntegrityOk(activeBatch)) {
+        let earliest = activeBatch.pages[0]!.expires_at.getTime();
+        for (const page of activeBatch.pages) {
+          if (page.expires_at.getTime() < earliest) earliest = page.expires_at.getTime();
+        }
+        // Dispatch-time re-check against real clock: if the batch cannot safely finish even one continue window, restart.
+        if (this.now().getTime() + minContinueWindowMs >= earliest) {
+          replaceBatchId = activeBatch.batch_id;
+          return;
+        }
         const last = activeBatch.pages[activeBatch.pages.length - 1]!;
         accumulated = batchRows();
         cursor = request.cursor ?? last.next_cursor;
         pageNo = activeBatch.max_page_no + 1;
         ledgerBatchId = activeBatch.batch_id;
+        lastPersistedPageNo = activeBatch.max_page_no;
+        entryPageNo = activeBatch.max_page_no;
         batchIdOverride = activeBatch.batch_id;
-        if (activeBatch.scheduled_at !== null) scheduledAt = activeBatch.scheduled_at;
-        let earliest = activeBatch.pages[0]!.expires_at.getTime();
-        for (const page of activeBatch.pages) {
-          if (page.expires_at.getTime() < earliest) earliest = page.expires_at.getTime();
+        if (activeBatch.scheduled_at !== null) {
+          scheduledAt = activeBatch.scheduled_at;
+          earliestPageObservedAt = activeBatch.scheduled_at;
         }
         pageExpiresAt = new Date(earliest);
+        for (const page of activeBatch.pages) {
+          if (typeof page.next_cursor === "string" && page.next_cursor.length > 0) {
+            visitedCursors.add(page.next_cursor);
+          }
+        }
         if (cursor !== null) visitedCursors.add(cursor);
         segmentRequest = { ...segmentRequest, cursor, request_id: newUuid(), attempt_id: newUuid() };
         return;
@@ -1353,12 +1466,7 @@ export class RemoteCollectorClient {
       segmentRequest = { ...segmentRequest, key_ref: reserved.keyId, max_calls: reserved.reserved };
       if (activeBatch !== null && replaceBatchId === null && sessionMismatch(activeBatch)) {
         replaceBatchId = activeBatch.batch_id;
-        accumulated = null;
-        cursor = request.cursor;
-        pageNo = request.cursor === null ? 1 : 2;
-        ledgerBatchId = null;
-        batchIdOverride = null;
-        pageExpiresAt = new Date(startedMs + 10 * 60_000);
+        resetBatchState();
         segmentRequest = { ...segmentRequest, cursor, request_id: newUuid(), attempt_id: newUuid() };
       }
     };
@@ -1656,12 +1764,7 @@ export class RemoteCollectorClient {
           });
         }
         if (resetPaging) {
-          cursor = null;
-          accumulated = null;
-          pageNo = 1;
-          ledgerBatchId = null;
-          batchIdOverride = null;
-          pageExpiresAt = new Date(startedMs + 10 * 60_000);
+          resetBatchState();
         }
         recordedPageCalls = 0;
         currentNode = nextRoute.node;
@@ -1730,8 +1833,46 @@ export class RemoteCollectorClient {
         const canDefer = cursor !== null && ledgerHandle !== null;
         await settleCurrent(execution, calls);
         markEnd("COLLECTOR_CLIENT_TIMEOUT", true);
-        await finishLedger(execution, canDefer, false, accumulated, calls, undefined, canDefer);
-        attachMeta(new ProviderHttpError(504, "collector task timeout"), execution, totalCalls);
+        const partialOutcome = await finishLedger(execution, canDefer, false, accumulated, calls, undefined, canDefer);
+        if (partialOutcome === "stale_attempt") {
+          throw new ProviderStaleAttemptError({
+            message: "collector attempt lost ownership before deferral",
+            collectorExecution: execution,
+            collectorCalls: totalCalls,
+            batchId: ledgerBatchId ?? batchIdOverride,
+          });
+        }
+        if (partialOutcome === "expired") {
+          throw new ProviderBatchExpiredError({
+            message: "collector batch expired before deferral",
+            collectorExecution: execution,
+            collectorCalls: totalCalls,
+            batchId: ledgerBatchId ?? batchIdOverride,
+          });
+        }
+        const nowMs = this.now().getTime();
+        if (
+          this.ledger !== undefined
+          && partialOutcome === "deferred"
+          && ledgerBatchId !== null
+          && cursor !== null
+          && lastPersistedPageNo > entryPageNo
+          && attemptCalls !== null
+          && totalCalls !== null
+          && pendingPersistenceError === null
+          && nowMs < pageExpiresAt.getTime()
+        ) {
+          throw new ProviderPartialProgressError({
+            message: "collector partial task timeout",
+            batchId: ledgerBatchId,
+            pageNo: lastPersistedPageNo,
+            expiresAt: pageExpiresAt,
+            retryAt: new Date(Math.min(pageExpiresAt.getTime(), nowMs + 60_000)),
+            calls: totalCalls,
+            failureOrigin: "collector_deadline",
+          });
+        }
+        attachMeta(Object.assign(new ProviderHttpError(504, "collector task timeout"), { failureOrigin: "collector_deadline" }), execution, totalCalls);
       }
       let result: RemotePostResult | null = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1745,8 +1886,46 @@ export class RemoteCollectorClient {
           const canDefer = cursor !== null && ledgerHandle !== null;
           await settleCurrent(execution, attemptCalls);
           markEnd("COLLECTOR_CALLS_EXHAUSTED", false);
-          await finishLedger(execution, canDefer, false, accumulated, attemptCalls, undefined, canDefer);
-          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), execution, totalCalls);
+          const partialOutcome = await finishLedger(execution, canDefer, false, accumulated, attemptCalls, undefined, canDefer);
+          if (partialOutcome === "stale_attempt") {
+            throw new ProviderStaleAttemptError({
+              message: "collector attempt lost ownership before deferral",
+              collectorExecution: execution,
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          if (partialOutcome === "expired") {
+            throw new ProviderBatchExpiredError({
+              message: "collector batch expired before deferral",
+              collectorExecution: execution,
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          const nowMs = this.now().getTime();
+          if (
+            this.ledger !== undefined
+            && partialOutcome === "deferred"
+            && ledgerBatchId !== null
+            && cursor !== null
+            && lastPersistedPageNo > entryPageNo
+            && attemptCalls !== null
+            && totalCalls !== null
+            && pendingPersistenceError === null
+            && nowMs < pageExpiresAt.getTime()
+          ) {
+            throw new ProviderPartialProgressError({
+              message: "collector reserved calls exhausted",
+              batchId: ledgerBatchId,
+              pageNo: lastPersistedPageNo,
+              expiresAt: pageExpiresAt,
+              retryAt: new Date(Math.min(pageExpiresAt.getTime(), nowMs + 60_000)),
+              calls: totalCalls,
+              failureOrigin: "call_limit",
+            });
+          }
+          attachMeta(Object.assign(new ProviderHttpError(504, "collector reserved calls exhausted"), { failureOrigin: "call_limit" }), execution, totalCalls);
         }
         const windowCrossed = (() => {
           if (currentHandle?.windowEndsAt === undefined) return false;
@@ -1765,7 +1944,23 @@ export class RemoteCollectorClient {
           const canDefer = cursor !== null && ledgerHandle !== null;
           await settleCurrent(execution, calls);
           markEnd("QUOTA_WINDOW_CROSSED", false);
-          await finishLedger(execution, canDefer, false, accumulated, calls, undefined, canDefer);
+          const windowOutcome = await finishLedger(execution, canDefer, false, accumulated, calls, undefined, canDefer);
+          if (windowOutcome === "stale_attempt") {
+            throw new ProviderStaleAttemptError({
+              message: "collector attempt lost ownership before quota window deferral",
+              collectorExecution: execution,
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          if (windowOutcome === "expired") {
+            throw new ProviderBatchExpiredError({
+              message: "collector batch expired before quota window deferral",
+              collectorExecution: execution,
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
           const err = new ProviderBudgetDeferredError("quota_window_crossed", currentHandle!.windowEndsAt!);
           attachMeta(err, execution, totalCalls);
         }
@@ -1835,9 +2030,9 @@ export class RemoteCollectorClient {
           const execution = resolveEffectiveExecution(attemptExec, totalCalls);
           if (error instanceof ProviderErrorFromTransport) {
             if (connectTimedOut) {
-              attachMeta(new ProviderHttpError(504, "collector connect timeout"), execution, totalCalls);
+              attachMeta(Object.assign(new ProviderHttpError(504, "collector connect timeout"), { failureOrigin: "connect" }), execution, totalCalls);
             }
-            attachMeta(new ProviderHttpError(notSent ? 503 : 504, `collector transport ${notSent ? "unavailable" : "unknown"}`), execution, totalCalls);
+            attachMeta(Object.assign(new ProviderHttpError(notSent ? 503 : 504, `collector transport ${notSent ? "unavailable" : "unknown"}`), { failureOrigin: notSent ? "connect" : "unknown" }), execution, totalCalls);
           }
           attachMeta(error, execution, totalCalls);
         }
@@ -1952,8 +2147,9 @@ export class RemoteCollectorClient {
           calls: validResponse.calls,
         });
         const pageHandle = ledgerHandle as CollectorTaskHandle | null;
+        let pagePersisted = false;
         if (this.ledger !== undefined && pageHandle !== null && ledgerBatchId !== null) {
-          const digest = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+          const digest = pageRowsDigest(rows);
           try {
             await this.ledger.recordPage({
               batch_id: ledgerBatchId,
@@ -1967,11 +2163,20 @@ export class RemoteCollectorClient {
               verified_rows: rows,
               expires_at: pageExpiresAt,
               digest,
+              mapping_version: effectiveMappingVersion,
               ...(pageCalls === null ? {} : { calls: pageCalls }),
               ...(currentHandle === null ? {} : { handle_id: currentHandle.handleId }),
               now: this.now(),
               statement_timeout_ms: Math.max(1, deadlineMs - this.now().getTime()),
             });
+            pagePersisted = true;
+            lastPersistedPageNo = pageNo;
+            const pageObs = new Date(validResponse.observed_at);
+            if (Number.isFinite(pageObs.getTime())) {
+              if (earliestPageObservedAt === null || pageObs.getTime() < earliestPageObservedAt.getTime()) {
+                earliestPageObservedAt = pageObs;
+              }
+            }
           } catch (error) {
             // R4-04：一旦当前页 calls=null 或 attemptCalls=null，绝不回退为 recordedPageCalls 或 0。
             const known = attemptCalls === null || pageCalls === null
@@ -2003,20 +2208,110 @@ export class RemoteCollectorClient {
         if (pendingPersistenceError !== null) {
           await settleCurrent("started", attemptCalls);
           markEnd("PERSISTENCE_OUTAGE", false);
-          await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
+          const persistOutcome = await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
+          if (persistOutcome === "stale_attempt") {
+            throw new ProviderStaleAttemptError({
+              message: "collector attempt lost ownership before persistence deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          if (persistOutcome === "expired") {
+            throw new ProviderBatchExpiredError({
+              message: "collector batch expired before persistence deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
           attachMeta(pendingPersistenceError, "started", totalCalls);
         }
         if (attemptCalls >= attemptReserved) {
           await settleCurrent("started", attemptCalls);
           markEnd("COLLECTOR_CALLS_EXHAUSTED", false);
-          await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
-          attachMeta(new ProviderHttpError(504, "collector reserved calls exhausted"), "started", totalCalls);
+          const partialOutcome = await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
+          if (partialOutcome === "stale_attempt") {
+            throw new ProviderStaleAttemptError({
+              message: "collector attempt lost ownership before deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          if (partialOutcome === "expired") {
+            throw new ProviderBatchExpiredError({
+              message: "collector batch expired before deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          const nowMs = this.now().getTime();
+          if (
+            this.ledger !== undefined
+            && partialOutcome === "deferred"
+            && pagePersisted
+            && ledgerBatchId !== null
+            && nextCursor !== null
+            && nextCursor !== cursor
+            && totalCalls !== null
+            && nowMs < pageExpiresAt.getTime()
+          ) {
+            throw new ProviderPartialProgressError({
+              message: "collector reserved calls exhausted",
+              batchId: ledgerBatchId,
+              pageNo: lastPersistedPageNo,
+              expiresAt: pageExpiresAt,
+              retryAt: new Date(Math.min(pageExpiresAt.getTime(), nowMs + 60_000)),
+              calls: totalCalls,
+              failureOrigin: "call_limit",
+            });
+          }
+          attachMeta(Object.assign(new ProviderHttpError(504, "collector reserved calls exhausted"), { failureOrigin: "call_limit" }), "started", totalCalls);
         }
         if (deadlineMs - this.now().getTime() < minContinueWindowMs) {
           await settleCurrent("started", attemptCalls);
           markEnd("COLLECTOR_CLIENT_TIMEOUT", true);
-          await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
-          attachMeta(new ProviderHttpError(504, "collector partial task timeout"), "started", totalCalls);
+          const partialOutcome = await finishLedger("started", true, false, accumulated, attemptCalls, undefined, true);
+          if (partialOutcome === "stale_attempt") {
+            throw new ProviderStaleAttemptError({
+              message: "collector attempt lost ownership before deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          if (partialOutcome === "expired") {
+            throw new ProviderBatchExpiredError({
+              message: "collector batch expired before deferral",
+              collectorExecution: "started",
+              collectorCalls: totalCalls,
+              batchId: ledgerBatchId ?? batchIdOverride,
+            });
+          }
+          const nowMs = this.now().getTime();
+          if (
+            this.ledger !== undefined
+            && partialOutcome === "deferred"
+            && pagePersisted
+            && ledgerBatchId !== null
+            && nextCursor !== null
+            && nextCursor !== cursor
+            && totalCalls !== null
+            && nowMs < pageExpiresAt.getTime()
+          ) {
+            throw new ProviderPartialProgressError({
+              message: "collector partial task timeout",
+              batchId: ledgerBatchId,
+              pageNo: lastPersistedPageNo,
+              expiresAt: pageExpiresAt,
+              retryAt: new Date(Math.min(pageExpiresAt.getTime(), nowMs + 60_000)),
+              calls: totalCalls,
+              failureOrigin: "collector_deadline",
+            });
+          }
+          attachMeta(Object.assign(new ProviderHttpError(504, "collector partial task timeout"), { failureOrigin: "collector_deadline" }), "started", totalCalls);
         }
         pageNo += 1;
         cursor = nextCursor;
@@ -2038,7 +2333,12 @@ export class RemoteCollectorClient {
             : accumulated;
         const finishedHandle = ledgerHandle as CollectorTaskHandle | null;
         const parsedObs = new Date(validResponse.observed_at);
-        const observedAt = Number.isFinite(parsedObs.getTime()) ? parsedObs : new Date(this.now().getTime());
+        const latestObservedAt = Number.isFinite(parsedObs.getTime()) ? parsedObs : new Date(this.now().getTime());
+        // RV-05：多页合并时保留最早可信观测时间，避免早期页被伪装成最新数据
+        const observedAt =
+          accumulated !== null && earliestPageObservedAt !== null && earliestPageObservedAt.getTime() < latestObservedAt.getTime()
+            ? earliestPageObservedAt
+            : latestObservedAt;
         const usageUnknown = attemptCalls === null || validResponse.calls === null;
         const combined = {
           ...validResponse,
@@ -2059,25 +2359,100 @@ export class RemoteCollectorClient {
           execution: usageUnknown ? "unknown" : "complete",
           calls: usageUnknown ? null : attemptCalls,
         });
+        const completedAt = this.now();
+        const throwBatchExpired = async (recordAsExpired: boolean): Promise<never> => {
+          const exec = usageUnknown ? "unknown" : "complete";
+          const ledgerCalls = usageUnknown ? null : attemptCalls;
+          await settleCurrent(exec, ledgerCalls);
+          markEnd("COLLECTOR_BATCH_EXPIRED", false);
+          if (recordAsExpired) {
+            await finishLedger(exec, false, false, finalData, ledgerCalls);
+          }
+          throw new ProviderBatchExpiredError({
+            message: "collector batch expired before completion",
+            collectorExecution: exec,
+            collectorCalls: usageUnknown ? null : totalCalls,
+            batchId: ledgerBatchId ?? batchIdOverride,
+          });
+        };
+        // 16.2 / 17.2：完成时刻若已达或超过批次硬截止，必须结算真实调用量并使旧批次失效，禁止返回过期结果
+        if (completedAt.getTime() >= pageExpiresAt.getTime()) {
+          await throwBatchExpired(true);
+        }
+        const finalResultExpiresAt = new Date(
+          Math.min(pageExpiresAt.getTime(), completedAt.getTime() + 10 * 60_000),
+        );
         // R4-04：calls=null 或 attemptCalls=null 时绝不回退为 0 或 recordedPageCalls，严格按 unknown/null 结算与封账。
-        if (usageUnknown) {
-          await settleCurrent("unknown", null);
-          markEnd(null, false);
-          await finishLedger("unknown", true, true, finalData, null, {
-            resultPayload: finalData,
-            expiresAt: pageExpiresAt,
-            configVersion,
-            observedAt,
-          });
-        } else {
-          await settleCurrent("complete", attemptCalls);
-          markEnd(null, false);
-          await finishLedger("complete", true, true, finalData, attemptCalls, {
-            resultPayload: finalData,
-            expiresAt: pageExpiresAt,
-            configVersion,
-            observedAt,
-          });
+        const exec = usageUnknown ? "unknown" : "complete";
+        const ledgerCalls = usageUnknown ? null : attemptCalls;
+        await settleCurrent(exec, ledgerCalls);
+        markEnd(null, false);
+        const finishOutcome: CollectorFinishOutcome | undefined = await finishLedger(exec, true, true, finalData, ledgerCalls, {
+          resultPayload: finalData,
+          expiresAt: finalResultExpiresAt,
+          configVersion,
+          observedAt,
+        });
+        if (this.ledger !== undefined) {
+          switch (finishOutcome) {
+            case "collected":
+              break;
+            case "applied":
+              Object.defineProperty(combined, "collector_cache_state", {
+                value: "applied",
+                enumerable: false,
+                configurable: true,
+              });
+              if (pendingPersistenceError !== null) {
+                throw pendingPersistenceError;
+              }
+              return combined;
+            case "expired":
+              await throwBatchExpired(false);
+              break;
+            case "stale_attempt":
+              throw new ProviderStaleAttemptError({
+                message: "collector attempt lost ownership before completion",
+                collectorExecution: exec,
+                collectorCalls: usageUnknown ? null : totalCalls,
+                batchId: ledgerBatchId ?? batchIdOverride,
+              });
+            case "failed":
+            case "unknown":
+            case "not_executed":
+            case "deferred":
+            case "partial":
+            case undefined:
+              attachMeta(
+                Object.assign(
+                  new ProviderHttpError(504, `collector finish unconfirmed: ${finishOutcome ?? "missing"}`),
+                  { failureOrigin: "persistence" },
+                ),
+                exec,
+                usageUnknown ? null : totalCalls,
+              );
+              break;
+            default: {
+              const _exhaustive: never = finishOutcome;
+              attachMeta(
+                Object.assign(
+                  new ProviderHttpError(504, `collector finish invalid: ${String(_exhaustive)}`),
+                  { failureOrigin: "persistence" },
+                ),
+                exec,
+                usageUnknown ? null : totalCalls,
+              );
+            }
+          }
+        }
+        // 17.2：若结算/落库期间时钟跨过批次硬截止或结果有效期，禁止交付可消费结果。
+        const deliverNow = this.now();
+        if (deliverNow.getTime() >= finalResultExpiresAt.getTime()) {
+          if (this.ledger !== undefined && finishedHandle !== null && typeof this.ledger.expireCollectedResult === "function") {
+            await this.ledger.expireCollectedResult(finishedHandle.request_id, finishedHandle.attempt_id, deliverNow).catch(() => undefined);
+            await throwBatchExpired(false);
+          }
+          await throwBatchExpired(true);
         }
         if (pendingPersistenceError !== null) {
           throw pendingPersistenceError;

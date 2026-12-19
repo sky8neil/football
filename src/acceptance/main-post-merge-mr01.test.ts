@@ -690,10 +690,10 @@ describe("[MR-01] BSD 上游 429 恢复时间全链路", () => {
           status: 429,
           headers: { "content-type": "application/json" },
         });
-        const origClone = resp.clone.bind(resp);
-        (resp as unknown as { clone: () => Response }).clone = () => {
+        const origText = resp.text.bind(resp);
+        (resp as unknown as { text: () => Promise<string> }).text = async () => {
           bodyNowMs += 2_000;
-          return origClone();
+          return origText();
         };
         return resp;
       }) as unknown as typeof fetch,

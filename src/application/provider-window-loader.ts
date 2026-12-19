@@ -12,7 +12,11 @@ import {
 } from "./collected-apply.js";
 import { filterAndClassifySyncFixtures } from "./provider-sync-filter.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
-import type { ProviderSourceId } from "../provider/sources.js";
+import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
+import { isMatchReviewEligible } from "./anomaly-persistence.js";
+import { normalizeFixture } from "../provider/fixture-mapper.js";
+import { resolveEffectiveMatch } from "./match-identity.js";
+import type { Match } from "../domain/types.js";
 
 /**
  * 单轮候选上限。三种窗口任务每轮真正要处理的比赛是几十场量级；设上限是为了在
@@ -29,6 +33,7 @@ export interface ProviderWindowFixtureClient {
   getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
   orderLeagues?(leagueIds: readonly string[], jobType: SyncJobType, now: Date): Promise<string[]>;
   getFixturesFromSource?(sourceId: ProviderSourceId, query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+  getPrimaryResultSource?(leagueId: string): ProviderSourceId | null;
   getResultComparisonSources?(leagueId: string): readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[];
   recordComparisonSkipped?(sourceId: ProviderSourceId, leagueId: string, error: unknown): void;
 }
@@ -69,6 +74,94 @@ export async function fixturesToItems(
 export interface ActiveWindowLoadOptions {
   includeOverdueDailyFallback?: boolean;
   overdueStatus?: { allOverdueLeaguesSucceeded: boolean };
+  log?: (entry: Record<string, unknown>) => void;
+}
+
+async function filterMatchesByReviewEligibility(
+  repo: AppRepository,
+  matches: readonly Match[],
+  serverNow: Date,
+  sourceForLeague?: (league: string) => ProviderSourceId | null,
+): Promise<{
+  eligibleMatches: Match[];
+  deferredMatches: Match[];
+  earliestNextReviewAt: Date | null;
+}> {
+  const anomaliesRepo = repo.anomalies;
+  if (anomaliesRepo === undefined || matches.length === 0) {
+    return { eligibleMatches: [...matches], deferredMatches: [], earliestNextReviewAt: null };
+  }
+  const eligibleMatches: Match[] = [];
+  const deferredMatches: Match[] = [];
+  let earliestNextReviewMs: number | null = null;
+  for (const match of matches) {
+    const openBlocking = await anomaliesRepo.findOpenBlockingByMatch(match.match_id);
+    const source = sourceForLeague?.(match.league_id);
+    const eligibility = isMatchReviewEligible(openBlocking, serverNow, source ? providerForSourceId(source) : null);
+    if (eligibility.eligible) {
+      eligibleMatches.push(match);
+      continue;
+    }
+    deferredMatches.push(match);
+    const nextMs = eligibility.nextReviewAt?.getTime() ?? null;
+    if (nextMs !== null && (earliestNextReviewMs === null || nextMs < earliestNextReviewMs)) {
+      earliestNextReviewMs = nextMs;
+    }
+  }
+  return {
+    eligibleMatches,
+    deferredMatches,
+    earliestNextReviewAt: earliestNextReviewMs === null ? null : new Date(earliestNextReviewMs),
+  };
+}
+
+/**
+ * 对于因单场复核冷却被跳过的比赛，若同日有其他健康比赛被拉取且顺带返回了合法完赛比分，
+ * 仅将这些已具备合法终局比分的记录加入 opportunistic 处理集，立即走确认与幂等结算；
+ * 仍然非法的坏比分不会进入处理集，避免冷却期内重复失败或滚动延期。
+ */
+async function appendOpportunisticValidFixtures(
+  repo: AppRepository,
+  fixtures: readonly ApiFootballFixture[],
+  targetIds: Set<string>,
+  deferredMatches: readonly Match[],
+  dateFrom: string,
+  dateTo: string,
+  serverNow: Date,
+  providerLeagueRefs?: ProviderLeagueRefs,
+  seasonId?: string,
+): Promise<Set<string>> {
+  const mappings = repo.matchProviderMappings;
+  if (mappings === undefined || deferredMatches.length === 0 || fixtures.length === 0) {
+    return targetIds;
+  }
+  const sameDayDeferredIds = new Set<string>();
+  for (const match of deferredMatches) {
+    const day = match.kickoff_at.toISOString().slice(0, 10);
+    if (day >= dateFrom && day <= dateTo) {
+      sameDayDeferredIds.add(match.match_id);
+    }
+  }
+  if (sameDayDeferredIds.size === 0) {
+    return targetIds;
+  }
+  let expanded: Set<string> | null = null;
+  for (const fixture of fixtures) {
+    const normalized = normalizeFixture(fixture, providerLeagueRefs, serverNow, seasonId);
+    if (normalized.entityFailed || normalized.fixture.status.kind !== "finished" || normalized.fixture.fulltime === null) {
+      continue;
+    }
+    const provider = normalized.fixture.provider ?? "api_football";
+    const mapping = await mappings.findByProviderAndExternalId(provider, normalized.fixture.providerMatchId);
+    if (mapping === null) continue;
+    const effective = await resolveEffectiveMatch(repo, mapping.match_id);
+    const effectiveMatchId = effective?.match_id ?? mapping.match_id;
+    if (sameDayDeferredIds.has(effectiveMatchId)) {
+      if (expanded === null) expanded = new Set(targetIds);
+      expanded.add(effectiveMatchId);
+    }
+  }
+  return expanded ?? targetIds;
 }
 
 export async function loadActiveWindowFixtures(
@@ -79,7 +172,7 @@ export async function loadActiveWindowFixtures(
   providerLeagueRefs?: ProviderLeagueRefs,
   options?: ActiveWindowLoadOptions,
 ): Promise<ProviderFixtureBatchItem[]> {
-  const matches = (await repo.matches.findActiveWindow({
+  const rawMatches = (await repo.matches.findActiveWindow({
     jobType,
     now: serverNow,
     limit: WINDOW_CANDIDATE_LIMIT,
@@ -90,6 +183,31 @@ export async function loadActiveWindowFixtures(
   const mappings = repo.matchProviderMappings;
   if (mappings === undefined) return [];
 
+  let matches = rawMatches;
+  let deferredMatches: Match[] = [];
+  if (jobType === "post_finish_verify" && rawMatches.length > 0) {
+    const reviewFiltered = await filterMatchesByReviewEligibility(repo, rawMatches, serverNow, league => client.getPrimaryResultSource?.(league) ?? null);
+    matches = reviewFiltered.eligibleMatches;
+    deferredMatches = reviewFiltered.deferredMatches;
+    if (
+      options?.overdueStatus !== undefined &&
+      deferredMatches.some((match) => serverNow.getTime() - match.kickoff_at.getTime() > DAY_MS)
+    ) {
+      options.overdueStatus.allOverdueLeaguesSucceeded = false;
+    }
+    if (deferredMatches.length > 0 && matches.length === 0) {
+      options?.log?.({
+        event: "post_finish_verify_all_matches_review_deferred",
+        job_type: jobType,
+        deferred_match_count: deferredMatches.length,
+        ...(reviewFiltered.earliestNextReviewAt === null
+          ? {}
+          : { next_review_at: reviewFiltered.earliestNextReviewAt.toISOString() }),
+      });
+      return [];
+    }
+  }
+
   const candidateMatchesByLeague = new Map<string, typeof matches>();
   for (const match of matches) {
     const league = findSupportedLeagueById(match.league_id);
@@ -97,6 +215,15 @@ export async function loadActiveWindowFixtures(
     const leagueMatches = candidateMatchesByLeague.get(league.league_id) ?? [];
     leagueMatches.push(match);
     candidateMatchesByLeague.set(league.league_id, leagueMatches);
+  }
+  const deferredMatchesByLeagueSeason = new Map<string, Match[]>();
+  for (const match of deferredMatches) {
+    const league = findSupportedLeagueById(match.league_id);
+    if (league === undefined) continue;
+    const key = `${league.league_id}:${match.season_id}`;
+    const list = deferredMatchesByLeagueSeason.get(key) ?? [];
+    list.push(match);
+    deferredMatchesByLeagueSeason.set(key, list);
   }
 
   const result: ProviderFixtureBatchItem[] = [];
@@ -157,7 +284,23 @@ export async function loadActiveWindowFixtures(
             serverNow,
           }),
         );
-        leagueItems.push(...await fixturesToItems(repo, fixtures, ids, serverNow, providerLeagueRefs, seasonId, syncContext));
+        const effectiveIds = jobType === "post_finish_verify"
+          ? await appendOpportunisticValidFixtures(
+              repo,
+              fixtures,
+              ids,
+              deferredMatchesByLeagueSeason.get(`${league.league_id}:${seasonId}`) ?? [],
+              dateFrom,
+              dateTo,
+              serverNow,
+              providerLeagueRefs,
+              seasonId,
+            )
+          : ids;
+        const effectiveSyncContext = effectiveIds === ids
+          ? syncContext
+          : { ...syncContext, target_match_ids: [...effectiveIds].sort() };
+        leagueItems.push(...await fixturesToItems(repo, fixtures, effectiveIds, serverNow, providerLeagueRefs, seasonId, effectiveSyncContext));
       }
       result.push(...leagueItems);
       succeededLeagues += 1;
@@ -201,7 +344,7 @@ export async function* loadPostFinishBatches(
     let secondarySucceeded = false;
     for (const source of [...sources.filter((entry) => entry.role === "secondary"), ...sources.filter((entry) => entry.role === "fallback")]) {
       if (source.role === "fallback" && secondarySucceeded) break;
-      const matches = (await repo.matches.findActiveWindow({
+      const rawComparisonMatches = (await repo.matches.findActiveWindow({
         jobType: "post_finish_verify",
         now: serverNow,
         limit: WINDOW_CANDIDATE_LIMIT,
@@ -211,7 +354,8 @@ export async function* loadPostFinishBatches(
       }))
         .filter((match) => match.league_id === leagueId && match.superseded_by == null &&
           !(match.result_version > 0 && new Set(match.compared_providers ?? []).size >= 2));
-      if (matches.length === 0) break;
+      const { eligibleMatches: matches } = await filterMatchesByReviewEligibility(repo, rawComparisonMatches, serverNow, () => source.sourceId);
+      if (matches.length === 0) continue;
       for (const seasonId of new Set(matches.map((match) => match.season_id))) {
         const seasonMatches = matches.filter((match) => match.season_id === seasonId);
         const dates = [...new Set(seasonMatches.flatMap((match) => {

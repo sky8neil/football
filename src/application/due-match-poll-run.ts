@@ -1,4 +1,26 @@
 import { AnomalyType, MatchStatus, SyncJobType, type Provider } from "../domain/enums.js";
+
+function buildPreservedFallbackFailure(
+  observation: MatchPollObservation | null | undefined,
+  primaryFailureOverride?: "http_error" | "not_found",
+): MatchPollObservation {
+  const primaryFailure = primaryFailureOverride
+    ?? (observation?.primary_failure === "http_error" ? "http_error" : "not_found");
+  const retryAt =
+    observation?.retry_at instanceof Date && Number.isFinite(observation.retry_at.getTime())
+      ? observation.retry_at
+      : undefined;
+  const failureOrigin =
+    typeof observation?.failure_origin === "string" && observation.failure_origin.length > 0
+      ? observation.failure_origin
+      : undefined;
+  return {
+    primary_failure: primaryFailure,
+    fallback_source: true,
+    ...(retryAt === undefined ? {} : { retry_at: retryAt }),
+    ...(failureOrigin === undefined ? {} : { failure_origin: failureOrigin }),
+  };
+}
 import { newUuid } from "../domain/ids.js";
 import type { Match } from "../domain/types.js";
 import type {
@@ -385,7 +407,7 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
                       budget_retry_at: entry.observation.budget_retry_at,
                       budget_reason: entry.observation.budget_reason ?? null,
                     }
-                  : { primary_failure: "not_found", fallback_source: true };
+                  : buildPreservedFallbackFailure(entry.observation);
               }
               continue;
             }
@@ -560,7 +582,9 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
                     budget_reason: budgetDeferredReason ?? entry.observation?.budget_reason ?? null,
                   };
                 } else if (!anySourceError) {
-                  entry.fallbackObservation = { primary_failure: "not_found", fallback_source: true };
+                  entry.fallbackObservation = buildPreservedFallbackFailure(entry.observation);
+                } else if (entry.observation?.primary_failure === "http_error") {
+                  entry.fallbackObservation = buildPreservedFallbackFailure(entry.observation, "http_error");
                 }
               }
             }
@@ -1257,6 +1281,16 @@ async function executePrimaryAndFallbackApply(params: {
               budget_retry_at: observation.budget_retry_at,
               budget_reason: observation.budget_reason ?? null,
             },
+            primaryNow,
+            freeze,
+            deps.log,
+            pollHooks,
+          );
+        } else if (fallbackObservation === null && !hasFallbackReceipt && stillNeeds === "http_error") {
+          change = await applyMatchPollSchedule(
+            applyRepo,
+            latestMatch,
+            buildPreservedFallbackFailure(observation, "http_error"),
             primaryNow,
             freeze,
             deps.log,

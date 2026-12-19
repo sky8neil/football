@@ -615,6 +615,12 @@ export interface SyncLog extends BaseDoc {
   last_error_message: string | null;
   next_attempt_at?: Date | null;
   retry_attempt?: number | null;
+  /** 延期原因（如 budget_wait / source_cooldown / partial_progress）；真实 HTTP 失败可为空。 */
+  defer_reason?: string | null;
+  /** 连续真实上游/瞬时失败计数，用于与非失败延期解耦的退避档位计算。 */
+  http_failure_count?: number | null;
+  /** 连续可延期实体失败计数，用于与 HTTP 失败及非失败延期解耦的退避档位计算。 */
+  entity_failure_count?: number | null;
   created_at: Date;
 }
 
@@ -631,6 +637,17 @@ export interface SyncFailureDiagnostic {
   match_id?: string | null;
 }
 
+export interface AnomalyReviewState {
+  provider: string;
+  first_seen_at: Date;
+  last_checked_at: Date;
+  next_review_at: Date | null;
+  consecutive_same_reason: number;
+  last_review_reason: string;
+  last_review_event_id: string | null;
+  recent_review_event_ids?: string[];
+}
+
 export interface Anomaly extends BaseDoc {
   anomaly_id: string;
   anomaly_key: string;
@@ -644,6 +661,13 @@ export interface Anomaly extends BaseDoc {
   details: Record<string, unknown>;
   resolved_at: Date | null;
   resolution: string | null;
+  last_checked_at?: Date | null;
+  next_review_at?: Date | null;
+  consecutive_same_reason?: number | null;
+  last_review_reason?: string | null;
+  last_review_event_id?: string | null;
+  recent_review_event_ids?: string[];
+  review_by_provider?: Record<string, AnomalyReviewState>;
 }
 
 export interface JobLock extends BaseDoc {

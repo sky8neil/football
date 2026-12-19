@@ -129,7 +129,8 @@ describe("code review P0/P1/P2 回归", () => {
       recordStart: vi.fn(async (req: CollectorRequest) => ({ request_id: req.request_id, batch_id: "00000000-0000-4000-8000-000000000099", start_page: 1, ordinal: 1, attempt_id: req.attempt_id })),
       getPages: vi.fn(async () => []),
       recordPage: vi.fn(async () => undefined),
-      recordFinish: vi.fn(async () => undefined),
+      recordFinish: vi.fn(async (input?: { ok?: boolean; deferred?: boolean }) =>
+        input?.ok ? "collected" as const : input?.deferred ? "deferred" as const : "failed" as const),
       deletePages: vi.fn(async () => undefined),
     };
     let call = 0;

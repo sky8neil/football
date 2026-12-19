@@ -589,6 +589,9 @@ type ProviderJobDeferred = {
   next_attempt_at: string;
   retry_attempt: number;
   last_error_code: string | null;
+  defer_reason?: string | null;
+  http_failure_count?: number | null;
+  entity_failure_count?: number | null;
 };
 type ProviderJobFailed = { task: string; reason: string; items_failed?: number };
 
@@ -608,6 +611,9 @@ function classifyProviderSyncOutcome(outcome: ProviderSyncOutcome): {
         next_attempt_at: outcome.fixtures.next_attempt_at.toISOString(),
         retry_attempt: outcome.fixtures.retry_attempt,
         last_error_code: outcome.fixtures.last_error_code,
+        ...(outcome.fixtures.defer_reason === undefined ? {} : { defer_reason: outcome.fixtures.defer_reason }),
+        ...(outcome.fixtures.http_failure_count === undefined ? {} : { http_failure_count: outcome.fixtures.http_failure_count }),
+        ...(outcome.fixtures.entity_failure_count === undefined ? {} : { entity_failure_count: outcome.fixtures.entity_failure_count }),
       },
     };
   }
@@ -654,6 +660,9 @@ export function providerScheduleSummary(providerData: Record<string, unknown>): 
         next_attempt_at: row.next_attempt_at,
         retry_attempt: row.retry_attempt,
         last_error_code: row.last_error_code,
+        ...(row.defer_reason === undefined ? {} : { defer_reason: typeof row.defer_reason === "string" || row.defer_reason === null ? row.defer_reason : null }),
+        ...(typeof row.http_failure_count === "number" || row.http_failure_count === null ? { http_failure_count: row.http_failure_count } : {}),
+        ...(typeof row.entity_failure_count === "number" || row.entity_failure_count === null ? { entity_failure_count: row.entity_failure_count } : {}),
       }
       : undefined
   ));
@@ -756,13 +765,26 @@ async function executeDueProviderJobDecisions(
         ? await input.dispatcher.run(decision.task, input.serverNow)
         : await input.dispatcher.run(decision.task, input.serverNow, decision.league_id);
       logProviderFixtureFailures(input.log, decision.task, outcome);
+      const classified = classifyProviderSyncOutcome(outcome);
+      const scheduleOutcome = classified.bucket === "ran" ? "completed" : classified.bucket;
       input.log({
+        ...(classified.bucket === "failed" ? { level: "error" } : {}),
         event: "provider_schedule",
         job_type: decision.task,
         ...(decision.league_id === undefined ? {} : { league_id: decision.league_id }),
-        outcome: outcome.kind,
+        outcome: scheduleOutcome,
+        execution_kind: outcome.kind,
+        ...(classified.reason === undefined ? {} : { reason: classified.reason }),
+        ...(classified.items_failed === undefined ? {} : { items_failed: classified.items_failed }),
+        ...(classified.deferred === undefined ? {} : {
+          next_attempt_at: classified.deferred.next_attempt_at,
+          retry_attempt: classified.deferred.retry_attempt,
+          last_error_code: classified.deferred.last_error_code,
+          ...(outcome.kind === "deferred" && outcome.fixtures.defer_reason != null ? { defer_reason: outcome.fixtures.defer_reason } : {}),
+          ...(outcome.kind === "deferred" && typeof outcome.fixtures.http_failure_count === "number" ? { http_failure_count: outcome.fixtures.http_failure_count } : {}),
+          ...(outcome.kind === "deferred" && typeof outcome.fixtures.entity_failure_count === "number" ? { entity_failure_count: outcome.fixtures.entity_failure_count } : {}),
+        }),
       });
-      const classified = classifyProviderSyncOutcome(outcome);
       if (cappedFullSchedule && classified.bucket !== "skipped") {
         fullScheduleExecuted += 1;
       }
@@ -834,6 +856,9 @@ export function logProviderFixtureFailures(
       error_message: diagnostic.error_message,
       reason_codes: diagnostic.reason_codes,
       match_id: diagnostic.match_id,
+      ...(diagnostic.score_reason == null ? {} : { score_reason: diagnostic.score_reason }),
+      ...(diagnostic.raw_status == null ? {} : { raw_status: diagnostic.raw_status }),
+      ...(diagnostic.league_id == null ? {} : { league_id: diagnostic.league_id }),
     });
   }
 }
