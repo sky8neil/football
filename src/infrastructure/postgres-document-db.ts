@@ -16,6 +16,7 @@ import {
   type TransactionOptions,
 } from "./cloudbase-db.js";
 import { decodeDocument, encodeDocument, encodeQueryValue } from "./document-codec.js";
+import { getProcessLogger } from "./logger.js";
 import {
   createPostgresAuthSessionStore,
   type AuthSessionStore,
@@ -1547,12 +1548,38 @@ type PostgresClientQuery = {
 
 export function createPostgresQueryFn(client: PostgresClientQuery): PostgresQueryFn {
   const queryFn: PostgresQueryFn = async (sql, params) => {
-    const result = await client.query(sql, params);
-    const mapped: PostgresQueryResult = { rows: result.rows };
-    const command = queryCommand(result);
-    if (command !== undefined) Object.assign(mapped, { command });
-    if (typeof result.rowCount === "number") Object.assign(mapped, { rowCount: result.rowCount });
-    return mapped;
+    const logger = getProcessLogger();
+    const debugEnabled = logger.isDebugEnabled();
+    const startedAt = debugEnabled ? Date.now() : 0;
+    try {
+      const result = await client.query(sql, params);
+      const mapped: PostgresQueryResult = { rows: result.rows };
+      const command = queryCommand(result);
+      if (command !== undefined) Object.assign(mapped, { command });
+      if (typeof result.rowCount === "number") Object.assign(mapped, { rowCount: result.rowCount });
+      if (debugEnabled) {
+        logger.debug({
+          event: "pg_query_debug",
+          sql: sql.replace(/\s+/g, " ").trim().slice(0, 200),
+          param_count: Array.isArray(params) ? params.length : 0,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          row_count: typeof result.rowCount === "number" ? result.rowCount : result.rows.length,
+        });
+      }
+      return mapped;
+    } catch (error) {
+      if (debugEnabled) {
+        logger.debug({
+          event: "pg_query_debug",
+          sql: sql.replace(/\s+/g, " ").trim().slice(0, 200),
+          param_count: Array.isArray(params) ? params.length : 0,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          row_count: null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    }
   };
   if (typeof client.connect === "function" && typeof client.release !== "function") {
     const poolConnect = (client as { connect: () => Promise<PostgresClientQuery> }).connect.bind(client);

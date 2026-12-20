@@ -9,6 +9,12 @@ import {
   type JobsTickResult,
 } from "./tick.js";
 import { createDedupLog } from "./log-dedup.js";
+import {
+  formatBeijingTimestamp,
+  getProcessLogger,
+  initProcessLogging,
+  parseLogConfig,
+} from "../infrastructure/logger.js";
 
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
@@ -176,8 +182,12 @@ function summaryDbOps(summary: Record<string, unknown> | undefined): number {
 export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<JobsWorkerHandle> {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
-  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
-  const log = options.log ?? dedupLog!;
+  const logConfig = parseLogConfig(env, "football-worker");
+  const dedupLog =
+    options.log === undefined && logConfig.level !== "debug"
+      ? createDedupLog(stdoutLog)
+      : undefined;
+  const log = options.log ?? dedupLog ?? stdoutLog;
   const setTimer = options.setTimer
     ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
   const clearTimer = options.clearTimer
@@ -358,6 +368,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       next_wake_in_ms: plan.delayMs,
       next_wake_at: new Date(plan.wakeAtMs).toISOString(),
     });
+    const processLogger = getProcessLogger();
+    if (processLogger.isDebugEnabled()) {
+      processLogger.debug({
+        event: "worker_wake_debug",
+        mode: plan.mode,
+        delay_ms: plan.delayMs,
+        wake_at: formatBeijingTimestamp(new Date(plan.wakeAtMs)),
+      });
+    }
     if (stopping) return;
     timer = setTimer(onTimer, plan.delayMs);
   };
@@ -481,13 +500,16 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
+  const processLogger = initProcessLogging({ defaultService: "football-worker" });
   runJobsWorkerEntrypoint({
     start: () => startJobsWorker(),
     onceSignal: (signal, listener) => {
       process.once(signal, listener);
     },
     exit: (code) => {
-      process.exit(code);
+      void processLogger.close().finally(() => {
+        process.exit(code);
+      });
     },
     logError: (message) => {
       console.error(message);

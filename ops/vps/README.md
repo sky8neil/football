@@ -29,7 +29,7 @@ CloudBase 入口是 `cloudfunctions/api/index.js` → `cloudfunctions/api/dist/c
 | `football-periodic.service` | 周期维护任务，`Type=oneshot`（`--mode=periodic`，`TimeoutStartSec=600`，`FOOTBALL_PG_POOL_MAX=2`，`MemoryMax=256M`，`NoNewPrivileges=true`，`PrivateTmp=true`） |
 | `football-periodic.timer` | 每 15 分钟错峰（`*:01/15:00`，避免与实时档共振），`Persistent=true` |
 | `football.target` | 统一管理单元（`Wants=` + `PartOf=` 纳管 API、worker 与 periodic timer，保持故障隔离） |
-| `football.logrotate` | 落盘日志切割配置（`/var/log/football/*.log`，单文件达 `20M` 或按日切割并带日期后缀） |
+| `football.logrotate` | 历史落盘日志切割模板（已弃用：主服务现由应用内 20MB 实时切割 + gzip + 10 天自动清理接管，避免双重切割） |
 | `Caddyfile` | 备案域名反代到 `127.0.0.1:8787`，托管 `/admin/` 静态管理端并屏蔽 `/health` 与测试文件 |
 | `football.env.example` | VPS EnvironmentFile 占位，无真实凭据 |
 | `cloudbase.env.example` | 云函数环境变量占位，无腾讯云密钥 |
@@ -65,8 +65,9 @@ npm run cloudbase:deploy         # 预检已串在部署链第一位，云端降
 完整合同见 `docs/VPS_SELF_HOSTED_DEPLOYMENT_DEV_PLAN__v1.0.md` §11。摘要：
 
 ```bash
-# 1. 收紧凭据文件权限（仅运行用户可读）
+# 1. 收紧凭据文件权限（仅运行用户可读）并创建日志目录
 chmod 600 /home/neilxu/football/shared/football.env
+sudo mkdir -p /var/log/football && sudo chown neilxu:neilxu /var/log/football
 
 # 2. 安装依赖并构建
 # 方案 A（VPS 本机编译）：全量安装、类型检查、编译后立刻裁掉 devDependencies，仅保留 pg
@@ -102,6 +103,17 @@ worker 异常退出由 systemd 自动拉起。需要回滚到 oneshot 模式时�
 ```bash
 sudo systemctl disable --now football-worker.service
 sudo systemctl enable --now football-jobs.timer
+```
+
+### 日志策略与档位切换（`info` / `debug`）
+
+主服务在 `football.env` 配置 `FOOTBALL_LOG_DIR=/var/log/football` 后只写文件（不重复打到 stdout/stderr），统一采用北京时间（UTC+8），应用内单文件达到 20MB 自动切割并异步 gzip 压缩，超过 10 天的归档自动清理（无需再配置 `/etc/logrotate.d/football`，如已部署请移除避免双重切割）。
+
+排障时可临时切换日志档位并重启服务生效：
+
+```bash
+# 编辑 /home/neilxu/football/shared/football.env，将 FOOTBALL_LOG_LEVEL 改为 debug（排障完毕改回 info）
+sudo systemctl restart football-api.service football-worker.service
 ```
 
 ### 独立 Web 管理端（`/admin/`）与一次性登录令牌

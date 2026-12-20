@@ -71,6 +71,9 @@ export interface ProviderResponseMetadata {
   rate_limit_month_remaining?: string | null;
   rate_limit_month_reset?: string | null;
   etag: string | null;
+  method?: string;
+  url?: string;
+  duration_ms?: number;
 }
 
 export class FetchProviderHttpClient implements ProviderHttpClient {
@@ -146,9 +149,16 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
   ): Promise<{ data: unknown; status: number; headers: Headers }> {
     const resolvedBaseUrl = typeof this.baseUrl === "function" ? this.baseUrl() : this.baseUrl;
     const url = buildRequestUrl(resolvedBaseUrl, path, query);
+    const startedAt = Date.now();
     const response = await this.fetchResponse(url, extraHeaders);
+    const durationMs = Math.max(0, Date.now() - startedAt);
     const status = response.status;
-    const metadata = responseMetadata(response);
+    const metadata: ProviderResponseMetadata = {
+      ...responseMetadata(response),
+      method: "GET",
+      url,
+      duration_ms: durationMs,
+    };
     this.onResponse?.(metadata);
 
     if (status === 304) return { data: null, status, headers: response.headers };

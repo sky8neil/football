@@ -1,3 +1,7 @@
+# NOTE: 主服务已切换为应用内实时日志切割（单文件 20MB 切割 + 异步 gzip 压缩 + 按文件名时间戳自动清理超过 10 天归档）。
+# 为避免与系统 logrotate 双重切割产生冲突，线上无需部署本文件；
+# 若服务器此前已安装 /etc/logrotate.d/football，请运维执行 `sudo rm -f /etc/logrotate.d/football` 移除。
+#
 /var/log/football/*.log {
     daily
     maxsize 20M

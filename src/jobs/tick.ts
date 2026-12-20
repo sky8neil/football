@@ -25,6 +25,11 @@ import { buildSettlementHealth } from "../application/settlement-health.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 import { createDedupLog } from "./log-dedup.js";
+import {
+  getProcessLogger,
+  initProcessLogging,
+  parseLogConfig,
+} from "../infrastructure/logger.js";
 
 export interface JobsTickHandle {
   application: ApplicationRuntime;
@@ -325,27 +330,48 @@ export async function executeJobsTick(
 export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTickResult> {
   const env = options.env ?? process.env;
   const argv = options.argv ?? process.argv.slice(2);
-  const dedupLog = options.log === undefined ? createDedupLog(stdoutLog) : undefined;
-  const log = options.log ?? dedupLog!;
+  const logConfig = parseLogConfig(env, "football-jobs");
+  const dedupLog =
+    options.log === undefined && logConfig.level !== "debug"
+      ? createDedupLog(stdoutLog)
+      : undefined;
+  const log = options.log ?? dedupLog ?? stdoutLog;
   const dryRun = hasFlag(argv, "--dry-run");
   const serverNow = (options.now ?? (() => new Date()))();
+  const startedAt = Date.now();
+  let resolvedMode: TickMode | "unknown" = "unknown";
+  let exitCode = 1;
   let handle: JobsTickHandle | undefined;
   try {
     const mode = parseTickMode(argv);
+    resolvedMode = mode;
     const config = loadGatewayRuntimeConfig(env);
     handle = options.assemble === undefined
       ? createJobsTickHandle(config, env, log)
       : await options.assemble(config);
     const policy = schedulerPolicy(config, handle.application.providerSources.sync_profile);
     log({ ...policy, mode });
-    return await executeJobsTick(handle, { mode, serverNow, log, dryRun });
+    const result = await executeJobsTick(handle, { mode, serverNow, log, dryRun });
+    exitCode = result.exitCode;
+    return result;
   } catch (error) {
     log({
       event: "jobs_tick_error",
       message: error instanceof Error ? error.message : String(error),
     });
+    exitCode = 1;
     return { exitCode: 1 };
   } finally {
+    const processLogger = getProcessLogger();
+    if (processLogger.isDebugEnabled()) {
+      processLogger.debug({
+        event: "tick_step_debug",
+        mode: resolvedMode,
+        dry_run: dryRun,
+        duration_ms: Math.max(0, Date.now() - startedAt),
+        exit_code: exitCode,
+      });
+    }
     if (handle !== undefined) await handle.close();
     dedupLog?.flush();
   }
@@ -365,7 +391,10 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  void runJobsTick().then((result) => {
-    process.exitCode = result.exitCode;
-  });
+  const processLogger = initProcessLogging({ defaultService: "football-jobs" });
+  void runJobsTick()
+    .then((result) => {
+      process.exitCode = result.exitCode;
+    })
+    .finally(() => processLogger.close());
 }

@@ -16,6 +16,7 @@ import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError,
 import { KeyPool, InMemoryProviderKeyStateStore, type ProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore, type ProviderLeagueState, type ProviderLeagueStateStore } from "./league-state.js";
 import { SyncJobType } from "../domain/enums.js";
+import { getProcessLogger } from "../infrastructure/logger.js";
 import { planRequests } from "./strategy.js";
 
 export interface ProviderRegistryClient {
@@ -1103,6 +1104,19 @@ export class ProviderRegistry {
   private observeProviderResponse(sourceId: ProviderSourceId, keyId: string, metadata: ProviderResponseMetadata): void {
     this.lastResponseMetadata.set(sourceId, metadata);
     this.keyResponseMetadata.set(`${sourceId}:${keyId}`, metadata);
+    const logger = getProcessLogger();
+    if (logger.isDebugEnabled()) {
+      const viaProxy = this.sourceViaProxy.get(sourceId) === true;
+      logger.debug({
+        event: "provider_http_debug",
+        provider: sourceId,
+        method: metadata.method ?? "GET",
+        url: metadata.url ?? null,
+        status: metadata.status,
+        duration_ms: metadata.duration_ms ?? null,
+        proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
+      });
+    }
     const active = this.activeRequestContext.get(sourceId);
     const now = new Date(active?.now ?? Date.now());
     const remaining = sourceId === "fd"

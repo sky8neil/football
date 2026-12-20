@@ -18,6 +18,7 @@ import {
   type AuthSessionStore,
 } from "../infrastructure/postgres-auth-sessions.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
+import { initProcessLogging } from "../infrastructure/logger.js";
 import { createProxyRouter, type ProxyRouter } from "../provider/proxy-router.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
 import { createGatewayRepositoryHandle } from "./repository-factory.js";
@@ -375,6 +376,7 @@ export async function startGatewayServer(options: {
   const rateLimiter = new InMemoryRateLimiter();
 
   const server = http.createServer((req, res) => {
+    const startedAt = Date.now();
     void (async () => {
       try {
         const requestUrl = parseRequestUrl(req.url);
@@ -399,6 +401,7 @@ export async function startGatewayServer(options: {
           query,
           body,
           server_now: new Date(),
+          started_at_ms: startedAt,
           config,
           services: {
             session,
@@ -563,11 +566,14 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
+  const processLogger = initProcessLogging({ defaultService: "football-api" });
   runGatewayEntrypoint({
     start: () => startGatewayServer(),
     shutdown: shutdownGatewayServer,
     exit: (code) => {
-      process.exit(code);
+      void processLogger.close().finally(() => {
+        process.exit(code);
+      });
     },
     onceSignal: (signal, listener) => {
       process.once(signal, listener);

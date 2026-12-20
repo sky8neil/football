@@ -89,6 +89,7 @@ import type { ProviderRegistry } from "../provider/registry.js";
 import { UserStatus } from "../domain/enums.js";
 import { DomainError, conflictError, notFoundError, validationError } from "../domain/errors.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import { getProcessLogger } from "../infrastructure/logger.js";
 import {
   createInMemoryAdminConsumedJtiStore,
   type AdminConsumedJtiStore,
@@ -118,6 +119,8 @@ export interface GatewayRequestInput {
   client_ip?: string;
   /** 可选：外部注入的 request_id（云函数）；缺省由网关生成。 */
   request_id?: string;
+  /** 可选：请求进入时间戳（毫秒），用于计算完整耗时。 */
+  started_at_ms?: number;
   authorization?: unknown;
   sessions?: AuthSessionStore;
   admin_consumed_jtis?: AdminConsumedJtiStore | Map<string, number>;
@@ -425,19 +428,41 @@ function responseCode(body: unknown): string | undefined {
   return undefined;
 }
 
-function logGateway(
-  requestId: string,
-  path: string,
-  status: number,
-  code: string | undefined,
-): void {
+function emitGatewayLog(params: {
+  requestId: string;
+  method: string;
+  path: string;
+  status: number;
+  code: string | undefined;
+  durationMs: number;
+  query: Record<string, string>;
+  body: unknown;
+  clientIp: string | undefined;
+}): void {
   console.log(JSON.stringify({
     event: "gateway_request",
-    request_id: requestId,
-    path,
-    status,
-    code: code ?? null,
+    request_id: params.requestId,
+    method: params.method,
+    path: params.path,
+    status: params.status,
+    code: params.code ?? null,
+    duration_ms: params.durationMs,
   }));
+  const logger = getProcessLogger();
+  if (logger.isDebugEnabled()) {
+    logger.debug({
+      event: "gateway_request_debug",
+      request_id: params.requestId,
+      method: params.method,
+      path: params.path,
+      status: params.status,
+      duration_ms: params.durationMs,
+      response_code: params.code ?? null,
+      client_ip: params.clientIp ?? null,
+      query: params.query,
+      body: params.body,
+    });
+  }
 }
 
 const DEFAULT_ADMIN_CONSUMED_JTIS = createInMemoryAdminConsumedJtiStore();
@@ -445,9 +470,28 @@ const DEFAULT_ADMIN_CONSUMED_JTIS = createInMemoryAdminConsumedJtiStore();
 export async function handleGatewayRequest(
   input: GatewayRequestInput,
 ): Promise<GatewayResponse> {
+  const startedAt = input.started_at_ms ?? Date.now();
   const requestId = input.request_id ?? makeRequestId();
   const path = normalizePath(input.path);
   const method = normalizeMethod(input.method);
+  const logGateway = (
+    reqId: string,
+    reqPath: string,
+    status: number,
+    code: string | undefined,
+  ): void => {
+    emitGatewayLog({
+      requestId: reqId,
+      method,
+      path: reqPath,
+      status,
+      code,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      query: input.query,
+      body: input.body,
+      clientIp: input.client_ip,
+    });
+  };
   try {
     assertMethodAllowed(path, method);
     if (method === "POST" && path === "/v1/admin/auth/login") {
