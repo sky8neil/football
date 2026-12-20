@@ -57,6 +57,7 @@ function mapScorePeriod(value: unknown): ApiFootballScorePeriod {
 }
 
 const DEFAULT_BSD_BASE_URL = "https://sports.bzzoiro.com/api/v2";
+const OFFICIAL_BSD_ORIGIN = new URL(DEFAULT_BSD_BASE_URL).origin;
 const MAX_PAGES = 100;
 const EXCLUDED_KNOCKOUT_STAGES = new Set([
   "friendly",
@@ -78,17 +79,23 @@ function stageAllowed(value: unknown, league: ProviderAdapterLeague): boolean {
   return knockoutCompetition ? !EXCLUDED_KNOCKOUT_STAGES.has(stage) : stage === "regular-season";
 }
 
-function nextEventsUrl(value: string, baseUrl: string): string {
-  const base = new URL(baseUrl.endsWith("/") ? `${baseUrl}events/` : `${baseUrl}/events/`);
+function nextEventsUrl(value: string, baseUrl: string | (() => string)): string {
+  const effectiveBaseUrl = typeof baseUrl === "function" ? baseUrl() : baseUrl;
+  const base = new URL(effectiveBaseUrl.endsWith("/") ? `${effectiveBaseUrl}events/` : `${effectiveBaseUrl}/events/`);
   const url = new URL(value, base);
-  if (url.origin !== base.origin) {
+  if (url.origin !== OFFICIAL_BSD_ORIGIN && url.origin !== base.origin) {
     throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=next");
   }
-  const path = url.pathname.replace(/\/+$/, "");
-  if (!/(^|\/)events(?:\/\d+)?$/.test(path) || /(odds|bookmaker|bet|predict|market)/i.test(path)) {
+  const normalizedPath = url.pathname.replace(/\/+$/, "");
+  if (!/(^|\/)events(?:\/\d+)?$/.test(normalizedPath) || /(odds|bookmaker|bet|predict|market)/i.test(normalizedPath)) {
     throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=next");
   }
-  return url.toString();
+  const relativeMatch = /(?:^|\/)(events(?:\/\d+)?)$/.exec(normalizedPath);
+  if (relativeMatch === null) {
+    throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=bsd field=next");
+  }
+  const trailingSlash = url.pathname.endsWith("/") ? "/" : "";
+  return `${relativeMatch[1]}${trailingSlash}${url.search}`;
 }
 
 function mapEvent(value: unknown, league: ProviderAdapterLeague): ApiFootballFixture {
@@ -251,7 +258,7 @@ export class BsdAdapter implements ProviderAdapter {
   constructor(
     private readonly http: ProviderHttpClient,
     private readonly log?: (entry: Record<string, unknown>) => void,
-    private readonly baseUrl: string = DEFAULT_BSD_BASE_URL,
+    private readonly baseUrl: string | (() => string) = DEFAULT_BSD_BASE_URL,
   ) {}
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {

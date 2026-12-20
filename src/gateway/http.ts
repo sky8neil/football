@@ -17,6 +17,7 @@ import {
   type AuthSessionStore,
 } from "../infrastructure/postgres-auth-sessions.js";
 import { InMemoryRepository } from "../infrastructure/repositories.js";
+import { createProxyRouter, type ProxyRouter } from "../provider/proxy-router.js";
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
 import { createGatewayRepositoryHandle } from "./repository-factory.js";
 import { handleGatewayRequest } from "./assemble.js";
@@ -309,6 +310,7 @@ export async function startGatewayServer(options: {
   let syncMatchNow: ImmediateMatchSync | undefined;
   let providerSources: ProviderSourcesConfig | undefined;
   let providerRegistry: ProviderRegistry | undefined;
+  let proxyRouter: ProxyRouter | undefined;
   let healthCheck: () => Promise<boolean> = async () => true;
   let closeHandle: () => Promise<void>;
 
@@ -329,9 +331,11 @@ export async function startGatewayServer(options: {
     syncMatchNow = runtime.services.sync_match_now;
     providerSources = runtime.providerSources;
     providerRegistry = runtime.providerRegistry;
+    proxyRouter = runtime.proxyRouter;
     healthCheck = () => runtime.healthCheck();
     closeHandle = () => runtime.close();
   } else {
+    proxyRouter = createProxyRouter({ env: options.env ?? process.env, role: "reader" });
     let handle;
     try {
       handle = createGatewayRepositoryHandle(config, options.cloudbase_db);
@@ -412,6 +416,7 @@ export async function startGatewayServer(options: {
           ...(wechatHttp !== undefined ? { wechat_http: wechatHttp } : {}),
           ...(providerSources !== undefined ? { provider_sources: providerSources } : {}),
           ...(providerRegistry !== undefined ? { provider_registry: providerRegistry } : {}),
+          ...(proxyRouter !== undefined ? { proxy_router: proxyRouter } : {}),
         });
         writeJson(res, result.status, result.body, result.headers);
       } catch (err) {

@@ -187,6 +187,10 @@ export function createAdminApiClient(options = {}) {
       return request("GET", "/admin/cup-tier-filter");
     },
 
+    getProxyStatus() {
+      return request("GET", "/admin/proxy-status");
+    },
+
     listTeams(params = {}) {
       return request("GET", "/admin/teams", { query: params });
     },

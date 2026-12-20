@@ -23,6 +23,7 @@ function makeSource(sourceId: ProviderSourceId, provider: Provider): ProviderSou
     provider: provider as ProviderSource["provider"],
     adapter: "football_data",
     base_url: "https://provider.example.com",
+    base_url_source: "default",
     api_key: "key",
     api_keys: [],
     auth: { header: "Authorization", scheme: "raw" },

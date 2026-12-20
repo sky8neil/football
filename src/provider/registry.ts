@@ -9,6 +9,7 @@ import { FootballDataAdapter } from "./football-data-adapter.js";
 import { OpenFootAdapter } from "./openfoot-adapter.js";
 import { SportApiAdapter } from "./sportapi-adapter.js";
 import type { ProviderSource, ProviderSourceId, ProviderSourcesConfig } from "./sources.js";
+import type { ProxyRouter } from "./proxy-router.js";
 import type { ProviderResponseMetadata } from "./transport.js";
 import { FetchProviderHttpClient, parseResetHeader } from "./transport.js";
 import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob } from "./budget.js";
@@ -47,6 +48,8 @@ export interface ProviderRegistryOptions {
   log?: (entry: Record<string, unknown>) => void;
   /** 测试可注入瞬时故障重试等待函数；生产默认 setTimeout。 */
   sleepImpl?: (ms: number) => Promise<void>;
+  /** 可选：进程内 B 端反向代理路由器。仅对 base_url_source === "default" 的源生效。 */
+  proxyRouter?: ProxyRouter;
 }
 
 class PooledProviderHttpClient implements ProviderHttpClient {
@@ -196,10 +199,11 @@ function adapterForSource(
   log?: (entry: Record<string, unknown>) => void,
   onOpenFootQuota?: (remaining: number, resetAt: Date, now: Date) => void,
   providerLeagueRefs?: ProviderSourcesConfig["league_refs"],
+  bsdBaseUrl?: string | (() => string),
 ): ProviderAdapter {
   switch (source.adapter) {
     case "football_data": return new FootballDataAdapter(http, log);
-    case "bsd": return new BsdAdapter(http, log, source.base_url);
+    case "bsd": return new BsdAdapter(http, log, bsdBaseUrl ?? source.base_url);
     case "fivedollar": return new FiveDollarAdapter(http, providerLeagueRefs);
     case "openfoot": return new OpenFootAdapter(http, onOpenFootQuota);
     case "sportapi": return new SportApiAdapter(http);
@@ -232,6 +236,8 @@ export class ProviderRegistry {
   private readonly budget: ProviderBudget | undefined;
   private readonly providerConfig: ProviderSourcesConfig;
   private readonly log: ((entry: Record<string, unknown>) => void) | undefined;
+  private readonly proxyRouter: ProxyRouter | undefined;
+  private readonly sourceViaProxy = new Map<ProviderSourceId, boolean>();
   private readonly lastRequests = new Map<string, ProviderLastRequest>();
   private readonly lastResponseMetadata = new Map<string, ProviderResponseMetadata>();
   private readonly keyResponseMetadata = new Map<string, ProviderResponseMetadata>();
@@ -267,19 +273,26 @@ export class ProviderRegistry {
     this.budget = options.budget;
     this.providerConfig = options.config;
     this.log = options.log;
+    this.proxyRouter = options.proxyRouter;
     this.syncProfile = options.config.sync_profile;
     this.minimumGapMs = options.minimumGapMs ?? 3000;
     this.leagueStateStore = options.leagueStateStore ?? new InMemoryProviderLeagueStateStore();
     const keyStateStore = options.keyStateStore ?? new InMemoryProviderKeyStateStore();
     for (const source of options.config.sources) {
       this.sources.set(source.source_id, source);
+      const useProxy = Boolean(this.proxyRouter?.isEnabled() && source.base_url_source === "default");
+      this.sourceViaProxy.set(source.source_id, useProxy);
+      const resolveBaseUrl = useProxy
+        ? () => this.proxyRouter!.resolveBaseUrl(source.source_id)
+        : source.base_url;
       const pool = new KeyPool(source, keyStateStore, this.log);
       this.pools.set(source.source_id, pool);
       const transports = new Map<string, FetchProviderHttpClient>();
       for (const key of source.api_keys) {
         transports.set(key.key_id, new FetchProviderHttpClient({
           apiKey: key.api_key,
-          baseUrl: source.base_url,
+          baseUrl: resolveBaseUrl,
+          ...(useProxy ? { resolveDefaultHeaders: () => this.proxyRouter!.proxyHeaders() } : {}),
           authHeaderName: source.auth.header,
           authScheme: source.auth.scheme,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
@@ -289,6 +302,8 @@ export class ProviderRegistry {
             event: "provider_transient_retry",
             source_id: source.source_id,
             key_id: key.key_id,
+            via_proxy: useProxy,
+            proxy_node: useProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
             ...info,
           }),
         }));
@@ -297,7 +312,7 @@ export class ProviderRegistry {
       this.httpBySource.set(source.source_id, http);
       const adapter = adapterForSource(source, http, this.log, (remaining, resetAt, now) => {
         this.budget?.observeRemoteQuota("of", remaining, resetAt, now);
-      }, options.config.league_refs);
+      }, options.config.league_refs, source.adapter === "bsd" ? resolveBaseUrl : undefined);
       this.adapters.set(source.source_id, adapter);
       for (const league of source.leagues) {
         const entries = this.sourceLeagues.get(league.league_id) ?? [];
@@ -936,7 +951,14 @@ export class ProviderRegistry {
           });
         }
         this.lastRequests.set(sourceId, this.requestInfo(sourceId, 200, Date.now() - startedAt, now));
-        this.log?.({ event: "provider_request", source_id: sourceId, ...this.lastRequests.get(sourceId) });
+        const viaProxy = this.sourceViaProxy.get(sourceId) === true;
+        this.log?.({
+          event: "provider_request",
+          source_id: sourceId,
+          via_proxy: viaProxy,
+          proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
+          ...this.lastRequests.get(sourceId),
+        });
         return value;
       } catch (error) {
         if (error instanceof ProviderQuotaExceededError) {
@@ -946,7 +968,14 @@ export class ProviderRegistry {
         }
         const status = providerErrorStatus(error);
         this.lastRequests.set(sourceId, this.requestInfo(sourceId, status, Date.now() - startedAt, now, error instanceof ProviderHttpError ? error.providerCode : undefined));
-        this.log?.({ event: "provider_request", source_id: sourceId, ...this.lastRequests.get(sourceId) });
+        const viaProxy = this.sourceViaProxy.get(sourceId) === true;
+        this.log?.({
+          event: "provider_request",
+          source_id: sourceId,
+          via_proxy: viaProxy,
+          proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
+          ...this.lastRequests.get(sourceId),
+        });
         throw error;
       }
     });

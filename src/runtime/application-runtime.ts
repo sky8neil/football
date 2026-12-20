@@ -33,6 +33,7 @@ import { CloudBaseProviderLeagueStateStore } from "../infrastructure/cloudbase-p
 import { CloudBaseSchedulerStateStore, type SchedulerStateStore } from "../infrastructure/cloudbase-scheduler-state.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { ProviderBudget } from "../provider/budget.js";
+import { createProxyRouter, type ProxyRouter } from "../provider/proxy-router.js";
 import { ProviderRegistry } from "../provider/registry.js";
 import { loadProviderSources, type ProviderSourcesConfig } from "../provider/sources.js";
 import { providerJobIntervalMs } from "../sync/config.js";
@@ -45,6 +46,7 @@ export interface ApplicationRuntimeInput {
   matchCursorSecret: string;
   authSessions?: AuthSessionStore;
   log?: (entry: Record<string, unknown>) => void;
+  proxyRouter?: ProxyRouter;
 }
 
 export interface ApplicationRuntime {
@@ -55,6 +57,7 @@ export interface ApplicationRuntime {
   providerSources: ProviderSourcesConfig;
   providerBudget: ProviderBudget;
   providerRegistry: ProviderRegistry;
+  proxyRouter?: ProxyRouter;
   providerDispatcher: ProviderSyncDispatcher;
   providerReconcile: ProviderReconcileService;
   leagueSeasons: LeagueSeasonMaintenanceService;
@@ -92,6 +95,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
       league_id: league.league_id,
     });
   }
+  const proxyRouter = input.proxyRouter ?? createProxyRouter({ env: input.env, role: "reader", log: logger });
   const providerBudget = new ProviderBudget(
     providerSources.sources,
     new CloudBaseProviderUsageStore(input.db, input.namespace),
@@ -104,6 +108,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     leagueStateStore: new CloudBaseProviderLeagueStateStore(input.db, input.namespace),
     minimumGapMs: Number(input.env.FOOTBALL_PROVIDER_MIN_GAP_SECONDS ?? "3") * 1000,
     log: logger,
+    proxyRouter,
   });
   const schedulerState = new CloudBaseSchedulerStateStore(input.db, input.namespace);
   const providerClient = providerRegistry.asClient();
@@ -155,13 +160,23 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     providerSources,
     providerBudget,
     providerRegistry,
+    proxyRouter,
     providerDispatcher,
     providerReconcile,
     leagueSeasons: new LeagueSeasonMaintenanceService(
       input.repo,
       logger,
       async (leagueId, seasonId) => {
-        const champion = await fetchWikidataChampion({ league_id: leagueId, season_id: seasonId });
+        const champion = await fetchWikidataChampion({
+          league_id: leagueId,
+          season_id: seasonId,
+          ...(proxyRouter.isEnabled()
+            ? {
+                endpoint: () => proxyRouter.resolveBaseUrl("wikidata"),
+                extraHeaders: () => proxyRouter.proxyHeaders(),
+              }
+            : {}),
+        });
         const teamsRepo = input.repo.teams;
         const localTeams = teamsRepo === undefined || teamsRepo.findAll === undefined ? [] : await teamsRepo.findAll();
         return resolveChampionSelection(champion.candidates, localTeams);

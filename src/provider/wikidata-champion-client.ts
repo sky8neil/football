@@ -37,6 +37,8 @@ export interface WikidataChampionLookup {
   season_id: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  endpoint?: string | (() => string);
+  extraHeaders?: Record<string, string> | (() => Record<string, string>);
 }
 
 const LANGUAGE_PRIORITY: Readonly<Record<string, number>> = { "zh-hans": 0, zh: 1, "zh-cn": 1, en: 2 };
@@ -57,11 +59,26 @@ export interface WikidataChampionResult {
 export async function fetchWikidataChampion(lookup: WikidataChampionLookup): Promise<WikidataChampionResult> {
   const fetchImpl = lookup.fetchImpl ?? fetch;
   const timeoutMs = lookup.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rawEndpoint = typeof lookup.endpoint === "function"
+    ? lookup.endpoint()
+    : (lookup.endpoint ?? WIKIDATA_SPARQL_ENDPOINT);
+  let endpointUrl: URL;
+  try {
+    endpointUrl = new URL(rawEndpoint);
+  } catch {
+    throw new ProviderDataError("wikidata endpoint must use https");
+  }
+  if (endpointUrl.protocol !== "https:") {
+    throw new ProviderDataError("wikidata endpoint must use https");
+  }
+  const extraHeaders = typeof lookup.extraHeaders === "function"
+    ? lookup.extraHeaders()
+    : (lookup.extraHeaders ?? {});
   const params = new URLSearchParams({
     format: "json",
     query: buildSparql(lookup.league_id, lookup.season_id),
   });
-  const url = `${WIKIDATA_SPARQL_ENDPOINT}?${params.toString()}`;
+  const url = `${endpointUrl.toString().replace(/\/$/, "")}?${params.toString()}`;
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort();
@@ -71,7 +88,7 @@ export async function fetchWikidataChampion(lookup: WikidataChampionLookup): Pro
   }
 
   try {
-    const response = await fetchResponse(fetchImpl, url, controller.signal);
+    const response = await fetchResponse(fetchImpl, url, controller.signal, extraHeaders);
     if (response.status < 200 || response.status >= 300) {
       throw new ProviderHttpError(response.status, httpErrorMessage(response.status, response.statusText));
     }
@@ -238,11 +255,17 @@ function extractChampion(payload: unknown): WikidataChampionResult {
   };
 }
 
-async function fetchResponse(fetchImpl: typeof fetch, url: string, signal: AbortSignal): Promise<Response> {
+async function fetchResponse(
+  fetchImpl: typeof fetch,
+  url: string,
+  signal: AbortSignal,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
   try {
     return await fetchImpl(url, {
       method: "GET",
       headers: {
+        ...extraHeaders,
         Accept: "application/sparql-results+json",
         "User-Agent": USER_AGENT,
       },

@@ -262,7 +262,7 @@ describe("BsdAdapter", () => {
       path: "events/",
       query: { league_id: "52", date_from: "2026-08-08", date_to: "2026-08-09", limit: "200", offset: "0" },
     });
-    expect(calls[1]?.path).toBe(next);
+    expect(calls[1]?.path).toBe("events/?league_id=52&offset=200");
     expect(fixtures).toHaveLength(2);
     expect(fixtures[0]).toMatchObject({
       provider: "bsd",

@@ -53,6 +53,7 @@ export interface ProviderSource {
   provider: typeof Provider.FootballData | typeof Provider.Bsd | typeof Provider.FiveDollar | typeof Provider.OpenFoot | typeof Provider.SportApi;
   adapter: ProviderAdapterId;
   base_url: string;
+  base_url_source: "default" | "environment";
   api_key: string;
   api_keys: ProviderSourceKey[];
   auth: { header: string; scheme: ProviderAuthScheme };
@@ -73,7 +74,7 @@ export interface ProviderSourcesConfig {
   sync_leagues: Set<SupportedLeagueId>;
 }
 
-type SourceDefinition = Omit<ProviderSource, "api_key" | "api_keys" | "max_per_minute" | "daily_cap" | "hourly_cap" | "monthly_cap" | "pool_strategy" | "leagues"> & {
+type SourceDefinition = Omit<ProviderSource, "base_url_source" | "api_key" | "api_keys" | "max_per_minute" | "daily_cap" | "hourly_cap" | "monthly_cap" | "pool_strategy" | "leagues"> & {
   key_envs: readonly string[];
   url_env: string;
   per_minute: number;
@@ -253,10 +254,13 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
     const monthlyDefault = syncProfile === "test" ? defaults.monthly_test : defaults.monthly_prod;
     const hourlyCap = hourlyDefault ? numberSetting(env, "FOOTBALL_PROVIDER_PERHOUR_5D", hourlyDefault) : null;
     const monthlyCap = monthlyDefault ? numberSetting(env, `FOOTBALL_PROVIDER_MONTHLY_${sourceId.toUpperCase()}`, monthlyDefault) : null;
-    const baseUrl = providerBaseUrl(env[defaults.url_env]?.trim() || defaults.base_url);
+    const rawUrlOverride = env[defaults.url_env]?.trim();
+    const baseUrl = providerBaseUrl(rawUrlOverride || defaults.base_url);
+    const baseUrlSource: "default" | "environment" = rawUrlOverride ? "environment" : "default";
     return {
       ...defaults,
       base_url: baseUrl,
+      base_url_source: baseUrlSource,
       api_key: keys[0]!.api_key,
       api_keys: keys,
       max_per_minute: maxPerMinute,

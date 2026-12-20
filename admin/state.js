@@ -249,3 +249,28 @@ export function writeStoredToken(storage, token) {
     // ignore storage quota errors
   }
 }
+
+export const PROXY_POLL_INTERVAL_MS = 15_000;
+
+export function formatProxyModeLabel(mode) {
+  switch (mode) {
+    case "direct": return "直连";
+    case "single": return "单机";
+    case "active_standby": return "主备";
+    default: return String(mode || "—");
+  }
+}
+
+export function describeProxyNodeStatus(node) {
+  if (!node || node.configured !== true) {
+    return { label: "未配置", badgeClass: "badge-unconfigured" };
+  }
+  switch (node.status) {
+    case "healthy": return { label: "健康", badgeClass: "badge-resolved" };
+    case "degraded": return { label: "观察中", badgeClass: "badge-degraded" };
+    case "unhealthy": return { label: "故障", badgeClass: "badge-blocking" };
+    case "unknown":
+    default:
+      return { label: "未知", badgeClass: "badge-hint" };
+  }
+}

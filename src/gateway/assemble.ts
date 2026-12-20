@@ -29,6 +29,7 @@ import {
 } from "../api/v1/admin.js";
 import { getAdminAuditLogs } from "../api/v1/admin-audit-logs.js";
 import { getAdminCupTierFilter } from "../api/v1/admin-cup-tier.js";
+import { getAdminProxyStatus } from "../api/v1/admin-proxy-status.js";
 import { getAdminLeagueSeasons, patchAdminLeagueSeason } from "../api/v1/admin-league-seasons.js";
 import {
   getAdminTeamMappingCandidates,
@@ -83,6 +84,7 @@ import { AdminRebuildRankingsService } from "../application/admin-rebuild-rankin
 import { AdminLeagueSeasonsService } from "../application/admin-league-seasons.js";
 import { AdminTeamsService } from "../application/admin-teams.js";
 import type { ProviderSourceId, ProviderSourcesConfig } from "../provider/sources.js";
+import type { ProxyRouter } from "../provider/proxy-router.js";
 import type { ProviderRegistry } from "../provider/registry.js";
 import { UserStatus } from "../domain/enums.js";
 import { DomainError, conflictError, notFoundError, validationError } from "../domain/errors.js";
@@ -124,6 +126,8 @@ export interface GatewayRequestInput {
   provider_sources?: ProviderSourcesConfig;
   /** 可选：仅需按源拉取球队列表的 provider registry 能力。 */
   provider_registry?: Pick<ProviderRegistry, "fetchTeamsFromSource">;
+  /** 可选：仅需只读状态快照的反向代理路由器。 */
+  proxy_router?: Pick<ProxyRouter, "getStatusSnapshot">;
   services: {
     session: Pick<SessionService, "init">;
     matches: Pick<MatchQueryService, "list" | "get">;
@@ -318,6 +322,7 @@ const EXACT_ALLOWED_METHODS: Readonly<Record<string, readonly string[]>> = {
   "/v1/admin/result-reviews": ["GET"],
   "/v1/admin/audit-logs": ["GET"],
   "/v1/admin/cup-tier-filter": ["GET"],
+  "/v1/admin/proxy-status": ["GET"],
   "/v1/admin/teams": ["GET"],
   "/v1/admin/teams/mapping-candidates": ["GET"],
   "/v1/admin/matches": ["GET"],
@@ -971,6 +976,19 @@ export async function handleGatewayRequest(
         server_now: input.server_now,
         request_id: requestId,
         rate_limiter: input.rate_limiter,
+      });
+      logGateway(requestId, path, result.status, undefined);
+      return result;
+    }
+
+    if (method === "GET" && path === "/v1/admin/proxy-status") {
+      const result = await getAdminProxyStatus(new AdminTeamsService(input.repo), {
+        trusted_openid: trustedOpenid,
+        query: input.query,
+        server_now: input.server_now,
+        request_id: requestId,
+        rate_limiter: input.rate_limiter,
+        ...(input.proxy_router === undefined ? {} : { proxy_router: input.proxy_router }),
       });
       logGateway(requestId, path, result.status, undefined);
       return result;

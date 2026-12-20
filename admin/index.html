@@ -68,6 +68,7 @@
         <button type="button" class="nav-tab" data-tab="teams">升班马资料与映射</button>
         <button type="button" class="nav-tab" data-tab="seasons">赛季收官与冠军</button>
         <button type="button" class="nav-tab" data-tab="rebuild">统计与榜单重建</button>
+        <button type="button" class="nav-tab" data-tab="proxy">反向代理状态</button>
         <button type="button" class="nav-tab" data-tab="audit">只读审计日志</button>
       </nav>
 
@@ -672,6 +673,45 @@
             <pre id="rebuild-rankings-result" class="result-box hidden"></pre>
           </div>
         </div>
+      </section>
+
+      <!-- Tab 4.5: Reverse Proxy Status (read-only) -->
+      <section id="tab-proxy" class="panel tab-panel hidden">
+        <div class="panel-header">
+          <h2>反向代理状态</h2>
+          <div class="toolbar">
+            <span id="proxy-poll-hint" class="cell-sub">仅停留本页时每 15 秒只读刷新（不主动探活）</span>
+          </div>
+        </div>
+
+        <div id="proxy-stale-warning" class="proxy-warning hidden" role="alert">
+          状态已过期，请检查 football-worker 是否正常运行
+        </div>
+        <div id="proxy-error-box" class="error-box hidden" role="alert"></div>
+
+        <div id="proxy-summary-card" class="subcard">
+          <div class="proxy-summary-grid">
+            <div class="proxy-kv">
+              <span class="proxy-k">当前模式</span>
+              <strong id="proxy-mode-text">—</strong>
+            </div>
+            <div class="proxy-kv">
+              <span class="proxy-k">当前活跃节点</span>
+              <strong id="proxy-active-node-text">—</strong>
+            </div>
+            <div class="proxy-kv">
+              <span class="proxy-k">主 / 备节点</span>
+              <strong id="proxy-topology-text">—</strong>
+            </div>
+            <div class="proxy-kv">
+              <span class="proxy-k">最近探活时间</span>
+              <strong id="proxy-checked-at-text">—</strong>
+            </div>
+          </div>
+          <p id="proxy-direct-hint" class="hint hidden">未启用代理，当前为直连模式</p>
+        </div>
+
+        <div id="proxy-nodes-grid" class="proxy-nodes-grid"></div>
       </section>
 
       <!-- Tab 5: Read-only Audit Logs -->

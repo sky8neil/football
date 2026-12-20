@@ -398,6 +398,9 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       if (active !== undefined) {
         await active.catch(() => undefined);
       }
+      if (handle?.proxyRouter !== undefined) {
+        await handle.proxyRouter.stop();
+      }
       await closeHandle();
       dedupLog?.flush();
       log({ event: "jobs_worker_stopped" });
@@ -408,11 +411,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   try {
     const config = loadGatewayRuntimeConfig(env);
     handle = options.assemble === undefined
-      ? createJobsTickHandle(config, env, log)
+      ? createJobsTickHandle(config, env, log, { proxyRole: "writer" })
       : await options.assemble(config);
   } catch (error) {
     log({ event: "jobs_worker_start_error", message: errorMessage(error) });
     throw error;
+  }
+
+  if (handle.proxyRouter?.isEnabled() === true) {
+    handle.proxyRouter.startHeartbeat();
   }
 
   timer = setTimer(onTimer, minuteDelay(now().getTime()));

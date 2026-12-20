@@ -1,0 +1,132 @@
+# B 端极简反向代理（Caddy 2）
+# 仅运行反向代理，不运行 Node.js / PostgreSQL，不保存任何上游 API Key。
+# 启动前需注入环境变量：
+#   FOOTBALL_PROXY_DOMAIN          例如 b1.example.com
+#   FOOTBALL_PROXY_NODE_ID         节点标识，固定填 b1 或 b2
+#   FOOTBALL_PROVIDER_PROXY_TOKEN  至少 16 位随机共享密钥
+
+{$FOOTBALL_PROXY_DOMAIN} {
+	log {
+		output file /var/log/caddy/football-proxy.log {
+			roll_size 50mb
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Football-Proxy-Token delete
+				request>headers>Authorization delete
+				request>headers>X-Auth-Token delete
+				request>headers>X-Api-Key delete
+				request>uri regexp "/bot[^/?#]+" "/bot[REDACTED]"
+				request>orig_uri regexp "/bot[^/?#]+" "/bot[REDACTED]"
+			}
+		}
+	}
+
+	# 所有路由统一校验共享代理 Token，缺失或错误一律返回 403。
+	@unauthorized not header X-Football-Proxy-Token {$FOOTBALL_PROVIDER_PROXY_TOKEN}
+	respond @unauthorized "Forbidden" 403
+
+	# 1. 本地健康检查（仅在 Token 校验通过后响应，附带节点标识用于防误配校验）
+	handle /healthz {
+		header Content-Type application/json
+		respond `{"ok":true,"node":"{$FOOTBALL_PROXY_NODE_ID}"}` 200
+	}
+
+	# 2. Football-Data (/fd/* -> https://api.football-data.org/v4/*)
+	handle_path /fd/* {
+		rewrite * /v4{uri}
+		reverse_proxy https://api.football-data.org {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 3. BSD (/bsd/* -> https://sports.bzzoiro.com/api/v2/*)
+	handle_path /bsd/* {
+		rewrite * /api/v2{uri}
+		reverse_proxy https://sports.bzzoiro.com {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 4. 5Dollar (/5d/* -> https://api.5dollarfootballapi.com/v1/*)
+	handle_path /5d/* {
+		rewrite * /v1{uri}
+		reverse_proxy https://api.5dollarfootballapi.com {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 5. OpenFoot (/of/* -> https://openfootapi.com/v1/*)
+	handle_path /of/* {
+		rewrite * /v1{uri}
+		reverse_proxy https://openfootapi.com {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 6. SportAPI (/sp/* -> https://sportapi.ai/api/*)
+	handle_path /sp/* {
+		rewrite * /api{uri}
+		reverse_proxy https://sportapi.ai {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 7. Wikidata SPARQL (/wikidata -> https://query.wikidata.org/sparql)
+	handle /wikidata {
+		rewrite * /sparql
+		reverse_proxy https://query.wikidata.org {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 20s
+			}
+		}
+	}
+
+	# 8. Telegram Bot API (/tg/* -> https://api.telegram.org/*)
+	handle_path /tg/* {
+		reverse_proxy https://api.telegram.org {
+			header_up -X-Football-Proxy-Token
+			header_up Host {upstream_hostport}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# 未列出的路径一律返回 404
+	handle {
+		respond "Not Found" 404
+	}
+}

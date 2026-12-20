@@ -37,7 +37,7 @@ const QUOTA_RESET_HEADERS = [
 
 export interface FetchProviderHttpClientOptions {
   apiKey: string;
-  baseUrl?: string;
+  baseUrl?: string | (() => string);
   authHeaderName?: string;
   authScheme?: "raw" | "token" | "bearer";
   /** 仅传输层超时，不进入业务判断。默认 8_000ms。 */
@@ -46,6 +46,8 @@ export interface FetchProviderHttpClientOptions {
   fetchImpl?: typeof fetch;
   onResponse?: (metadata: ProviderResponseMetadata) => void;
   defaultHeaders?: Record<string, string>;
+  /** 可选：每次请求/重试动态求值的默认请求头（如代理 Token 头）。 */
+  resolveDefaultHeaders?: () => Record<string, string>;
   /** 瞬时故障（超时/断连/408/502/503/504/525）最大重试次数，默认 1。 */
   transientRetryMaxAttempts?: number;
   /** 瞬时故障重试等待时间（毫秒），默认 1_500。 */
@@ -73,13 +75,14 @@ export interface ProviderResponseMetadata {
 
 export class FetchProviderHttpClient implements ProviderHttpClient {
   private readonly apiKey: string;
-  private readonly baseUrl: string;
+  private readonly baseUrl: string | (() => string);
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly authHeaderName: string;
   private readonly authScheme: "raw" | "token" | "bearer";
   private readonly onResponse: ((metadata: ProviderResponseMetadata) => void) | undefined;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly resolveDefaultHeaders: (() => Record<string, string>) | undefined;
   private readonly transientRetryMaxAttempts: number;
   private readonly transientRetryDelayMs: number;
   private readonly sleepImpl: (ms: number) => Promise<void>;
@@ -94,6 +97,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     this.authScheme = options.authScheme ?? "raw";
     this.onResponse = options.onResponse;
     this.defaultHeaders = options.defaultHeaders ?? {};
+    this.resolveDefaultHeaders = options.resolveDefaultHeaders;
     this.transientRetryMaxAttempts = Math.max(0, options.transientRetryMaxAttempts ?? 1);
     this.transientRetryDelayMs = Math.max(0, options.transientRetryDelayMs ?? 1_500);
     this.sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise<void>((resolve) => {
@@ -140,7 +144,8 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     query: Record<string, string>,
     extraHeaders: Record<string, string>,
   ): Promise<{ data: unknown; status: number; headers: Headers }> {
-    const url = buildRequestUrl(this.baseUrl, path, query);
+    const resolvedBaseUrl = typeof this.baseUrl === "function" ? this.baseUrl() : this.baseUrl;
+    const url = buildRequestUrl(resolvedBaseUrl, path, query);
     const response = await this.fetchResponse(url, extraHeaders);
     const status = response.status;
     const metadata = responseMetadata(response);
@@ -178,10 +183,12 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
     }
 
     try {
+      const dynamicHeaders = this.resolveDefaultHeaders?.() ?? {};
       return await this.fetchImpl(url, {
         method: "GET",
         headers: {
           ...this.defaultHeaders,
+          ...dynamicHeaders,
           ...extraHeaders,
           [this.authHeaderName]: this.authScheme === "token"
             ? `Token ${this.apiKey}`

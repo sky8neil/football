@@ -129,12 +129,12 @@ async function mountAdminApp(fetchHandler) {
     btn.dataset.authMode = mode;
     return btn;
   });
-  const navTabBtns = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) => {
+  const navTabBtns = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "proxy", "audit"].map((tab) => {
     const btn = makeElement("button");
     btn.dataset.tab = tab;
     return btn;
   });
-  const tabPanels = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "audit"].map((tab) =>
+  const tabPanels = ["anomalies", "settlement", "reviews", "teams", "seasons", "rebuild", "proxy", "audit"].map((tab) =>
     getEl(`tab-${tab}`),
   );
 
@@ -165,6 +165,7 @@ async function mountAdminApp(fetchHandler) {
 
   return {
     el: getEl,
+    navTabBtns,
     cleanup() {
       vi.resetModules();
       globalThis.window = prevWindow;
@@ -2068,6 +2069,154 @@ describe("admin/ Web 管理端前端逻辑与 API 客户端", () => {
       expect(el("dashboard-view").classList.contains("hidden")).toBe(false);
     } finally {
       app.cleanup();
+    }
+  });
+
+  it("反向代理状态 Tab：未登录不轮询，进入后每 15s 轮询，切离/登出停止，过期警告/直连/失败提示正确", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let proxyCalls = 0;
+    let proxyMode = "stale";
+    const app = await mountAdminApp(async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      if (method === "POST" && url === "/v1/admin/auth/login") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              access_token: "tok-proxy",
+              admin: { admin_id: "a1", role: "admin", status: "active" },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url === "/v1/admin/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "GET" && url === "/v1/admin/cup-tier-filter") {
+        return new Response(JSON.stringify({ data: { enabled: false, source: "default" } }), { status: 200 });
+      }
+      if (method === "GET" && url.startsWith("/v1/admin/anomalies")) {
+        return new Response(JSON.stringify({ data: { items: [], page: { next_cursor: null, has_more: false } } }), { status: 200 });
+      }
+      if (method === "GET" && url === "/v1/admin/proxy-status") {
+        proxyCalls += 1;
+        if (proxyMode === "fail") {
+          return new Response(JSON.stringify({ code: "INTERNAL_ERROR", message: "boom" }), { status: 500 });
+        }
+        if (proxyMode === "direct") {
+          return new Response(
+            JSON.stringify({
+              data: {
+                enabled: false,
+                mode: "direct",
+                primary_node: null,
+                standby_node: null,
+                active_node: null,
+                checked_at: null,
+                state_stale: false,
+                stale_after_ms: null,
+                nodes: {},
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              enabled: true,
+              mode: "active_standby",
+              primary_node: "b1",
+              standby_node: "b2",
+              active_node: "b2",
+              checked_at: "2026-12-20T01:00:00.000Z",
+              state_stale: true,
+              stale_after_ms: 180000,
+              nodes: {
+                b1: {
+                  configured: true,
+                  status: "degraded",
+                  is_active: false,
+                  latency_ms: 142,
+                  consecutive_failures: 1,
+                  consecutive_successes: 0,
+                  last_checked_at: "2026-12-20T01:00:00.000Z",
+                  last_error: "timeout",
+                },
+                b2: {
+                  configured: true,
+                  status: "healthy",
+                  is_active: true,
+                  latency_ms: 96,
+                  consecutive_failures: 0,
+                  consecutive_successes: 20,
+                  last_checked_at: "2026-12-20T01:00:00.000Z",
+                  last_error: null,
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    try {
+      const { el, navTabBtns } = app;
+      const proxyTabBtn = navTabBtns.find((b) => b.dataset.tab === "proxy");
+      const anomaliesTabBtn = navTabBtns.find((b) => b.dataset.tab === "anomalies");
+
+      // 未登录时不发起轮询
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(proxyCalls).toBe(0);
+
+      // 登录
+      el("login-token-input").value = "adm1.abc.def";
+      await el("token-login-form").trigger("submit");
+      await Promise.resolve();
+      expect(proxyCalls).toBe(0);
+
+      // 切到反向代理状态 Tab：立即请求一次，显示过期警告
+      await proxyTabBtn.trigger("click");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(proxyCalls).toBe(1);
+      expect(el("proxy-stale-warning").classList.contains("hidden")).toBe(false);
+      expect(el("proxy-mode-text").textContent).toBe("主备");
+      expect(el("proxy-active-node-text").textContent).toBe("B2");
+      expect(el("proxy-nodes-grid").textContent).toContain("当前业务使用节点");
+
+      // 15 秒后自动轮询（直连模式）
+      proxyMode = "direct";
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(proxyCalls).toBe(2);
+      expect(el("proxy-stale-warning").classList.contains("hidden")).toBe(true);
+      expect(el("proxy-direct-hint").classList.contains("hidden")).toBe(false);
+      expect(el("proxy-direct-hint").textContent).toContain("未启用代理，当前为直连模式");
+
+      // 轮询失败只显示“状态获取失败”
+      proxyMode = "fail";
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(proxyCalls).toBe(3);
+      expect(el("proxy-error-box").classList.contains("hidden")).toBe(false);
+      expect(el("proxy-error-box").textContent).toBe("状态获取失败");
+
+      // 切离 Tab 立即停止轮询
+      await anomaliesTabBtn.trigger("click");
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(proxyCalls).toBe(3);
+
+      // 重新进入后再登出，立即停止轮询
+      proxyMode = "direct";
+      await proxyTabBtn.trigger("click");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(proxyCalls).toBe(4);
+      await el("logout-btn").trigger("click");
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(proxyCalls).toBe(4);
+    } finally {
+      app.cleanup();
+      vi.useRealTimers();
     }
   });
 });

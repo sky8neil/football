@@ -5,6 +5,7 @@ import { createCountingDb, type DbOpCounter } from "../infrastructure/db-op-coun
 import { loadGatewayRuntimeConfig, type GatewayRuntimeConfig } from "../gateway/config.js";
 import { buildTimerSummary } from "../cloud-function/timer-summary.js";
 import { createApplicationRuntime, type ApplicationRuntime } from "../runtime/application-runtime.js";
+import type { ProxyRouter, ProxyRouterRole } from "../provider/proxy-router.js";
 import {
   planScheduledJobs,
   providerScheduleSummary,
@@ -27,6 +28,7 @@ import { createDedupLog } from "./log-dedup.js";
 export interface JobsTickHandle {
   application: ApplicationRuntime;
   counter: DbOpCounter;
+  proxyRouter?: ProxyRouter;
   close(): Promise<void>;
 }
 
@@ -142,12 +144,13 @@ export function createJobsTickHandle(
   config: GatewayRuntimeConfig,
   env: Record<string, string | undefined>,
   log: (entry: Record<string, unknown>) => void,
+  options: { proxyRole?: ProxyRouterRole } = {},
 ): JobsTickHandle {
   if (config.repository_backend !== "postgres" || config.postgres_repository === null) {
     throw new Error("jobs:tick requires FOOTBALL_REPOSITORY_BACKEND=postgres");
   }
   const postgres = config.postgres_repository;
-  const vps = createVpsRuntime({ postgres, env });
+  const vps = createVpsRuntime({ postgres, env, proxyRole: options.proxyRole ?? "reader" });
   const counted = createCountingDb(vps.db);
   const repo = new CloudBaseAppRepository(
     { resource_namespace: postgres.resource_namespace },
@@ -162,8 +165,10 @@ export function createJobsTickHandle(
       matchCursorSecret: config.match_cursor_secret,
       authSessions: vps.sessions,
       log,
+      proxyRouter: vps.proxyRouter,
     }),
     counter: counted.counter,
+    proxyRouter: vps.proxyRouter,
     close: () => vps.close(),
   };
 }

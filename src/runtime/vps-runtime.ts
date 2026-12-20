@@ -16,6 +16,7 @@ import {
 import { createWechatCode2SessionHttp } from "../gateway/wechat-http.js";
 import type { WechatCode2SessionHttp } from "../gateway/wechat-login.js";
 import { ProviderBudget } from "../provider/budget.js";
+import { createProxyRouter, type ProxyRouter, type ProxyRouterRole } from "../provider/proxy-router.js";
 import { ProviderRegistry } from "../provider/registry.js";
 import { loadProviderSources } from "../provider/sources.js";
 import { CloudBaseProviderUsageStore } from "../infrastructure/cloudbase-provider-usage.js";
@@ -33,6 +34,7 @@ export interface VpsRuntime {
   services: { sync_match_now: ImmediateMatchSync };
   providerSources: ReturnType<typeof loadProviderSources>;
   providerRegistry: ProviderRegistry;
+  proxyRouter: ProxyRouter;
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -41,6 +43,7 @@ export interface CreateVpsRuntimeInput {
   postgres: PostgresRepositoryConfig;
   wechatHttp?: WechatCode2SessionHttp;
   env?: Record<string, string | undefined>;
+  proxyRole?: ProxyRouterRole;
 }
 
 const HEALTH_CHECK_TTL_MS = 1_500;
@@ -59,6 +62,11 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
   const env = input.env ?? process.env;
   const logger = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
   const providerSources = loadProviderSources(env);
+  const proxyRouter = createProxyRouter({
+    env,
+    role: input.proxyRole ?? "reader",
+    log: logger,
+  });
   const providerRegistry = new ProviderRegistry({
     config: providerSources,
     budget: new ProviderBudget(
@@ -70,6 +78,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     leagueStateStore: new CloudBaseProviderLeagueStateStore(db, input.postgres.resource_namespace),
     minimumGapMs: Number(env.FOOTBALL_PROVIDER_MIN_GAP_SECONDS ?? "3") * 1000,
     log: logger,
+    proxyRouter,
   });
   const syncMatchNow = createImmediateMatchSync({
     repo,
@@ -103,6 +112,7 @@ export function createVpsRuntime(input: CreateVpsRuntimeInput): VpsRuntime {
     services: { sync_match_now: syncMatchNow },
     providerSources,
     providerRegistry,
+    proxyRouter,
     healthCheck() {
       if (closed) return Promise.resolve(false);
       const now = Date.now();

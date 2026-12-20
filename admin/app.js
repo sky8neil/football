@@ -4,11 +4,14 @@ import {
   AUDIT_TARGET_TYPES,
   LEAGUES,
   PROVIDERS,
+  PROXY_POLL_INTERVAL_MS,
   createCursorPager,
   describeAnomalyType,
+  describeProxyNodeStatus,
   formatApiError,
   formatIsoDate,
   formatJsonCompact,
+  formatProxyModeLabel,
   isValidUuid,
   readStoredToken,
   validateLogoUrl,
@@ -19,6 +22,9 @@ import {
 const anomalyPager = createCursorPager();
 const auditPager = createCursorPager();
 let currentTab = "anomalies";
+let isLoggedIn = false;
+let proxyPollTimer = null;
+let proxyRequestSerial = 0;
 let cachedTeams = [];
 let cachedTeamCandidates = [];
 let anomaliesRequestSerial = 0;
@@ -174,7 +180,30 @@ function setVisible(element, visible) {
   element.classList.toggle("hidden", !visible);
 }
 
+function stopProxyPolling() {
+  if (proxyPollTimer !== null) {
+    clearInterval(proxyPollTimer);
+    proxyPollTimer = null;
+  }
+  proxyRequestSerial += 1;
+}
+
+function startProxyPolling() {
+  stopProxyPolling();
+  if (!isLoggedIn || currentTab !== "proxy") return;
+  void loadProxyStatus();
+  proxyPollTimer = setInterval(() => {
+    if (!isLoggedIn || currentTab !== "proxy") {
+      stopProxyPolling();
+      return;
+    }
+    void loadProxyStatus();
+  }, PROXY_POLL_INTERVAL_MS);
+}
+
 function showLoginView(message) {
+  isLoggedIn = false;
+  stopProxyPolling();
   setVisible(el("login-view"), true);
   setVisible(el("dashboard-view"), false);
   setVisible(el("session-bar"), false);
@@ -187,6 +216,7 @@ function showLoginView(message) {
 }
 
 function showDashboardView(admin) {
+  isLoggedIn = true;
   setVisible(el("login-view"), false);
   setVisible(el("dashboard-view"), true);
   setVisible(el("session-bar"), true);
@@ -275,6 +305,9 @@ function populateStaticSelects() {
 
 function switchTab(tab) {
   currentTab = tab;
+  if (tab !== "proxy") {
+    stopProxyPolling();
+  }
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   });
@@ -286,7 +319,121 @@ function switchTab(tab) {
   if (tab === "matches") void loadMatches();
   if (tab === "teams") void Promise.all([loadTeams(), loadTeamMappingCandidates()]);
   if (tab === "seasons") void loadLeagueSeasons();
+  if (tab === "proxy") startProxyPolling();
   if (tab === "audit") void loadAuditLogs();
+}
+
+function renderProxyNodeCard(nodeId, node, stateStale) {
+  const card = document.createElement("div");
+  const configured = node?.configured === true;
+  const isActive = configured && node?.is_active === true;
+  card.className = `proxy-node-card${isActive ? " proxy-node-active" : ""}${stateStale ? " proxy-node-stale" : ""}`;
+
+  const header = document.createElement("div");
+  header.className = "proxy-node-header";
+  const title = document.createElement("h3");
+  title.textContent = `节点 ${nodeId.toUpperCase()}`;
+  header.appendChild(title);
+
+  const badges = document.createElement("div");
+  badges.className = "proxy-node-badges";
+  if (configured && stateStale) {
+    badges.appendChild(makeBadge("状态已过期", "badge-degraded"));
+  } else {
+    const statusInfo = describeProxyNodeStatus(node);
+    badges.appendChild(makeBadge(statusInfo.label, statusInfo.badgeClass));
+  }
+  if (configured) {
+    badges.appendChild(makeBadge(
+      isActive ? "当前业务使用节点" : "备用 / 非活跃",
+      isActive ? "badge-manual" : "badge-auto",
+    ));
+  }
+  header.appendChild(badges);
+  card.appendChild(header);
+
+  const list = document.createElement("dl");
+  list.className = "proxy-node-metrics";
+  const addMetric = (label, value) => {
+    const row = document.createElement("div");
+    row.className = "proxy-metric-row";
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    row.appendChild(dt);
+    row.appendChild(dd);
+    list.appendChild(row);
+  };
+
+  if (!configured) {
+    addMetric("配置状态", "未配置");
+  } else {
+    const statusInfo = describeProxyNodeStatus(node);
+    addMetric("健康状态", stateStale ? `${statusInfo.label}（已过期）` : statusInfo.label);
+    addMetric("是否当前业务使用节点", isActive ? "是" : "否");
+    addMetric("最近探活时间", node.last_checked_at ? formatIsoDate(node.last_checked_at) : "—");
+    addMetric("最近成功延迟", node.latency_ms !== null && node.latency_ms !== undefined ? `${node.latency_ms} ms` : "—");
+    addMetric("连续失败 / 连续成功", `${node.consecutive_failures ?? 0} / ${node.consecutive_successes ?? 0}`);
+    addMetric("最近错误摘要", node.last_error ?? "无");
+  }
+  card.appendChild(list);
+  return card;
+}
+
+function renderProxyStatus(data) {
+  const mode = data?.mode ?? "direct";
+  const enabled = data?.enabled === true && mode !== "direct";
+  const stateStale = enabled && data?.state_stale === true;
+
+  el("proxy-stale-warning").textContent = stateStale ? "状态已过期，请检查 football-worker 是否正常运行" : "";
+  setVisible(el("proxy-stale-warning"), stateStale);
+  setVisible(el("proxy-error-box"), false);
+  el("proxy-error-box").textContent = "";
+
+  el("proxy-mode-text").textContent = formatProxyModeLabel(mode);
+  el("proxy-active-node-text").textContent = enabled && data?.active_node
+    ? data.active_node.toUpperCase()
+    : "—";
+  if (!enabled) {
+    el("proxy-topology-text").textContent = "直连（无 B 节点）";
+  } else {
+    const primaryText = data?.primary_node ? data.primary_node.toUpperCase() : "—";
+    const standbyText = data?.standby_node ? data.standby_node.toUpperCase() : "无";
+    el("proxy-topology-text").textContent = `主: ${primaryText} / 备: ${standbyText}`;
+  }
+  el("proxy-checked-at-text").textContent = data?.checked_at
+    ? formatIsoDate(data.checked_at)
+    : (enabled ? "尚未完成首次探活" : "—");
+
+  el("proxy-direct-hint").textContent = enabled ? "" : "未启用代理，当前为直连模式";
+  setVisible(el("proxy-direct-hint"), !enabled);
+
+  const grid = el("proxy-nodes-grid");
+  grid.textContent = "";
+  if (enabled) {
+    const nodes = data?.nodes && typeof data.nodes === "object" ? data.nodes : {};
+    for (const nodeId of ["b1", "b2"]) {
+      if (nodes[nodeId] !== undefined) {
+        grid.appendChild(renderProxyNodeCard(nodeId, nodes[nodeId], stateStale));
+      }
+    }
+  }
+}
+
+async function loadProxyStatus() {
+  if (!isLoggedIn || currentTab !== "proxy") return;
+  const serial = ++proxyRequestSerial;
+  try {
+    const data = await api.getProxyStatus();
+    if (serial !== proxyRequestSerial || !isLoggedIn || currentTab !== "proxy") return;
+    renderProxyStatus(data);
+  } catch {
+    if (serial !== proxyRequestSerial || !isLoggedIn || currentTab !== "proxy") return;
+    const errBox = el("proxy-error-box");
+    errBox.textContent = "状态获取失败";
+    setVisible(errBox, true);
+  }
 }
 
 function makeCell(text, className) {
@@ -1427,6 +1574,7 @@ function bindEvents() {
   });
 
   el("logout-btn").addEventListener("click", async () => {
+    stopProxyPolling();
     invalidateLoadedMatch();
     resetMatchPreview();
     await api.logout().catch(() => {});

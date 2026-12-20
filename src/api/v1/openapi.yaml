@@ -1684,6 +1684,31 @@ paths:
           $ref: '#/components/responses/InternalError'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /admin/proxy-status:
+    get:
+      tags: [admin]
+      summary: 只读查询 B 端反向代理状态快照
+      description: 复用管理员鉴权，仅读取 ProxyRouter 状态快照，不主动探活且不返回任何 URL、Token 或密钥信息。
+      x-requires-trusted-openid: true
+      responses:
+        '200':
+          description: 反向代理状态快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminProxyStatusEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /admin/matches/{match_id}/auto-mode:
     post:
       tags: [admin]
@@ -4695,6 +4720,102 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/AdminResumeMatchAutoData'
+        request_id:
+          type: string
+    AdminProxyNodeStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - configured
+        - status
+        - is_active
+        - latency_ms
+        - consecutive_failures
+        - consecutive_successes
+        - last_checked_at
+        - last_error
+      properties:
+        configured:
+          type: boolean
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy, unknown]
+          nullable: true
+        is_active:
+          type: boolean
+        latency_ms:
+          type: integer
+          minimum: 0
+          nullable: true
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        consecutive_successes:
+          type: integer
+          minimum: 0
+        last_checked_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_error:
+          type: string
+          nullable: true
+    AdminProxyStatusData:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled
+        - mode
+        - primary_node
+        - standby_node
+        - active_node
+        - checked_at
+        - state_stale
+        - stale_after_ms
+        - nodes
+      properties:
+        enabled:
+          type: boolean
+        mode:
+          type: string
+          enum: [direct, single, active_standby]
+        primary_node:
+          type: string
+          enum: [b1, b2]
+          nullable: true
+        standby_node:
+          type: string
+          enum: [b1, b2]
+          nullable: true
+        active_node:
+          type: string
+          enum: [b1, b2]
+          nullable: true
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+        state_stale:
+          type: boolean
+        stale_after_ms:
+          type: integer
+          minimum: 1
+          nullable: true
+        nodes:
+          type: object
+          additionalProperties: false
+          properties:
+            b1:
+              $ref: '#/components/schemas/AdminProxyNodeStatus'
+            b2:
+              $ref: '#/components/schemas/AdminProxyNodeStatus'
+    AdminProxyStatusEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, request_id]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminProxyStatusData'
         request_id:
           type: string
     AdminMatchDetailTeam:
