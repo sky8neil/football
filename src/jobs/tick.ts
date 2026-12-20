@@ -745,13 +745,28 @@ export async function executeJobsTick(
     const secondConfirmErrors = dueMatchPoll?.second_confirm.errors ?? [];
     const dueMatchErrorCount =
       duePollErrors.length + recheckErrors.length + secondConfirmErrors.length;
+    const isDataAnomalyError = (error: unknown): boolean => {
+      if (error instanceof Error && /DIAG_PROVIDER_FORMAT|inconsistent_periods|missing_extra_time|invalid_component|missing_total|invalid_fulltime/.test(error.message)) {
+        return true;
+      }
+      if (typeof error === "object" && error !== null) {
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === "string" && (code === "PROVIDER_DATA_ERROR" || code === "INVALID_FINAL_SCORE")) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const allDueErrors = [...duePollErrors, ...recheckErrors, ...secondConfirmErrors];
+    const dataAnomalyErrors = allDueErrors.filter(isDataAnomalyError);
+    const executionDueErrors = allDueErrors.filter((error) => !isDataAnomalyError(error));
     const timerSummary = buildTimerSummary({
       taskTypes: TIMER_TASK_TYPES,
       provider: providerScheduleSummary(scheduled.providerData),
       settlements: scheduled.settlements,
       dbOps,
       durationMs: Date.now() - startedAt,
-      errors: [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors],
+      errors: [...scheduled.errors, ...executionDueErrors],
     });
     const summary: Record<string, unknown> = {
       ...timerSummary,
@@ -976,6 +991,9 @@ export async function executeJobsTick(
         due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
       });
     }
+    if (dataAnomalyErrors.length > 0) {
+      summary.data_anomaly_count = dataAnomalyErrors.length;
+    }
     if (mode === "periodic" && !shouldStop() && handle.application.repo.anomalies !== undefined) {
       try {
         const repo = handle.application.repo;
@@ -1012,7 +1030,7 @@ export async function executeJobsTick(
       || settlementFailed(scheduled.settlements)
       || timerSummary.outcome === "failed"
       || timerSummary.outcome === "partial"
-      || dueMatchErrorCount > 0;
+      || executionDueErrors.length > 0;
     const worker: JobsTickWorkerMetadata = {
       didWork: scheduled.didWork,
       settlementChecked: scheduled.settlementCheck.checked,

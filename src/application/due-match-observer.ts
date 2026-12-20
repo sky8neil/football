@@ -304,6 +304,9 @@ function toPollObservation(
     fallback_source: fallbackSource,
     actual_start_evidence: fixture.actualStartEvidence ?? null,
     provider_match_id: fixture.providerMatchId,
+    ...(raw.score_diagnostic?.score_reason === undefined
+      ? {}
+      : { score_diagnostic_reason: raw.score_diagnostic.score_reason }),
     raw,
   };
 }

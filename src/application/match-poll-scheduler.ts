@@ -86,6 +86,9 @@ export interface MatchPollObservation {
   retry_at?: Date | null;
   actual_start_evidence?: import("../provider/types.js").ActualStartEvidence | null;
   provider_match_id?: string | null;
+  /** 可选：BSD 阶段分类与比分诊断原因（供杯赛三分钟规则与日志分级使用）。 */
+  bsd_stage_kind?: import("../provider/bsd-period.js").BsdMatchStageKind | null;
+  score_diagnostic_reason?: import("../provider/types.js").ScoreDiagnosticReason | null;
   raw?: unknown;
 }
 

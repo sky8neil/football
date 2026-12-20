@@ -96,6 +96,15 @@ import {
   recordSecondConfirmMismatch,
   type SecondConfirmProviderScore,
 } from "./second-confirm-review.js";
+import {
+  evaluateBsdCupThreeMinuteRule,
+  isBsdCupLeague,
+  reconcileBsdCupLateData,
+  resolveBsdCupThreeMinuteRuleConfig,
+  type BsdCupStallState,
+  type BsdCupThreeMinuteRuleConfig,
+} from "./bsd-cup-three-minute-rule.js";
+import { classifyBsdStage } from "../provider/bsd-period.js";
 
 export interface DueMatchPollRecheckCounts {
   checked: number;
@@ -148,6 +157,8 @@ export interface DueMatchPollRunDeps {
   tickBudgetMs?: number;
   /** 可注入时钟（epoch ms），用于测试 deadline 行为；默认 Date.now。 */
   clockMs?: () => number;
+  /** 可选：BSD 杯赛三分钟规则开关与范围（默认读环境变量 FOOTBALL_BSD_CUP_3M_RULE）。 */
+  bsdCupRuleConfig?: BsdCupThreeMinuteRuleConfig;
 }
 
 type DueMatchPollRunDepsCompatible = Omit<DueMatchPollRunDeps, "freeze"> & {
@@ -748,6 +759,19 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
             }
           }
           if (scheduleWasWritten(change, match)) updated += 1;
+          const bsdCupRuleConfig = deps.bsdCupRuleConfig ?? resolveBsdCupThreeMinuteRuleConfig();
+          if (
+            bsdCupRuleConfig.mode !== "off" &&
+            effectiveObservation?.provider === "bsd" &&
+            isBsdCupLeague(match.league_id)
+          ) {
+            await applyBsdCupThreeMinuteRuleStep({
+              deps,
+              config: bsdCupRuleConfig,
+              match: storedAfter ?? match,
+              observation: effectiveObservation,
+            });
+          }
         } catch (error) {
           if (isLeaseLostError(error)) throw error;
           errors.push(error);
@@ -3057,6 +3081,217 @@ function isLeaseLostError(error: unknown): boolean {
 }
 
 const leaseFailures = new WeakSet<object>();
+
+function isSuccessfulBsdConfirmation(observed: MatchPollObservation | null): boolean {
+  if (observed === null) return false;
+  if (observed.budget_retry_at != null) return false;
+  if (
+    observed.primary_failure === "http_error" ||
+    observed.primary_failure === "rate_limited" ||
+    observed.primary_failure === "not_found"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildTrustedRegularScore(
+  match: Match,
+  observed: MatchPollObservation,
+): { home: number; away: number; source: string } | null {
+  if (
+    typeof observed.regular_home_score === "number" &&
+    Number.isInteger(observed.regular_home_score) &&
+    typeof observed.regular_away_score === "number" &&
+    Number.isInteger(observed.regular_away_score)
+  ) {
+    return {
+      home: observed.regular_home_score,
+      away: observed.regular_away_score,
+      source: observed.provider ?? "bsd",
+    };
+  }
+  if (
+    typeof match.regular_home_score === "number" &&
+    Number.isInteger(match.regular_home_score) &&
+    typeof match.regular_away_score === "number" &&
+    Number.isInteger(match.regular_away_score)
+  ) {
+    return {
+      home: match.regular_home_score,
+      away: match.regular_away_score,
+      source: match.result_provider ?? "persisted_regular",
+    };
+  }
+  return null;
+}
+
+function toOptionalScoreSegment(
+  home: number | null | undefined,
+  away: number | null | undefined,
+  source: string,
+): { home: number; away: number; source: string } | null {
+  if (typeof home !== "number" || !Number.isInteger(home)) return null;
+  if (typeof away !== "number" || !Number.isInteger(away)) return null;
+  return { home, away, source };
+}
+
+async function persistBsdCupPatch(
+  repo: DueMatchPollRunDeps["repo"],
+  match: Match,
+  patch: Partial<Match>,
+): Promise<void> {
+  if (typeof repo.matches.patchFields === "function") {
+    await repo.matches.patchFields(match.match_id, patch);
+    return;
+  }
+  await repo.matches.update({ ...match, ...patch });
+}
+
+async function applyBsdCupThreeMinuteRuleStep(input: {
+  deps: Pick<DueMatchPollRunDepsCompatible, "repo" | "serverNow" | "log">;
+  config: BsdCupThreeMinuteRuleConfig;
+  match: Match;
+  observation: MatchPollObservation;
+}): Promise<void> {
+  const { deps, config, match, observation } = input;
+  const existingState: BsdCupStallState | null = match.bsd_cup_stall_state ?? null;
+  const provider = observation.provider ?? "bsd";
+  const trustedRegular = buildTrustedRegularScore(match, observation);
+  const extraScore = toOptionalScoreSegment(observation.extra_home_score, observation.extra_away_score, provider);
+  const penaltyScore = toOptionalScoreSegment(observation.penalty_home_score, observation.penalty_away_score, provider);
+
+  if (existingState?.triggered_at != null && isSuccessfulBsdConfirmation(observation)) {
+    const late = reconcileBsdCupLateData(
+      existingState,
+      {
+        trusted_regular_score: trustedRegular,
+        extra_score: extraScore,
+        penalty_score: penaltyScore,
+      },
+      deps.serverNow,
+    );
+    await persistBsdCupPatch(deps.repo, match, {
+      bsd_cup_stall_state: late.nextState,
+      next_poll_at: late.nextRecheckAt,
+    });
+    deps.log?.({
+      event: "bsd_cup_three_minute_rule_late_data",
+      match_id: match.match_id,
+      league_id: match.league_id,
+      kind: late.kind,
+      filled_fields: late.filledFields,
+      next_recheck_at: late.nextRecheckAt.toISOString(),
+    });
+    return;
+  }
+
+  const rawStatus = (observation.status_code ?? "").trim().toUpperCase();
+  const isExplicitValidFt =
+    rawStatus === "FT" &&
+    trustedRegular !== null &&
+    observation.score_diagnostic_reason == null;
+  const stageKind = observation.bsd_stage_kind ?? classifyBsdStage({
+    status: observation.status_code ?? null,
+    period: observation.live_phase ?? null,
+    current_minute: observation.display_minute ?? null,
+    injury_time: observation.stoppage_time ?? null,
+    has_extra_time_score: extraScore !== null,
+    has_penalty_shootout: penaltyScore !== null,
+  });
+  const missingSubsequentPhaseData =
+    observation.score_diagnostic_reason === "missing_extra_time" ||
+    observation.primary_failure === "missing_score";
+
+  const decision = evaluateBsdCupThreeMinuteRule(
+    config,
+    existingState,
+    {
+      provider,
+      league_id: match.league_id,
+      match_status: match.match_status,
+      settlement_status: match.settlement_status,
+      manual_control_active: isManualControlActive(match),
+      is_successful_confirmation: isSuccessfulBsdConfirmation(observation),
+      is_explicit_valid_ft: isExplicitValidFt,
+      stage_kind: stageKind,
+      display_minute: observation.display_minute ?? null,
+      stoppage_time: observation.stoppage_time ?? null,
+      trusted_regular_score: trustedRegular,
+      extra_score: extraScore,
+      penalty_score: penaltyScore,
+      score_diagnostic_reason: observation.score_diagnostic_reason ?? null,
+      missing_subsequent_phase_data: missingSubsequentPhaseData,
+    },
+    deps.serverNow,
+  );
+
+  if (decision.action === "none") return;
+
+  if (decision.action === "review_contradiction") {
+    deps.log?.({
+      level: "warn",
+      event: "bsd_cup_three_minute_rule_contradiction",
+      match_id: match.match_id,
+      league_id: match.league_id,
+      reason: decision.reason,
+    });
+    return;
+  }
+
+  if (decision.action === "track_progress" || decision.action === "waiting") {
+    await persistBsdCupPatch(deps.repo, match, { bsd_cup_stall_state: decision.nextState });
+    return;
+  }
+
+  if (decision.action === "shadow_trigger") {
+    await persistBsdCupPatch(deps.repo, match, { bsd_cup_stall_state: decision.nextState });
+    deps.log?.({
+      event: "bsd_cup_three_minute_rule_shadow",
+      match_id: match.match_id,
+      league_id: match.league_id,
+      elapsed_ms: decision.elapsedMs,
+      has_trusted_regular_score: decision.hasTrustedRegularScore,
+      display_label: decision.displayLabel,
+      annotation: decision.annotation,
+    });
+    return;
+  }
+
+  await persistBsdCupPatch(deps.repo, match, {
+    bsd_cup_stall_state: decision.nextState,
+    match_status: MatchStatus.Finished,
+    next_poll_at: decision.nextRecheckAt,
+    ...(decision.action === "finish_with_regular_score"
+      ? {
+          regular_home_score: decision.regularScore.home,
+          regular_away_score: decision.regularScore.away,
+        }
+      : {}),
+    ...(decision.extraScore !== null
+      ? {
+          extra_home_score: decision.extraScore.home,
+          extra_away_score: decision.extraScore.away,
+        }
+      : {}),
+    ...(decision.penaltyScore !== null
+      ? {
+          penalty_home_score: decision.penaltyScore.home,
+          penalty_away_score: decision.penaltyScore.away,
+        }
+      : {}),
+  });
+  deps.log?.({
+    event: "bsd_cup_three_minute_rule_triggered",
+    match_id: match.match_id,
+    league_id: match.league_id,
+    action: decision.action,
+    elapsed_ms: decision.elapsedMs,
+    display_label: decision.displayLabel,
+    annotation: decision.annotation,
+    next_recheck_at: decision.nextRecheckAt.toISOString(),
+  });
+}
 
 async function assertLeaseHeld(lease: { assertHeld(): Promise<void> }): Promise<void> {
   try {

@@ -130,6 +130,25 @@ function hasMalformedExtraTimeField(rawExtraTime: unknown, record: Record<string
   return !isValidBsdScoreInt(record.home) || !isValidBsdScoreInt(record.away);
 }
 
+export type ScoreDiagnosticCategory = "missing_field" | "contradiction" | "unknown";
+
+/** 严格区分「缺字段」与「字段矛盾」，供日志统计与积压分级复用。 */
+export function classifyScoreDiagnosticReason(
+  reason: ScoreDiagnosticReason | string | null | undefined,
+): ScoreDiagnosticCategory {
+  switch (reason) {
+    case "missing_total":
+    case "missing_extra_time":
+      return "missing_field";
+    case "inconsistent_periods":
+    case "invalid_component":
+    case "invalid_fulltime":
+      return "contradiction";
+    default:
+      return "unknown";
+  }
+}
+
 function resolveBsdRegularScore(input: {
   status: string;
   rawHome: unknown;

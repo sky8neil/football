@@ -295,6 +295,26 @@ export function auditSettlementBacklog(input) {
         reason: null,
       };
 
+  const reasonCategoryCounts = {
+    missing_field: 0,
+    contradiction: 0,
+    unknown: 0,
+  };
+  for (const anomaly of anomaliesById.values()) {
+    const reason = typeof anomaly.last_review_reason === "string" ? anomaly.last_review_reason : "";
+    if (reason === "missing_total" || reason === "missing_extra_time") {
+      reasonCategoryCounts.missing_field += 1;
+    } else if (
+      reason === "inconsistent_periods" ||
+      reason === "invalid_component" ||
+      reason === "invalid_fulltime"
+    ) {
+      reasonCategoryCounts.contradiction += 1;
+    } else {
+      reasonCategoryCounts.unknown += 1;
+    }
+  }
+
   return {
     as_of: asOfDate.toISOString(),
     snapshot_mode: input.snapshotMode ?? "in_memory",
@@ -311,6 +331,7 @@ export function auditSettlementBacklog(input) {
       b_only_matches: bOnly.length,
       unmapped_anomalies: unmapped.length,
     },
+    reason_category_counts: reasonCategoryCounts,
     waiting_truncated: Boolean(input.waitingTruncated),
     open_blocking_anomalies_truncated: Boolean(input.anomaliesTruncated),
     w_and_b: wAndB,

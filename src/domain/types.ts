@@ -306,6 +306,8 @@ export interface Match extends BaseDoc {
   actual_kickoff_at?: Date | null;
   /** 直播首次被观测到的时间（单调，不随后续轮询覆盖）。 */
   live_observed_since?: Date | null;
+  /** BSD 杯赛三分钟规则的持久化计时与分段状态（仅开启该规则时写入）。 */
+  bsd_cup_stall_state?: import("../application/bsd-cup-three-minute-rule.js").BsdCupStallState | null;
   evidence_version?: number;
   eligibility_state?: "clear" | "pending" | "applying";
   result_version: number;
