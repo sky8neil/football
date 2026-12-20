@@ -1,4 +1,5 @@
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { loadGatewayRuntimeConfig, type GatewayRuntimeConfig } from "../gateway/config.js";
 import {
@@ -469,7 +470,14 @@ export function runJobsWorkerEntrypoint(deps: JobsWorkerEntrypoint): void {
 function isDirectRun(): boolean {
   const entry = process.argv[1];
   if (entry === undefined) return false;
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
+  const realpathOrSelf = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return realpathOrSelf(fileURLToPath(import.meta.url)) === realpathOrSelf(resolve(entry));
 }
 
 if (isDirectRun()) {

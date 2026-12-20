@@ -1,6 +1,7 @@
 import http from "node:http";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { dirname, extname, resolve, sep } from "node:path";
 import { InMemoryRateLimiter } from "../api/v1/rate-limit.js";
 import { makeRequestId, mapErrorToHttp } from "../api/v1/validation.js";
@@ -551,7 +552,14 @@ function isDirectRun(): boolean {
   if (entry === undefined) {
     return false;
   }
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
+  const realpathOrSelf = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return realpathOrSelf(fileURLToPath(import.meta.url)) === realpathOrSelf(resolve(entry));
 }
 
 if (isDirectRun()) {

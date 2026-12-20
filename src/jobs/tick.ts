@@ -1,4 +1,5 @@
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { CloudBaseAppRepository } from "../infrastructure/cloudbase-app-repository.js";
 import { createCountingDb, type DbOpCounter } from "../infrastructure/db-op-counter.js";
@@ -353,7 +354,14 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
 function isDirectRun(): boolean {
   const entry = process.argv[1];
   if (entry === undefined) return false;
-  return import.meta.url === pathToFileURL(resolve(entry)).href;
+  const realpathOrSelf = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return realpathOrSelf(fileURLToPath(import.meta.url)) === realpathOrSelf(resolve(entry));
 }
 
 if (isDirectRun()) {
