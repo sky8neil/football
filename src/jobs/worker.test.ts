@@ -286,6 +286,7 @@ describe("jobs worker", () => {
     expect(onFatal.mock.calls[0]?.[0]).toBeInstanceOf(Error);
     expect(log).toHaveBeenCalledWith({
       event: "jobs_worker_tick_timeout",
+      severity: "error",
       timeout_ms: 90_000,
     });
     expect(timers.clearTimer).not.toHaveBeenCalled();
@@ -871,6 +872,7 @@ describe("jobs worker heartbeat", () => {
     expect(onFatal).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith({
       event: "jobs_worker_tick_timeout",
+      severity: "error",
       timeout_ms: 90_000,
     });
     expect(timers.setTimer).toHaveBeenCalledTimes(1);
@@ -1100,6 +1102,63 @@ describe("jobs worker heartbeat", () => {
       next_wake_in_ms: expectedDueAt - tickEndAt,
     });
     expect(timers.delayMs).toBe(expectedDueAt - tickEndAt);
+    await worker.stop();
+  });
+
+  it("emits static metadata in jobs_worker_started and alerts on 3 consecutive degraded ticks then recovers", async () => {
+    let nowMs = Date.parse("2026-12-02T04:00:10.000Z");
+    const timers = timerHarness();
+    const log = vi.fn();
+    const stub = handleStub();
+    const outcomes = ["degraded", "degraded", "degraded", "ok"] as const;
+    let index = 0;
+    const worker = await startJobsWorker({
+      env: ENV,
+      now: () => new Date(nowMs),
+      log,
+      assemble: async () => stub.handle,
+      runTick: vi.fn(async () => {
+        const outcome = outcomes[index] ?? "ok";
+        index += 1;
+        return {
+          exitCode: 0,
+          summary: {
+            outcome,
+            skipped_proxy_all_down: outcome === "degraded" ? 2 : 0,
+            skipped_circuit_open: 0,
+          },
+          worker: { didWork: true, settlementChecked: false, settlementHadWork: false },
+        };
+      }),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    const started = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "jobs_worker_started");
+    expect(started).toMatchObject({
+      event: "jobs_worker_started",
+      fifteen_items_complete: true,
+      wired_periodic_tasks: expect.any(Array),
+      unwired_periodic_tasks: expect.any(Array),
+      settlement_orchestration_tasks: expect.any(Array),
+      task_types: expect.any(Array),
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      nowMs += 60_000;
+      timers.fire();
+      await flush();
+    }
+
+    const entries = log.mock.calls.map(([entry]) => entry as Record<string, unknown>);
+    expect(entries.some((e) =>
+      e.event === "jobs_worker_degraded_alert" && e.severity === "error" && e.consecutive_degraded_ticks === 3,
+    )).toBe(true);
+    expect(entries.some((e) =>
+      e.event === "jobs_worker_degraded_recovered" && e.severity === "info",
+    )).toBe(true);
     await worker.stop();
   });
 });

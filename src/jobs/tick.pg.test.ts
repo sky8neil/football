@@ -278,7 +278,6 @@ describe.skipIf(!ENABLED)("jobs:tick over isolated postgres", () => {
     expect(summaries).toHaveLength(1);
     expect(summaries[0]).toEqual(expect.objectContaining({
       outcome: "ok",
-      fifteen_items_complete: true,
     }));
     expect(summaries[0]?.settlements).toEqual(expect.objectContaining({
       attempted: expect.any(Number),
@@ -286,11 +285,13 @@ describe.skipIf(!ENABLED)("jobs:tick over isolated postgres", () => {
       failed: 0,
     }));
     expect((summaries[0]?.settlements as { settled: number }).settled).toBeGreaterThanOrEqual(1);
-    expect(summaries[0]?.skipped).toEqual(expect.arrayContaining([
-      { task: SyncJobType.LiveMatch, reason: "no_provider_sources" },
-    ]));
-    expect(summaries[0]?.wired_periodic_tasks).toEqual(WIRED_PERIODIC_TASKS);
-    expect(summaries[0]?.unwired_periodic_tasks).toEqual(UNWIRED_PERIODIC_TASKS);
+    expect(summaries[0]?.skipped).toEqual(expect.objectContaining({
+      count: expect.any(Number),
+      by_reason: expect.objectContaining({
+        no_provider_sources: expect.any(Number),
+        no_due_season: 1,
+      }),
+    }));
     expect(summaries[0]?.ran).toEqual(expect.arrayContaining([
       SyncJobType.PeriodFinalize,
       SyncJobType.DailyConsistency,
@@ -298,9 +299,6 @@ describe.skipIf(!ENABLED)("jobs:tick over isolated postgres", () => {
       SyncJobType.BoardSnapshotCareer,
       SyncJobType.BoardSnapshotStrength,
       SyncJobType.BoardSnapshotSeason,
-    ]));
-    expect(summaries[0]?.skipped).toEqual(expect.arrayContaining([
-      { task: SyncJobType.BoardSnapshotSeasonFinal, reason: "no_due_season" },
     ]));
 
     const secondLog = vi.fn();

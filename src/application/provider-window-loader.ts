@@ -8,6 +8,7 @@ import type { ApiFootballFixture } from "../provider/types.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { mapProviderStatus } from "../provider/status.js";
 import { resolveEffectiveMatchesByIds } from "./match-identity.js";
+import { isInvalidFinalScoreAutoRetryPaused } from "./provider-fixture-sync.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
 import type { ProviderSourceId } from "../provider/sources.js";
@@ -127,7 +128,7 @@ export async function loadActiveWindowFixtures(
   providerLeagueRefs?: ProviderLeagueRefs,
   options?: ActiveWindowLoadOptions,
 ): Promise<ProviderFixtureBatchItem[]> {
-  const matches = (await repo.matches.findActiveWindow({
+  const rawMatches = (await repo.matches.findActiveWindow({
     jobType,
     now: serverNow,
     limit: WINDOW_CANDIDATE_LIMIT,
@@ -135,6 +136,13 @@ export async function loadActiveWindowFixtures(
       ? {}
       : { includeOverdueDailyFallback: options.includeOverdueDailyFallback }),
   })).filter((match) => match.superseded_by == null);
+  const matches = jobType === "post_finish_verify"
+    ? (await Promise.all(
+        rawMatches.map(async (match) =>
+          (await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)) ? null : match,
+        ),
+      )).filter((match): match is NonNullable<typeof match> => match !== null)
+    : rawMatches;
   const mappings = repo.matchProviderMappings;
   if (mappings === undefined) return [];
 
@@ -231,7 +239,7 @@ export async function* loadPostFinishBatches(
     let secondarySucceeded = false;
     for (const source of [...sources.filter((entry) => entry.role === "secondary"), ...sources.filter((entry) => entry.role === "fallback")]) {
       if (source.role === "fallback" && secondarySucceeded) break;
-      const matches = (await repo.matches.findActiveWindow({
+      const rawMatches = (await repo.matches.findActiveWindow({
         jobType: "post_finish_verify",
         now: serverNow,
         limit: WINDOW_CANDIDATE_LIMIT,
@@ -241,6 +249,11 @@ export async function* loadPostFinishBatches(
       }))
         .filter((match) => match.league_id === leagueId && match.superseded_by == null &&
           !(match.result_version > 0 && new Set(match.compared_providers ?? []).size >= 2));
+      const matches = (await Promise.all(
+        rawMatches.map(async (match) =>
+          (await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)) ? null : match,
+        ),
+      )).filter((match): match is NonNullable<typeof match> => match !== null);
       if (matches.length === 0) break;
       for (const seasonId of new Set(matches.map((match) => match.season_id))) {
         const seasonMatches = matches.filter((match) => match.season_id === seasonId);

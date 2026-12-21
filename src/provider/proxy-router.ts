@@ -534,6 +534,22 @@ export class ProxyRouter {
     return this.config.enabled;
   }
 
+  isAllDown(): boolean {
+    if (!this.config.enabled) return false;
+    if (this.role === "reader") this.refreshStateFromFile();
+    return this.allDownSince !== null;
+  }
+
+  getAllDownSince(): string | null {
+    if (!this.config.enabled) return null;
+    if (this.role === "reader") this.refreshStateFromFile();
+    return this.allDownSince;
+  }
+
+  getActiveNode(): ProxyNodeId | null {
+    return this.getActiveNodeId();
+  }
+
   getActiveNodeId(): ProxyNodeId | null {
     if (!this.config.enabled) return null;
     if (this.role === "reader") this.refreshStateFromFile();
@@ -1133,12 +1149,14 @@ export class ProxyRouter {
         }
         this.log({
           event: "proxy_telegram_alert_channel_failed",
+          severity: "error",
           channel: channel.name,
           status: response.status,
         });
       } catch (error) {
         this.log({
           event: "proxy_telegram_alert_channel_failed",
+          severity: "error",
           channel: channel.name,
           error: errorSummary(error, this.secrets),
         });
@@ -1174,8 +1192,10 @@ export class ProxyRouter {
     },
   ): Promise<void> {
     const message = this.formatAlertMessage(now, alert);
+    const severity = alert.kind === "恢复通知" ? "info" : "error";
     this.log({
       event: "proxy_alert_triggered",
+      severity,
       alert_kind: alert.kind,
       title: redactProxySecrets(alert.title, this.secrets),
       active_node: this.activeNode,

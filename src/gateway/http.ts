@@ -43,6 +43,7 @@ import type { ProviderRegistry } from "../provider/registry.js";
 
 export const GATEWAY_LISTEN_HOST = "127.0.0.1";
 export const GATEWAY_LISTEN_PORT = 8787;
+export const MAX_URL_LENGTH = 2048;
 const GATEWAY_SHUTDOWN_TIMEOUT_MS = 10_000;
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const ADMIN_STATIC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../admin");
@@ -79,6 +80,9 @@ function parseQuery(searchParams: URLSearchParams): Record<string, string> {
 }
 
 function parseRequestUrl(raw: string | undefined): URL {
+  if (raw !== undefined && Buffer.byteLength(raw, "utf8") > MAX_URL_LENGTH) {
+    throw new GatewayHttpError(414, "URI_TOO_LONG", `请求 URL 超过 ${MAX_URL_LENGTH} 字节上限`);
+  }
   try {
     return new URL(raw ?? "/", `http://${GATEWAY_LISTEN_HOST}`);
   } catch {
