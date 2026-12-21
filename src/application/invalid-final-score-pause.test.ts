@@ -82,8 +82,8 @@ function invalidFinalScoreFixture(externalId: string): ApiFootballFixture {
   };
 }
 
-describe("I-07 INVALID_FINAL_SCORE 3-strike auto-retry pause & resume loop", () => {
-  it("pauses post_finish_verify after 3 consecutive INVALID_FINAL_SCORE without writing MatchManualControl and resumes after reset/resolve", async () => {
+describe("I-07 INVALID_FINAL_SCORE 2-strike auto-retry pause & resume loop", () => {
+  it("pauses post_finish_verify after 2 consecutive INVALID_FINAL_SCORE without writing MatchManualControl and resumes after reset/resolve", async () => {
     const repo = new InMemoryRepository();
     const match = makeMatch("match-cdf-656587");
     await repo.matches.insert(match);
@@ -99,21 +99,19 @@ describe("I-07 INVALID_FINAL_SCORE 3-strike auto-retry pause & resume loop", () 
     const sync = new ProviderFixtureSyncService(repo);
     const fixture = invalidFinalScoreFixture("656587");
 
-    // 1st and 2nd failure: not paused yet
-    for (let i = 1; i <= 2; i += 1) {
-      const now = new Date(BASE_NOW.getTime() + i * 60_000);
-      const outcome = await sync.applyFixture(fixture, { fixture }, now);
-      expect(outcome).toMatchObject({
-        kind: "failed",
-        anomaly_types: expect.arrayContaining([AnomalyType.InvalidFinalScore]),
-      });
-      expect(await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)).toBe(false);
-    }
+    // 1st failure: not paused yet
+    const t1 = new Date(BASE_NOW.getTime() + 60_000);
+    const outcome = await sync.applyFixture(fixture, { fixture }, t1);
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      anomaly_types: expect.arrayContaining([AnomalyType.InvalidFinalScore]),
+    });
+    expect(await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)).toBe(false);
 
-    // 3rd failure: pauses auto retry in open anomaly details, does NOT write manual_control
-    const t3 = new Date(BASE_NOW.getTime() + 3 * 60_000);
-    await sync.applyFixture(fixture, { fixture }, t3);
-    expect(INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT).toBe(3);
+    // 2nd failure: pauses auto retry in open anomaly details, does NOT write manual_control
+    const t2 = new Date(BASE_NOW.getTime() + 2 * 60_000);
+    await sync.applyFixture(fixture, { fixture }, t2);
+    expect(INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT).toBe(2);
     expect(await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)).toBe(true);
 
     const savedMatch = await repo.matches.findById(match.match_id);
@@ -123,15 +121,15 @@ describe("I-07 INVALID_FINAL_SCORE 3-strike auto-retry pause & resume loop", () 
     expect(anomaly).not.toBeNull();
     expect(anomaly?.status).toBe(AnomalyStatus.Open);
     expect(anomaly?.details).toMatchObject({
-      attempt_count: 3,
+      attempt_count: 2,
       auto_retry_paused: true,
       provider_fixture_id: "656587",
-      last_failed_at: t3.toISOString(),
+      last_failed_at: t2.toISOString(),
     });
 
     // post_finish_verify skips this match completely (0 provider calls)
     const getFixtures = vi.fn(async () => []);
-    await loadActiveWindowFixtures(repo, { getFixtures }, "post_finish_verify", t3);
+    await loadActiveWindowFixtures(repo, { getFixtures }, "post_finish_verify", t2);
     expect(getFixtures).not.toHaveBeenCalled();
 
     // Operator resets auto_retry_paused: false -> post_finish_verify resumes
@@ -140,7 +138,7 @@ describe("I-07 INVALID_FINAL_SCORE 3-strike auto-retry pause & resume loop", () 
       details: { ...anomaly!.details, auto_retry_paused: false },
     });
     expect(await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)).toBe(false);
-    await loadActiveWindowFixtures(repo, { getFixtures }, "post_finish_verify", t3);
+    await loadActiveWindowFixtures(repo, { getFixtures }, "post_finish_verify", t2);
     expect(getFixtures).toHaveBeenCalledTimes(1);
   });
 });

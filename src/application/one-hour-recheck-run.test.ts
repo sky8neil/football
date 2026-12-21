@@ -830,7 +830,7 @@ describe("R1 杯赛复查携带 leagueKey", () => {
 
     expect(getFixturesFromSource).toHaveBeenCalledTimes(1);
     expect(receivedQuery?.leagueKey).toBe("efl_cup");
-    expect(receivedQuery?.leagueId).toBe("0");
+    expect(receivedQuery?.leagueId).toBe("48");
   });
 });
 

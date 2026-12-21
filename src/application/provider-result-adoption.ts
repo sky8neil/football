@@ -51,6 +51,16 @@ export function decideProviderResultAdoption(
     return { kind: "adopt", provider: authority, compared_providers: finished.map((entry) => entry.provider), score: authoritative.score };
   }
 
+  // 主源未给出合法终场比分且无冲突时，优先采纳 af，其次采纳 sp。
+  const apiFootball = finished.find((entry) => entry.provider === "api_football");
+  if (apiFootball?.score) {
+    return { kind: "adopt", provider: "api_football", compared_providers: finished.map((entry) => entry.provider), score: apiFootball.score };
+  }
+  const sportApi = finished.find((entry) => entry.provider === "sportapi");
+  if (sportApi?.score) {
+    return { kind: "adopt", provider: "sportapi", compared_providers: finished.map((entry) => entry.provider), score: sportApi.score };
+  }
+
   const fiveDollar = finished.find((entry) => entry.provider === "5dollar");
   const openFoot = finished.find((entry) => entry.provider === "openfoot");
   if (fiveDollar && openFoot && fiveDollar.score && openFoot.score && scoreKey(fiveDollar.score) === scoreKey(openFoot.score)) {

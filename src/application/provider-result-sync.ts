@@ -29,6 +29,7 @@ export interface ProviderResultFixture {
   penaltyScore?: { home: number | null; away: number | null } | null;
   resultProvider?: Provider;
   comparedProviders?: Provider[];
+  adoptionNote?: string;
 }
 
 export type ProviderResultSyncOutcome =
@@ -158,6 +159,29 @@ async function resolveInvalidFinalScoreAnomaly(
       blocking: true,
       resolve: {
         resolution: "provider_valid_final_score",
+        resolvedAt: serverNow,
+      },
+    },
+    providerScoreDetails(fixture, match),
+    serverNow,
+  );
+}
+
+async function resolveFinishedNoScoreAnomaly(
+  tx: UnitOfWork,
+  match: Match,
+  fixture: ProviderResultFixture,
+  serverNow: Date,
+): Promise<void> {
+  await persistAnomalyInTransaction(
+    tx,
+    match.match_id,
+    AnomalyType.FinishedNoScore,
+    {
+      open: false,
+      blocking: true,
+      resolve: {
+        resolution: fixture.adoptionNote ?? "provider_valid_final_score",
         resolvedAt: serverNow,
       },
     },
@@ -396,6 +420,7 @@ export class ProviderResultSyncService {
       assertResultLedger(match, latest);
       await resolveLiveTooLongAnomaly(tx, match, fixture, serverNow);
       await resolveInvalidFinalScoreAnomaly(tx, match, fixture, serverNow);
+      await resolveFinishedNoScoreAnomaly(tx, match, fixture, serverNow);
 
       if (
         match.match_status !== MatchStatus.Finished &&
@@ -519,12 +544,15 @@ export class ProviderResultSyncService {
         settlement_status: settlementStatus,
       });
       await patchFields(match.match_id, fields);
+      const snapshotPayload = fixture.adoptionNote === undefined
+        ? payload
+        : { ...payload, adoption_note: fixture.adoptionNote };
       await saveSnapshot(
         tx,
         match.match_id,
         fixture,
         resultVersion === 1 ? "result_observed" : "result_changed",
-        payload,
+        snapshotPayload,
         serverNow,
       );
       await resolveProviderResultConflictAnomaly(tx, match, fixture, serverNow);

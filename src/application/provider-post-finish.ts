@@ -7,6 +7,7 @@ import {
   type SchedulerStateStore,
 } from "../infrastructure/cloudbase-scheduler-state.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import type { MatchAlertNotifier } from "../infrastructure/telegram-alert.js";
 import {
   type PostFinishVerifyFixtureClient,
 } from "./provider-fixture-loader.js";
@@ -17,7 +18,7 @@ import {
   type ProviderFixtureSyncLockOptions,
   type ProviderFixtureSyncRetryOptions,
 } from "./provider-sync-job.js";
-import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import { ProviderFixtureSyncService, type AfFallbackPolicyOptions } from "./provider-fixture-sync.js";
 import {
   type ProviderTeamClient,
   type ProviderTeamSyncOutcome,
@@ -79,10 +80,12 @@ export class ProviderPostFinishVerifyService {
     lockOptions: ProviderFixtureSyncLockOptions = {},
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly schedulerState?: Pick<SchedulerStateStore, "getPeriodicJobCycle" | "upsertPeriodicJobCycle">,
+    afFallbackPolicy: AfFallbackPolicyOptions = {},
+    private readonly telegramAlert?: MatchAlertNotifier,
   ) {
     this.fixtureJob = new ProviderFixtureSyncJobService(
       repo,
-      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs),
+      new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, afFallbackPolicy),
       retryOptions,
       lockOptions,
     );
@@ -106,6 +109,7 @@ export class ProviderPostFinishVerifyService {
         {
           ...(includeOverdueDailyFallback === undefined ? {} : { includeOverdueDailyFallback }),
           overdueStatus,
+          ...(this.telegramAlert === undefined ? {} : { telegramAlert: this.telegramAlert }),
         },
       );
     };

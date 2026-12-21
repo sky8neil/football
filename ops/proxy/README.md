@@ -12,6 +12,7 @@
 | `/5d/*` | `https://api.5dollarfootballapi.com/v1/*` | 保留 `Authorization` 等业务头 |
 | `/of/*` | `https://openfootapi.com/v1/*` | 保留 `Authorization` 等业务头 |
 | `/sp/*` | `https://sportapi.ai/api/*` | 保留 `X-Api-Key`、`If-None-Match` 等业务头 |
+| `/af/*` | `https://v3.football.api-sports.io/*` | 保留 `x-apisports-key` 等业务头 |
 | `/wikidata` | `https://query.wikidata.org/sparql` | 保留 `Accept`、`User-Agent` 及查询参数 |
 | `/tg/*` | `https://api.telegram.org/*` | 仅用于告警转发，日志自动脱敏 `/bot<TOKEN>/` |
 | 其他路径 | 本地 404 | 拒绝未知路径 |
@@ -61,7 +62,7 @@
    ```
 4. 检查实际访问日志 `/var/log/caddy/football-proxy.log`，用以下测试请求后确认以下内容**均不落盘**：
    - 代理 Token（`X-Football-Proxy-Token`）
-   - 上游认证头（`Authorization`、`X-Auth-Token`、`X-Api-Key`）
+   - 上游认证头（`Authorization`、`X-Auth-Token`、`X-Api-Key`、`X-Apisports-Key`）
    - Telegram Bot Token（URI 中的 `/bot<TOKEN>/` 必须显示为 `/bot[REDACTED]/`）
 
 ## 3. A 端 `football.env` 配置

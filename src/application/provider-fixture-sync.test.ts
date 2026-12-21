@@ -237,7 +237,8 @@ describe("ProviderFixtureSyncService", () => {
     const result = await new ProviderFixtureSyncService(repo).applyFixture(
       makeFixture("1199001", "FT", { home: 2, away: 1 }), {}, NOW,
     );
-    expect(result).toMatchObject({ kind: "pending", match_id: effectiveId, anomaly_types: [AnomalyType.ProviderResultPending] });
+    // ApiFootball 现已纳入兜底采纳源，单源合法 FT 进入完场二次确认（kind: "pending", anomaly_types: []）。
+    expect(result).toMatchObject({ kind: "pending", match_id: effectiveId, anomaly_types: [] });
     expect(await repo.providerSnapshots.findByEntity("match", effectiveId)).toEqual(expect.arrayContaining([
       expect.objectContaining({ event_type: "result_observed", provider_entity_id: "1199001" }),
     ]));

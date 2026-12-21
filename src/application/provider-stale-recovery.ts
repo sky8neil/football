@@ -1,5 +1,5 @@
 import { findSupportedLeagueById, type ProviderLeagueRefs } from "../domain/config.js";
-import { SyncJobType } from "../domain/enums.js";
+import { AnomalyStatus, AnomalyType, MatchStatus, SyncJobType } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import type { ActiveWindowCursor, ActiveWindowQuery } from "../infrastructure/active-window-query.js";
 import {
@@ -8,10 +8,19 @@ import {
   type StaleRecoveryGroupProgress,
 } from "../infrastructure/cloudbase-scheduler-state.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import { resolveMatchDisplayLabel, type MatchAlertNotifier } from "../infrastructure/telegram-alert.js";
+import { isWithinApiFootballFreeWindow } from "../provider/api-football-adapter.js";
 import { ProviderBudgetDeniedError } from "../provider/budget.js";
 import { ProviderQuotaExceededError } from "../provider/http.js";
+import { mapProviderStatus } from "../provider/status.js";
 import type { ApiFootballFixture } from "../provider/types.js";
-import { ProviderFixtureSyncService } from "./provider-fixture-sync.js";
+import {
+  canActivelyTriggerAf,
+  readAfFallbackWatch,
+  runAfPiggybackSweep,
+} from "./af-piggyback-sweep.js";
+import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { ProviderFixtureSyncService, type AfFallbackPolicyOptions } from "./provider-fixture-sync.js";
 import {
   ProviderFixtureSyncJobService,
   type ProviderFixtureBatchItem,
@@ -22,7 +31,110 @@ import {
 import { fixturesToItems, type ProviderWindowFixtureClient } from "./provider-window-loader.js";
 
 export const STALE_RECOVERY_ROUND_CAP = 10;
+/** 滞留兜底（stale_recovery）单场连续失败上限。 */
+export const STALE_RECOVERY_MAX_ATTEMPTS = 2;
 const DAY_MS = 24 * 60 * 60_000;
+
+export async function isStaleRecoveryPaused(
+  repo: Pick<AppRepository, "anomalies">,
+  matchId: string,
+): Promise<boolean> {
+  if (repo.anomalies === undefined) return false;
+  const keys = [
+    `${matchId}:${AnomalyType.ProviderResultPending}`,
+    `${matchId}:${AnomalyType.InvalidFinalScore}`,
+    `${matchId}:${AnomalyType.FinishedNoScore}`,
+  ];
+  for (const key of keys) {
+    const anomaly = await repo.anomalies.findByKey(key);
+    if (anomaly !== null && anomaly.status === AnomalyStatus.Open && anomaly.details?.stale_recovery_paused === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function recordStaleRecoveryAttempt(
+  repo: AppRepository,
+  matchId: string,
+  serverNow: Date,
+): Promise<{ attempts: number; paused: boolean; anomalyType: AnomalyType }> {
+  const anomalies = repo.anomalies;
+  if (anomalies === undefined) {
+    return { attempts: 0, paused: false, anomalyType: AnomalyType.ProviderResultPending };
+  }
+  const targetAnomalyKey = await (async () => {
+    for (const type of [AnomalyType.ProviderResultPending, AnomalyType.InvalidFinalScore, AnomalyType.FinishedNoScore]) {
+      const existing = await anomalies.findByKey(`${matchId}:${type}`);
+      if (existing !== null && existing.status === AnomalyStatus.Open) {
+        return { type, blocking: existing.blocking, existing };
+      }
+    }
+    return { type: AnomalyType.ProviderResultPending, blocking: false, existing: null };
+  })();
+
+  const prevAttempts = typeof targetAnomalyKey.existing?.details?.stale_recovery_attempts === "number"
+    && Number.isInteger(targetAnomalyKey.existing.details.stale_recovery_attempts)
+    ? targetAnomalyKey.existing.details.stale_recovery_attempts
+    : 0;
+  const nextAttempts = prevAttempts + 1;
+  const paused = nextAttempts >= STALE_RECOVERY_MAX_ATTEMPTS;
+  const details: Record<string, unknown> = {
+    ...(targetAnomalyKey.existing?.details ?? { reason: "stale_recovery_unresolved" }),
+    stale_recovery_attempts: nextAttempts,
+    stale_recovery_paused: paused,
+    last_stale_recovery_at: serverNow.toISOString(),
+  };
+
+  if (typeof repo.withTransaction === "function") {
+    await repo.withTransaction(async (tx) => {
+      if (tx.anomalies === undefined) return;
+      await persistAnomalyInTransaction(
+        tx,
+        matchId,
+        targetAnomalyKey.type,
+        { open: true, blocking: targetAnomalyKey.blocking },
+        details,
+        serverNow,
+      );
+    });
+  } else {
+    await persistAnomalyInTransaction(
+      { anomalies },
+      matchId,
+      targetAnomalyKey.type,
+      { open: true, blocking: targetAnomalyKey.blocking },
+      details,
+      serverNow,
+    );
+  }
+  return { attempts: nextAttempts, paused, anomalyType: targetAnomalyKey.type };
+}
+
+async function notifyStaleRecoveryPaused(
+  repo: AppRepository,
+  telegramAlert: MatchAlertNotifier | undefined,
+  match: Match,
+  attempt: { paused: boolean; anomalyType: AnomalyType },
+  serverNow: Date,
+): Promise<void> {
+  if (telegramAlert === undefined || !attempt.paused) return;
+  const statusHint = attempt.anomalyType === AnomalyType.FinishedNoScore
+    ? "finished_no_score"
+    : attempt.anomalyType === AnomalyType.InvalidFinalScore
+      ? "invalid_final_score"
+      : match.match_status;
+  const matchLabel = await resolveMatchDisplayLabel(repo, match);
+  await telegramAlert.notifyMatchManualNeeded({
+    matchId: match.match_id,
+    leagueId: match.league_id,
+    matchLabel,
+    kickoffAt: match.kickoff_at,
+    matchStatus: statusHint,
+    reason: "主源与兜底源均无合法比分",
+    serverNow,
+  });
+}
 
 type StaleRecoveryClient = ProviderWindowFixtureClient & { log?: (entry: Record<string, unknown>) => void };
 
@@ -33,6 +145,7 @@ export interface StaleRecoveryBatchOptions {
     nextCursor: ActiveWindowCursor | null,
     nextGroupProgress?: StaleRecoveryGroupProgress | null,
   ) => Promise<void> | void;
+  telegramAlert?: MatchAlertNotifier | undefined;
 }
 
 function kickoffMs(value: Date | string | number): number {
@@ -175,12 +288,29 @@ export async function* loadStaleRecoveryBatches(
     return;
   }
   if (candidates.length === STALE_RECOVERY_ROUND_CAP) log?.({ event: "provider_stale_recovery_capped", cap: STALE_RECOVERY_ROUND_CAP });
-  const sortedCandidates = [...candidates].sort(compareStaleCursorOrder);
-  const candidateIds = new Set(candidates.map((match) => match.match_id));
+  const unpausedCandidates: Match[] = [];
+  for (const candidate of candidates) {
+    if (await isStaleRecoveryPaused(repo, candidate.match_id)) continue;
+    unpausedCandidates.push(candidate);
+  }
+  const sortedCandidates = [...unpausedCandidates].sort(compareStaleCursorOrder);
+  const candidateIds = new Set(unpausedCandidates.map((match) => match.match_id));
   const processedIds = new Set<string>();
   const primaryCache = new Map<string, readonly ApiFootballFixture[]>();
   const secondaryCache = new Map<string, readonly ApiFootballFixture[]>();
+  const spCache = new Map<string, readonly ApiFootballFixture[]>();
+  const afDayCache = new Map<string, readonly ApiFootballFixture[]>();
   let secondaryExhausted = false;
+  const fetchAfByDate = async (date: string): Promise<readonly ApiFootballFixture[]> => {
+    const cached = afDayCache.get(date);
+    if (cached !== undefined) return cached;
+    if (client.getFixturesByDateFromSource) {
+      const rows = await client.getFixturesByDateFromSource("af", date, serverNow, SyncJobType.StaleRecovery);
+      afDayCache.set(date, rows);
+      return rows;
+    }
+    return [];
+  };
 
   for (const group of groupStaleCandidates(sortedCandidates)) {
     const league = findSupportedLeagueById(group.leagueId);
@@ -278,6 +408,145 @@ export async function* loadStaleRecoveryBatches(
       if (secondaryItems.length > 0) {
         yield secondaryItems;
       }
+
+      // 主源与 of 均未推进完场时，按 sp → af 顺序尝试兜底源。
+      const afterOfRemaining = (await repo.matches.findActiveWindow(query)).filter((match) =>
+        groupMatchIds.has(match.match_id),
+      );
+      if (afterOfRemaining.length > 0 && client.getResultComparisonSources) {
+        const compSources = client.getResultComparisonSources(group.leagueId);
+        const hasSp = compSources.some((entry) => entry.sourceId === "sp");
+        const hasAf = compSources.some((entry) => entry.sourceId === "af");
+        const getFromSourceLocal = client.getFixturesFromSource.bind(client);
+
+        if (hasSp) {
+          const spTargetIds = new Set(afterOfRemaining.map((match) => match.match_id));
+          const spDates = candidateDates(afterOfRemaining);
+          try {
+            const spFixtures = await fetchCachedDateFixtures(
+              spDates,
+              group.leagueId,
+              group.seasonId,
+              spCache,
+              (date) => getFromSourceLocal("sp", {
+                dateFrom: date,
+                dateTo: date,
+                leagueId: league.api_football_league_id,
+                leagueKey: league.league_id,
+                season,
+                seasonId: group.seasonId,
+                jobType: SyncJobType.StaleRecovery,
+                serverNow,
+              }),
+            );
+            const spItems = await fixturesToItems(
+              repo,
+              spFixtures,
+              spTargetIds,
+              serverNow,
+              providerLeagueRefs,
+              group.seasonId,
+            );
+            if (spItems.length > 0) {
+              yield spItems;
+            }
+          } catch (spError) {
+            client.recordComparisonSkipped?.("sp", group.leagueId, spError);
+          }
+        }
+
+        const afterSpRemaining = (await repo.matches.findActiveWindow(query)).filter((match) =>
+          groupMatchIds.has(match.match_id),
+        );
+        if (afterSpRemaining.length > 0 && hasAf) {
+          const afTriggers: string[] = [];
+          for (const match of afterSpRemaining) {
+            const kickoffDate = matchKickoffDay(match);
+            if (!isWithinApiFootballFreeWindow(kickoffDate, serverNow)) continue;
+            const watch = await readAfFallbackWatch(repo, match.match_id);
+            if (canActivelyTriggerAf(match, watch, serverNow)) {
+              afTriggers.push(match.match_id);
+            }
+          }
+          if (afTriggers.length > 0 && client.getFixturesByDateFromSource) {
+            const sweep = await runAfPiggybackSweep({
+              repo,
+              activeTriggerMatchIds: afTriggers,
+              fetchByDate: fetchAfByDate,
+              serverNow,
+              providerLeagueRefs,
+              log,
+              ...(options?.telegramAlert === undefined ? {} : { telegramAlert: options.telegramAlert }),
+            });
+            const allRows = sweep.dates_fetched.flatMap((date) => afDayCache.get(date) ?? []);
+            const finishedAfRows = allRows.filter(
+              (row) => mapProviderStatus(row.fixture?.status?.short).kind === MatchStatus.Finished,
+            );
+            const targetIds = new Set(sweep.scanned_match_ids);
+            if (finishedAfRows.length > 0 && targetIds.size > 0) {
+              const afItems = await fixturesToItems(
+                repo,
+                finishedAfRows,
+                targetIds,
+                serverNow,
+                providerLeagueRefs,
+                group.seasonId,
+              );
+              if (afItems.length > 0) {
+                yield afItems;
+              }
+            }
+          } else if (afTriggers.length > 0) {
+            const afTargetIds = new Set(afTriggers);
+            const afDates = [...new Set(afterSpRemaining
+              .filter((match) => afTargetIds.has(match.match_id))
+              .map((match) => matchKickoffDay(match))
+              .filter((date) => isWithinApiFootballFreeWindow(date, serverNow)))].sort();
+            try {
+              const afFixtures: ApiFootballFixture[] = [];
+              for (const date of afDates) {
+                afFixtures.push(...await getFromSourceLocal("af", {
+                  dateFrom: date,
+                  dateTo: date,
+                  leagueId: league.api_football_league_id,
+                  leagueKey: league.league_id,
+                  season,
+                  seasonId: group.seasonId,
+                  jobType: SyncJobType.StaleRecovery,
+                  serverNow,
+                }));
+              }
+              const afItems = await fixturesToItems(
+                repo,
+                afFixtures,
+                afTargetIds,
+                serverNow,
+                providerLeagueRefs,
+                group.seasonId,
+              );
+              if (afItems.length > 0) {
+                yield afItems;
+              }
+            } catch (afError) {
+              client.recordComparisonSkipped?.("af", group.leagueId, afError);
+            }
+          }
+        }
+
+        const stillRemaining = (await repo.matches.findActiveWindow(query)).filter((match) =>
+          groupMatchIds.has(match.match_id),
+        );
+        for (const match of stillRemaining) {
+          const attempt = await recordStaleRecoveryAttempt(repo, match.match_id, serverNow);
+          await notifyStaleRecoveryPaused(repo, options?.telegramAlert, match, attempt, serverNow);
+        }
+      } else if (afterOfRemaining.length > 0 && repo.anomalies !== undefined && typeof repo.matches.findById === "function") {
+        // 仅当调用方传入完整仓储（非简化 stub）时记录单场 stale_recovery 连续失败次数。
+        for (const match of afterOfRemaining) {
+          const attempt = await recordStaleRecoveryAttempt(repo, match.match_id, serverNow);
+          await notifyStaleRecoveryPaused(repo, options?.telegramAlert, match, attempt, serverNow);
+        }
+      }
       for (const match of group.matches) processedIds.add(match.match_id);
     } catch (error) {
       const partialPhase = fetchingPhase;
@@ -356,8 +625,9 @@ export async function* loadStaleRecoveryBatches(
       for (const match of group.matches) processedIds.add(match.match_id);
     }
   }
+  const rawSortedCandidates = [...candidates].sort(compareStaleCursorOrder);
   const nextCursor = candidates.length >= STALE_RECOVERY_ROUND_CAP
-    ? toStaleRecoveryCursor(sortedCandidates[sortedCandidates.length - 1]!)
+    ? toStaleRecoveryCursor(rawSortedCandidates[rawSortedCandidates.length - 1]!)
     : null;
   await options?.onCursorAdvance?.(nextCursor, null);
 }
@@ -380,8 +650,10 @@ export class ProviderStaleRecoveryService {
       SchedulerStateStore,
       "getStaleRecoveryCursor" | "upsertStaleRecoveryCursor"
     > = new InMemorySchedulerStateStore(),
+    afFallbackPolicy: AfFallbackPolicyOptions = {},
+    private readonly telegramAlert?: MatchAlertNotifier,
   ) {
-    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs), retryOptions, lockOptions);
+    this.fixtureJob = new ProviderFixtureSyncJobService(repo, new ProviderFixtureSyncService(repo, undefined, providerLeagueRefs, undefined, afFallbackPolicy), retryOptions, lockOptions);
     this.schedulerState = schedulerState;
   }
 
@@ -437,7 +709,12 @@ export class ProviderStaleRecoveryService {
       serverNow,
       this.providerLeagueRefs,
       this.log ?? this.client.log,
-      { after, groupProgress, onCursorAdvance },
+      {
+        after,
+        groupProgress,
+        onCursorAdvance,
+        ...(this.telegramAlert === undefined ? {} : { telegramAlert: this.telegramAlert }),
+      },
     );
   }
 }

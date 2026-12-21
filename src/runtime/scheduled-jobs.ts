@@ -1536,13 +1536,27 @@ export async function runScheduledJobs(input: {
               repo: observerRepo,
               client: {
                 getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+                getFixturesByDateFromSource: (sourceId, date, now, jobType) =>
+                  getClient().getFixturesByDateFromSource?.(sourceId, date, now, jobType) ?? Promise.resolve([]),
                 getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
                 getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
               },
               serverNow,
+              ...(runtime.providerSources?.league_refs === undefined
+                ? {}
+                : { providerLeagueRefs: runtime.providerSources.league_refs }),
               log: runtime.log,
               failureCollector: dueMatchFailureCollector,
             }) ?? undefined,
+            ...(typeof runtime.providerRegistry.isSourceEnabled === "function"
+              ? {
+                  afFallback: {
+                    enabled: runtime.providerRegistry.isSourceEnabled("af"),
+                    isQuotaExhausted: (now: Date) =>
+                      runtime.providerRegistry.isSourceQuotaBlocked?.("af", now) ?? false,
+                  },
+                }
+              : {}),
             oneHourRecheck: {
               repo: runtime.repo,
               observe: createOneHourRecheckObserver({

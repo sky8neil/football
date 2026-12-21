@@ -19,6 +19,7 @@
 				request>headers>Authorization delete
 				request>headers>X-Auth-Token delete
 				request>headers>X-Api-Key delete
+				request>headers>X-Apisports-Key delete
 				request>uri regexp "/bot[^/?#]+" "/bot[REDACTED]"
 				request>orig_uri regexp "/bot[^/?#]+" "/bot[REDACTED]"
 			}
@@ -117,6 +118,18 @@
 		# 8. Telegram Bot API (/tg/* -> https://api.telegram.org/*)
 		handle_path /tg/* {
 			reverse_proxy https://api.telegram.org {
+				header_up -X-Football-Proxy-Token
+				header_up Host {upstream_hostport}
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 15s
+				}
+			}
+		}
+
+		# 9. API-Football (/af/* -> https://v3.football.api-sports.io/*)
+		handle_path /af/* {
+			reverse_proxy https://v3.football.api-sports.io {
 				header_up -X-Football-Proxy-Token
 				header_up Host {upstream_hostport}
 				transport http {

@@ -70,6 +70,7 @@ export interface ProviderResponseMetadata {
   request_counter_reset: string | null;
   rate_limit_limit: string | null;
   rate_limit_remaining: string | null;
+  rate_limit_requests_remaining?: string | null;
   rate_limit_reset: string | null;
   rate_limit_month_remaining?: string | null;
   rate_limit_month_reset?: string | null;
@@ -247,6 +248,7 @@ function responseMetadata(response: Response): ProviderResponseMetadata {
     request_counter_reset: response.headers.get("x-requestcounter-reset"),
     rate_limit_limit: response.headers.get("x-ratelimit-limit"),
     rate_limit_remaining: response.headers.get("x-ratelimit-remaining"),
+    rate_limit_requests_remaining: response.headers.get("x-ratelimit-requests-remaining"),
     rate_limit_reset: response.headers.get("x-ratelimit-reset"),
     rate_limit_month_remaining: response.headers.get("x-ratelimit-month-remaining"),
     rate_limit_month_reset: response.headers.get("x-ratelimit-month-reset"),

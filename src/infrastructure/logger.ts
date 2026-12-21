@@ -37,6 +37,8 @@ const SENSITIVE_EXACT_KEYS = new Set([
   "xfootballproxytoken",
   "xauthtoken",
   "xapikey",
+  "xapisportskey",
+  "footballproviderkeyaf",
   "cookie",
   "setcookie",
   "password",
@@ -56,6 +58,7 @@ const SENSITIVE_KEY_SUFFIXES = ["secret", "token", "password", "apikey"] as cons
 
 const PG_URL_PATTERN = /postgres(?:ql)?:\/\/[^:@\s]+:[^@\s]+@/gi;
 const BEARER_PATTERN = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const HEADER_SECRET_PATTERN = /(X-Football-Proxy-Token|X-Auth-Token|X-Api-Key|X-Apisports-Key)\s*[:=]\s*[^\s,;]+/gi;
 const TELEGRAM_BOT_PATH_PATTERN = /\/bot[^/?#\s]+/gi;
 const URL_QUERY_SECRET_PATTERN =
   /([?&](?:token|api_key|apikey|key|secret|password|code)=)[^&\s]+/gi;
@@ -136,6 +139,7 @@ function sanitizeString(raw: string): string {
   const redacted = raw
     .replace(PG_URL_PATTERN, "postgresql://[REDACTED]@")
     .replace(BEARER_PATTERN, "Bearer [REDACTED]")
+    .replace(HEADER_SECRET_PATTERN, "$1=[REDACTED]")
     .replace(TELEGRAM_BOT_PATH_PATTERN, "/bot[REDACTED]")
     .replace(URL_QUERY_SECRET_PATTERN, "$1[REDACTED]");
   if (redacted.length > MAX_STRING_LENGTH) {

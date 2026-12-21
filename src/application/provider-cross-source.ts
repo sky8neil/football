@@ -10,7 +10,7 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
 import { unlinkedSnapshotThrottle } from "./snapshot-throttle.js";
 
-const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi", "bsd"]);
+const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi", "bsd", "api_football"]);
 const warnedMissingTeamMappings = new Set<string>();
 
 export function missingTeamMappingAnomalyMatchId(provider: Provider, providerTeamId: string): string {

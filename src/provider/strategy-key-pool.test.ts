@@ -21,8 +21,8 @@ function source(
   leagues: Array<{ league_id: keyof typeof leagueRefs; source_league_ref?: string; schedule?: ProviderRole; kickoff?: ProviderRole; live?: ProviderRole; result?: ProviderRole; reconcile?: ProviderRole }>,
   keys = [{ key_id: `${sourceId}#1`, api_key: "fake-provider-key-1", env_name: "TEST_KEY_1", max_per_minute: 6 }],
 ): ProviderSource {
-  const provider = { fd: Provider.FootballData, bsd: Provider.Bsd, "5d": Provider.FiveDollar, of: Provider.OpenFoot, sp: Provider.SportApi }[sourceId];
-  const adapter = { fd: "football_data", bsd: "bsd", "5d": "fivedollar", of: "openfoot", sp: "sportapi" }[sourceId] as ProviderSource["adapter"];
+  const provider = { fd: Provider.FootballData, bsd: Provider.Bsd, "5d": Provider.FiveDollar, of: Provider.OpenFoot, sp: Provider.SportApi, af: Provider.ApiFootball }[sourceId];
+  const adapter = { fd: "football_data", bsd: "bsd", "5d": "fivedollar", of: "openfoot", sp: "sportapi", af: "api_football" }[sourceId] as ProviderSource["adapter"];
   const roles = (entry: typeof leagues[number]) => ({
     schedule: entry.schedule ?? "primary",
     kickoff: entry.kickoff ?? "primary",
@@ -34,7 +34,7 @@ function source(
     source_id: sourceId,
     provider,
     adapter,
-    base_url: { fd: "https://api.football-data.org/v4", bsd: "https://sports.bzzoiro.com/api/v2", "5d": "https://api.5dollarfootballapi.com/v1", of: "https://openfootapi.com/v1", sp: "https://sportapi.ai/api" }[sourceId],
+    base_url: { fd: "https://api.football-data.org/v4", bsd: "https://sports.bzzoiro.com/api/v2", "5d": "https://api.5dollarfootballapi.com/v1", of: "https://openfootapi.com/v1", sp: "https://sportapi.ai/api", af: "https://v3.football.api-sports.io" }[sourceId],
     api_key: keys[0]!.api_key,
     api_keys: keys,
     auth: { header: "Authorization", scheme: "bearer" },
