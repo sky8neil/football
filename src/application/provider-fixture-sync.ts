@@ -33,6 +33,11 @@ import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { AnomalyEvaluationService } from "./anomaly-evaluation.js";
 import { assertValidServerNow } from "./period-finalize.js";
 import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
+import {
+  defaultAfFallbackWatchState,
+  isSpAetPenFallbackAllowed,
+  readAfFallbackWatch,
+} from "./af-piggyback-sweep.js";
 import { decideProviderResultAdoption, type ProviderResultObservation } from "./provider-result-adoption.js";
 import {
   isManualControlActive,
@@ -55,7 +60,7 @@ const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
 ]);
 
 /** 同一比赛连续触发 INVALID_FINAL_SCORE 达到此次数后暂停自动重试（留存在 open anomaly.details）。 */
-export const INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT = 3;
+export const INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT = 2;
 
 export async function isInvalidFinalScoreAutoRetryPaused(
   repo: Pick<AppRepository, "anomalies">,
@@ -435,6 +440,11 @@ async function readLastSuccessfulSyncAt(
   return latest?.created_at ?? null;
 }
 
+export interface AfFallbackPolicyOptions {
+  enabled?: boolean;
+  isQuotaExhausted?: (serverNow: Date) => boolean;
+}
+
 /** 单 fixture 的 Provider application 入口；不负责 HTTP、调度或真实凭证。 */
 export class ProviderFixtureSyncService {
   private readonly statusSync: ProviderStatusSyncService;
@@ -447,6 +457,7 @@ export class ProviderFixtureSyncService {
     anomalyEvaluation?: AnomalyEvaluationService,
     private readonly providerLeagueRefs?: ProviderLeagueRefs,
     private readonly freezePolicy: HistoricalFreezePolicy = resolveHistoricalFreezePolicy(),
+    private readonly afFallbackPolicy: AfFallbackPolicyOptions = {},
   ) {
     this.statusSync = new ProviderStatusSyncService(repo);
     this.resultSync = new ProviderResultSyncService(repo);
@@ -639,7 +650,7 @@ export class ProviderFixtureSyncService {
     }
 
     let mappedMatchId: string | null = null;
-    if (!isScheduleAuthority && ["5dollar", "openfoot", "sportapi"].includes(provider)) {
+    if (!isScheduleAuthority && ["5dollar", "openfoot", "sportapi", "api_football"].includes(provider)) {
       const crossSourceMapping = await ensureCrossSourceMatchMapping(
         this.repo,
         normalized.fixture,
@@ -1062,10 +1073,44 @@ export class ProviderFixtureSyncService {
           settlement_status: match.settlement_status,
         };
       }
+      const existingWatch = await readAfFallbackWatch(this.repo, match.match_id);
+      if (
+        provider === Provider.SportApi &&
+        fixture.fulltime !== null &&
+        isSpAetPenFallbackAllowed({
+          match,
+          serverNow,
+          watch: existingWatch,
+          afEnabled: this.afFallbackPolicy.enabled,
+          afQuotaExhausted: this.afFallbackPolicy.isQuotaExhausted?.(serverNow),
+        })
+      ) {
+        // 放行采纳 sp 的 AET/PEN 补录结果（超 3 天窗口、af 未启用/配额耗尽、或 af 2 次主动未命中）。
+        await this.resolveResultAdoptionAnomaly(match.match_id, serverNow, "sp_aet_pen_fallback_adopted");
+        return this.resultSync.applyFinishedFixture(
+          {
+            ...fixture,
+            resultProvider: Provider.SportApi,
+            comparedProviders: [Provider.SportApi],
+            adoptionNote: "sp_aet_pen_fallback_adopted",
+          },
+          { ...payload, adoption_note: "sp_aet_pen_fallback_adopted" },
+          serverNow,
+        );
+      }
       // sp 的 home_score/away_score 是 120 分钟总分，不能当作 90 分钟常规比分；
       // bsd 的 120′ 总分已在 adapter 换算为 90′，只有换算失败（fulltime=null）才走到这里。
-      // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待上游恢复或人工核实。
+      // 已锁定常规比分时严禁覆盖；没有常规比分时同样不写，等待 af 兜底（最多 2 次）或人工核实。
       const hasRegularScore = match.regular_home_score !== null && match.regular_away_score !== null;
+      const afWatchUpdate = provider === Provider.SportApi
+        ? {
+            af_fallback: {
+              ...(existingWatch ?? defaultAfFallbackWatchState(serverNow)),
+              eligible: true,
+              sp_aet_pen_pending: true,
+            },
+          }
+        : {};
       await this.persistResultAdoptionAnomaly(
         match.match_id,
         AnomalyType.ProviderResultPending,
@@ -1079,6 +1124,7 @@ export class ProviderFixtureSyncService {
           regular_score: hasRegularScore
             ? { home: match.regular_home_score, away: match.regular_away_score }
             : null,
+          ...afWatchUpdate,
         },
         serverNow,
       );
@@ -1207,12 +1253,16 @@ export class ProviderFixtureSyncService {
    * "unchanged" 分支（anomaly-persistence.ts:77），异常永远不会被关闭；这里必须
    * 显式给出 resolve，否则每次等待都会留下一条永远 open 的非阻塞异常。
    */
-  private async resolveResultAdoptionAnomaly(matchId: string, serverNow: Date): Promise<void> {
+  private async resolveResultAdoptionAnomaly(
+    matchId: string,
+    serverNow: Date,
+    resolution = "provider_result_adopted",
+  ): Promise<void> {
     await this.repo.withTransaction(async (tx) => {
       await persistAnomalyInTransaction(tx, matchId, AnomalyType.ProviderResultPending, {
         open: false,
         blocking: false,
-        resolve: { resolution: "provider_result_adopted", resolvedAt: serverNow },
+        resolve: { resolution, resolvedAt: serverNow },
       }, {}, serverNow);
     });
   }

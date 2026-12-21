@@ -22,6 +22,7 @@ import {
 import { createVpsRuntime } from "../runtime/vps-runtime.js";
 import { AnomalyStatus, SyncJobType } from "../domain/enums.js";
 import { buildSettlementHealth } from "../application/settlement-health.js";
+import { resolveMatchDisplayLabel } from "../infrastructure/telegram-alert.js";
 import { effectiveRefreshMinutes, schedulerTickMinutes } from "../sync/deploy-target.js";
 import { taskIntervalMinutes, type ProviderJobProfile } from "../sync/config.js";
 import { createDedupLog } from "./log-dedup.js";
@@ -357,9 +358,44 @@ export async function executeJobsTick(
       if (health.alert) {
         log({ event: "settlement_health_alert", severity: "error", ...health });
       }
+      const telegramAlert = handle.application.telegramAlert;
+      if (telegramAlert?.isEnabled() === true) {
+        const blockingItems = anomalyPage?.items ?? [];
+        const blockingMatchIds = [...new Set(blockingItems.map((item) => item.match_id))];
+        const matchLabels: Record<string, string> = {};
+        if (health.alert && blockingMatchIds.length > 0 && typeof repo.matches.findById === "function") {
+          for (const matchId of blockingMatchIds.slice(0, 10)) {
+            const match = await repo.matches.findById(matchId);
+            if (match !== null) {
+              matchLabels[matchId] = await resolveMatchDisplayLabel(repo, match);
+            }
+          }
+        }
+        await telegramAlert.notifySettlementHealth({
+          waitingOver30m: health.waiting_over_30m,
+          openBlockingAnomalies: health.open_blocking_anomalies,
+          blockingMatchIds,
+          matchLabels,
+          oldestWaitingMinutes: health.oldest_waiting_minutes,
+          alert: health.alert,
+          serverNow,
+        });
+      }
     } catch (error) {
       log({
         event: "settlement_health_error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  const telegramAlert = handle.application.telegramAlert;
+  if (telegramAlert?.isEnabled() === true) {
+    try {
+      await telegramAlert.maybeSendDailyMatchReminders(serverNow);
+    } catch (error) {
+      log({
+        event: "telegram_alert_daily_reminder_error",
+        level: "warn",
         message: error instanceof Error ? error.message : String(error),
       });
     }

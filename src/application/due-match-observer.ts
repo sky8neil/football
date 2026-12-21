@@ -1,11 +1,18 @@
-import { SUPPORTED_LEAGUES } from "../domain/config.js";
+import { SUPPORTED_LEAGUES, type ProviderLeagueRefs } from "../domain/config.js";
 import { AnomalyType, SyncJobType, type MatchStatus } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
+import type { ProviderBudgetJob } from "../provider/budget.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import { providerForSourceId, type ProviderSourceId } from "../provider/sources.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import type { MatchPollObservation, MatchPrimarySourceFailure } from "./match-poll-scheduler.js";
+import {
+  canActivelyTriggerAf,
+  defaultAfFallbackWatchState,
+  readAfFallbackWatch,
+  writeAfFallbackWatch,
+} from "./af-piggyback-sweep.js";
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -255,12 +262,19 @@ export interface DueMatchFallbackObserverDeps {
       sourceId: ProviderSourceId,
       query: ApiFootballFixturesQuery,
     ): Promise<readonly ApiFootballFixture[]>;
+    getFixturesByDateFromSource?(
+      sourceId: ProviderSourceId,
+      date: string,
+      serverNow: Date,
+      jobType?: ProviderBudgetJob,
+    ): Promise<readonly ApiFootballFixture[]>;
     getResultComparisonSources?(
       leagueId: string,
     ): readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[];
     getPrimaryResultSource?(leagueId: string): ProviderSourceId | null;
   };
   serverNow: Date;
+  providerLeagueRefs?: ProviderLeagueRefs | undefined;
   log?: (entry: Record<string, unknown>) => void;
   failureCollector?: DueMatchPollFailureCollector;
 }
@@ -317,7 +331,8 @@ function selectFallbackSources(
   ];
   const preferredFallback = [
     ...fallback.filter((entry) => entry.sourceId === "sp"),
-    ...fallback.filter((entry) => entry.sourceId !== "sp"),
+    ...fallback.filter((entry) => entry.sourceId === "af"),
+    ...fallback.filter((entry) => entry.sourceId !== "sp" && entry.sourceId !== "af"),
   ];
   return [...preferredSecondary, ...preferredFallback].map((entry) => entry.sourceId);
 }
@@ -352,7 +367,11 @@ async function observeFallbackMatch(
   }
 
   let firstError: unknown;
-  for (const sourceId of fallbackSources) {
+  let firstEntityFailure: MatchPollObservation | null = null;
+  let pendingSpAetPenObservation: MatchPollObservation | null = null;
+  for (let index = 0; index < fallbackSources.length; index += 1) {
+    const sourceId = fallbackSources[index]!;
+    const hasNextAfSource = fallbackSources.slice(index + 1).includes("af");
     const expectedProvider = providerForSourceId(sourceId);
     let fixtures: readonly ApiFootballFixture[];
     try {
@@ -376,18 +395,51 @@ async function observeFallbackMatch(
       fixtures,
       serverNow: deps.serverNow,
       expectedProvider,
+      ...(deps.providerLeagueRefs === undefined ? {} : { providerLeagueRefs: deps.providerLeagueRefs }),
     });
     if (raw === undefined) continue;
 
     const normalized = normalizeFixture(raw, undefined, deps.serverNow, match.season_id);
     if (normalized.entityFailed) {
-      return { primary_failure: failureKind(normalized.anomalies), fallback_source: true };
+      if (firstEntityFailure === null) {
+        firstEntityFailure = { primary_failure: failureKind(normalized.anomalies), fallback_source: true };
+      }
+      continue;
     }
 
     const fixture = normalized.fixture;
-    return toPollObservation(fixture, fixture.provider ?? expectedProvider, true, raw);
+    const observation = toPollObservation(fixture, fixture.provider ?? expectedProvider, true, raw);
+    const isCupAetPenFromSp =
+      league.is_cup === true &&
+      sourceId === "sp" &&
+      (fixture.rawStatus === "AET" || fixture.rawStatus === "PEN");
+    if (isCupAetPenFromSp && hasNextAfSource) {
+      const watch = await readAfFallbackWatch(deps.repo, match.match_id);
+      if (canActivelyTriggerAf(match, watch, deps.serverNow)) {
+        pendingSpAetPenObservation = observation;
+        await writeAfFallbackWatch(
+          deps.repo,
+          match.match_id,
+          {
+            ...(watch ?? defaultAfFallbackWatchState(deps.serverNow)),
+            eligible: true,
+            sp_aet_pen_pending: true,
+          },
+          deps.serverNow,
+          {
+            reason: "sportapi_extra_time_score_not_regular",
+            raw_status: fixture.rawStatus,
+          },
+        );
+        continue;
+      }
+    }
+
+    return observation;
   }
 
+  if (pendingSpAetPenObservation !== null) return pendingSpAetPenObservation;
+  if (firstEntityFailure !== null) return firstEntityFailure;
   if (firstError !== undefined) throw firstError;
   return { primary_failure: "not_found", fallback_source: true };
 }

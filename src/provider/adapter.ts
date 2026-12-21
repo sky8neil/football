@@ -28,8 +28,8 @@ export interface ProviderHttpResponse {
 }
 
 export interface ProviderAdapter {
-  readonly sourceId: "fd" | "bsd" | "5d" | "of" | "sp";
-  readonly provider: "football_data" | "bsd" | "5dollar" | "openfoot" | "sportapi";
+  readonly sourceId: "fd" | "bsd" | "5d" | "of" | "sp" | "af";
+  readonly provider: "football_data" | "bsd" | "5dollar" | "openfoot" | "sportapi" | "api_football";
   fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]>;
   fetchFixturesByDateRange(
     league: ProviderAdapterLeague,

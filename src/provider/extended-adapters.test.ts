@@ -361,6 +361,56 @@ describe("SportApiAdapter", () => {
     expect(second).toEqual(first);
     expect(second[0]).toMatchObject({ provider: "sportapi", fixture: { id: 51, status: { short: "FT" } }, league: { id: "85" } });
   });
+
+  it("maps PENS penalty score string, away winner, and round name", async () => {
+    const client: ProviderHttpClient = {
+      getJson: async () => { throw new Error("getJsonResponse should be used"); },
+      getJsonResponse: async () => ({
+        status: 200,
+        headers: new Headers(),
+        data: {
+          data: [
+            {
+              id: 7001,
+              league_id: 58,
+              league_name: "FA Cup",
+              kickoff_utc: "2026-12-19T15:00:00Z",
+              status: "PENS",
+              home_id: 1,
+              away_id: 2,
+              home_team: "Home Cup",
+              away_team: "Away Cup",
+              home_score: 2,
+              away_score: 2,
+              penalty_score: "4-5",
+              winner: "away",
+              round: "3rd Round",
+            },
+          ],
+        },
+      }),
+    };
+    const adapter = new SportApiAdapter(client);
+    const rows = await adapter.fetchFixturesByDateRange(
+      { league_id: "fa_cup", source_league_ref: "58", season_ref: "2026" },
+      "2026-12-19",
+      "2026-12-19",
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      provider: "sportapi",
+      fixture: { id: 7001, status: { short: "PEN" } },
+      league: { id: "58", round: "3rd Round" },
+      teams: {
+        home: { id: 1, winner: false },
+        away: { id: 2, winner: true },
+      },
+      score: {
+        fulltime: { home: 2, away: 2 },
+        penalty: { home: 4, away: 5 },
+      },
+    });
+  });
 });
 
 describe("BSD stage and status mapping", () => {

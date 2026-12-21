@@ -2,8 +2,8 @@ import { Provider } from "../domain/enums.js";
 import { SUPPORTED_LEAGUES, buildProviderLeagueRefs, type ProviderLeagueRefs, type SupportedLeagueId } from "../domain/config.js";
 import { ProviderDataError } from "./http.js";
 
-export type ProviderSourceId = "fd" | "bsd" | "5d" | "of" | "sp";
-export type ProviderAdapterId = "football_data" | "bsd" | "fivedollar" | "openfoot" | "sportapi";
+export type ProviderSourceId = "fd" | "bsd" | "5d" | "of" | "sp" | "af";
+export type ProviderAdapterId = "football_data" | "bsd" | "fivedollar" | "openfoot" | "sportapi" | "api_football";
 export type ProviderAuthScheme = "raw" | "token" | "bearer";
 export type ProviderRole = "primary" | "secondary" | "fallback" | "reconcile" | "historical" | "disabled" | "archive_only";
 
@@ -13,6 +13,7 @@ export const PROVIDER_BY_SOURCE_ID: Readonly<Record<ProviderSourceId, Provider>>
   "5d": Provider.FiveDollar,
   of: Provider.OpenFoot,
   sp: Provider.SportApi,
+  af: Provider.ApiFootball,
 };
 
 export function providerForSourceId(sourceId: ProviderSourceId): Provider {
@@ -50,7 +51,7 @@ export interface ProviderSourceLeague {
 
 export interface ProviderSource {
   source_id: ProviderSourceId;
-  provider: typeof Provider.FootballData | typeof Provider.Bsd | typeof Provider.FiveDollar | typeof Provider.OpenFoot | typeof Provider.SportApi;
+  provider: typeof Provider.FootballData | typeof Provider.Bsd | typeof Provider.FiveDollar | typeof Provider.OpenFoot | typeof Provider.SportApi | typeof Provider.ApiFootball;
   adapter: ProviderAdapterId;
   base_url: string;
   base_url_source: "default" | "environment";
@@ -159,8 +160,25 @@ const DEFINITIONS: Record<ProviderSourceId, SourceDefinition> = {
     base_url: "https://sportapi.ai/api", key_envs: ["FOOTBALL_PROVIDER_KEY_SP"],
     url_env: "FOOTBALL_PROVIDER_URL_SP", auth: { header: "X-Api-Key", scheme: "raw" },
     per_minute: 10, daily_test: 100, daily_prod: 400, day_boundary: "utc",
-    // sp 杯赛兜底待 provider refs 确认。
-    default_leagues: [league("sp", "chinese_super_league", "disabled", "disabled", "fallback", "fallback", "reconcile")],
+    default_leagues: [
+      league("sp", "chinese_super_league", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "fa_cup", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "efl_cup", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "copa_del_rey", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "coppa_italia", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "dfb_pokal", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+      league("sp", "coupe_de_france", "disabled", "disabled", "fallback", "fallback", "reconcile"),
+    ],
+  },
+  af: {
+    source_id: "af", provider: Provider.ApiFootball, adapter: "api_football",
+    base_url: "https://v3.football.api-sports.io", key_envs: ["FOOTBALL_PROVIDER_KEY_AF"],
+    url_env: "FOOTBALL_PROVIDER_URL_AF", auth: { header: "x-apisports-key", scheme: "raw" },
+    per_minute: 10, daily_test: 40, daily_prod: 90, day_boundary: "utc",
+    // 仅作为全联赛赛果最终兜底，严禁参与 schedule / kickoff / live / reconcile 常规轮询
+    default_leagues: SUPPORTED_LEAGUES.map((entry) =>
+      league("af", entry.league_id, "disabled", "disabled", "disabled", "fallback", "disabled"),
+    ),
   },
 };
 
@@ -242,9 +260,12 @@ export function loadProviderSources(env: Record<string, string | undefined>): Pr
       throw new ProviderDataError(`DIAG_PROVIDER_POOL_NOT_ALLOWED source_id=${sourceId}`);
     }
     const leagueEnv = sourceId === "5d" ? "FOOTBALL_PROVIDER_LEAGUE_REF_5D"
-      : sourceId === "of" ? "FOOTBALL_PROVIDER_LEAGUE_REF_OF" : undefined;
+      : sourceId === "of" ? "FOOTBALL_PROVIDER_LEAGUE_REF_OF"
+      : sourceId === "sp" ? "FOOTBALL_PROVIDER_LEAGUE_REF_SP"
+      : sourceId === "af" ? "FOOTBALL_PROVIDER_LEAGUE_REF_AF"
+      : undefined;
     const configuredLeagues = configuredRefs(leagueEnv ? env[leagueEnv] : undefined, defaults.default_leagues)
-      .filter((value) => requestedLeagueIds.has(value.league_id));
+      .filter((value) => requestedLeagueIds.has(value.league_id) && value.source_league_ref.trim() !== "");
     const maxPerMinute = sourceId === "fd"
       ? keys.reduce((sum, key) => sum + key.max_per_minute, 0)
       : numberSetting(env, `FOOTBALL_PROVIDER_PERMIN_${sourceId.toUpperCase()}`, defaults.per_minute);

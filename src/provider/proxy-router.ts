@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-export type ProxyTarget = "fd" | "bsd" | "5d" | "of" | "sp" | "wikidata" | "tg";
+export type ProxyTarget = "fd" | "bsd" | "5d" | "of" | "sp" | "af" | "wikidata" | "tg";
 export type ProxyNodeId = "b1" | "b2";
 export type ProxyMode = "direct" | "single" | "active_standby";
 export type ProxyNodeHealthStatus = "healthy" | "degraded" | "unhealthy" | "unknown";
@@ -28,6 +28,7 @@ export const DIRECT_PROVIDER_BASE_URLS: Readonly<Record<ProxyTarget, string>> = 
   "5d": "https://api.5dollarfootballapi.com/v1",
   of: "https://openfootapi.com/v1",
   sp: "https://sportapi.ai/api",
+  af: "https://v3.football.api-sports.io",
   wikidata: "https://query.wikidata.org/sparql",
   tg: TELEGRAM_DIRECT_BASE_URL,
 };
@@ -410,7 +411,7 @@ function collectProviderSecretsFromEnv(env: Record<string, string | undefined>):
 export function redactProxySecrets(text: string, secrets: readonly string[]): string {
   let result = text;
   result = result.replace(/\/bot[^/\s?]+/gi, "/bot[REDACTED]");
-  result = result.replace(/(X-Football-Proxy-Token|X-Auth-Token|X-Api-Key|Authorization)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]");
+  result = result.replace(/(X-Football-Proxy-Token|X-Auth-Token|X-Api-Key|X-Apisports-Key|Authorization)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]");
   result = result.replace(/(Bearer|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]");
   for (const secret of secrets) {
     if (!secret) continue;
@@ -1056,8 +1057,23 @@ export class ProxyRouter {
     }
   }
 
-  private hasTelegramConfig(): boolean {
+  hasTelegramConfig(): boolean {
     return this.config.telegramBotToken !== null && this.config.telegramChatId !== null;
+  }
+
+  async sendTelegramText(text: string, options?: { timeoutMs?: number | undefined }): Promise<boolean> {
+    if (!this.hasTelegramConfig()) return false;
+    try {
+      const redacted = redactProxySecrets(text, this.secrets);
+      return await this.postTelegramText(redacted, options?.timeoutMs);
+    } catch (error) {
+      this.log({
+        event: "proxy_telegram_alert_channel_failed",
+        severity: "error",
+        error: errorSummary(error, this.secrets),
+      });
+      return false;
+    }
   }
 
   private buildTelegramChannels(): Array<{ name: string; url: string; headers: Record<string, string> }> {
@@ -1125,13 +1141,16 @@ export class ProxyRouter {
     return redactProxySecrets(lines.join("\n"), this.secrets);
   }
 
-  private async postTelegramText(text: string): Promise<boolean> {
+  private async postTelegramText(text: string, timeoutMs?: number): Promise<boolean> {
     const chatId = this.config.telegramChatId;
     if (!chatId) return false;
+    const effectiveTimeoutMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(timeoutMs, this.config.heartbeatTimeoutMs)
+      : this.config.heartbeatTimeoutMs;
     const channels = this.buildTelegramChannels();
     for (const channel of channels) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.config.heartbeatTimeoutMs);
+      const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
       if (typeof timer.unref === "function") timer.unref();
       try {
         const response = await this.fetchImpl(channel.url, {

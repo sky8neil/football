@@ -1,16 +1,29 @@
 import { SUPPORTED_LEAGUES, findSupportedLeagueById, type ProviderLeagueRefs } from "../domain/config.js";
 import { MatchStatus, type Provider, type SyncJobType } from "../domain/enums.js";
-import type { MatchProviderMapping } from "../domain/types.js";
+import type { Match, MatchProviderMapping } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import type { MatchAlertNotifier } from "../infrastructure/telegram-alert.js";
 import { ProviderBudgetDeferredError } from "../provider/budget.js";
 import type { ApiFootballFixturesQuery } from "../provider/http.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { mapProviderStatus } from "../provider/status.js";
+import {
+  canActivelyTriggerAf,
+  defaultAfFallbackWatchState,
+  readAfFallbackWatch,
+  runAfPiggybackSweep,
+  writeAfFallbackWatch,
+} from "./af-piggyback-sweep.js";
 import { resolveEffectiveMatchesByIds } from "./match-identity.js";
 import { isInvalidFinalScoreAutoRetryPaused } from "./provider-fixture-sync.js";
 import type { ProviderFixtureBatchItem } from "./provider-sync-job.js";
-import { ensureCrossSourceMatchMapping } from "./provider-cross-source.js";
+import {
+  ensureCrossSourceMatchMapping,
+  findFixtureForMatch,
+  type MatchFixtureObserverRepo,
+} from "./provider-cross-source.js";
+import { isWithinApiFootballFreeWindow } from "../provider/api-football-adapter.js";
 import type { ProviderSourceId } from "../provider/sources.js";
 
 /**
@@ -28,6 +41,12 @@ export interface ProviderWindowFixtureClient {
   getFixtures(query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
   orderLeagues?(leagueIds: readonly string[], jobType: SyncJobType, now: Date): Promise<string[]>;
   getFixturesFromSource?(sourceId: ProviderSourceId, query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+  getFixturesByDateFromSource?(
+    sourceId: ProviderSourceId,
+    date: string,
+    serverNow: Date,
+    jobType?: SyncJobType,
+  ): Promise<readonly ApiFootballFixture[]>;
   getResultComparisonSources?(leagueId: string): readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[];
   recordComparisonSkipped?(sourceId: ProviderSourceId, leagueId: string, error: unknown): void;
 }
@@ -106,7 +125,7 @@ export async function fixturesToItems(
       }
       continue;
     }
-    if (provider !== "5dollar" && provider !== "openfoot" && provider !== "sportapi") continue;
+    if (provider !== "5dollar" && provider !== "openfoot" && provider !== "sportapi" && provider !== "api_football") continue;
     const normalized = normalizeFixture(fixture, providerLeagueRefs, serverNow, seasonId);
     if (normalized.entityFailed) continue;
     const crossMatch = await ensureCrossSourceMatchMapping(repo, normalized.fixture, serverNow, ids, providerLeagueRefs, seasonId);
@@ -118,6 +137,7 @@ export async function fixturesToItems(
 export interface ActiveWindowLoadOptions {
   includeOverdueDailyFallback?: boolean;
   overdueStatus?: { allOverdueLeaguesSucceeded: boolean };
+  telegramAlert?: MatchAlertNotifier | undefined;
 }
 
 export async function loadActiveWindowFixtures(
@@ -232,35 +252,113 @@ export async function* loadPostFinishBatches(
   const orderedIds = client.orderLeagues
     ? await client.orderLeagues(SUPPORTED_LEAGUES.map((league) => league.league_id), "post_finish_verify", serverNow)
     : SUPPORTED_LEAGUES.map((league) => league.league_id);
+  const afActiveTriggerIds = new Set<string>();
+  const afSweptMatchIds = new Set<string>();
+  const afDayCache = new Map<string, readonly ApiFootballFixture[]>();
+  const fetchAfByDate = async (date: string): Promise<readonly ApiFootballFixture[]> => {
+    const cached = afDayCache.get(date);
+    if (cached !== undefined) return cached;
+    if (client.getFixturesByDateFromSource) {
+      const rows = await client.getFixturesByDateFromSource("af", date, serverNow);
+      afDayCache.set(date, rows);
+      return rows;
+    }
+    return [];
+  };
+
   for (const leagueId of orderedIds) {
     const league = findSupportedLeagueById(leagueId);
     if (!league) continue;
-    const sources = client.getResultComparisonSources(leagueId);
-    let secondarySucceeded = false;
-    for (const source of [...sources.filter((entry) => entry.role === "secondary"), ...sources.filter((entry) => entry.role === "fallback")]) {
-      if (source.role === "fallback" && secondarySucceeded) break;
-      const rawMatches = (await repo.matches.findActiveWindow({
+    const rawSources: readonly { sourceId: ProviderSourceId; role: "secondary" | "fallback" }[] =
+      client.getResultComparisonSources(leagueId);
+    const orderedSources = [
+      ...rawSources.filter((entry) => entry.role === "secondary"),
+      ...rawSources.filter((entry) => entry.role === "fallback" && entry.sourceId === "sp"),
+      ...rawSources.filter((entry) => entry.role === "fallback" && entry.sourceId === "af"),
+      ...rawSources.filter((entry) => entry.role === "fallback" && entry.sourceId !== "sp" && entry.sourceId !== "af"),
+    ];
+    const hasAfSource = orderedSources.some((entry) => entry.sourceId === "af");
+    const resolvedMatchIds = new Set<string>();
+    let secondarySucceeded: boolean = false;
+
+    for (const source of orderedSources) {
+      const skipFallbackForResolved: boolean = source.role === "fallback" && secondarySucceeded;
+      // 解除 isInvalidFinalScoreAutoRetryPaused 对备源/兜底源的一刀切封杀，确保主源连错暂停后仍由 sp/af 兜底。
+      const matches: Match[] = (await repo.matches.findActiveWindow({
         jobType: "post_finish_verify",
         now: serverNow,
         limit: WINDOW_CANDIDATE_LIMIT,
         ...(options?.includeOverdueDailyFallback === undefined
           ? {}
           : { includeOverdueDailyFallback: options.includeOverdueDailyFallback }),
-      }))
-        .filter((match) => match.league_id === leagueId && match.superseded_by == null &&
-          !(match.result_version > 0 && new Set(match.compared_providers ?? []).size >= 2));
-      const matches = (await Promise.all(
-        rawMatches.map(async (match) =>
-          (await isInvalidFinalScoreAutoRetryPaused(repo, match.match_id)) ? null : match,
-        ),
-      )).filter((match): match is NonNullable<typeof match> => match !== null);
-      if (matches.length === 0) break;
+      })).filter((match) =>
+        match.league_id === leagueId &&
+        match.superseded_by == null &&
+        !resolvedMatchIds.has(match.match_id) &&
+        !(match.result_version > 0 && new Set(match.compared_providers ?? []).size >= 2) &&
+        // 若已有 secondary 正常返回，已有 result_version > 0 的场次不再额外唤醒 fallback（保护 sp/af 配额）；
+        // 仍无合法赛果（result_version === 0 或未完场）的场次继续允许进入 fallback 兜底。
+        !(skipFallbackForResolved && match.result_version > 0 && match.match_status === MatchStatus.Finished),
+      );
+      if (matches.length === 0) continue;
+
+      if (source.sourceId === "af") {
+        const eligibleForAf: Match[] = [];
+        for (const match of matches) {
+          if (afSweptMatchIds.has(match.match_id)) continue;
+          const kickoffDate = match.kickoff_at.toISOString().slice(0, 10);
+          if (!isWithinApiFootballFreeWindow(kickoffDate, serverNow)) continue;
+          const watch = await readAfFallbackWatch(repo, match.match_id);
+          if (canActivelyTriggerAf(match, watch, serverNow)) {
+            eligibleForAf.push(match);
+            afActiveTriggerIds.add(match.match_id);
+          }
+        }
+        if (eligibleForAf.length === 0) continue;
+
+        if (client.getFixturesByDateFromSource) {
+          const sweepItems: ProviderFixtureBatchItem[] = [];
+          await runAfPiggybackSweep({
+            repo,
+            activeTriggerMatchIds: eligibleForAf.map((match) => match.match_id),
+            fetchByDate: async (date) => {
+              const rows = await fetchAfByDate(date);
+              return rows;
+            },
+            serverNow,
+            providerLeagueRefs,
+            ...(options?.telegramAlert === undefined ? {} : { telegramAlert: options.telegramAlert }),
+          }).then(async (sweep) => {
+            for (const id of sweep.scanned_match_ids) afSweptMatchIds.add(id);
+            const allRows = sweep.dates_fetched.flatMap((date) => afDayCache.get(date) ?? []);
+            const finishedAfRows = allRows.filter(
+              (fixture) => mapProviderStatus(fixture.fixture?.status?.short).kind === MatchStatus.Finished,
+            );
+            const targetIds = new Set(sweep.scanned_match_ids);
+            if (finishedAfRows.length > 0 && targetIds.size > 0) {
+              sweepItems.push(...await fixturesToItems(repo, finishedAfRows, targetIds, serverNow, providerLeagueRefs));
+            }
+          }).catch((error) => {
+            client.recordComparisonSkipped?.("af", leagueId, error);
+          });
+          if (sweepItems.length > 0) {
+            yield sweepItems;
+          }
+          continue;
+        }
+      }
+
       for (const seasonId of new Set(matches.map((match) => match.season_id))) {
         const seasonMatches = matches.filter((match) => match.season_id === seasonId);
         const dates = [...new Set(seasonMatches.flatMap((match) => {
           const date = match.kickoff_at.toISOString().slice(0, 10);
+          if (source.sourceId === "af") {
+            return isWithinApiFootballFreeWindow(date, serverNow) ? [date] : [];
+          }
           return [date, new Date(new Date(`${date}T00:00:00.000Z`).getTime() + DAY_MS).toISOString().slice(0, 10)];
         }))].sort();
+        if (dates.length === 0) continue;
+
         const fixtures: ApiFootballFixture[] = [];
         for (const date of dates) {
           try {
@@ -270,15 +368,82 @@ export async function* loadPostFinishBatches(
               season: seasonId.split("_")[0]!, seasonId,
               jobType: "post_finish_verify", serverNow,
             });
-            if (source.role === "secondary") secondarySucceeded = true;
             // 副源对比只采集已明确终局（finished）的赛果，忽略滞后 LIVE/NS/取消观测。
             fixtures.push(...rows.filter((fixture) => mapProviderStatus(fixture.fixture?.status?.short).kind === MatchStatus.Finished));
+            if (source.role === "secondary") secondarySucceeded = true;
           } catch (error) {
             client.recordComparisonSkipped?.(source.sourceId, leagueId, error);
           }
         }
-        yield await fixturesToItems(repo, fixtures, new Set(seasonMatches.map((match) => match.match_id)), serverNow, providerLeagueRefs, seasonId);
+
+        const expectedProvider = source.sourceId === "sp" ? "sportapi"
+          : source.sourceId === "af" ? "api_football"
+          : source.sourceId === "5d" ? "5dollar"
+          : source.sourceId === "of" ? "openfoot"
+          : source.sourceId === "bsd" ? "bsd"
+          : "football_data";
+        const yieldMatches = new Set(seasonMatches.map((match) => match.match_id));
+        const matchProviderMappings = repo.matchProviderMappings;
+        if (fixtures.length > 0 && matchProviderMappings !== undefined && typeof matchProviderMappings.findByMatchId === "function") {
+          const observerRepo: MatchFixtureObserverRepo = { ...repo, matchProviderMappings };
+          if (source.sourceId === "sp") {
+            for (const match of seasonMatches) {
+              const raw = await findFixtureForMatch({
+                repo: observerRepo,
+                match,
+                fixtures,
+                serverNow,
+                expectedProvider,
+                ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
+              });
+              if (raw === undefined) continue;
+              const rawShort = String(raw.fixture?.status?.short ?? "").toUpperCase();
+              const isAetPen = rawShort === "AET" || rawShort === "PEN";
+              if (!isAetPen) {
+                // 杯赛普通 FT 由 sp 直接命中结算，加入 resolvedMatchIds，0 消耗 af 额度。
+                resolvedMatchIds.add(match.match_id);
+                continue;
+              }
+              if (league.is_cup && hasAfSource) {
+                const watch = await readAfFallbackWatch(repo, match.match_id);
+                if (canActivelyTriggerAf(match, watch, serverNow)) {
+                  // 杯赛近 3 天 AET/PEN 暂不加入 resolvedMatchIds，交由 af 拿真实 90 分钟比分。
+                  await writeAfFallbackWatch(
+                    repo,
+                    match.match_id,
+                    {
+                      ...(watch ?? defaultAfFallbackWatchState(serverNow)),
+                      eligible: true,
+                      sp_aet_pen_pending: true,
+                    },
+                    serverNow,
+                    { reason: "sportapi_extra_time_score_not_regular", raw_status: rawShort },
+                  );
+                  continue;
+                }
+              }
+              resolvedMatchIds.add(match.match_id);
+            }
+          } else {
+            for (const match of seasonMatches) {
+              const raw = await findFixtureForMatch({
+                repo: observerRepo,
+                match,
+                fixtures,
+                serverNow,
+                expectedProvider,
+                ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
+              });
+              if (raw !== undefined) {
+                resolvedMatchIds.add(match.match_id);
+              }
+            }
+          }
+        }
+
+        yield await fixturesToItems(repo, fixtures, yieldMatches, serverNow, providerLeagueRefs, seasonId);
       }
     }
   }
+  void afActiveTriggerIds;
 }

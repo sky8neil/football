@@ -14,6 +14,7 @@ import { ProviderFutureScheduleService } from "../application/provider-sync-serv
 import { ProviderFullScheduleVerifyService } from "../application/provider-full-schedule.js";
 import { ProviderNearMatchService } from "../application/provider-near-match.js";
 import { ProviderLiveMatchService } from "../application/provider-live-match.js";
+import type { AfFallbackPolicyOptions } from "../application/provider-fixture-sync.js";
 import { ProviderPostFinishVerifyService } from "../application/provider-post-finish.js";
 import { ProviderReconcileService } from "../application/provider-reconcile.js";
 import { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
@@ -31,6 +32,7 @@ import { CloudBaseProviderUsageStore } from "../infrastructure/cloudbase-provide
 import { CloudBaseProviderKeyStateStore } from "../infrastructure/cloudbase-provider-key-state.js";
 import { CloudBaseProviderLeagueStateStore } from "../infrastructure/cloudbase-provider-league-state.js";
 import { CloudBaseSchedulerStateStore, type SchedulerStateStore } from "../infrastructure/cloudbase-scheduler-state.js";
+import { CloudBaseTelegramAlertStateStore, TelegramAlertService } from "../infrastructure/telegram-alert.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { ProviderBudget } from "../provider/budget.js";
 import { createProxyRouter, type ProxyRouter } from "../provider/proxy-router.js";
@@ -58,6 +60,7 @@ export interface ApplicationRuntime {
   providerBudget: ProviderBudget;
   providerRegistry: ProviderRegistry;
   proxyRouter?: ProxyRouter;
+  telegramAlert?: TelegramAlertService;
   providerDispatcher: ProviderSyncDispatcher;
   providerReconcile: ProviderReconcileService;
   leagueSeasons: LeagueSeasonMaintenanceService;
@@ -97,10 +100,24 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     });
   }
   const proxyRouter = input.proxyRouter ?? createProxyRouter({ env: input.env, role: "reader", log: logger });
+  const telegramAlert = new TelegramAlertService({
+    sender: proxyRouter,
+    stateStore: new CloudBaseTelegramAlertStateStore(input.db, input.namespace),
+    env: input.env,
+    log: logger,
+  });
   const providerBudget = new ProviderBudget(
     providerSources.sources,
     new CloudBaseProviderUsageStore(input.db, input.namespace),
     logger,
+    {
+      onSourcePaused: (sourceId, until) => {
+        void telegramAlert.notifyProviderQuotaExhausted({
+          sourceId,
+          resetAt: until,
+        });
+      },
+    },
   );
   const providerRegistry = new ProviderRegistry({
     config: providerSources,
@@ -113,6 +130,10 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
   });
   const schedulerState = new CloudBaseSchedulerStateStore(input.db, input.namespace);
   const providerClient = providerRegistry.asClient();
+  const afFallbackPolicy: AfFallbackPolicyOptions = {
+    enabled: providerRegistry.isSourceEnabled("af"),
+    isQuotaExhausted: (now) => providerRegistry.isSourceQuotaBlocked("af", now),
+  };
   const profile = providerSources.sync_profile;
   const providerDispatcher = new ProviderSyncDispatcher({
     [SyncJobType.FutureSchedule]: (now, leagueId) => new ProviderFutureScheduleService(input.repo, providerClient, {}, {
@@ -129,12 +150,12 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     }, providerLeagueRefs).run(now),
     [SyncJobType.PostFinishVerify]: (now) => new ProviderPostFinishVerifyService(input.repo, providerClient, {}, {
       dueIntervalMs: providerJobIntervalMs(SyncJobType.PostFinishVerify, profile),
-    }, providerLeagueRefs, schedulerState).run(now),
+    }, providerLeagueRefs, schedulerState, afFallbackPolicy, telegramAlert).run(now),
   });
   const providerReconcile = new ProviderReconcileService(input.repo, providerClient, providerLeagueRefs);
   const providerStaleRecovery = new ProviderStaleRecoveryService(input.repo, providerClient, {}, {
     dueIntervalMs: providerJobIntervalMs(SyncJobType.StaleRecovery, profile),
-  }, providerLeagueRefs, logger, schedulerState);
+  }, providerLeagueRefs, logger, schedulerState, afFallbackPolicy, telegramAlert);
   const levelFirstEvalAsOf = parseLevelFirstEvalAsOf(input.env, input.env.FOOTBALL_ENVIRONMENT);
   const periodFinalize = new PeriodFinalizeService(input.repo);
   const dailyConsistency = new DailyConsistencyService(
@@ -162,6 +183,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     providerBudget,
     providerRegistry,
     proxyRouter,
+    telegramAlert,
     providerDispatcher,
     providerReconcile,
     leagueSeasons: new LeagueSeasonMaintenanceService(

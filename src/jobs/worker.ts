@@ -259,6 +259,17 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         log({ event: "jobs_worker_tick_timeout", severity: "error", timeout_ms: tickTimeoutMs });
         // 看门狗会立即杀进程；先把日志去重缓冲的 log_suppressed 汇总补发出去。
         dedupLog?.flush();
+        const telegramAlert = handle?.application?.telegramAlert;
+        if (telegramAlert?.isEnabled() === true) {
+          void Promise.resolve()
+            .then(() => telegramAlert.notifyWorkerTickTimeout({ timeoutMs: tickTimeoutMs, serverNow: now() }))
+            .catch(() => undefined)
+            .finally(() => {
+              onFatal(new Error(`jobs tick timed out after ${tickTimeoutMs}ms`));
+              resolve(onTimeout());
+            });
+          return;
+        }
         onFatal(new Error(`jobs tick timed out after ${tickTimeoutMs}ms`));
         resolve(onTimeout());
       }, tickTimeoutMs);
@@ -327,6 +338,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
           skipped_proxy_all_down: numberValue(result.summary?.skipped_proxy_all_down),
           skipped_circuit_open: numberValue(result.summary?.skipped_circuit_open),
         });
+        const telegramAlert = handle?.application?.telegramAlert;
+        if (telegramAlert?.isEnabled() === true) {
+          void telegramAlert.notifyWorkerDegraded({
+            consecutiveDegradedTicks,
+            skippedProxyAllDown: numberValue(result.summary?.skipped_proxy_all_down),
+            skippedCircuitOpen: numberValue(result.summary?.skipped_circuit_open),
+            serverNow: now(),
+          });
+        }
       }
     } else if (tickOutcome === "ok") {
       if (degradedAlertActive) {
@@ -336,6 +356,13 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
           reason: "tick_outcome_ok",
           previous_degraded_ticks: consecutiveDegradedTicks,
         });
+        const telegramAlert = handle?.application?.telegramAlert;
+        if (telegramAlert?.isEnabled() === true) {
+          void telegramAlert.notifyWorkerRecovered({
+            previousDegradedTicks: consecutiveDegradedTicks,
+            serverNow: now(),
+          });
+        }
         degradedAlertActive = false;
       }
       consecutiveDegradedTicks = 0;

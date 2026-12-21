@@ -701,11 +701,29 @@ describe("ProxyRouter modes and state machine", () => {
   });
 
   it("redacts proxy token, bot token, /bot<TOKEN>/ URI, and auth headers", () => {
-    const raw = `GET https://b1.example.com/tg/bot${BOT_TOKEN}/sendMessage X-Football-Proxy-Token: ${PROXY_TOKEN} Authorization: Bearer super-secret-key`;
-    const clean = redactProxySecrets(raw, [PROXY_TOKEN, BOT_TOKEN, "super-secret-key"]);
+    const raw = `GET https://b1.example.com/tg/bot${BOT_TOKEN}/sendMessage X-Football-Proxy-Token: ${PROXY_TOKEN} Authorization: Bearer super-secret-key X-Apisports-Key: af-secret-999`;
+    const clean = redactProxySecrets(raw, [PROXY_TOKEN, BOT_TOKEN, "super-secret-key", "af-secret-999"]);
     expect(clean).not.toContain(BOT_TOKEN);
     expect(clean).not.toContain(PROXY_TOKEN);
     expect(clean).not.toContain("super-secret-key");
+    expect(clean).not.toContain("af-secret-999");
     expect(clean).toContain("/bot[REDACTED]/sendMessage");
+    expect(clean).toContain("X-Apisports-Key=[REDACTED]");
+  });
+
+  it("resolves af base URL via proxy /af route and direct URL when disabled, collecting FOOTBALL_PROVIDER_KEY_AF", () => {
+    const direct = new ProxyRouter({ env: {} });
+    expect(direct.resolveBaseUrl("af")).toBe("https://v3.football.api-sports.io");
+
+    const proxied = createProxyRouter({
+      env: {
+        FOOTBALL_PROXY_B1_URL: B1_URL,
+        FOOTBALL_PROVIDER_PROXY_TOKEN: PROXY_TOKEN,
+        FOOTBALL_PROXY_STATE_FILE: makeTempStateFile(),
+        FOOTBALL_PROVIDER_KEY_AF: "af-live-secret-key",
+      },
+    });
+    expect(proxied.resolveBaseUrl("af")).toBe(`${B1_URL}/af`);
+    expect(redactProxySecrets("err af-live-secret-key", ["af-live-secret-key"])).toBe("err [REDACTED]");
   });
 });

@@ -7,6 +7,7 @@ import type {
   JobLockRepository,
   ResultReviewRepository,
 } from "../infrastructure/repositories.js";
+import { isSpAetPenFallbackAllowed, readAfFallbackWatch } from "./af-piggyback-sweep.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { acquireDueMatchPollLease, runDueMatchPoll } from "./due-match-poll.js";
 import { applyMatchPollSchedule, type MatchPollFreeze } from "./match-poll-apply.js";
@@ -67,6 +68,11 @@ export interface DueMatchPollRunDeps {
     ): Promise<SecondConfirmProviderScore | null>;
     repo: { resultReviews?: Pick<ResultReviewRepository, "insert"> | undefined };
     newReviewId?: () => string;
+  };
+  /** 可选：af 兜底启用与配额状态，用于决定是否放行 sp 的 AET/PEN 补录结果。 */
+  afFallback?: {
+    enabled?: boolean;
+    isQuotaExhausted?: (serverNow: Date) => boolean;
   };
   /** tick 级时间预算（毫秒），默认 45s；超时后剩余比赛顺延到下一 tick。 */
   tickBudgetMs?: number;
@@ -215,7 +221,15 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
       polled += 1;
       let observation: MatchPollObservation | null;
       try {
-        observation = guardExtraTimeObservation(match, await deps.observe(match));
+        const watch = await readAfFallbackWatch(deps.repo, match.match_id);
+        const allowSpAetPenFallback = isSpAetPenFallbackAllowed({
+          match,
+          serverNow: deps.serverNow,
+          watch,
+          afEnabled: deps.afFallback?.enabled,
+          afQuotaExhausted: deps.afFallback?.isQuotaExhausted?.(deps.serverNow),
+        });
+        observation = guardExtraTimeObservation(match, await deps.observe(match), { allowSpAetPenFallback });
         await persistBsdExtraTimePending(deps, match, observation);
       } catch (error) {
         errors.push(error);
@@ -245,9 +259,18 @@ export async function pollDueMatches(deps: DueMatchPollRunDepsCompatible): Promi
           let fallbackObservation: MatchPollObservation | null = null;
           if (deps.observeFallback !== undefined) {
             try {
+              const fallbackWatch = await readAfFallbackWatch(deps.repo, match.match_id);
+              const allowSpAetPenFallback = isSpAetPenFallbackAllowed({
+                match,
+                serverNow: deps.serverNow,
+                watch: fallbackWatch,
+                afEnabled: deps.afFallback?.enabled,
+                afQuotaExhausted: deps.afFallback?.isQuotaExhausted?.(deps.serverNow),
+              });
               fallbackObservation = guardExtraTimeObservation(
                 match,
                 await deps.observeFallback(match),
+                { allowSpAetPenFallback },
               );
               await persistBsdExtraTimePending(deps, match, fallbackObservation);
             } catch (error) {
@@ -453,6 +476,7 @@ async function persistBsdExtraTimePending(
 function guardExtraTimeObservation(
   match: Match,
   observed: MatchPollObservation | null,
+  options: { allowSpAetPenFallback?: boolean } = {},
 ): MatchPollObservation | null {
   if (observed?.provider !== "sportapi" && observed?.provider !== "bsd") return observed;
   const aetPen = [observed.status_code, observed.live_phase].some(
@@ -465,6 +489,15 @@ function guardExtraTimeObservation(
     typeof observed.regular_away_score === "number"
   ) {
     // BSD adapter 已把 120′ 总分换算为 90′ 常规比分，可直接采用。
+    return observed;
+  }
+  if (
+    observed.provider === "sportapi" &&
+    options.allowSpAetPenFallback === true &&
+    typeof observed.regular_home_score === "number" &&
+    typeof observed.regular_away_score === "number"
+  ) {
+    // 超 3 天窗口、af 未启用/配额耗尽、或 af 2 次主动未命中时放行 sp 补录比分供冻结与结算。
     return observed;
   }
   if (typeof match.regular_home_score === "number" && typeof match.regular_away_score === "number") {

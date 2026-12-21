@@ -25,12 +25,49 @@ function fixtureLeagueId(row: Record<string, unknown>): string {
   return typeof value === "number" || typeof value === "string" ? String(value) : "";
 }
 
+function toScoreInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+function parsePenaltyScore(row: Record<string, unknown>): { home: number; away: number } | null {
+  const candidates: Array<[unknown, unknown]> = [
+    [row.home_penalty_score, row.away_penalty_score],
+    [row.penalty_home, row.penalty_away],
+    [row.penalties_home, row.penalties_away],
+    [row.home_penalties, row.away_penalties],
+  ];
+  const nestedPenalty = asRecord(asRecord(row.score)?.penalty);
+  if (nestedPenalty !== null) {
+    candidates.push([nestedPenalty.home, nestedPenalty.away]);
+  }
+  for (const [rawHome, rawAway] of candidates) {
+    const home = toScoreInt(rawHome);
+    const away = toScoreInt(rawAway);
+    if (home !== null && away !== null) return { home, away };
+  }
+  const text = asText(row.penalty_score);
+  if (text !== undefined) {
+    const match = /^\s*(\d+)\s*[-:]\s*(\d+)\s*$/.exec(text);
+    if (match !== null) {
+      return { home: Number(match[1]), away: Number(match[2]) };
+    }
+  }
+  return null;
+}
+
 function mapFixture(value: unknown, league: ProviderAdapterLeague): ApiFootballFixture | null {
   const row = asRecord(value);
   if (row === null || fixtureLeagueId(row) !== league.source_league_ref) return null;
   const kickoff = asText(row.kickoff_utc) ?? "";
   const homeName = asText(row.home_team);
   const awayName = asText(row.away_team);
+  const winnerRaw = typeof row.winner === "string" ? row.winner.trim().toLowerCase() : "";
+  const homeWinner = winnerRaw === "home" ? true : winnerRaw === "away" ? false : undefined;
+  const awayWinner = winnerRaw === "away" ? true : winnerRaw === "home" ? false : undefined;
+  const penalty = parsePenaltyScore(row);
+  const round = asText(row.round) ?? asText(row.round_name) ?? asText(row.stage) ?? "";
   return {
     provider: "sportapi",
     fixture: {
@@ -43,11 +80,19 @@ function mapFixture(value: unknown, league: ProviderAdapterLeague): ApiFootballF
       id: fixtureLeagueId(row),
       ...(asText(row.league_name) ? { name: asText(row.league_name)! } : {}),
       season: asIdentifier(row.season) ?? league.season_ref,
-      round: "",
+      round,
     },
     teams: {
-      home: { id: asIdentifier(row.home_id) ?? "", ...(homeName ? { name: homeName } : {}) },
-      away: { id: asIdentifier(row.away_id) ?? "", ...(awayName ? { name: awayName } : {}) },
+      home: {
+        id: asIdentifier(row.home_id) ?? "",
+        ...(homeName ? { name: homeName } : {}),
+        ...(homeWinner !== undefined ? { winner: homeWinner } : {}),
+      },
+      away: {
+        id: asIdentifier(row.away_id) ?? "",
+        ...(awayName ? { name: awayName } : {}),
+        ...(awayWinner !== undefined ? { winner: awayWinner } : {}),
+      },
     },
     score: {
       fulltime: {
@@ -55,6 +100,7 @@ function mapFixture(value: unknown, league: ProviderAdapterLeague): ApiFootballF
         away: typeof row.away_score === "number" ? row.away_score : null,
       },
       halftime: { home: null, away: null },
+      ...(penalty !== null ? { penalty } : {}),
     },
   };
 }

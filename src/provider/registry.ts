@@ -3,6 +3,7 @@ import type { ApiFootballFixturesQuery, ApiFootballSeasonFixturesQuery, ApiFootb
 import { ApiFootballClient, ProviderDataError, ProviderHttpError, ProviderQuotaExceededError } from "./http.js";
 import type { ApiFootballFixture, ApiFootballTeam } from "./types.js";
 import type { ProviderAdapter, ProviderAdapterLeague, ProviderHttpClient, ProviderHttpRequestOptions, ProviderHttpResponse } from "./adapter.js";
+import { ApiFootballFallbackAdapter, nextUtcMidnight } from "./api-football-adapter.js";
 import { BsdAdapter } from "./bsd-adapter.js";
 import { FiveDollarAdapter } from "./fivedollar-adapter.js";
 import { FootballDataAdapter } from "./football-data-adapter.js";
@@ -31,6 +32,12 @@ export interface ProviderRegistryClient {
   getSeasonFixtures(query: ApiFootballSeasonFixturesQuery): Promise<readonly ApiFootballFixture[]>;
   getTeams(query: ApiFootballTeamQuery): Promise<readonly ApiFootballTeam[]>;
   getFixturesFromSource(sourceId: ProviderSourceId, query: ApiFootballFixturesQuery): Promise<readonly ApiFootballFixture[]>;
+  getFixturesByDateFromSource?(
+    sourceId: ProviderSourceId,
+    date: string,
+    serverNow: Date,
+    jobType?: ProviderBudgetJob,
+  ): Promise<readonly ApiFootballFixture[]>;
   getFixtureBySourceId?(
     sourceId: ProviderSourceId,
     externalId: string,
@@ -242,6 +249,7 @@ function adapterForSource(
     case "fivedollar": return new FiveDollarAdapter(http, providerLeagueRefs);
     case "openfoot": return new OpenFootAdapter(http, onOpenFootQuota);
     case "sportapi": return new SportApiAdapter(http);
+    case "api_football": return new ApiFootballFallbackAdapter(http, { ...(log ? { log } : {}) });
   }
 }
 
@@ -378,6 +386,14 @@ export class ProviderRegistry {
   forLeague(leagueId: string): ProviderAdapter | null {
     const entry = this.primaryEntry(leagueId, "schedule") ?? this.primaryEntry(leagueId, "live");
     return entry?.adapter ?? null;
+  }
+
+  isSourceEnabled(sourceId: ProviderSourceId): boolean {
+    return this.sources.has(sourceId);
+  }
+
+  isSourceQuotaBlocked(sourceId: ProviderSourceId, now: Date): boolean {
+    return this.budget?.isSourceBlocked(sourceId, now) ?? false;
   }
 
   lastRequest(sourceId: ProviderSourceId): ProviderLastRequest | null {
@@ -634,13 +650,26 @@ export class ProviderRegistry {
         if (!league || !this.source(sourceId)) return [];
         return this.fetchQuery(query, sourceId);
       },
+      getFixturesByDateFromSource: async (sourceId, date, serverNow, jobType = SyncJobType.PostFinishVerify) => {
+        const adapter = this.adapters.get(sourceId);
+        if (!(adapter instanceof ApiFootballFallbackAdapter)) return [];
+        const callOptions = {
+          jobType,
+          serverNow,
+          beforeRequest: async () => {
+            await this.prepareRequest(sourceId, jobType, serverNow, []);
+          },
+        };
+        return this.withRequest(sourceId, jobType, serverNow, () => adapter.fetchByDate(date, callOptions));
+      },
       getFixtureBySourceId: (sourceId, externalId, leagueId, seasonId, serverNow, options) =>
         this.getFixtureBySourceId(sourceId, externalId, leagueId, seasonId, serverNow, options),
       getResultComparisonSources: (leagueId) => (this.sourceLeagues.get(leagueId) ?? []).flatMap((entry) =>
         entry.roles.result === "secondary" || entry.roles.result === "fallback"
           ? [{ sourceId: entry.source.source_id, role: entry.roles.result }] : [])
         .sort((left, right) => Number(left.role === "fallback") - Number(right.role === "fallback") ||
-          Number(right.sourceId === "5d") - Number(left.sourceId === "5d")),
+          Number(right.sourceId === "5d") - Number(left.sourceId === "5d") ||
+          Number(right.sourceId === "sp") - Number(left.sourceId === "sp")),
       getPrimaryResultSource: (leagueId) => this.primaryEntry(leagueId, "result")?.source.source_id ?? null,
       recordComparisonSkipped: (sourceId, leagueId, error) => this.log?.({
         event: "provider_comparison_skipped", diag_code: "DIAG_PROVIDER_FALLBACK_ACTIVE",
@@ -1294,27 +1323,44 @@ export class ProviderRegistry {
       ? parseNumber(metadata.requests_available_minute)
       : sourceId === "bsd"
         ? parseParameter(metadata.rate_limit, "r")
-        : parseNumber(metadata.rate_limit_remaining);
+        : sourceId === "af"
+          ? parseNumber(metadata.rate_limit_requests_remaining ?? null)
+          : parseNumber(metadata.rate_limit_remaining);
     if (remaining === null) return;
     const resetAt = sourceId === "fd"
       ? secondsFromNow(metadata.request_counter_reset, now)
       : sourceId === "bsd"
         ? secondsFromNow(parseParameter(metadata.rate_limit, "t")?.toString() ?? null, now)
-        : sourceId === "5d" || sourceId === "of" || sourceId === "sp"
-          ? parseReset(metadata.rate_limit_reset, now)
-          : null;
-    this.budget?.observeRemoteQuota(sourceId, remaining, resetAt, now, sourceId === "fd" ? keyId : undefined);
+        : sourceId === "af"
+          ? nextUtcMidnight(now)
+          : sourceId === "5d" || sourceId === "of" || sourceId === "sp"
+            ? parseReset(metadata.rate_limit_reset, now)
+            : null;
+    this.budget?.observeRemoteQuota(
+      sourceId,
+      remaining,
+      resetAt,
+      now,
+      sourceId === "fd" || sourceId === "af" ? keyId : undefined,
+    );
   }
 
   private requestInfo(sourceId: ProviderSourceId, status: number, durationMs: number, now: Date, providerCode?: string | null): ProviderLastRequest {
     const metadata = this.lastResponseMetadata.get(sourceId);
     const remaining = metadata === undefined ? null : sourceId === "fd"
       ? parseNumber(metadata.requests_available_minute)
-      : sourceId === "bsd" ? parseParameter(metadata.rate_limit, "r") : parseNumber(metadata.rate_limit_remaining);
+      : sourceId === "bsd"
+        ? parseParameter(metadata.rate_limit, "r")
+        : sourceId === "af"
+          ? parseNumber(metadata.rate_limit_requests_remaining ?? null)
+          : parseNumber(metadata.rate_limit_remaining);
     const resetAt = metadata === undefined ? null : sourceId === "fd"
       ? secondsFromNow(metadata.request_counter_reset, now)
-      : sourceId === "bsd" ? secondsFromNow(parseParameter(metadata.rate_limit, "t")?.toString() ?? null, now)
-      : parseReset(metadata.rate_limit_reset, now);
+      : sourceId === "bsd"
+        ? secondsFromNow(parseParameter(metadata.rate_limit, "t")?.toString() ?? null, now)
+        : sourceId === "af"
+          ? nextUtcMidnight(now)
+          : parseReset(metadata.rate_limit_reset, now);
     return { status, duration_ms: durationMs, at: now.toISOString(), ...(providerCode ? { provider_code: providerCode } : {}), ...(remaining === null ? {} : { quota_remaining: remaining }), ...(resetAt === null ? {} : { quota_reset_at: resetAt.toISOString() }) };
   }
 }
@@ -1381,6 +1427,7 @@ function quotaResetAt(sourceId: ProviderSourceId, now: Date, error: ProviderQuot
     midnight.setUTCHours(24, 0, 0, 0);
     return midnight;
   }
+  if (sourceId === "af") return error.resetAt ?? nextUtcMidnight(now);
   if (sourceId === "of") return monthStartAfter(now);
   return nextMinute(now);
 }

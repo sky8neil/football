@@ -213,11 +213,11 @@ function candidateRecheckSources(
 ): ProviderSourceId[] {
   const ids: ProviderSourceId[] = [];
   const frozen = sourceIdForProvider(match.result_provider_used ?? match.result_provider ?? null);
-  if (frozen !== null) ids.push(frozen);
+  if (frozen !== null && frozen !== "af") ids.push(frozen);
   const primary = deps.client.getPrimaryResultSource(leagueId);
-  if (primary !== null) ids.push(primary);
+  if (primary !== null && primary !== "af") ids.push(primary);
   for (const entry of deps.client.getResultComparisonSources?.(leagueId) ?? []) {
-    if ((entry.role === "secondary" || entry.role === "fallback") && entry.sourceId !== "fd") {
+    if ((entry.role === "secondary" || entry.role === "fallback") && entry.sourceId !== "fd" && entry.sourceId !== "af") {
       ids.push(entry.sourceId);
     }
   }

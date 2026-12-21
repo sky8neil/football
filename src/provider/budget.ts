@@ -187,6 +187,10 @@ export function usageBucketId(bucket: ProviderUsageBucket): string {
   return `provider_usage_${bucket.source_id}_${bucket.bucket_type}${keyPart}${leaguePart}${poolPart}_${bucket.bucket_key.replace(/[^0-9]/g, "")}`;
 }
 
+export interface ProviderBudgetOptions {
+  onSourcePaused?: (sourceId: ProviderSourceId, until: Date, providerCode: string | null, keyId?: string) => void;
+}
+
 export class ProviderBudget {
   private readonly sources = new Map<ProviderSourceId, ProviderSource>();
   private readonly blockedUntil = new Map<string, number>();
@@ -196,6 +200,7 @@ export class ProviderBudget {
     sources: readonly ProviderSource[],
     private readonly store: ProviderUsageStore,
     private readonly log?: (entry: Record<string, unknown>) => void,
+    private readonly options?: ProviderBudgetOptions,
   ) {
     for (const source of sources) this.sources.set(source.source_id, source);
   }
@@ -330,6 +335,29 @@ export class ProviderBudget {
     const stateKey = providerStateKey(sourceId, keyId);
     this.blockedUntil.set(stateKey, until.getTime());
     this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", severity: "error", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: until.toISOString() });
+    try {
+      this.options?.onSourcePaused?.(sourceId, until, providerCode, keyId);
+    } catch (error) {
+      this.log?.({
+        event: "provider_source_paused_callback_error",
+        level: "warn",
+        source_id: sourceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** 检查指定源在当前时刻是否因冷却（429/pauseSource）或远端剩余额度归零而不可用。 */
+  isSourceBlocked(sourceId: ProviderSourceId, now: Date, keyId?: string): boolean {
+    const nowMs = now.getTime();
+    const stateKey = providerStateKey(sourceId, keyId);
+    const blocked = this.blockedUntil.get(stateKey);
+    if (blocked !== undefined && nowMs < blocked) return true;
+    const observation = this.observedRemaining.get(stateKey);
+    if (observation !== undefined && nowMs < observation.reset_at && observation.count <= 0) {
+      return true;
+    }
+    return false;
   }
 
   async usageSnapshot(now: Date): Promise<Partial<Record<ProviderSourceId, { used: number; cap: number; warning: boolean; minute_used: number; hour_used: number; month_used: number; remote_remaining: number | null; remote_reset_at: string | null }>>> {
