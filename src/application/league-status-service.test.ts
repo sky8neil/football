@@ -96,4 +96,20 @@ describe("LeagueStatusService", () => {
     expect(b[0]?.phase).toBe("completed");
     expect(findByLeagueSeasonSpy.mock.calls.length).toBe(firstCalls * 2);
   });
+
+  it("defaults cache TTL to 120_000ms so 60s polling hits cache", async () => {
+    const { DEFAULT_LEAGUE_STATUS_CACHE_TTL_MS } = await import("./league-status-service.js");
+    expect(DEFAULT_LEAGUE_STATUS_CACHE_TTL_MS).toBe(120_000);
+
+    const repo = new InMemoryRepository();
+    const matchesPort = repo.matches;
+    const findByLeagueSeasonSpy = vi.spyOn(matchesPort, "findByLeagueSeason");
+    vi.spyOn(repo, "matches", "get").mockReturnValue(matchesPort);
+    const service = new LeagueStatusService(repo);
+    const t0 = new Date("2026-12-21T00:00:00.000Z");
+    await service.list(t0);
+    const callsAfterFirst = findByLeagueSeasonSpy.mock.calls.length;
+    await service.list(new Date(t0.getTime() + 60_000));
+    expect(findByLeagueSeasonSpy.mock.calls.length).toBe(callsAfterFirst);
+  });
 });

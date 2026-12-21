@@ -11,8 +11,9 @@ import { SCHEMA_VERSION } from "../domain/enums.js";
 import { evaluateLeaguePhase } from "../domain/league-season-summary.js";
 import type { LeagueSeason, Match } from "../domain/types.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
+import { getProcessLogger } from "../infrastructure/logger.js";
 
-export const DEFAULT_LEAGUE_STATUS_CACHE_TTL_MS = 15_000;
+export const DEFAULT_LEAGUE_STATUS_CACHE_TTL_MS = 120_000;
 const RECENT_SEASONS_LIMIT = 3;
 
 export interface LeagueStatusItem {
@@ -112,13 +113,25 @@ export class LeagueStatusService {
   }
 
   async list(serverNow: Date): Promise<LeagueStatusItem[]> {
+    const startedAt = Date.now();
     const serverNowMs = serverNow.getTime();
+    const logDebug = (cacheHit: boolean): void => {
+      const logger = getProcessLogger();
+      if (logger.isDebugEnabled()) {
+        logger.debug({
+          event: "league_status_list_debug",
+          cache_hit: cacheHit,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+        });
+      }
+    };
     if (this.cacheTtlMs > 0 && Number.isFinite(serverNowMs)) {
       if (
         this.cached !== null &&
         serverNowMs >= this.cached.serverNowMs &&
         serverNowMs - this.cached.serverNowMs < this.cacheTtlMs
       ) {
+        logDebug(true);
         return cloneStatusItems(this.cached.items);
       }
       if (
@@ -126,7 +139,9 @@ export class LeagueStatusService {
         serverNowMs >= this.inFlight.serverNowMs &&
         serverNowMs - this.inFlight.serverNowMs < this.cacheTtlMs
       ) {
-        return cloneStatusItems(await this.inFlight.promise);
+        const items = cloneStatusItems(await this.inFlight.promise);
+        logDebug(true);
+        return items;
       }
       const promise = Promise.all(
         LEVEL_ELIGIBLE_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)),
@@ -135,6 +150,7 @@ export class LeagueStatusService {
       try {
         const items = await promise;
         this.cached = { serverNowMs, items: cloneStatusItems(items) };
+        logDebug(false);
         return cloneStatusItems(items);
       } finally {
         if (this.inFlight?.promise === promise) {
@@ -142,6 +158,8 @@ export class LeagueStatusService {
         }
       }
     }
-    return Promise.all(LEVEL_ELIGIBLE_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)));
+    const items = await Promise.all(LEVEL_ELIGIBLE_LEAGUES.map((league) => loadLeagueStatus(this.repo, league, serverNow)));
+    logDebug(false);
+    return items;
   }
 }

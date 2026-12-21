@@ -30,6 +30,12 @@ import {
   initProcessLogging,
   parseLogConfig,
 } from "../infrastructure/logger.js";
+import {
+  PROVIDER_SHORT_CIRCUIT_OPEN,
+  PROXY_ALL_DOWN,
+  getOperationalErrorCode,
+  isProxyOrCircuitError,
+} from "../provider/operational-errors.js";
 
 export interface JobsTickHandle {
   application: ApplicationRuntime;
@@ -188,6 +194,23 @@ export interface JobsTickExecutionOptions {
   settlementCheck?: SettlementCheckPolicy;
 }
 
+function aggregateSkipped(
+  skipped: unknown,
+): { count: number; by_reason: Record<string, number> } {
+  const rows = Array.isArray(skipped) ? skipped : [];
+  const byReason: Record<string, number> = {};
+  for (const row of rows) {
+    const reason =
+      typeof row === "object" && row !== null && typeof (row as { reason?: unknown }).reason === "string"
+        ? (row as { reason: string }).reason
+        : "unknown";
+    byReason[reason] = (byReason[reason] ?? 0) + 1;
+  }
+  return { count: rows.length, by_reason: byReason };
+}
+
+const DB_OPS_COLLECTION_DETAIL_THRESHOLD = 50;
+
 export async function executeJobsTick(
   handle: JobsTickHandle,
   options: JobsTickExecutionOptions,
@@ -235,31 +258,75 @@ export async function executeJobsTick(
   const secondConfirmErrors = dueMatchPoll?.second_confirm.errors ?? [];
   const dueMatchErrorCount =
     duePollErrors.length + recheckErrors.length + secondConfirmErrors.length;
+  const allErrors = [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors];
+  const registrySkipped = handle.application.providerRegistry.getTickSkippedCounters?.() ?? {
+    skipped_budget: 0,
+    skipped_circuit_open: 0,
+    skipped_proxy_all_down: 0,
+  };
+  let errorProxyAllDown = 0;
+  let errorCircuitOpen = 0;
+  for (const err of allErrors) {
+    const code = getOperationalErrorCode(err);
+    if (code === PROXY_ALL_DOWN) errorProxyAllDown += 1;
+    else if (code === PROVIDER_SHORT_CIRCUIT_OPEN) errorCircuitOpen += 1;
+  }
+  const skippedProxyAllDown = Math.max(registrySkipped.skipped_proxy_all_down, errorProxyAllDown);
+  const skippedCircuitOpen = Math.max(registrySkipped.skipped_circuit_open, errorCircuitOpen);
+  const degradedByCircuit = skippedProxyAllDown > 0 || skippedCircuitOpen > 0;
+  const nonCircuitErrors = allErrors.filter((err) => !isProxyOrCircuitError(err));
+
   const timerSummary = buildTimerSummary({
     taskTypes: TIMER_TASK_TYPES,
     provider: providerScheduleSummary(scheduled.providerData),
     settlements: scheduled.settlements,
     dbOps,
     durationMs: Date.now() - startedAt,
-    errors: [...scheduled.errors, ...duePollErrors, ...recheckErrors, ...secondConfirmErrors],
+    errors: allErrors,
   });
+
+  const debugEnabled = getProcessLogger().isDebugEnabled();
+  const totalDbOps = dbOps.read + dbOps.write;
   const summary: Record<string, unknown> = {
     ...timerSummary,
     mode,
-    wired_periodic_tasks: WIRED_PERIODIC_TASKS,
-    unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
-    settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
-    fifteen_items_complete: true,
   };
-  if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
+  if (debugEnabled) {
+    summary.wired_periodic_tasks = WIRED_PERIODIC_TASKS;
+    summary.unwired_periodic_tasks = UNWIRED_PERIODIC_TASKS;
+    summary.settlement_orchestration_tasks = SETTLEMENT_ORCHESTRATION_TASKS;
+    summary.fifteen_items_complete = true;
+  } else {
+    delete summary.task_types;
+    summary.skipped = aggregateSkipped(timerSummary.skipped);
+    if (totalDbOps < DB_OPS_COLLECTION_DETAIL_THRESHOLD) {
+      delete summary.db_ops_by_collection;
+    }
+  }
+  if (skippedCircuitOpen > 0) {
+    summary.skipped_circuit_open = skippedCircuitOpen;
+  }
+  if (skippedProxyAllDown > 0) {
+    summary.skipped_proxy_all_down = skippedProxyAllDown;
+  }
+  if (registrySkipped.skipped_budget > 0) {
+    summary.skipped_budget = registrySkipped.skipped_budget;
+  }
+
+  const hasSettlementFailure = settlementFailed(scheduled.settlements);
+  const providerFailedList = Array.isArray(timerSummary.failed) ? timerSummary.failed : [];
+  if (degradedByCircuit && !hasSettlementFailure && nonCircuitErrors.length === 0 && providerFailedList.length === 0) {
+    summary.outcome = "degraded";
+  } else if (dueMatchErrorCount > 0 && summary.outcome === "ok") {
     summary.outcome = "failed";
   }
-  if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0) {
+  if (options.quietWhenIdle !== true || scheduled.didWork || dueMatchErrorCount > 0 || degradedByCircuit) {
     log({ event: "timer_summary", ...summary });
   }
   if (dueMatchErrorCount > 0) {
     log({
       event: "jobs_tick_due_match_errors",
+      severity: "error",
       due_match_poll_errors: duePollErrors.map(errorDetail),
       due_match_recheck_errors: recheckErrors.map(errorDetail),
       due_match_second_confirm_errors: secondConfirmErrors.map(errorDetail),
@@ -297,11 +364,13 @@ export async function executeJobsTick(
       });
     }
   }
-  const failed = scheduled.errors.length > 0
-    || settlementFailed(scheduled.settlements)
+  const failed = summary.outcome !== "degraded" && (
+    scheduled.errors.length > 0
+    || hasSettlementFailure
     || timerSummary.outcome === "failed"
     || timerSummary.outcome === "partial"
-    || dueMatchErrorCount > 0;
+    || dueMatchErrorCount > 0
+  );
   const worker: JobsTickWorkerMetadata = {
     didWork: scheduled.didWork,
     settlementChecked: scheduled.settlementCheck.checked,
@@ -333,7 +402,9 @@ export async function runJobsTick(options: JobsTickOptions = {}): Promise<JobsTi
   const logConfig = parseLogConfig(env, "football-jobs");
   const dedupLog =
     options.log === undefined && logConfig.level !== "debug"
-      ? createDedupLog(stdoutLog)
+      ? createDedupLog(stdoutLog, {
+        shouldDrop: (entry) => entry.level === "debug" && !getProcessLogger().isDebugEnabled(),
+      })
       : undefined;
   const log = options.log ?? dedupLog ?? stdoutLog;
   const dryRun = hasFlag(argv, "--dry-run");

@@ -440,6 +440,41 @@ describe("Console bridging via initProcessLogging", () => {
     expect(entry.row_count).toBe(1);
     expect(typeof entry.duration_ms).toBe("number");
   });
+
+  it("routes console.log JSON by level first, then severity, and falls back invalid levels to info", async () => {
+    const dir = makeTempDir();
+    const { getInvalidConsoleLevelCount } = await import("./logger.js");
+    const beforeInvalid = getInvalidConsoleLevelCount();
+    const logger = initProcessLogging({
+      defaultService: "football-worker",
+      env: { FOOTBALL_LOG_LEVEL: "debug", FOOTBALL_LOG_DIR: dir },
+      now: () => new Date("2026-12-21T00:00:00.000Z"),
+    });
+
+    try {
+      console.log(JSON.stringify({ event: "settlement_health_alert", severity: "error" }));
+      console.log(JSON.stringify({ event: "quota_warn", severity: "warning" }));
+      console.log(JSON.stringify({ event: "level_wins", level: "warn", severity: "error" }));
+      console.log(JSON.stringify({ event: "debug_event", level: "debug" }));
+      console.log(JSON.stringify({ event: "bad_level", level: "critical" }));
+    } finally {
+      await logger.close();
+    }
+
+    const lines = readFileSync(join(dir, "football-worker.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(lines.map((l) => [l.event, l.level])).toEqual([
+      ["settlement_health_alert", "error"],
+      ["quota_warn", "warn"],
+      ["level_wins", "warn"],
+      ["debug_event", "debug"],
+      ["bad_level", "info"],
+    ]);
+    expect(getInvalidConsoleLevelCount()).toBe(beforeInvalid + 1);
+  });
 });
 
 describe("Worker and Tick debug mode disables log deduplication", () => {

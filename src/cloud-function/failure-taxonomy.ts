@@ -24,6 +24,11 @@ import {
   ProviderQuotaExceededError,
 } from "../provider/http.js";
 import {
+  PROVIDER_BUDGET_DENIED,
+  PROVIDER_SHORT_CIRCUIT_OPEN,
+  PROXY_ALL_DOWN,
+} from "../provider/operational-errors.js";
+import {
   CloudBaseDocumentNotFoundError,
   CloudBaseDuplicateKeyError,
 } from "../infrastructure/cloudbase-db.js";
@@ -167,6 +172,15 @@ function classifyByCode(code: string): FailureClassification | null {
 
   if (TRANSIENT_ERRNO.has(upper)) {
     return result("transient", upper);
+  }
+  if (upper === PROXY_ALL_DOWN) {
+    return { category: "transient", retryable: false, code: PROXY_ALL_DOWN };
+  }
+  if (upper === PROVIDER_SHORT_CIRCUIT_OPEN) {
+    return result("transient", PROVIDER_SHORT_CIRCUIT_OPEN);
+  }
+  if (upper === PROVIDER_BUDGET_DENIED) {
+    return { category: "quota_auth", retryable: false, code: PROVIDER_BUDGET_DENIED };
   }
   if (upper === "PROVIDER_QUOTA_EXCEEDED") {
     return result("quota_auth", "PROVIDER_QUOTA_EXCEEDED");

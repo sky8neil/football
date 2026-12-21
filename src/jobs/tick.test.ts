@@ -149,11 +149,20 @@ describe("runJobsTick", () => {
     expect(summaries).toHaveLength(1);
     expect(summaries[0]).toEqual(expect.objectContaining({
       outcome: "ok",
-      fifteen_items_complete: true,
     }));
-    expect(summaries[0]?.skipped).toEqual(expect.arrayContaining([
-      { task: SyncJobType.LiveMatch, reason: "no_provider_sources" },
-    ]));
+    // info 级别 timer_summary 精简：不重复输出静态任务元数据与低频 db_ops_by_collection，skipped 聚合为 { count, by_reason }
+    expect(summaries[0]?.wired_periodic_tasks).toBeUndefined();
+    expect(summaries[0]?.unwired_periodic_tasks).toBeUndefined();
+    expect(summaries[0]?.task_types).toBeUndefined();
+    expect(summaries[0]?.fifteen_items_complete).toBeUndefined();
+    expect(summaries[0]?.db_ops_by_collection).toBeUndefined();
+    expect(summaries[0]?.skipped).toEqual(expect.objectContaining({
+      count: expect.any(Number),
+      by_reason: expect.objectContaining({
+        no_provider_sources: expect.any(Number),
+        no_due_season: 1,
+      }),
+    }));
     expect(summaries[0]?.ran).toEqual(expect.arrayContaining([
       SyncJobType.PeriodFinalize,
       SyncJobType.DailyConsistency,
@@ -162,12 +171,6 @@ describe("runJobsTick", () => {
       SyncJobType.BoardSnapshotStrength,
       SyncJobType.BoardSnapshotSeason,
     ]));
-    expect(summaries[0]?.skipped).toEqual(expect.arrayContaining([
-      { task: SyncJobType.LiveMatch, reason: "no_provider_sources" },
-      { task: SyncJobType.BoardSnapshotSeasonFinal, reason: "no_due_season" },
-    ]));
-    expect(summaries[0]?.wired_periodic_tasks).toEqual(WIRED_PERIODIC_TASKS);
-    expect(summaries[0]?.unwired_periodic_tasks).toEqual(UNWIRED_PERIODIC_TASKS);
   });
 
   it("still attempts settlement when provider jobs fail and exits non-zero", async () => {
@@ -329,9 +332,12 @@ describe("runJobsTick", () => {
         last_error_code: "ECONNRESET",
       },
     ]);
-    expect(summary?.skipped).toEqual(expect.arrayContaining([
-      { task: SyncJobType.NearMatch, reason: "lock_held" },
-    ]));
+    expect(summary?.skipped).toEqual(expect.objectContaining({
+      count: expect.any(Number),
+      by_reason: expect.objectContaining({
+        lock_held: 1,
+      }),
+    }));
     expect(summary?.failed).toEqual([]);
   });
 
@@ -585,6 +591,7 @@ describe("runJobsTick", () => {
       });
       expect(log).toHaveBeenCalledWith({
         event: "jobs_tick_due_match_errors",
+        severity: "error",
         due_match_poll_errors: [],
         due_match_recheck_errors: ["recheck failed"],
         due_match_second_confirm_errors: [],
@@ -640,6 +647,7 @@ describe("runJobsTick", () => {
       });
       expect(log).toHaveBeenCalledWith({
         event: "jobs_tick_due_match_errors",
+        severity: "error",
         due_match_poll_errors: [],
         due_match_recheck_errors: [],
         due_match_second_confirm_errors: ["secondary failed"],
@@ -695,6 +703,7 @@ describe("runJobsTick", () => {
       });
       expect(log).toHaveBeenCalledWith({
         event: "jobs_tick_due_match_errors",
+        severity: "error",
         due_match_poll_errors: ["poll failed"],
         due_match_recheck_errors: [],
         due_match_second_confirm_errors: [],
@@ -706,6 +715,184 @@ describe("runJobsTick", () => {
       vi.doUnmock("../runtime/scheduled-jobs.js");
       vi.resetModules();
     }
+  });
+
+  it("marks timer_summary.outcome as degraded when proxy/circuit short-circuit occurs and emits db_ops_by_collection at >=50 ops", async () => {
+    const handle = handleStub({
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+        getTickSkippedCounters: vi.fn(() => ({
+          skipped_budget: 2,
+          skipped_circuit_open: 1,
+          skipped_proxy_all_down: 3,
+        })),
+      },
+    });
+    handle.counter.end = vi.fn(() => ({
+      read: 40,
+      write: 15,
+      by_collection: [{ collection: "ft_matches", read: 40, write: 15 }],
+    }));
+
+    const log = vi.fn();
+    const result = await executeJobsTick(handle, {
+      mode: "realtime",
+      serverNow: new Date("2026-08-09T00:00:00.000Z"),
+      log,
+      quietWhenIdle: true,
+    });
+    expect(result.exitCode).toBe(0);
+    const summary = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "timer_summary");
+    expect(summary).toMatchObject({
+      outcome: "degraded",
+      skipped_proxy_all_down: 3,
+      skipped_circuit_open: 1,
+      skipped_budget: 2,
+      db_ops_by_collection: [{ collection: "ft_matches", read: 40, write: 15 }],
+    });
+  });
+
+  it("CR-1: ProviderProxyUnavailableError thrown from provider dispatcher yields outcome=degraded and exitCode=0", async () => {
+    const { ProviderProxyUnavailableError } = await import("../provider/operational-errors.js");
+    const now = new Date("2026-08-09T00:00:00.000Z");
+    const handle = handleStub({
+      providerSources: { sources: [{ source_id: "bsd" }], sync_leagues: new Set(["premier_league"]), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+        discardPendingLeagueSuccess: vi.fn(),
+        getTickSkippedCounters: vi.fn(() => ({
+          skipped_budget: 0,
+          skipped_circuit_open: 0,
+          skipped_proxy_all_down: 1,
+        })),
+      },
+      db: {
+        query: vi.fn(async (_collection: string, filter: { job_type?: string }) => {
+          if (filter.job_type === SyncJobType.LiveMatch) return [];
+          return [{ job_type: filter.job_type, status: "success", started_at: now }];
+        }),
+      },
+      providerDispatcher: {
+        run: vi.fn(async () => {
+          throw new ProviderProxyUnavailableError("bsd", "2026-08-09T00:00:00.000Z");
+        }),
+      },
+    });
+    const log = vi.fn();
+    const result = await executeJobsTick(handle, {
+      mode: "realtime",
+      serverNow: now,
+      log,
+    });
+    expect(result.exitCode).toBe(0);
+    const summary = log.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "timer_summary");
+    expect(summary).toMatchObject({
+      outcome: "degraded",
+      skipped_proxy_all_down: 1,
+      failed: [],
+    });
+    expect(summary?.skipped).toEqual(expect.objectContaining({
+      by_reason: expect.objectContaining({
+        PROXY_ALL_DOWN: expect.any(Number),
+      }),
+    }));
+  });
+
+  it("CR-1: ProviderShortCircuitOpenError in periodic mode yields degraded; mixing a non-circuit error keeps outcome=failed", async () => {
+    const { ProviderShortCircuitOpenError, ProviderProxyUnavailableError } = await import("../provider/operational-errors.js");
+    const now = new Date("2026-08-09T00:00:00.000Z");
+
+    const periodicHandle = handleStub({
+      providerSources: { sources: [{ source_id: "bsd" }], sync_leagues: new Set(["premier_league"]), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+        discardPendingLeagueSuccess: vi.fn(),
+        getTickSkippedCounters: vi.fn(() => ({
+          skipped_budget: 0,
+          skipped_circuit_open: 0,
+          skipped_proxy_all_down: 0,
+        })),
+      },
+      providerStaleRecovery: {
+        run: vi.fn(async () => {
+          throw new ProviderShortCircuitOpenError("bsd", new Date("2026-08-09T00:01:00.000Z"));
+        }),
+      },
+      db: {
+        query: vi.fn(async (_collection: string, filter: { job_type?: string }) => {
+          if (filter.job_type === SyncJobType.StaleRecovery) return [];
+          return [{ job_type: filter.job_type, status: "success", started_at: now }];
+        }),
+      },
+    });
+    const periodicLog = vi.fn();
+    const periodicResult = await executeJobsTick(periodicHandle, {
+      mode: "periodic",
+      serverNow: now,
+      log: periodicLog,
+    });
+    expect(periodicResult.exitCode).toBe(0);
+    const periodicSummary = periodicLog.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "timer_summary");
+    expect(periodicSummary).toMatchObject({
+      outcome: "degraded",
+      skipped_circuit_open: 1,
+      failed: [],
+    });
+
+    const mixedHandle = handleStub({
+      providerSources: { sources: [{ source_id: "bsd" }], sync_leagues: new Set(["premier_league"]), sync_profile: "test" },
+      providerRegistry: {
+        beginTickCache: vi.fn(),
+        endTickCache: vi.fn(),
+        dueLeagues: vi.fn(async () => []),
+        discardPendingLeagueSuccess: vi.fn(),
+        getTickSkippedCounters: vi.fn(() => ({
+          skipped_budget: 0,
+          skipped_circuit_open: 0,
+          skipped_proxy_all_down: 1,
+        })),
+      },
+      db: {
+        query: vi.fn(async (_collection: string, filter: { job_type?: string }) => {
+          if (filter.job_type === SyncJobType.LiveMatch || filter.job_type === SyncJobType.NearMatch) return [];
+          return [{ job_type: filter.job_type, status: "success", started_at: now }];
+        }),
+      },
+      providerDispatcher: {
+        run: vi.fn(async (jobType: SyncJobType) => {
+          if (jobType === SyncJobType.LiveMatch) {
+            throw new ProviderProxyUnavailableError("bsd", now.toISOString());
+          }
+          throw new Error("unexpected boom");
+        }),
+      },
+    });
+    const mixedLog = vi.fn();
+    const mixedResult = await executeJobsTick(mixedHandle, {
+      mode: "realtime",
+      serverNow: now,
+      log: mixedLog,
+    });
+    expect(mixedResult.exitCode).toBe(1);
+    const mixedSummary = mixedLog.mock.calls
+      .map(([entry]) => entry as Record<string, unknown>)
+      .find((entry) => entry.event === "timer_summary");
+    expect(mixedSummary?.outcome).toBe("failed");
+    expect(mixedSummary?.failed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ task: SyncJobType.NearMatch, reason: "exception" }),
+    ]));
   });
 
 });

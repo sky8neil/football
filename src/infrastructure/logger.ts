@@ -708,6 +708,43 @@ export async function flushProcessLogger(): Promise<void> {
   }
 }
 
+let invalidConsoleLevelCount = 0;
+
+export function getInvalidConsoleLevelCount(): number {
+  return invalidConsoleLevelCount;
+}
+
+function normalizeConsoleLevelCandidate(value: unknown): LogLevel | "invalid" | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length === 0) return null;
+  if (normalized === "debug" || normalized === "info" || normalized === "warn" || normalized === "error") {
+    return normalized;
+  }
+  if (normalized === "warning") return "warn";
+  return "invalid";
+}
+
+function resolveConsoleLogLevel(entry: Record<string, unknown>): LogLevel {
+  const fromLevel = normalizeConsoleLevelCandidate(entry.level);
+  if (fromLevel !== null) {
+    if (fromLevel === "invalid") {
+      invalidConsoleLevelCount += 1;
+      return "info";
+    }
+    return fromLevel;
+  }
+  const fromSeverity = normalizeConsoleLevelCandidate(entry.severity);
+  if (fromSeverity !== null) {
+    if (fromSeverity === "invalid") {
+      invalidConsoleLevelCount += 1;
+      return "info";
+    }
+    return fromSeverity;
+  }
+  return "info";
+}
+
 function formatConsoleArgs(args: unknown[]): Record<string, unknown> {
   if (args.length === 1 && typeof args[0] === "string") {
     const text = args[0];
@@ -758,7 +795,8 @@ export function initProcessLogging(options: {
   };
 
   console.log = (...args: unknown[]) => {
-    baseLogger.info(formatConsoleArgs(args));
+    const entry = formatConsoleArgs(args);
+    baseLogger.emit(resolveConsoleLogLevel(entry), entry);
   };
   console.info = (...args: unknown[]) => {
     baseLogger.info(formatConsoleArgs(args));

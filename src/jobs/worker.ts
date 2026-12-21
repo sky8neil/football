@@ -15,6 +15,12 @@ import {
   initProcessLogging,
   parseLogConfig,
 } from "../infrastructure/logger.js";
+import {
+  SETTLEMENT_ORCHESTRATION_TASKS,
+  TIMER_TASK_TYPES,
+  UNWIRED_PERIODIC_TASKS,
+  WIRED_PERIODIC_TASKS,
+} from "../runtime/scheduled-jobs.js";
 
 const MINUTE_MS = 60_000;
 const MINUTE_BOUNDARY_GUARD_MS = 1_000;
@@ -185,7 +191,9 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   const logConfig = parseLogConfig(env, "football-worker");
   const dedupLog =
     options.log === undefined && logConfig.level !== "debug"
-      ? createDedupLog(stdoutLog)
+      ? createDedupLog(stdoutLog, {
+        shouldDrop: (entry) => entry.level === "debug" && !getProcessLogger().isDebugEnabled(),
+      })
       : undefined;
   const log = options.log ?? dedupLog ?? stdoutLog;
   const setTimer = options.setTimer
@@ -209,6 +217,8 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   let stopPromise: Promise<void> | undefined;
   let lastSettlementCheckAt: number | null = null;
   let settlementPending = false;
+  let consecutiveDegradedTicks = 0;
+  let degradedAlertActive = false;
 
   const runTick = options.runTick
     ?? ((tickHandle: JobsTickHandle, serverNow: Date) => executeJobsTick(tickHandle, {
@@ -246,7 +256,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
           clearTimer(timer);
           timer = undefined;
         }
-        log({ event: "jobs_worker_tick_timeout", timeout_ms: tickTimeoutMs });
+        log({ event: "jobs_worker_tick_timeout", severity: "error", timeout_ms: tickTimeoutMs });
         // 看门狗会立即杀进程；先把日志去重缓冲的 log_suppressed 汇总补发出去。
         dedupLog?.flush();
         onFatal(new Error(`jobs tick timed out after ${tickTimeoutMs}ms`));
@@ -256,7 +266,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         (value) => finish(value),
         (error: unknown) => {
           // 操作本身应自行处理异常；此处仅兜底，超时后不再重新排程。
-          log({ event: "jobs_worker_schedule_error", message: errorMessage(error) });
+          log({ event: "jobs_worker_schedule_error", severity: "error", message: errorMessage(error) });
           finish(onTimeout());
         },
       );
@@ -302,6 +312,33 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
       // 结算检查推过 30 分钟窗口。
       lastSettlementCheckAt = tickStartedAt.getTime();
       settlementPending = result.worker.settlementHadWork;
+    }
+
+    const tickOutcome = result.summary?.outcome;
+    if (tickOutcome === "degraded") {
+      consecutiveDegradedTicks += 1;
+      if (consecutiveDegradedTicks === 3) {
+        degradedAlertActive = true;
+        log({
+          event: "jobs_worker_degraded_alert",
+          severity: "error",
+          reason: "consecutive_degraded_ticks",
+          consecutive_degraded_ticks: consecutiveDegradedTicks,
+          skipped_proxy_all_down: numberValue(result.summary?.skipped_proxy_all_down),
+          skipped_circuit_open: numberValue(result.summary?.skipped_circuit_open),
+        });
+      }
+    } else if (tickOutcome === "ok") {
+      if (degradedAlertActive) {
+        log({
+          event: "jobs_worker_degraded_recovered",
+          severity: "info",
+          reason: "tick_outcome_ok",
+          previous_degraded_ticks: consecutiveDegradedTicks,
+        });
+        degradedAlertActive = false;
+      }
+      consecutiveDegradedTicks = 0;
     }
 
     const queryNow = now();
@@ -401,7 +438,7 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
         }
         await scheduleAfterTick(result, tickStartedAt);
       } catch (error) {
-        log({ event: "jobs_worker_schedule_error", message: errorMessage(error) });
+        log({ event: "jobs_worker_schedule_error", severity: "error", message: errorMessage(error) });
         if (!stopping) timer = setTimer(onTimer, minuteDelay(now().getTime()));
       }
     }, () => undefined);
@@ -443,7 +480,15 @@ export async function startJobsWorker(options: JobsWorkerOptions = {}): Promise<
   }
 
   timer = setTimer(onTimer, minuteDelay(now().getTime()));
-  log({ event: "jobs_worker_started", mode: "realtime" });
+  log({
+    event: "jobs_worker_started",
+    mode: "realtime",
+    task_types: [...TIMER_TASK_TYPES],
+    wired_periodic_tasks: WIRED_PERIODIC_TASKS,
+    unwired_periodic_tasks: UNWIRED_PERIODIC_TASKS,
+    settlement_orchestration_tasks: SETTLEMENT_ORCHESTRATION_TASKS,
+    fifteen_items_complete: true,
+  });
   return { runOnce, stop };
 }
 

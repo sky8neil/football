@@ -8,7 +8,15 @@ import { startJobLockRenewal, type ProviderFixtureFailureDiagnostic } from "../a
 import type { ProviderReconcileService } from "../application/provider-reconcile.js";
 import type { ProviderStaleRecoveryService } from "../application/provider-stale-recovery.js";
 import { runSettlementTimer, type SettlementTimerOutcome } from "../application/settlement-timer.js";
-import { createDueMatchFallbackObserver, createDueMatchObserver } from "../application/due-match-observer.js";
+import {
+  DueMatchPollFailureCollector,
+  createDueMatchFallbackObserver,
+  createDueMatchObserver,
+} from "../application/due-match-observer.js";
+import {
+  getOperationalErrorCode,
+  isProxyOrCircuitError,
+} from "../provider/operational-errors.js";
 import { createOneHourRecheckObserver } from "../application/one-hour-recheck-run.js";
 import { createSecondaryScoreObserver } from "../application/secondary-score-observer.js";
 import { pollDueMatches } from "../application/due-match-poll-run.js";
@@ -721,8 +729,16 @@ async function executeDueProviderJobDecisions(
         input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: outcome.kind });
       } catch (error) {
         errors.push(error);
-        failed.push({ task: SyncJobType.ProviderReconcile, reason: "exception" });
-        input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: "failed" });
+        if (isProxyOrCircuitError(error)) {
+          skipped.push({
+            task: SyncJobType.ProviderReconcile,
+            reason: getOperationalErrorCode(error) ?? "proxy_or_circuit_open",
+          });
+          input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: "degraded" });
+        } else {
+          failed.push({ task: SyncJobType.ProviderReconcile, reason: "exception" });
+          input.log({ event: "provider_schedule", job_type: SyncJobType.ProviderReconcile, outcome: "failed" });
+        }
       }
       continue;
     }
@@ -751,8 +767,16 @@ async function executeDueProviderJobDecisions(
         input.log({ event: "provider_schedule", job_type: decision.task, outcome: outcome.kind });
       } catch (error) {
         errors.push(error);
-        failed.push({ task: decision.task, reason: "exception" });
-        input.log({ event: "provider_schedule", job_type: decision.task, outcome: "failed" });
+        if (isProxyOrCircuitError(error)) {
+          skipped.push({
+            task: decision.task,
+            reason: getOperationalErrorCode(error) ?? "proxy_or_circuit_open",
+          });
+          input.log({ event: "provider_schedule", job_type: decision.task, outcome: "degraded" });
+        } else {
+          failed.push({ task: decision.task, reason: "exception" });
+          input.log({ event: "provider_schedule", job_type: decision.task, outcome: "failed" });
+        }
       }
       continue;
     }
@@ -799,19 +823,38 @@ async function executeDueProviderJobDecisions(
     } catch (error) {
       input.providerRegistry.discardPendingLeagueSuccess?.(decision.task);
       errors.push(error);
-      failed.push({ task: label, reason: "exception" });
-      if (cappedFullSchedule) fullScheduleExecuted += 1;
-      input.log({
-        event: "provider_schedule",
-        job_type: decision.task,
-        ...(decision.league_id === undefined ? {} : { league_id: decision.league_id }),
-        outcome: "failed",
-      });
+      if (isProxyOrCircuitError(error)) {
+        skipped.push({
+          task: label,
+          reason: getOperationalErrorCode(error) ?? "proxy_or_circuit_open",
+        });
+        input.log({
+          event: "provider_schedule",
+          job_type: decision.task,
+          ...(decision.league_id === undefined ? {} : { league_id: decision.league_id }),
+          outcome: "degraded",
+        });
+      } else {
+        failed.push({ task: label, reason: "exception" });
+        if (cappedFullSchedule) fullScheduleExecuted += 1;
+        input.log({
+          event: "provider_schedule",
+          job_type: decision.task,
+          ...(decision.league_id === undefined ? {} : { league_id: decision.league_id }),
+          outcome: "failed",
+        });
+      }
     }
   }
 
+  const hasNonCircuitError = errors.some((err) => !isProxyOrCircuitError(err));
+  const hasCircuitError = errors.some((err) => isProxyOrCircuitError(err));
   return {
-    outcome: errors.length > 0 || failed.length > 0 ? "failed" : "completed",
+    outcome: hasNonCircuitError || failed.length > 0
+      ? "failed"
+      : hasCircuitError
+        ? "degraded"
+        : "completed",
     jobs_run: ran,
     skipped,
     deferred,
@@ -836,6 +879,7 @@ export function logProviderFixtureFailures(
     const diagnostic = raw as ProviderFixtureFailureDiagnostic;
     log({
       event: "provider_fixture_failure",
+      severity: "warn",
       job_type: jobType,
       sync_job_id: diagnostic.sync_job_id,
       provider: diagnostic.provider,
@@ -1272,8 +1316,14 @@ export async function runDuePeriodicJobs(input: {
     const providerErrors = provider.errors;
     if (Array.isArray(providerErrors)) errors.push(...providerErrors);
   }
+  const hasNonCircuitError = errors.some((err) => !isProxyOrCircuitError(err));
+  const hasCircuitError = errors.some((err) => isProxyOrCircuitError(err));
   return {
-    outcome: errors.length > 0 || failed.length > 0 ? "failed" : "completed",
+    outcome: hasNonCircuitError || failed.length > 0
+      ? "failed"
+      : hasCircuitError
+        ? "degraded"
+        : "completed",
     jobs_run: ran,
     skipped,
     deferred,
@@ -1413,9 +1463,11 @@ export async function runScheduledJobs(input: {
             deferred: [...asList(providerData.deferred), ...asList(slow.deferred)],
             failed: [...asList(providerData.failed), ...slowFailed],
             errors: [...asList(providerData.errors), ...slowErrors],
-            outcome: slowFailed.length > 0 || slowErrors.length > 0 || providerData.outcome === "failed"
+            outcome: slowFailed.length > 0 || slowErrors.some((err) => !isProxyOrCircuitError(err)) || providerData.outcome === "failed"
               ? "failed"
-              : providerData.outcome,
+              : (slow.outcome === "degraded" || providerData.outcome === "degraded")
+                ? "degraded"
+                : providerData.outcome,
           };
         } catch (error) {
           errors.push(error);
@@ -1439,70 +1491,48 @@ export async function runScheduledJobs(input: {
                 : { withTransaction: runtime.repo.withTransaction.bind(runtime.repo) }),
             }
           : { matchProviderMappings };
-        dueMatchPoll = await pollDueMatches({
-          repo: runtime.repo,
-          observe: createDueMatchObserver({
-            repo: observerRepo,
-            client: {
-              getFixtures: (query) => getClient().getFixtures(query),
-              getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
-            },
-            serverNow,
-            log: runtime.log,
-          }),
-          freeze: async ({ match, snapshot, observation, now }) => {
-            const mappings = await matchProviderMappings.findByMatchId(match.match_id);
-            const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
-            if (mapping === undefined) {
-              return (await runtime.repo.matches.findById(match.match_id)) ?? match;
-            }
-            const sameSource = observation?.provider === snapshot.provider;
-            const rawStatus = finishRawStatus(observation);
-            await new ProviderResultSyncService(runtime.repo).applyFinishedFixture({
-              provider: mapping.provider,
-              providerMatchId: mapping.provider_match_id,
-              status: { kind: "finished" },
-              fulltime: { home: snapshot.home_score, away: snapshot.away_score },
-              extraScore: sameSource ? {
-                home: observation?.extra_home_score ?? null,
-                away: observation?.extra_away_score ?? null,
-              } : null,
-              penaltyScore: sameSource ? {
-                home: observation?.penalty_home_score ?? null,
-                away: observation?.penalty_away_score ?? null,
-              } : null,
-              rawStatus,
-              resultProvider: snapshot.provider as Provider,
-              comparedProviders: [snapshot.provider as Provider],
-            }, { reason: "due_match_poll_freeze" }, now);
-            return (await runtime.repo.matches.findById(match.match_id)) ?? match;
-          },
-          observeFallback: createDueMatchFallbackObserver({
-            repo: observerRepo,
-            client: {
-              getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
-              getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
-              getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
-            },
-            serverNow,
-            log: runtime.log,
-          }) ?? undefined,
-          oneHourRecheck: {
+        const dueMatchFailureCollector = new DueMatchPollFailureCollector();
+        try {
+          dueMatchPoll = await pollDueMatches({
             repo: runtime.repo,
-            observe: createOneHourRecheckObserver({
+            observe: createDueMatchObserver({
               repo: observerRepo,
               client: {
                 getFixtures: (query) => getClient().getFixtures(query),
-                getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
                 getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
-                getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
               },
               serverNow,
               log: runtime.log,
+              failureCollector: dueMatchFailureCollector,
             }),
-          },
-          secondConfirm: {
-            observeSecondary: createSecondaryScoreObserver({
+            freeze: async ({ match, snapshot, observation, now }) => {
+              const mappings = await matchProviderMappings.findByMatchId(match.match_id);
+              const mapping = mappings.find((row) => row.provider === snapshot.provider) ?? mappings[0];
+              if (mapping === undefined) {
+                return (await runtime.repo.matches.findById(match.match_id)) ?? match;
+              }
+              const sameSource = observation?.provider === snapshot.provider;
+              const rawStatus = finishRawStatus(observation);
+              await new ProviderResultSyncService(runtime.repo).applyFinishedFixture({
+                provider: mapping.provider,
+                providerMatchId: mapping.provider_match_id,
+                status: { kind: "finished" },
+                fulltime: { home: snapshot.home_score, away: snapshot.away_score },
+                extraScore: sameSource ? {
+                  home: observation?.extra_home_score ?? null,
+                  away: observation?.extra_away_score ?? null,
+                } : null,
+                penaltyScore: sameSource ? {
+                  home: observation?.penalty_home_score ?? null,
+                  away: observation?.penalty_away_score ?? null,
+                } : null,
+                rawStatus,
+                resultProvider: snapshot.provider as Provider,
+                comparedProviders: [snapshot.provider as Provider],
+              }, { reason: "due_match_poll_freeze" }, now);
+              return (await runtime.repo.matches.findById(match.match_id)) ?? match;
+            },
+            observeFallback: createDueMatchFallbackObserver({
               repo: observerRepo,
               client: {
                 getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
@@ -1511,12 +1541,41 @@ export async function runScheduledJobs(input: {
               },
               serverNow,
               log: runtime.log,
-            }),
-            repo: { resultReviews: runtime.repo.resultReviews },
-          },
-          serverNow,
-          log: runtime.log,
-        });
+              failureCollector: dueMatchFailureCollector,
+            }) ?? undefined,
+            oneHourRecheck: {
+              repo: runtime.repo,
+              observe: createOneHourRecheckObserver({
+                repo: observerRepo,
+                client: {
+                  getFixtures: (query) => getClient().getFixtures(query),
+                  getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+                  getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
+                  getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
+                },
+                serverNow,
+                log: runtime.log,
+              }),
+            },
+            secondConfirm: {
+              observeSecondary: createSecondaryScoreObserver({
+                repo: observerRepo,
+                client: {
+                  getFixturesFromSource: (sourceId, query) => getClient().getFixturesFromSource(sourceId, query),
+                  getResultComparisonSources: (leagueId) => getClient().getResultComparisonSources(leagueId),
+                  getPrimaryResultSource: (leagueId) => getClient().getPrimaryResultSource?.(leagueId) ?? null,
+                },
+                serverNow,
+                log: runtime.log,
+              }),
+              repo: { resultReviews: runtime.repo.resultReviews },
+            },
+            serverNow,
+            log: runtime.log,
+          });
+        } finally {
+          dueMatchFailureCollector.flush(runtime.log);
+        }
         providerData = { ...providerData, due_match_poll: dueMatchPoll };
       } catch (error) {
         dueMatchPollFailed = true;
@@ -1570,17 +1629,21 @@ export async function runScheduledJobs(input: {
         const periodicFailed = Array.isArray(periodic.failed) ? periodic.failed : [];
         const periodicSkipped = Array.isArray(periodic.skipped) ? periodic.skipped : [];
         const periodicDeferred = Array.isArray(periodic.deferred) ? periodic.deferred : [];
+        const hasNonCircuitError = errors.some((err) => !isProxyOrCircuitError(err));
+        const hasCircuitError = errors.some((err) => isProxyOrCircuitError(err));
         providerData = {
           ...providerData,
           jobs_run: [...existingRan, ...periodicRan],
           skipped: [...existingSkipped, ...periodicSkipped],
           deferred: [...existingDeferred, ...periodicDeferred],
           failed: [...existingFailed, ...periodicFailed],
-          outcome: errors.length > 0 || existingFailed.length > 0 || periodicFailed.length > 0
+          outcome: hasNonCircuitError || existingFailed.length > 0 || periodicFailed.length > 0
             ? "failed"
-            : providerData.outcome === "skipped" && periodicRan.length === 0
-              ? providerData.outcome
-              : "completed",
+            : (hasCircuitError || providerData.outcome === "degraded" || periodic.outcome === "degraded")
+              ? "degraded"
+              : providerData.outcome === "skipped" && periodicRan.length === 0
+                ? providerData.outcome
+                : "completed",
         };
       } catch (error) {
         errors.push(error);

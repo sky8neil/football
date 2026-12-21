@@ -91,6 +91,7 @@ export function createApplicationRuntime(input: ApplicationRuntimeInput): Applic
     if (configuredProviderLeagues.has(league.league_id)) continue;
     logger({
       event: "provider_league_unconfigured",
+      level: "debug",
       diag_code: "DIAG_PROVIDER_LEAGUE_UNCONFIGURED",
       league_id: league.league_id,
     });

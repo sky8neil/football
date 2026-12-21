@@ -1,5 +1,6 @@
 import { resolveEffectiveMatch } from "./match-identity.js";
 import {
+  AnomalyStatus,
   AnomalyType,
   MatchStatus,
   Provider,
@@ -52,6 +53,36 @@ const SCHEDULE_AUTHORITY_PROVIDERS: ReadonlySet<string> = new Set([
   Provider.FootballData,
   Provider.Bsd,
 ]);
+
+/** 同一比赛连续触发 INVALID_FINAL_SCORE 达到此次数后暂停自动重试（留存在 open anomaly.details）。 */
+export const INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT = 3;
+
+export async function isInvalidFinalScoreAutoRetryPaused(
+  repo: Pick<AppRepository, "anomalies">,
+  matchId: string,
+): Promise<boolean> {
+  if (repo.anomalies === undefined) return false;
+  const anomaly = await repo.anomalies.findByKey(`${matchId}:${AnomalyType.InvalidFinalScore}`);
+  if (anomaly === null || anomaly.status !== AnomalyStatus.Open) return false;
+  return anomaly.details?.auto_retry_paused === true;
+}
+
+function summarizeInvalidFinalScorePayload(
+  rawStatus: string | null,
+  payload: Record<string, unknown>,
+  mapperDetails: Record<string, unknown>,
+): Record<string, unknown> {
+  const fixtureObj = typeof payload.fixture === "object" && payload.fixture !== null
+    ? payload.fixture as Record<string, unknown>
+    : payload;
+  const summary: Record<string, unknown> = {
+    raw_status: rawStatus,
+  };
+  if (fixtureObj.score !== undefined) summary.score = fixtureObj.score;
+  if (fixtureObj.goals !== undefined) summary.goals = fixtureObj.goals;
+  if (mapperDetails.reason !== undefined) summary.reason = mapperDetails.reason;
+  return summary;
+}
 
 export interface ProviderFixtureFailure {
   kind: "failed";
@@ -313,12 +344,39 @@ async function persistMapperFailure(
 
     if (match !== null) {
       for (const anomaly of uniqueAnomalies) {
+        let details = anomalyDetails(providerMatchId, rawStatus, anomaly);
+        if (anomaly.type === AnomalyType.InvalidFinalScore) {
+          const existing = await tx.anomalies.findByKey(`${match.match_id}:${AnomalyType.InvalidFinalScore}`);
+          const isOpen = existing !== null && existing.status === AnomalyStatus.Open;
+          const prevAttempts = isOpen
+            ? (typeof existing.details?.attempt_count === "number" && Number.isFinite(existing.details.attempt_count)
+              ? existing.details.attempt_count
+              : existing.occurrence_count)
+            : 0;
+          // 人工通过将 auto_retry_paused 重置为 false 恢复拉取时，从 1 重新计数。
+          const resetByOperator = isOpen
+            && existing.details?.auto_retry_paused === false
+            && prevAttempts >= INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT;
+          const attemptCount = resetByOperator ? 1 : prevAttempts + 1;
+          const firstFailedAt = isOpen && typeof existing.details?.first_failed_at === "string"
+            ? existing.details.first_failed_at
+            : serverNow.toISOString();
+          details = {
+            ...details,
+            provider_fixture_id: providerMatchId,
+            attempt_count: attemptCount,
+            auto_retry_paused: attemptCount >= INVALID_FINAL_SCORE_AUTO_RETRY_LIMIT,
+            first_failed_at: firstFailedAt,
+            last_failed_at: serverNow.toISOString(),
+            last_response_summary: summarizeInvalidFinalScorePayload(rawStatus, payload, anomaly.details),
+          };
+        }
         await persistAnomalyInTransaction(
           tx,
           match.match_id,
           anomaly.type,
           { open: true, blocking: anomaly.blocking },
-          anomalyDetails(providerMatchId, rawStatus, anomaly),
+          details,
           serverNow,
         );
       }

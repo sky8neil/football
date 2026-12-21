@@ -428,6 +428,35 @@ function responseCode(body: unknown): string | undefined {
   return undefined;
 }
 
+export const MAX_GATEWAY_LOG_PATH_BYTES = 256;
+
+/**
+ * 截断网关日志 path 至 ≤ maxBytes 字节并转义控制字符，防止恶意长 URL 或控制字符污染业务日志。
+ */
+export function sanitizeLogPath(rawPath: string, maxBytes = MAX_GATEWAY_LOG_PATH_BYTES): string {
+  const escaped = rawPath.replace(/[\x00-\x1f\x7f]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code === 0x0a) return "\\n";
+    if (code === 0x0d) return "\\r";
+    if (code === 0x09) return "\\t";
+    return `\\x${code.toString(16).padStart(2, "0")}`;
+  });
+  if (Buffer.byteLength(escaped, "utf8") <= maxBytes) {
+    return escaped;
+  }
+  const suffix = "...";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let bytes = 0;
+  let result = "";
+  for (const ch of escaped) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > budget) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return `${result}${suffix}`;
+}
+
 function emitGatewayLog(params: {
   requestId: string;
   method: string;
@@ -439,11 +468,12 @@ function emitGatewayLog(params: {
   body: unknown;
   clientIp: string | undefined;
 }): void {
+  const safePath = sanitizeLogPath(params.path);
   console.log(JSON.stringify({
     event: "gateway_request",
     request_id: params.requestId,
     method: params.method,
-    path: params.path,
+    path: safePath,
     status: params.status,
     code: params.code ?? null,
     duration_ms: params.durationMs,
@@ -454,7 +484,7 @@ function emitGatewayLog(params: {
       event: "gateway_request_debug",
       request_id: params.requestId,
       method: params.method,
-      path: params.path,
+      path: safePath,
       status: params.status,
       duration_ms: params.durationMs,
       response_code: params.code ?? null,

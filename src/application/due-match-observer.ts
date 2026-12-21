@@ -9,6 +9,70 @@ import type { MatchPollObservation, MatchPrimarySourceFailure } from "./match-po
 import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_SAMPLE_MATCH_IDS = 3;
+
+export type DueMatchPollFailureEvent =
+  | "due_match_poll_observe_failed"
+  | "due_match_poll_fallback_observe_failed"
+  | "due_match_poll_fallback_no_source";
+
+export interface DueMatchPollFailureGroup {
+  event: DueMatchPollFailureEvent;
+  reason: string;
+  league_id: string;
+  count: number;
+  sample_match_ids: string[];
+}
+
+export class DueMatchPollFailureCollector {
+  private totalCount = 0;
+  private readonly groups = new Map<string, DueMatchPollFailureGroup>();
+
+  record(
+    event: DueMatchPollFailureEvent,
+    leagueId: string,
+    matchId: string,
+    reason: string,
+  ): void {
+    this.totalCount += 1;
+    const normalizedReason = reason.trim().length > 0 ? reason : "unknown";
+    const key = `${event}|${normalizedReason}|${leagueId}`;
+    let group = this.groups.get(key);
+    if (group === undefined) {
+      group = {
+        event,
+        reason: normalizedReason,
+        league_id: leagueId,
+        count: 0,
+        sample_match_ids: [],
+      };
+      this.groups.set(key, group);
+    }
+    group.count += 1;
+    if (
+      group.sample_match_ids.length < MAX_SAMPLE_MATCH_IDS &&
+      !group.sample_match_ids.includes(matchId)
+    ) {
+      group.sample_match_ids.push(matchId);
+    }
+  }
+
+  getTotalCount(): number {
+    return this.totalCount;
+  }
+
+  flush(log?: (entry: Record<string, unknown>) => void): void {
+    if (this.totalCount === 0) return;
+    log?.({
+      event: "due_match_poll_failures_summary",
+      severity: "warn",
+      total_count: this.totalCount,
+      groups: [...this.groups.values()],
+    });
+    this.totalCount = 0;
+    this.groups.clear();
+  }
+}
 
 export interface DueMatchObserverDeps {
   repo: MatchFixtureObserverRepo;
@@ -18,6 +82,7 @@ export interface DueMatchObserverDeps {
   };
   serverNow: Date;
   log?: (entry: Record<string, unknown>) => void;
+  failureCollector?: DueMatchPollFailureCollector;
 }
 
 export function createDueMatchObserver(
@@ -29,10 +94,19 @@ export function createDueMatchObserver(
     try {
       return await observeDueMatch(deps, fixturesByLeagueDay, match);
     } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      deps.failureCollector?.record(
+        "due_match_poll_observe_failed",
+        match.league_id,
+        match.match_id,
+        errorMessage,
+      );
       deps.log?.({
         event: "due_match_poll_observe_failed",
+        level: "debug",
         match_id: match.match_id,
-        error: error instanceof Error ? error.message : String(error),
+        league_id: match.league_id,
+        error: errorMessage,
       });
       return { primary_failure: "http_error" };
     }
@@ -188,6 +262,7 @@ export interface DueMatchFallbackObserverDeps {
   };
   serverNow: Date;
   log?: (entry: Record<string, unknown>) => void;
+  failureCollector?: DueMatchPollFailureCollector;
 }
 
 export function createDueMatchFallbackObserver(
@@ -201,10 +276,19 @@ export function createDueMatchFallbackObserver(
     try {
       return await observeFallbackMatch(deps, fixturesByLeagueDay, getFixturesFromSource, match);
     } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      deps.failureCollector?.record(
+        "due_match_poll_fallback_observe_failed",
+        match.league_id,
+        match.match_id,
+        errorMessage,
+      );
       deps.log?.({
         event: "due_match_poll_fallback_observe_failed",
+        level: "debug",
         match_id: match.match_id,
-        error: error instanceof Error ? error.message : String(error),
+        league_id: match.league_id,
+        error: errorMessage,
       });
       return null;
     }
@@ -252,7 +336,18 @@ async function observeFallbackMatch(
 
   const fallbackSources = selectFallbackSources(deps.client, league.league_id);
   if (fallbackSources.length === 0) {
-    deps.log?.({ event: "due_match_poll_fallback_no_source", match_id: match.match_id, league_id: match.league_id });
+    deps.failureCollector?.record(
+      "due_match_poll_fallback_no_source",
+      league.league_id,
+      match.match_id,
+      "no_fallback_source",
+    );
+    deps.log?.({
+      event: "due_match_poll_fallback_no_source",
+      level: "debug",
+      match_id: match.match_id,
+      league_id: match.league_id,
+    });
     return { primary_failure: "not_found", fallback_source: true };
   }
 

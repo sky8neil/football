@@ -19,6 +19,7 @@ import {
   ProviderQuotaExceededError,
   type ProviderHttpClient,
 } from "./http.js";
+import { isLocalShortCircuitError } from "./operational-errors.js";
 import type { ProviderHttpRequestOptions } from "./adapter.js";
 
 /** 仅传输层超时，不进入业务判断（loader/sync 的 retry 与窗口仍由调用方决定）。 */
@@ -56,6 +57,8 @@ export interface FetchProviderHttpClientOptions {
   sleepImpl?: (ms: number) => Promise<void>;
   /** 重试日志回调（不得输出 apiKey）。 */
   onRetry?: (info: { attempt: number; delay_ms: number; error: string; path: string }) => void;
+  /** 可选：自定义是否允许重试钩子（代理全挂/短熔断/预算拒绝可返回 false）。 */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
 export interface ProviderResponseMetadata {
@@ -90,6 +93,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
   private readonly transientRetryDelayMs: number;
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly onRetry: ((info: { attempt: number; delay_ms: number; error: string; path: string }) => void) | undefined;
+  private readonly shouldRetry: ((error: unknown) => boolean) | undefined;
 
   constructor(options: FetchProviderHttpClientOptions) {
     this.apiKey = options.apiKey;
@@ -107,6 +111,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
       setTimeout(resolve, ms);
     }));
     this.onRetry = options.onRetry;
+    this.shouldRetry = options.shouldRetry;
   }
 
   async getJson(
@@ -130,6 +135,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
         return await this.getJsonResponseOnce(path, query, extraHeaders);
       } catch (error) {
         if (!isTransientTransportError(error) || attempt >= maxRetries) throw error;
+        if (this.shouldRetry !== undefined && !this.shouldRetry(error)) throw error;
         attempt += 1;
         this.onRetry?.({
           attempt,
@@ -220,6 +226,7 @@ export class FetchProviderHttpClient implements ProviderHttpClient {
  * 429/数据格式错/401/403/404 等明确不可重试；普通网络/超时 Error 可重试。
  */
 export function isTransientTransportError(error: unknown): boolean {
+  if (isLocalShortCircuitError(error)) return false;
   if (error instanceof ProviderQuotaExceededError) return false;
   if (error instanceof ProviderDataError) return false;
   if (error instanceof ProviderHttpError) return TRANSIENT_HTTP_STATUSES.has(error.status);

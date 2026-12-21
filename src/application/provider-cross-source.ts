@@ -163,12 +163,12 @@ export async function ensureCrossSourceMatchMapping(
   ]);
   if (!home || !away) {
     if (!home) {
-      warnMissingTeamMapping(provider, fixture, "home");
-      await persistMissingTeamMappingAnomaly(repo, provider, supportedLeague.league_id, fixture, "home", now);
+      const outcome = await persistMissingTeamMappingAnomaly(repo, provider, supportedLeague.league_id, fixture, "home", now);
+      warnMissingTeamMapping(provider, fixture, "home", outcome);
     }
     if (!away) {
-      warnMissingTeamMapping(provider, fixture, "away");
-      await persistMissingTeamMappingAnomaly(repo, provider, supportedLeague.league_id, fixture, "away", now);
+      const outcome = await persistMissingTeamMappingAnomaly(repo, provider, supportedLeague.league_id, fixture, "away", now);
+      warnMissingTeamMapping(provider, fixture, "away", outcome);
     }
     await recordUnlinked(repo, provider, fixture, now, "team_mapping_missing");
     return { match_id: null, reason: "unlinked" };
@@ -200,13 +200,16 @@ export async function ensureCrossSourceMatchMapping(
   return { match_id: match.match_id, reason: "mapped", originalMatchId: match.match_id };
 }
 
-function warnMissingTeamMapping(provider: Provider, fixture: NormalizedFixture, side: "home" | "away"): void {
-  const providerTeamId = side === "home" ? fixture.homeTeamProviderId : fixture.awayTeamProviderId;
-  const key = `${provider}:${providerTeamId}`;
-  if (warnedMissingTeamMappings.has(key)) return;
-  warnedMissingTeamMappings.add(key);
+type MissingTeamMappingAnomalyOutcome = "created" | "existing_open" | "no_repo";
 
-  console.warn(JSON.stringify({
+function warnMissingTeamMapping(
+  provider: Provider,
+  fixture: NormalizedFixture,
+  side: "home" | "away",
+  anomalyOutcome: MissingTeamMappingAnomalyOutcome,
+): void {
+  const providerTeamId = side === "home" ? fixture.homeTeamProviderId : fixture.awayTeamProviderId;
+  const payload = {
     event: "team_mapping_missing",
     league_id: fixture.leagueProviderId,
     provider,
@@ -215,7 +218,17 @@ function warnMissingTeamMapping(provider: Provider, fixture: NormalizedFixture, 
     side,
     provider_match_id: fixture.providerMatchId,
     season: fixture.season,
-  }));
+  };
+  if (anomalyOutcome === "existing_open") {
+    console.debug(JSON.stringify({ ...payload, level: "debug" }));
+    return;
+  }
+  const key = `${provider}:${providerTeamId}`;
+  if (anomalyOutcome === "no_repo") {
+    if (warnedMissingTeamMappings.has(key)) return;
+    warnedMissingTeamMappings.add(key);
+  }
+  console.warn(JSON.stringify(payload));
 }
 
 async function persistMissingTeamMappingAnomaly(
@@ -225,8 +238,8 @@ async function persistMissingTeamMappingAnomaly(
   fixture: NormalizedFixture,
   side: "home" | "away",
   now: Date,
-): Promise<void> {
-  if (repo.anomalies === undefined) return;
+): Promise<MissingTeamMappingAnomalyOutcome> {
+  if (repo.anomalies === undefined) return "no_repo";
   const providerTeamId = side === "home" ? fixture.homeTeamProviderId : fixture.awayTeamProviderId;
   const providerName = side === "home" ? fixture.homeTeamName ?? null : fixture.awayTeamName ?? null;
   const syntheticMatchId = missingTeamMappingAnomalyMatchId(provider, providerTeamId);
@@ -244,12 +257,12 @@ async function persistMissingTeamMappingAnomaly(
     season: fixture.season,
   };
   const existing = await repo.anomalies.findByKey(anomalyKey);
+  const alreadyOpen = existing !== null && existing.status === AnomalyStatus.Open;
   if (
-    existing !== null &&
-    existing.status === AnomalyStatus.Open &&
+    alreadyOpen &&
     existing.last_seen_at.getTime() === now.getTime()
   ) {
-    return;
+    return "existing_open";
   }
   if (typeof repo.withTransaction === "function") {
     await repo.withTransaction((tx) =>
@@ -262,7 +275,7 @@ async function persistMissingTeamMappingAnomaly(
         now,
       ),
     );
-    return;
+    return alreadyOpen ? "existing_open" : "created";
   }
   if (existing === null) {
     const created: Anomaly = {
@@ -281,7 +294,7 @@ async function persistMissingTeamMappingAnomaly(
       resolution: null,
     };
     await repo.anomalies.insert(created);
-    return;
+    return "created";
   }
   await repo.anomalies.update({
     ...existing,
@@ -293,6 +306,7 @@ async function persistMissingTeamMappingAnomaly(
     resolved_at: null,
     resolution: null,
   });
+  return alreadyOpen ? "existing_open" : "created";
 }
 
 async function recordUnlinked(repo: AppRepository, provider: Provider, fixture: NormalizedFixture, now: Date, reason: string): Promise<void> {

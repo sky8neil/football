@@ -166,4 +166,23 @@ describe("gateway HTTP transport", () => {
     expect(deleted.headers["content-type"]).toBeUndefined();
     expect(deleted.body).toEqual(Buffer.alloc(0));
   });
+
+  it("returns 414 URI_TOO_LONG when URL exceeds MAX_URL_LENGTH (2048) without entering handler", async () => {
+    const longPath = `/v1/matches?q=${"a".repeat(2100)}`;
+    const res = await request({ path: longPath });
+    expect(res.status).toBe(414);
+    expect(JSON.parse(res.body.toString("utf8")).code).toBe("URI_TOO_LONG");
+  });
+
+  it("truncates gateway_request path to <=256 bytes and escapes control characters", async () => {
+    const { sanitizeLogPath, MAX_GATEWAY_LOG_PATH_BYTES } = await import("./assemble.js");
+    expect(MAX_GATEWAY_LOG_PATH_BYTES).toBe(256);
+
+    const malicious = `/evil\r\n\t\x00/${"A".repeat(400)}`;
+    const safe = sanitizeLogPath(malicious);
+    expect(Buffer.byteLength(safe, "utf8")).toBeLessThanOrEqual(256);
+    expect(safe).not.toMatch(/[\x00-\x1f\x7f]/);
+    expect(safe.startsWith("/evil\\r\\n\\t\\x00/")).toBe(true);
+    expect(safe.endsWith("...")).toBe(true);
+  });
 });

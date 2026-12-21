@@ -438,4 +438,54 @@ describe("ensureCrossSourceMatchMapping", () => {
     expect(listed.items[0]?.anomaly_key).toBe(anomalyKey);
     warn.mockRestore();
   });
+
+  it("downgrades team_mapping_missing log to debug when an open anomaly already exists in DB (e.g. after restart)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+    const repo = new InMemoryRepository();
+    await repo.teamProviderMappings.insert({
+      schema_version: 1,
+      team_id: "team-away-known",
+      provider: Provider.FiveDollar,
+      provider_team_id: "5d-known-away",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const missingTeamId = "5d-restart-missing";
+    const anomalyKey = missingTeamMappingAnomalyKey(Provider.FiveDollar, missingTeamId);
+    await repo.anomalies.insert({
+      schema_version: 1,
+      anomaly_id: "existing-open-anomaly",
+      anomaly_key: anomalyKey,
+      match_id: "synthetic-match",
+      type: AnomalyType.ProviderDataInvalid,
+      blocking: false,
+      status: AnomalyStatus.Open,
+      first_seen_at: new Date(NOW.getTime() - 3_600_000),
+      last_seen_at: new Date(NOW.getTime() - 3_600_000),
+      occurrence_count: 1,
+      details: { entity_type: "team", reason: "team_mapping_missing" },
+      resolved_at: null,
+      resolution: null,
+    });
+
+    await ensureCrossSourceMatchMapping(
+      repo,
+      fixture({
+        homeTeamProviderId: missingTeamId,
+        awayTeamProviderId: "5d-known-away",
+      }),
+      NOW,
+    );
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(debug.mock.calls[0]![0] as string)).toMatchObject({
+      event: "team_mapping_missing",
+      level: "debug",
+      provider_team_id: missingTeamId,
+    });
+    warn.mockRestore();
+    debug.mockRestore();
+  });
 });

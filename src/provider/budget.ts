@@ -302,7 +302,7 @@ export class ProviderBudget {
 
     const [minuteUsed, dailyUsed] = await Promise.all([this.store.read(minute), dailyLimit > 0 ? this.store.read(day) : Promise.resolve(0)]);
     if (dailyLimit > 0 && dailyUsed >= Math.ceil(source.daily_cap * 0.8)) {
-      this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA_WARN", source_id: sourceId, daily_used: dailyUsed, daily_cap: source.daily_cap });
+      this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA_WARN", severity: "warn", source_id: sourceId, daily_used: dailyUsed, daily_cap: source.daily_cap });
     }
     return { allowed: true, minute_used: minuteUsed, daily_used: dailyUsed, daily_limit: dailyLimit, key_id: key.key_id };
   }
@@ -323,13 +323,13 @@ export class ProviderBudget {
     const reset = resetAt ?? new Date(now.getTime() + 60_000);
     const stateKey = providerStateKey(sourceId, keyId);
     this.observedRemaining.set(stateKey, { count: remaining, reset_at: reset.getTime() });
-    this.log?.({ event: "provider_quota_observed", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), remaining_requests: remaining, resets_at: reset.toISOString() });
+    this.log?.({ event: "provider_quota_observed", level: "debug", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), remaining_requests: remaining, resets_at: reset.toISOString() });
   }
 
   pauseSource(sourceId: ProviderSourceId, until: Date, providerCode: string | null, keyId?: string): void {
     const stateKey = providerStateKey(sourceId, keyId);
     this.blockedUntil.set(stateKey, until.getTime());
-    this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: until.toISOString() });
+    this.log?.({ diag_code: "DIAG_PROVIDER_QUOTA", severity: "error", source_id: sourceId, ...(keyId ? { key_id: keyId } : {}), provider_code: providerCode, resets_at: until.toISOString() });
   }
 
   async usageSnapshot(now: Date): Promise<Partial<Record<ProviderSourceId, { used: number; cap: number; warning: boolean; minute_used: number; hour_used: number; month_used: number; remote_remaining: number | null; remote_reset_at: string | null }>>> {

@@ -13,6 +13,13 @@ import type { ProxyRouter } from "./proxy-router.js";
 import type { ProviderResponseMetadata } from "./transport.js";
 import { FetchProviderHttpClient, parseResetHeader } from "./transport.js";
 import { ProviderBudget, ProviderBudgetDeferredError, ProviderBudgetDeniedError, type ProviderBudgetJob } from "./budget.js";
+import {
+  PROVIDER_SHORT_CIRCUIT_OPEN,
+  PROXY_ALL_DOWN,
+  ProviderProxyUnavailableError,
+  ProviderShortCircuitOpenError,
+  isLocalShortCircuitError,
+} from "./operational-errors.js";
 import { KeyPool, InMemoryProviderKeyStateStore, type ProviderKeyStateStore } from "./key-pool.js";
 import { InMemoryProviderLeagueStateStore, type ProviderLeagueState, type ProviderLeagueStateStore } from "./league-state.js";
 import { SyncJobType } from "../domain/enums.js";
@@ -186,12 +193,39 @@ function providerErrorStatus(error: unknown): number {
 }
 
 function isRetryable(error: unknown): boolean {
+  if (isLocalShortCircuitError(error)) return false;
   if (error instanceof ProviderDataError) return false;
   if (error instanceof ProviderQuotaExceededError) return true;
   if (error instanceof ProviderHttpError) {
     return error.status >= 500 || error.status === 401 || error.status === 403;
   }
   return error instanceof Error;
+}
+
+function isShortCircuitCountableFailure(error: unknown): boolean {
+  if (error instanceof ProviderProxyUnavailableError) return true;
+  if (error instanceof ProviderShortCircuitOpenError) return false;
+  if (error instanceof ProviderBudgetDeniedError) return false;
+  if (error instanceof ProviderQuotaExceededError) return false;
+  if (error instanceof ProviderDataError) return false;
+  if (error instanceof ProviderHttpError) return false;
+  return error instanceof Error;
+}
+
+export type SourceCircuitStatus = "closed" | "open" | "half_open";
+
+export interface SourceCircuitState {
+  status: SourceCircuitStatus;
+  failure_count: number;
+  opened_at: number | null;
+  open_until: number | null;
+  probe_in_flight: boolean;
+}
+
+export interface TickSkippedCounters {
+  skipped_budget: number;
+  skipped_circuit_open: number;
+  skipped_proxy_all_down: number;
 }
 
 function adapterForSource(
@@ -261,6 +295,15 @@ export class ProviderRegistry {
   private readonly crossTickUnavailable = new Map<string, { reason: string; untilMs: number }>();
   /** 跨 tick 熔断窗口。 */
   private static readonly CROSS_TICK_UNAVAILABLE_MS = 60_000;
+  /** 单源短熔断阈值与窗口（连续 3 次网络超时/连接失败/代理不可用开启 60s 短熔断）。 */
+  private static readonly SHORT_CIRCUIT_FAILURE_THRESHOLD = 3;
+  private static readonly SHORT_CIRCUIT_OPEN_MS = 60_000;
+  private readonly sourceCircuits = new Map<ProviderSourceId, SourceCircuitState>();
+  private tickSkippedCounters: TickSkippedCounters = {
+    skipped_budget: 0,
+    skipped_circuit_open: 0,
+    skipped_proxy_all_down: 0,
+  };
   /** 请求成功只登记候选；批次满足完成条件后由 commitPendingLeagueSuccess 推进业务完成时间。 */
   private readonly pendingLeagueSuccess = new Map<string, {
     sourceId: ProviderSourceId;
@@ -307,6 +350,11 @@ export class ProviderRegistry {
             proxy_node: useProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
             ...info,
           }),
+          shouldRetry: (error) => {
+            if (useProxy && this.proxyRouter?.isAllDown() === true) return false;
+            if (isLocalShortCircuitError(error)) return false;
+            return true;
+          },
         }));
       }
       const http = new PooledProviderHttpClient(source, transports, pool, this.log, () => this.waitForSourceGap(source.source_id));
@@ -422,6 +470,11 @@ export class ProviderRegistry {
     this.tickUnavailableByJob = new Map();
     this.slotUnavailableByJob.clear();
     this.pendingLeagueSuccess.clear();
+    this.tickSkippedCounters = {
+      skipped_budget: 0,
+      skipped_circuit_open: 0,
+      skipped_proxy_all_down: 0,
+    };
   }
   endTickCache(): void {
     this.tickStateCache = null;
@@ -430,6 +483,24 @@ export class ProviderRegistry {
     this.pendingLeagueSuccess.clear();
   }
   get tickCacheActive(): boolean { return this.tickStateCache !== null; }
+
+  getTickSkippedCounters(): TickSkippedCounters {
+    return { ...this.tickSkippedCounters };
+  }
+
+  getSourceCircuitState(sourceId: ProviderSourceId): Readonly<SourceCircuitState> {
+    const state = this.sourceCircuits.get(sourceId);
+    if (state === undefined) {
+      return {
+        status: "closed",
+        failure_count: 0,
+        opened_at: null,
+        open_until: null,
+        probe_in_flight: false,
+      };
+    }
+    return { ...state };
+  }
 
   /** 批次满足完成条件后推进联赛业务完成时间；请求成功本身不再直接推进。 */
   async commitPendingLeagueSuccess(jobType: ProviderBudgetJob, at: Date): Promise<void> {
@@ -936,50 +1007,137 @@ export class ProviderRegistry {
     this.lastSentAt.set(sourceId, Date.now());
   }
 
+  private getOrCreateCircuit(sourceId: ProviderSourceId): SourceCircuitState {
+    let state = this.sourceCircuits.get(sourceId);
+    if (state === undefined) {
+      state = {
+        status: "closed",
+        failure_count: 0,
+        opened_at: null,
+        open_until: null,
+        probe_in_flight: false,
+      };
+      this.sourceCircuits.set(sourceId, state);
+    }
+    return state;
+  }
+
   private async withRequest<T>(sourceId: ProviderSourceId, jobType: ProviderBudgetJob, now: Date, fn: () => Promise<T>, leagueId?: string): Promise<T> {
-    return this.serializeSourceRequest(sourceId, async () => {
-      const startedAt = Date.now();
-      this.lastResponseMetadata.delete(sourceId);
-      try {
-        const value = await fn();
-        this.lastRequestsByJob.set(this.jobThrottleKey(sourceId, jobType, leagueId), now.getTime());
-        if (leagueId) {
-          this.pendingLeagueSuccess.set(`${sourceId}|${leagueId}|${jobType}`, {
-            sourceId,
-            leagueId,
-            jobType,
-            at: now,
-          });
-        }
-        this.lastRequests.set(sourceId, this.requestInfo(sourceId, 200, Date.now() - startedAt, now));
-        const viaProxy = this.sourceViaProxy.get(sourceId) === true;
-        this.log?.({
-          event: "provider_request",
-          source_id: sourceId,
-          via_proxy: viaProxy,
-          proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
-          ...this.lastRequests.get(sourceId),
-        });
-        return value;
-      } catch (error) {
-        if (error instanceof ProviderQuotaExceededError) {
-          const resetAt = quotaResetAt(sourceId, now, error);
-          const keyId = this.activeRequestContext.get(sourceId)?.key_id;
-          this.budget?.pauseSource(sourceId, resetAt, error.providerCode, keyId);
-        }
-        const status = providerErrorStatus(error);
-        this.lastRequests.set(sourceId, this.requestInfo(sourceId, status, Date.now() - startedAt, now, error instanceof ProviderHttpError ? error.providerCode : undefined));
-        const viaProxy = this.sourceViaProxy.get(sourceId) === true;
-        this.log?.({
-          event: "provider_request",
-          source_id: sourceId,
-          via_proxy: viaProxy,
-          proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
-          ...this.lastRequests.get(sourceId),
-        });
+    const viaProxy = this.sourceViaProxy.get(sourceId) === true;
+    if (viaProxy && this.proxyRouter?.isAllDown() === true) {
+      const error = new ProviderProxyUnavailableError(sourceId, this.proxyRouter.getAllDownSince());
+      this.tickSkippedCounters.skipped_proxy_all_down += 1;
+      this.markSourceUnavailable(jobType, now, sourceId, PROXY_ALL_DOWN, error);
+      throw error;
+    }
+
+    const nowMs = now.getTime();
+    const circuit = this.getOrCreateCircuit(sourceId);
+    let enteredAsHalfOpenProbe = false;
+    if (circuit.status === "open") {
+      if (circuit.open_until !== null && nowMs < circuit.open_until) {
+        const error = new ProviderShortCircuitOpenError(sourceId, new Date(circuit.open_until));
+        this.tickSkippedCounters.skipped_circuit_open += 1;
+        this.markSourceUnavailable(jobType, now, sourceId, PROVIDER_SHORT_CIRCUIT_OPEN, error);
         throw error;
       }
-    });
+      circuit.status = "half_open";
+      circuit.probe_in_flight = true;
+      enteredAsHalfOpenProbe = true;
+    } else if (circuit.status === "half_open") {
+      if (circuit.probe_in_flight) {
+        const openUntil = new Date(circuit.open_until ?? nowMs + ProviderRegistry.SHORT_CIRCUIT_OPEN_MS);
+        const error = new ProviderShortCircuitOpenError(sourceId, openUntil);
+        this.tickSkippedCounters.skipped_circuit_open += 1;
+        this.markSourceUnavailable(jobType, now, sourceId, PROVIDER_SHORT_CIRCUIT_OPEN, error);
+        throw error;
+      }
+      circuit.probe_in_flight = true;
+      enteredAsHalfOpenProbe = true;
+    }
+
+    try {
+      return await this.serializeSourceRequest(sourceId, async () => {
+        // 排队等待期间代理可能变为全挂，再次检查避免发出注定超时的请求。
+        if (viaProxy && this.proxyRouter?.isAllDown() === true) {
+          const error = new ProviderProxyUnavailableError(sourceId, this.proxyRouter.getAllDownSince());
+          this.tickSkippedCounters.skipped_proxy_all_down += 1;
+          this.markSourceUnavailable(jobType, now, sourceId, PROXY_ALL_DOWN, error);
+          throw error;
+        }
+        const startedAt = Date.now();
+        this.lastResponseMetadata.delete(sourceId);
+        try {
+          const value = await fn();
+          circuit.status = "closed";
+          circuit.failure_count = 0;
+          circuit.opened_at = null;
+          circuit.open_until = null;
+          circuit.probe_in_flight = false;
+          this.lastRequestsByJob.set(this.jobThrottleKey(sourceId, jobType, leagueId), now.getTime());
+          if (leagueId) {
+            this.pendingLeagueSuccess.set(`${sourceId}|${leagueId}|${jobType}`, {
+              sourceId,
+              leagueId,
+              jobType,
+              at: now,
+            });
+          }
+          this.lastRequests.set(sourceId, this.requestInfo(sourceId, 200, Date.now() - startedAt, now));
+          this.log?.({
+            event: "provider_request",
+            source_id: sourceId,
+            via_proxy: viaProxy,
+            proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
+            ...this.lastRequests.get(sourceId),
+          });
+          return value;
+        } catch (error) {
+          if (isShortCircuitCountableFailure(error)) {
+            circuit.failure_count += 1;
+            if (enteredAsHalfOpenProbe || circuit.failure_count >= ProviderRegistry.SHORT_CIRCUIT_FAILURE_THRESHOLD) {
+              circuit.status = "open";
+              circuit.opened_at = nowMs;
+              circuit.open_until = nowMs + ProviderRegistry.SHORT_CIRCUIT_OPEN_MS;
+              circuit.probe_in_flight = false;
+            }
+          } else if (enteredAsHalfOpenProbe) {
+            circuit.probe_in_flight = false;
+            if (!(error instanceof ProviderBudgetDeniedError)) {
+              circuit.status = "closed";
+              circuit.failure_count = 0;
+              circuit.opened_at = null;
+              circuit.open_until = null;
+            }
+          }
+          if (error instanceof ProviderQuotaExceededError) {
+            const resetAt = quotaResetAt(sourceId, now, error);
+            const keyId = this.activeRequestContext.get(sourceId)?.key_id;
+            this.budget?.pauseSource(sourceId, resetAt, error.providerCode, keyId);
+          }
+          if (error instanceof ProviderBudgetDeniedError) {
+            this.tickSkippedCounters.skipped_budget += 1;
+          }
+          // 本地预算拒绝或熔断短路未发出远端 HTTP，不再打印伪 provider_request 日志。
+          if (!isLocalShortCircuitError(error)) {
+            const status = providerErrorStatus(error);
+            this.lastRequests.set(sourceId, this.requestInfo(sourceId, status, Date.now() - startedAt, now, error instanceof ProviderHttpError ? error.providerCode : undefined));
+            this.log?.({
+              event: "provider_request",
+              source_id: sourceId,
+              via_proxy: viaProxy,
+              proxy_node: viaProxy ? (this.proxyRouter?.getActiveNodeId() ?? null) : null,
+              ...this.lastRequests.get(sourceId),
+            });
+          }
+          throw error;
+        }
+      });
+    } finally {
+      if (enteredAsHalfOpenProbe && circuit.probe_in_flight) {
+        circuit.probe_in_flight = false;
+      }
+    }
   }
 
   private async serializeSourceRequest<T>(sourceId: ProviderSourceId, run: () => Promise<T>): Promise<T> {
@@ -1075,8 +1233,17 @@ export class ProviderRegistry {
   ): Promise<unknown> {
     const recorded = this.slotUnavailableByJob.get(`${jobType}:${now.getTime()}`)?.get(sourceId)
       ?? this.tickUnavailableByJob?.get(jobType)?.get(sourceId);
+    if (recorded?.error instanceof ProviderProxyUnavailableError) {
+      this.tickSkippedCounters.skipped_proxy_all_down += 1;
+      return recorded.error;
+    }
+    if (recorded?.error instanceof ProviderShortCircuitOpenError) {
+      this.tickSkippedCounters.skipped_circuit_open += 1;
+      return recorded.error;
+    }
     const poolRecovery = await this.pools.get(sourceId)?.nextRecoveryAt(now) ?? null;
     if (recorded?.error instanceof ProviderBudgetDeferredError) {
+      this.tickSkippedCounters.skipped_budget += 1;
       return recorded.error;
     }
     if (recorded?.error instanceof ProviderQuotaExceededError) {
@@ -1086,8 +1253,12 @@ export class ProviderRegistry {
       return new ProviderBudgetDeferredError(recorded?.reason ?? "provider_cooldown", poolRecovery);
     }
     if (recorded?.error !== undefined) {
+      if (recorded.error instanceof ProviderBudgetDeniedError) {
+        this.tickSkippedCounters.skipped_budget += 1;
+      }
       return recorded.error;
     }
+    this.tickSkippedCounters.skipped_budget += 1;
     return new ProviderBudgetDeniedError(recorded?.reason ?? "provider_unavailable");
   }
 
