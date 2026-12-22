@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdminAnomaliesService } from "./admin-anomalies.js";
-import { AdminRole, AdminStatus, AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION } from "../domain/enums.js";
+import { AdminRole, AdminStatus, AnomalyStatus, AnomalyType, Provider, SCHEMA_VERSION, TeamStatus } from "../domain/enums.js";
 import { newUuid } from "../domain/ids.js";
 import type { Match } from "../domain/types.js";
 import { InMemoryRepository, type AppRepository } from "../infrastructure/repositories.js";
@@ -487,5 +487,202 @@ describe("ensureCrossSourceMatchMapping", () => {
     });
     warn.mockRestore();
     debug.mockRestore();
+  });
+
+  it("无 team_provider_mappings 时按队名归一化 + 同开球窗口自动匹配唯一比赛，回写双映射并关闭异常", async () => {
+    const repo = new InMemoryRepository();
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: HOME_ID,
+      league_id: "fa_cup",
+      name: "Manchester United",
+      short_name: "Man Utd",
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: AWAY_ID,
+      league_id: "fa_cup",
+      name: "FC Internazionale Milano",
+      short_name: "Inter",
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    const cupMatch = makeMatch({
+      league_id: "fa_cup",
+      season_id: "2026_2027",
+      home_team_id: HOME_ID,
+      away_team_id: AWAY_ID,
+      kickoff_at: NOW,
+    });
+    await repo.matches.insert(cupMatch);
+
+    // 预置两条 team_mapping_missing 异常，验证自动匹配后会关闭
+    for (const extId of ["sp-man-utd", "sp-inter"]) {
+      const syntheticMatchId = `synthetic-${extId}`;
+      await repo.anomalies.insert({
+        schema_version: SCHEMA_VERSION,
+        anomaly_id: newUuid(),
+        anomaly_key: missingTeamMappingAnomalyKey(Provider.SportApi, extId),
+        match_id: syntheticMatchId,
+        type: AnomalyType.ProviderDataInvalid,
+        blocking: false,
+        status: AnomalyStatus.Open,
+        first_seen_at: NOW,
+        last_seen_at: NOW,
+        occurrence_count: 1,
+        details: { entity_type: "team", reason: "team_mapping_missing" },
+        resolved_at: null,
+        resolution: null,
+      });
+    }
+
+    const res = await ensureCrossSourceMatchMapping(
+      repo,
+      fixture({
+        provider: "sportapi",
+        leagueProviderId: "58",
+        providerMatchId: "sp-match-900",
+        homeTeamProviderId: "sp-man-utd",
+        homeTeamName: "Manchester United FC",
+        awayTeamProviderId: "sp-inter",
+        awayTeamName: "Inter",
+        kickoffAt: new Date(NOW.getTime() + 5 * 60_000),
+      }),
+      NOW,
+      undefined,
+      undefined,
+      "2026_2027",
+    );
+
+    expect(res).toEqual({
+      match_id: MATCH_ID,
+      reason: "mapped",
+      originalMatchId: MATCH_ID,
+    });
+    expect(await repo.teamProviderMappings.findByProviderAndExternalId(Provider.SportApi, "sp-man-utd"))
+      .toMatchObject({ team_id: HOME_ID });
+    expect(await repo.teamProviderMappings.findByProviderAndExternalId(Provider.SportApi, "sp-inter"))
+      .toMatchObject({ team_id: AWAY_ID });
+    expect(await repo.matchProviderMappings.findByProviderAndExternalId(Provider.SportApi, "sp-match-900"))
+      .toMatchObject({ match_id: MATCH_ID });
+    expect((await repo.anomalies.findByKey(missingTeamMappingAnomalyKey(Provider.SportApi, "sp-man-utd")))?.status)
+      .toBe(AnomalyStatus.Resolved);
+    expect((await repo.anomalies.findByKey(missingTeamMappingAnomalyKey(Provider.SportApi, "sp-inter")))?.status)
+      .toBe(AnomalyStatus.Resolved);
+  });
+
+  it("队名不匹配或存在多场歧义时拒绝误配并保持 unlinked", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const repo = new InMemoryRepository();
+    const home2 = "00000000-0000-4000-8000-000000000012";
+    const away2 = "00000000-0000-4000-8000-000000000013";
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: HOME_ID,
+      league_id: "fa_cup",
+      name: "Arsenal",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: AWAY_ID,
+      league_id: "fa_cup",
+      name: "Chelsea",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: home2,
+      league_id: "fa_cup",
+      name: "Arsenal FC",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.teams.insert({
+      schema_version: SCHEMA_VERSION,
+      team_id: away2,
+      league_id: "fa_cup",
+      name: "Chelsea FC",
+      short_name: null,
+      primary_color: null,
+      secondary_color: null,
+      status: TeamStatus.Active,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    await repo.matches.insert(makeMatch({
+      match_id: MATCH_ID,
+      league_id: "fa_cup",
+      home_team_id: HOME_ID,
+      away_team_id: AWAY_ID,
+    }));
+
+    // 1) 队名不匹配
+    const mismatch = await ensureCrossSourceMatchMapping(
+      repo,
+      fixture({
+        provider: "api_football",
+        leagueProviderId: "45",
+        providerMatchId: "af-mismatch",
+        homeTeamProviderId: "af-wrong-h",
+        homeTeamName: "Liverpool",
+        awayTeamProviderId: "af-wrong-a",
+        awayTeamName: "Everton",
+      }),
+      NOW,
+      undefined,
+      undefined,
+      "2026_2027",
+    );
+    expect(mismatch).toEqual({ match_id: null, reason: "unlinked" });
+
+    // 2) 多场歧义（两场同开球窗口都匹配主客队名）
+    await repo.matches.insert(makeMatch({
+      match_id: "00000000-0000-4000-8000-000000000099",
+      league_id: "fa_cup",
+      home_team_id: home2,
+      away_team_id: away2,
+    }));
+    const ambiguous = await ensureCrossSourceMatchMapping(
+      repo,
+      fixture({
+        provider: "api_football",
+        leagueProviderId: "45",
+        providerMatchId: "af-ambig",
+        homeTeamProviderId: "af-ars",
+        homeTeamName: "Arsenal",
+        awayTeamProviderId: "af-che",
+        awayTeamName: "Chelsea",
+      }),
+      NOW,
+      undefined,
+      undefined,
+      "2026_2027",
+    );
+    expect(ambiguous).toEqual({ match_id: null, reason: "unlinked" });
+    expect(await repo.matchProviderMappings.findByProviderAndExternalId(Provider.ApiFootball, "af-ambig")).toBeNull();
+    warn.mockRestore();
   });
 });

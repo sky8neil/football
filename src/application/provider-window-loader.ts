@@ -10,8 +10,12 @@ import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { mapProviderStatus } from "../provider/status.js";
 import {
   canActivelyTriggerAf,
+  canAttemptSpFallback,
+  clearSpFallbackWatch,
   defaultAfFallbackWatchState,
   readAfFallbackWatch,
+  readSpFallbackWatch,
+  recordSpFallbackAttempt,
   runAfPiggybackSweep,
   writeAfFallbackWatch,
 } from "./af-piggyback-sweep.js";
@@ -302,9 +306,22 @@ export async function* loadPostFinishBatches(
       );
       if (matches.length === 0) continue;
 
+      let activeSourceMatches: Match[] = matches;
+      if (source.sourceId === "sp") {
+        const eligibleForSp: Match[] = [];
+        for (const match of matches) {
+          const spWatch = await readSpFallbackWatch(repo, match.match_id);
+          if (canAttemptSpFallback(match, spWatch, serverNow)) {
+            eligibleForSp.push(match);
+          }
+        }
+        if (eligibleForSp.length === 0) continue;
+        activeSourceMatches = eligibleForSp;
+      }
+
       if (source.sourceId === "af") {
         const eligibleForAf: Match[] = [];
-        for (const match of matches) {
+        for (const match of activeSourceMatches) {
           if (afSweptMatchIds.has(match.match_id)) continue;
           const kickoffDate = match.kickoff_at.toISOString().slice(0, 10);
           if (!isWithinApiFootballFreeWindow(kickoffDate, serverNow)) continue;
@@ -348,8 +365,8 @@ export async function* loadPostFinishBatches(
         }
       }
 
-      for (const seasonId of new Set(matches.map((match) => match.season_id))) {
-        const seasonMatches = matches.filter((match) => match.season_id === seasonId);
+      for (const seasonId of new Set(activeSourceMatches.map((match) => match.season_id))) {
+        const seasonMatches = activeSourceMatches.filter((match) => match.season_id === seasonId);
         const dates = [...new Set(seasonMatches.flatMap((match) => {
           const date = match.kickoff_at.toISOString().slice(0, 10);
           if (source.sourceId === "af") {
@@ -384,59 +401,76 @@ export async function* loadPostFinishBatches(
           : "football_data";
         const yieldMatches = new Set(seasonMatches.map((match) => match.match_id));
         const matchProviderMappings = repo.matchProviderMappings;
-        if (fixtures.length > 0 && matchProviderMappings !== undefined && typeof matchProviderMappings.findByMatchId === "function") {
-          const observerRepo: MatchFixtureObserverRepo = { ...repo, matchProviderMappings };
-          if (source.sourceId === "sp") {
-            for (const match of seasonMatches) {
-              const raw = await findFixtureForMatch({
-                repo: observerRepo,
-                match,
-                fixtures,
-                serverNow,
-                expectedProvider,
-                ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
-              });
-              if (raw === undefined) continue;
-              const rawShort = String(raw.fixture?.status?.short ?? "").toUpperCase();
-              const isAetPen = rawShort === "AET" || rawShort === "PEN";
-              if (!isAetPen) {
-                // 杯赛普通 FT 由 sp 直接命中结算，加入 resolvedMatchIds，0 消耗 af 额度。
-                resolvedMatchIds.add(match.match_id);
+        if (source.sourceId === "sp") {
+          const canLookup = matchProviderMappings !== undefined && typeof matchProviderMappings.findByMatchId === "function";
+          const observerRepo: MatchFixtureObserverRepo | null = canLookup
+            ? { ...repo, matchProviderMappings }
+            : null;
+          for (const match of seasonMatches) {
+            const raw = observerRepo !== null && fixtures.length > 0
+              ? await findFixtureForMatch({
+                  repo: observerRepo,
+                  match,
+                  fixtures,
+                  serverNow,
+                  expectedProvider,
+                  ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
+                })
+              : undefined;
+            if (raw === undefined) {
+              await recordSpFallbackAttempt(repo, match, serverNow);
+              continue;
+            }
+            const normalized = normalizeFixture(raw, providerLeagueRefs, serverNow, match.season_id);
+            if (
+              normalized.entityFailed ||
+              normalized.fixture.status.kind !== MatchStatus.Finished ||
+              normalized.fixture.fulltime === null
+            ) {
+              await recordSpFallbackAttempt(repo, match, serverNow);
+              continue;
+            }
+            const rawShort = String(normalized.fixture.rawStatus ?? "").toUpperCase();
+            const isAetPen = rawShort === "AET" || rawShort === "PEN";
+            if (!isAetPen) {
+              // 杯赛普通 FT 由 sp 直接命中结算，加入 resolvedMatchIds，0 消耗 af 额度。
+              await clearSpFallbackWatch(repo, match.match_id, serverNow);
+              resolvedMatchIds.add(match.match_id);
+              continue;
+            }
+            if (league.is_cup && hasAfSource) {
+              const watch = await readAfFallbackWatch(repo, match.match_id);
+              if (canActivelyTriggerAf(match, watch, serverNow)) {
+                // 杯赛近 3 天 AET/PEN 暂不加入 resolvedMatchIds，交由 af 拿真实 90 分钟比分。
+                await writeAfFallbackWatch(
+                  repo,
+                  match.match_id,
+                  {
+                    ...(watch ?? defaultAfFallbackWatchState(serverNow)),
+                    eligible: true,
+                    sp_aet_pen_pending: true,
+                  },
+                  serverNow,
+                  { reason: "sportapi_extra_time_score_not_regular", raw_status: rawShort },
+                );
                 continue;
               }
-              if (league.is_cup && hasAfSource) {
-                const watch = await readAfFallbackWatch(repo, match.match_id);
-                if (canActivelyTriggerAf(match, watch, serverNow)) {
-                  // 杯赛近 3 天 AET/PEN 暂不加入 resolvedMatchIds，交由 af 拿真实 90 分钟比分。
-                  await writeAfFallbackWatch(
-                    repo,
-                    match.match_id,
-                    {
-                      ...(watch ?? defaultAfFallbackWatchState(serverNow)),
-                      eligible: true,
-                      sp_aet_pen_pending: true,
-                    },
-                    serverNow,
-                    { reason: "sportapi_extra_time_score_not_regular", raw_status: rawShort },
-                  );
-                  continue;
-                }
-              }
-              resolvedMatchIds.add(match.match_id);
             }
-          } else {
-            for (const match of seasonMatches) {
-              const raw = await findFixtureForMatch({
-                repo: observerRepo,
-                match,
-                fixtures,
-                serverNow,
-                expectedProvider,
-                ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
-              });
-              if (raw !== undefined) {
-                resolvedMatchIds.add(match.match_id);
-              }
+            resolvedMatchIds.add(match.match_id);
+          }
+        } else if (fixtures.length > 0 && matchProviderMappings !== undefined && typeof matchProviderMappings.findByMatchId === "function") {
+          const observerRepo: MatchFixtureObserverRepo = { ...repo, matchProviderMappings };
+          for (const match of seasonMatches) {
+            const raw = await findFixtureForMatch({
+              repo: observerRepo,
+              match,
+              fixtures,
+              serverNow,
+              expectedProvider,
+              ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
+            });
+            if (raw !== undefined) {
+              resolvedMatchIds.add(match.match_id);
             }
           }
         }

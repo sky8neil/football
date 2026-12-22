@@ -121,12 +121,20 @@ function parseFixtures(value: unknown): unknown[] {
   throw new ProviderDataError("DIAG_PROVIDER_FORMAT source_id=sp field=data");
 }
 
+export const SPORTAPI_DEFAULT_CACHE_TTL_MS = 5 * 60_000;
+
 export class SportApiAdapter implements ProviderAdapter {
   readonly sourceId = "sp" as const;
   readonly provider = "sportapi" as const;
-  private readonly cache = new Map<string, { etag: string | null; rows: unknown[] }>();
+  private readonly cache = new Map<string, { etag: string | null; rows: unknown[]; fetchedAtMs: number }>();
+  private readonly cacheTtlMs: number;
 
-  constructor(private readonly http: ProviderHttpClient) {}
+  constructor(
+    private readonly http: ProviderHttpClient,
+    options?: { cacheTtlMs?: number },
+  ) {
+    this.cacheTtlMs = options?.cacheTtlMs ?? SPORTAPI_DEFAULT_CACHE_TTL_MS;
+  }
 
   async fetchSeasonFixtures(league: ProviderAdapterLeague, options?: ProviderAdapterCallOptions): Promise<readonly ApiFootballFixture[]> {
     return this.fetchFixturesByDateRange(league, `${league.season_ref}-01-01`, `${league.season_ref}-12-31`, options);
@@ -139,8 +147,21 @@ export class SportApiAdapter implements ProviderAdapter {
     options?: ProviderAdapterCallOptions,
   ): Promise<readonly ApiFootballFixture[]> {
     const output: ApiFootballFixture[] = [];
+    const nowMs = options?.serverNow ? options.serverNow.getTime() : Date.now();
     for (const date of dates(dateFrom, dateTo)) {
       const cached = this.cache.get(date);
+      if (
+        cached !== undefined &&
+        this.cacheTtlMs > 0 &&
+        nowMs - cached.fetchedAtMs < this.cacheTtlMs
+      ) {
+        output.push(
+          ...cached.rows
+            .map((row) => mapFixture(row, league))
+            .filter((row): row is ApiFootballFixture => row !== null),
+        );
+        continue;
+      }
       await options?.beforeRequest?.();
       const response = await getProviderResponse(
         this.http,
@@ -152,11 +173,19 @@ export class SportApiAdapter implements ProviderAdapter {
         },
       );
       if (response.status === 304) {
-        output.push(...(cached?.rows ?? []).map((row) => mapFixture(row, league)).filter((row): row is ApiFootballFixture => row !== null));
+        const rows = cached?.rows ?? [];
+        if (cached !== undefined) {
+          this.cache.set(date, {
+            etag: response.headers.get("etag") ?? cached.etag,
+            rows,
+            fetchedAtMs: nowMs,
+          });
+        }
+        output.push(...rows.map((row) => mapFixture(row, league)).filter((row): row is ApiFootballFixture => row !== null));
         continue;
       }
       const rows = parseFixtures(response.data);
-      this.cache.set(date, { etag: response.headers.get("etag"), rows });
+      this.cache.set(date, { etag: response.headers.get("etag"), rows, fetchedAtMs: nowMs });
       const fixtures = rows
         .map((row) => mapFixture(row, league))
         .filter((row): row is ApiFootballFixture => row !== null);

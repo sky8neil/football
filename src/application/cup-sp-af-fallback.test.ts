@@ -13,9 +13,13 @@ import type { ApiFootballFixture } from "../provider/types.js";
 import {
   AF_ACTIVE_MAX_ATTEMPTS,
   AF_ACTIVE_RETRY_INTERVAL_MS,
+  SP_FALLBACK_MAX_ATTEMPTS,
+  SP_FALLBACK_RETRY_INTERVAL_MS,
   canActivelyTriggerAf,
+  canAttemptSpFallback,
   defaultAfFallbackWatchState,
   readAfFallbackWatch,
+  readSpFallbackWatch,
   recordAfActiveAttemptFailure,
   runAfPiggybackSweep,
   writeAfFallbackWatch,
@@ -477,5 +481,229 @@ describe("cup sp → af multi-level fallback & 3-day piggyback sweep", () => {
     expect(fetched).toContain("bsd");
     expect(fetched).toContain("af");
     expect(items.map((f) => String(f.fixture.id))).toEqual(expect.arrayContaining(["bsd-1", "af-2"]));
+  });
+
+  it("SP 单场最多查 2 次、间隔 3 分钟，失败/未命中立刻交接 AF；查 SP/AF 仅查开球当天", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_id: "sp-gate-1",
+      league_id: "fa_cup",
+      kickoff_at: new Date("2026-12-21T08:00:00.000Z"),
+    });
+    await repo.matches.insert(match);
+
+    const spQueries: Array<{ dateFrom: string | undefined; dateTo: string | undefined }> = [];
+    const afQueries: Array<{ dateFrom: string | undefined; dateTo: string | undefined }> = [];
+    let afShouldReturn = false;
+    const afFixture = makeFixture(
+      "api_football",
+      "af-gate-1",
+      "45",
+      "FT",
+      match.kickoff_at.toISOString(),
+      2,
+      1,
+    );
+
+    const makeObserver = (now: Date) =>
+      createDueMatchFallbackObserver({
+        repo,
+        client: {
+          getFixturesFromSource: async (sourceId, query) => {
+            if (sourceId === "sp") {
+              spQueries.push({ dateFrom: query.dateFrom, dateTo: query.dateTo });
+              return [];
+            }
+            if (sourceId === "af") {
+              afQueries.push({ dateFrom: query.dateFrom, dateTo: query.dateTo });
+              if (!afShouldReturn) return [];
+              return [afFixture];
+            }
+            return [];
+          },
+          getPrimaryResultSource: () => "bsd",
+          getResultComparisonSources: () => [
+            { sourceId: "sp", role: "fallback" },
+            { sourceId: "af", role: "fallback" },
+          ],
+        },
+        serverNow: now,
+      })!;
+
+    // t0: SP 第 1 次未命中 -> 记录 attempts=1 并立刻顺延交给 AF（同样只查开球当天）
+    const t0 = new Date("2026-12-21T12:00:00.000Z");
+    await makeObserver(t0)(match);
+    expect(spQueries).toEqual([{ dateFrom: "2026-12-21", dateTo: "2026-12-21" }]);
+    expect(afQueries).toEqual([{ dateFrom: "2026-12-21", dateTo: "2026-12-21" }]);
+    expect(await readSpFallbackWatch(repo, match.match_id)).toMatchObject({
+      attempts: 1,
+      stopped: false,
+      last_attempt_at: t0.toISOString(),
+    });
+
+    // t0 + 2 min: 未满 3 分钟间隔，直接跳过 SP（0 请求）
+    const t1 = new Date(t0.getTime() + 2 * 60_000);
+    await makeObserver(t1)(match);
+    expect(spQueries).toHaveLength(1);
+    expect(afQueries).toHaveLength(1); // AF 也未满 30 分钟
+
+    // t0 + 3 min: 满 3 分钟，SP 第 2 次未命中 -> stopped=true
+    const t2 = new Date(t0.getTime() + SP_FALLBACK_RETRY_INTERVAL_MS);
+    await makeObserver(t2)(match);
+    expect(spQueries).toHaveLength(2);
+    expect(await readSpFallbackWatch(repo, match.match_id)).toMatchObject({
+      attempts: SP_FALLBACK_MAX_ATTEMPTS,
+      stopped: true,
+      last_attempt_at: t2.toISOString(),
+    });
+    expect(canAttemptSpFallback(match, await readSpFallbackWatch(repo, match.match_id), new Date(t2.getTime() + 60 * 60_000))).toBe(false);
+
+    // t0 + 30 min: SP 已 stopped 永久跳过（0 请求），AF 冷却已到执行第 2 次并命中返回
+    await seedMapping(repo, match.match_id, Provider.ApiFootball, "af-gate-1");
+    afShouldReturn = true;
+    const t3 = new Date(t0.getTime() + AF_ACTIVE_RETRY_INTERVAL_MS);
+    const obs = await makeObserver(t3)(match);
+    expect(spQueries).toHaveLength(2);
+    expect(afQueries).toHaveLength(2);
+    expect(obs).toMatchObject({
+      provider: "api_football",
+      regular_home_score: 2,
+      regular_away_score: 1,
+    });
+  });
+
+  it("due-match-observer 调 af 严格遵守 30 分钟间隔与 2 次上限（停止后不再无限刷）", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_id: "af-gate-stop",
+      league_id: "fa_cup",
+      kickoff_at: new Date("2026-12-21T08:00:00.000Z"),
+    });
+    await repo.matches.insert(match);
+
+    let afCalls = 0;
+    const makeObserver = (now: Date) =>
+      createDueMatchFallbackObserver({
+        repo,
+        client: {
+          getFixturesFromSource: async (sourceId) => {
+            if (sourceId === "af") {
+              afCalls += 1;
+              throw new Error("af timeout");
+            }
+            return [];
+          },
+          getPrimaryResultSource: () => "bsd",
+          getResultComparisonSources: () => [{ sourceId: "af", role: "fallback" }],
+        },
+        serverNow: now,
+      })!;
+
+    // 第 1 次失败（createDueMatchFallbackObserver 捕获异常并记日志后返回 null）
+    const t0 = new Date("2026-12-21T12:00:00.000Z");
+    await expect(makeObserver(t0)(match)).resolves.toBeNull();
+    expect(afCalls).toBe(1);
+    expect(await readAfFallbackWatch(repo, match.match_id)).toMatchObject({
+      active_attempts: 1,
+      active_stopped: false,
+      last_active_attempt_at: t0.toISOString(),
+    });
+
+    // 29 分钟后 -> 跳过（0 请求）
+    const t1 = new Date(t0.getTime() + AF_ACTIVE_RETRY_INTERVAL_MS - 60_000);
+    await expect(makeObserver(t1)(match)).resolves.toEqual({
+      primary_failure: "not_found",
+      fallback_source: true,
+    });
+    expect(afCalls).toBe(1);
+
+    // 30 分钟后 -> 第 2 次失败 -> active_stopped = true
+    const t2 = new Date(t0.getTime() + AF_ACTIVE_RETRY_INTERVAL_MS);
+    await expect(makeObserver(t2)(match)).resolves.toBeNull();
+    expect(afCalls).toBe(2);
+    expect(await readAfFallbackWatch(repo, match.match_id)).toMatchObject({
+      active_attempts: AF_ACTIVE_MAX_ATTEMPTS,
+      active_stopped: true,
+      last_active_attempt_at: t2.toISOString(),
+    });
+
+    // 再过 30 分钟 / 60 分钟 -> 永久停止主动请求（0 请求）
+    const t3 = new Date(t2.getTime() + AF_ACTIVE_RETRY_INTERVAL_MS);
+    const t4 = new Date(t2.getTime() + 60 * 60_000);
+    await expect(makeObserver(t3)(match)).resolves.toEqual({
+      primary_failure: "not_found",
+      fallback_source: true,
+    });
+    await expect(makeObserver(t4)(match)).resolves.toEqual({
+      primary_failure: "not_found",
+      fallback_source: true,
+    });
+    expect(afCalls).toBe(2);
+  });
+
+  it("loadPostFinishBatches 尊重 SP 2 次/3 分钟门控并在 SP 异常/未命中时立刻交接 AF", async () => {
+    const repo = new InMemoryRepository();
+    const match = makeMatch({
+      match_id: "sp-loader-gate",
+      league_id: "fa_cup",
+      kickoff_at: new Date("2026-12-21T08:00:00.000Z"),
+    });
+    await repo.matches.insert(match);
+
+    let spCalls = 0;
+    const getFixturesFromSource = vi.fn(async (sourceId: string) => {
+      if (sourceId === "sp") {
+        spCalls += 1;
+        throw new Error("sp 502");
+      }
+      return [];
+    });
+    const getFixturesByDateFromSource = vi.fn(async () => []);
+
+    const runAt = async (now: Date) => {
+      for await (const _batch of loadPostFinishBatches(
+        repo,
+        {
+          getFixtures: async () => [],
+          getFixturesFromSource,
+          getFixturesByDateFromSource,
+          getResultComparisonSources: () => [
+            { sourceId: "sp", role: "fallback" },
+            { sourceId: "af", role: "fallback" },
+          ],
+        },
+        now,
+        undefined,
+        { includeOverdueDailyFallback: true },
+      )) {}
+    };
+
+    const t0 = NOW;
+    await runAt(t0);
+    expect(spCalls).toBeGreaterThan(0);
+    const callsAfterFirst = spCalls;
+    expect(getFixturesByDateFromSource).toHaveBeenCalledTimes(1);
+    expect(await readSpFallbackWatch(repo, match.match_id)).toMatchObject({
+      attempts: 1,
+      stopped: false,
+    });
+
+    // 1 分钟后：SP 仍在 3 分钟冷却内，跳过 SP（0 请求）
+    await runAt(new Date(t0.getTime() + 60_000));
+    expect(spCalls).toBe(callsAfterFirst);
+
+    // 3 分钟后：SP 第 2 次失败 -> stopped = true
+    const t2 = new Date(t0.getTime() + SP_FALLBACK_RETRY_INTERVAL_MS);
+    await runAt(t2);
+    const callsAfterSecond = spCalls;
+    expect(callsAfterSecond).toBeGreaterThan(callsAfterFirst);
+    expect(await readSpFallbackWatch(repo, match.match_id)).toMatchObject({
+      attempts: 2,
+      stopped: true,
+    });
+
+    // 10 分钟后：SP 永久跳过（0 请求）
+    await runAt(new Date(t2.getTime() + 10 * 60_000));
+    expect(spCalls).toBe(callsAfterSecond);
   });
 });
