@@ -1,14 +1,16 @@
 import { AnomalyStatus, AnomalyType, SCHEMA_VERSION } from "../domain/enums.js";
 import { deterministicUuid, newUuid } from "../domain/ids.js";
 import type { Provider } from "../domain/enums.js";
-import type { Anomaly, Match, MatchProviderMapping } from "../domain/types.js";
+import type { Anomaly, Match, MatchProviderMapping, Team } from "../domain/types.js";
 import { activeLeagueSeason, findSupportedLeagueByProviderId, type ProviderLeagueRefs } from "../domain/config.js";
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { normalizeFixture, type NormalizedFixture } from "../provider/fixture-mapper.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
 import { resolveEffectiveMatch } from "./match-identity.js";
+import { teamNameTokens } from "./provider-team-sync.js";
 import { unlinkedSnapshotThrottle } from "./snapshot-throttle.js";
+import { normalizeTeamName } from "./team-mapping-candidates.js";
 
 const CROSS_SOURCE_PROVIDERS = new Set<Provider>(["5dollar", "openfoot", "sportapi", "bsd", "api_football"]);
 const warnedMissingTeamMappings = new Set<string>();
@@ -43,6 +45,113 @@ const MAX_CROSS_SOURCE_KICKOFF_DELTA_MS = Math.max(
   ...Object.values(CROSS_SOURCE_KICKOFF_TOLERANCE_MS),
 );
 
+const TEAM_NAME_STOP_TOKENS = new Set([
+  "fc", "afc", "cf", "sc", "acf", "ac", "rc", "rcd", "ca", "ud", "ssc", "ss", "us", "as",
+  "fk", "sk", "kv", "sv", "tsg", "osc", "sco", "ogc", "aj", "bc", "cfc", "es",
+  "de", "la", "le", "del", "football", "club", "calcio", "pae", "rotterdam",
+]);
+
+function hasWholeWordInclusion(shorterNorm: string, longerNorm: string): boolean {
+  if (shorterNorm.length < 4 || longerNorm.length < 4) return false;
+  const escaped = shorterNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(longerNorm);
+}
+
+/**
+ * 安全的跨源队名匹配：
+ * - 归一化精确相等（去重音与 FC/AFC/Football Club 后缀）；
+ * - canonicalAliasKey 词元完全一致（如 Inter <-> FC Internazionale Milano）；
+ * - 词边界完整包含（双方归一化长度均 >= 4）；
+ * - 核心词集合覆盖（较短方全部核心词均出现在较长方中；若仅 1 个核心词则长度 >= 4）。
+ */
+export function isTeamNameMatch(
+  localTeam: Pick<Team, "name" | "short_name"> | undefined,
+  providerTeamName: string | null | undefined,
+): boolean {
+  if (localTeam === undefined || providerTeamName == null) return false;
+  const provNorm = normalizeTeamName(providerTeamName);
+  if (provNorm.length === 0) return false;
+  const provAllTokens = teamNameTokens(providerTeamName);
+  const provCore = provAllTokens.filter((token) => !TEAM_NAME_STOP_TOKENS.has(token));
+  const provEffective = provCore.length > 0 ? provCore : provAllTokens;
+
+  const localNames = [localTeam.name, localTeam.short_name].filter(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  for (const localName of localNames) {
+    const localNorm = normalizeTeamName(localName);
+    if (localNorm.length === 0) continue;
+    if (localNorm === provNorm) return true;
+
+    const localAllTokens = teamNameTokens(localName);
+    if (
+      localAllTokens.length > 0 &&
+      provAllTokens.length > 0 &&
+      localAllTokens.length === provAllTokens.length &&
+      localAllTokens.every((token, index) => token === provAllTokens[index])
+    ) {
+      return true;
+    }
+
+    if (
+      hasWholeWordInclusion(localNorm, provNorm) ||
+      hasWholeWordInclusion(provNorm, localNorm)
+    ) {
+      return true;
+    }
+
+    const localCore = localAllTokens.filter((token) => !TEAM_NAME_STOP_TOKENS.has(token));
+    const localEffective = localCore.length > 0 ? localCore : localAllTokens;
+    if (localEffective.length > 0 && provEffective.length > 0) {
+      const [shorter, longer] = localEffective.length <= provEffective.length
+        ? [localEffective, provEffective]
+        : [provEffective, localEffective];
+      const longerSet = new Set(longer);
+      const coversAll = shorter.every((token) => longerSet.has(token));
+      const lengthOk = shorter.length >= 2 || (shorter[0]?.length ?? 0) >= 4;
+      if (coversAll && lengthOk) return true;
+    }
+  }
+  return false;
+}
+
+async function loadTeamsByIds(
+  teamsRepo: NonNullable<AppRepository["teams"]>,
+  teamIds: readonly string[],
+): Promise<Map<string, Team>> {
+  const uniqueIds = [...new Set(teamIds)];
+  if (uniqueIds.length === 0) return new Map();
+  if (typeof teamsRepo.findByIds === "function") {
+    return teamsRepo.findByIds(uniqueIds);
+  }
+  const result = new Map<string, Team>();
+  const entries = await Promise.all(
+    uniqueIds.map(async (teamId) => [teamId, await teamsRepo.findById(teamId)] as const),
+  );
+  for (const [teamId, team] of entries) {
+    if (team !== null) result.set(teamId, team);
+  }
+  return result;
+}
+
+async function resolveMissingTeamMappingAnomaly(
+  repo: AppRepository,
+  provider: Provider,
+  providerTeamId: string,
+  now: Date,
+): Promise<void> {
+  if (repo.anomalies === undefined) return;
+  const key = missingTeamMappingAnomalyKey(provider, providerTeamId);
+  const existing = await repo.anomalies.findByKey(key);
+  if (existing === null || existing.status === AnomalyStatus.Resolved) return;
+  await repo.anomalies.update({
+    ...existing,
+    status: AnomalyStatus.Resolved,
+    resolved_at: now,
+    resolution: "auto_matched_by_team_name_and_kickoff",
+  });
+}
+
 export interface MatchFixtureObserverRepo {
   matchProviderMappings: {
     findByMatchId(matchId: string): Promise<MatchProviderMapping[]>;
@@ -50,6 +159,7 @@ export interface MatchFixtureObserverRepo {
     insert?: NonNullable<AppRepository["matchProviderMappings"]>["insert"];
   };
   teamProviderMappings?: AppRepository["teamProviderMappings"];
+  teams?: AppRepository["teams"];
   matches?: {
     findBySeason?: AppRepository["matches"]["findBySeason"];
     findById?: AppRepository["matches"]["findById"];
@@ -161,7 +271,76 @@ export async function ensureCrossSourceMatchMapping(
     teams.findByProviderAndExternalId(provider, fixture.homeTeamProviderId),
     teams.findByProviderAndExternalId(provider, fixture.awayTeamProviderId),
   ]);
+  const targetSeasonId = seasonId ?? activeLeagueSeason(supportedLeague, now).season_id;
+  const loadWindowCandidates = async (): Promise<Match[]> =>
+    (await repo.matches.findBySeason(targetSeasonId)).filter((match) => {
+      if (match.superseded_by != null) return false;
+      if (match.league_id !== supportedLeague.league_id) return false;
+      const tolerance = CROSS_SOURCE_KICKOFF_TOLERANCE_MS[match.league_id]
+        ?? DEFAULT_CROSS_SOURCE_KICKOFF_TOLERANCE_MS;
+      return Math.abs(match.kickoff_at.getTime() - fixture.kickoffAt!.getTime()) <= tolerance;
+    });
+
   if (!home || !away) {
+    const localTeamsRepo = repo.teams;
+    const bothMissingSameExternalId =
+      !home && !away && fixture.homeTeamProviderId === fixture.awayTeamProviderId;
+    if (localTeamsRepo !== undefined && !bothMissingSameExternalId) {
+      const windowCandidates = await loadWindowCandidates();
+      if (windowCandidates.length > 0) {
+        const teamIds = windowCandidates.flatMap((match) => [match.home_team_id, match.away_team_id]);
+        const localTeams = await loadTeamsByIds(localTeamsRepo, teamIds);
+        const nameMatched = windowCandidates.filter((match) => {
+          if (match.home_team_id === match.away_team_id) return false;
+          const homeOk = home
+            ? home.team_id === match.home_team_id
+            : isTeamNameMatch(localTeams.get(match.home_team_id), fixture.homeTeamName);
+          if (!homeOk) return false;
+          const awayOk = away
+            ? away.team_id === match.away_team_id
+            : isTeamNameMatch(localTeams.get(match.away_team_id), fixture.awayTeamName);
+          return awayOk;
+        });
+        if (nameMatched.length === 1) {
+          const matchedMatch = nameMatched[0]!;
+          if (candidateMatchIds !== undefined && !candidateMatchIds.has(matchedMatch.match_id)) {
+            return { match_id: null, reason: "unlinked" };
+          }
+          const backfillTeamMapping = async (targetTeamId: string, providerTeamId: string): Promise<void> => {
+            if (providerTeamId.trim().length === 0) return;
+            const existing = await teams.findByProviderAndExternalId(provider, providerTeamId);
+            if (existing === null && typeof teams.insert === "function") {
+              try {
+                await teams.insert({
+                  schema_version: SCHEMA_VERSION,
+                  team_id: targetTeamId,
+                  provider,
+                  provider_team_id: providerTeamId,
+                  created_at: now,
+                  updated_at: now,
+                });
+              } catch {
+                // 并发写入冲突时忽略，维持幂等。
+              }
+            }
+            await resolveMissingTeamMappingAnomaly(repo, provider, providerTeamId, now);
+          };
+          if (!home) await backfillTeamMapping(matchedMatch.home_team_id, fixture.homeTeamProviderId);
+          if (!away) await backfillTeamMapping(matchedMatch.away_team_id, fixture.awayTeamProviderId);
+          const mapping: MatchProviderMapping = {
+            schema_version: SCHEMA_VERSION,
+            match_id: matchedMatch.match_id,
+            provider,
+            provider_match_id: fixture.providerMatchId,
+            created_at: now,
+            updated_at: now,
+          };
+          await mappings.insert(mapping);
+          return { match_id: matchedMatch.match_id, reason: "mapped", originalMatchId: matchedMatch.match_id };
+        }
+      }
+    }
+
     if (!home) {
       const outcome = await persistMissingTeamMappingAnomaly(repo, provider, supportedLeague.league_id, fixture, "home", now);
       warnMissingTeamMapping(provider, fixture, "home", outcome);
@@ -173,13 +352,10 @@ export async function ensureCrossSourceMatchMapping(
     await recordUnlinked(repo, provider, fixture, now, "team_mapping_missing");
     return { match_id: null, reason: "unlinked" };
   }
-  const candidates = (await repo.matches.findBySeason(seasonId ?? activeLeagueSeason(supportedLeague, now).season_id)).filter((match) => {
-    if (match.superseded_by != null) return false;
-    if (match.league_id !== supportedLeague.league_id || match.home_team_id !== home.team_id || match.away_team_id !== away.team_id) return false;
+  const candidates = (await loadWindowCandidates()).filter((match) => {
+    if (match.home_team_id !== home.team_id || match.away_team_id !== away.team_id) return false;
     if (candidateMatchIds && !candidateMatchIds.has(match.match_id)) return false;
-    const tolerance = CROSS_SOURCE_KICKOFF_TOLERANCE_MS[match.league_id]
-      ?? DEFAULT_CROSS_SOURCE_KICKOFF_TOLERANCE_MS;
-    return Math.abs(match.kickoff_at.getTime() - fixture.kickoffAt!.getTime()) <= tolerance;
+    return true;
   });
   if (candidates.length !== 1) {
     if (candidates.length > 1 || candidateMatchIds === undefined) {

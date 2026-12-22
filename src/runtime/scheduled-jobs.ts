@@ -1483,6 +1483,7 @@ export async function runScheduledJobs(input: {
           ? {
               matchProviderMappings: runtime.repo.matchProviderMappings,
               teamProviderMappings: runtime.repo.teamProviderMappings,
+              teams: runtime.repo.teams,
               matches: runtime.repo.matches,
               providerSnapshots: runtime.repo.providerSnapshots,
               anomalies: runtime.repo.anomalies,

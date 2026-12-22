@@ -26,6 +26,142 @@ export const AF_ACTIVE_MAX_ATTEMPTS = 2;
 export const AF_PIGGYBACK_WINDOW_DAYS = 3;
 /** 条件 B 顺路扫描的最小赛后时长（开球已过 >= 2 小时）。 */
 export const AF_PIGGYBACK_MIN_ELAPSED_MS = 2 * 60 * 60_000;
+/** SP 兜底单场最多尝试次数（达上限后永久跳过 SP，直接交给 af）。 */
+export const SP_FALLBACK_MAX_ATTEMPTS = 2;
+/** SP 兜底单场两次尝试之间的最小间隔（3 分钟）。 */
+export const SP_FALLBACK_RETRY_INTERVAL_MS = 3 * 60_000;
+
+export interface SpFallbackWatchState {
+  attempts: number;
+  last_attempt_at: string | null;
+  stopped: boolean;
+}
+
+export function defaultSpFallbackWatchState(): SpFallbackWatchState {
+  return {
+    attempts: 0,
+    last_attempt_at: null,
+    stopped: false,
+  };
+}
+
+export function parseSpFallbackWatchState(value: unknown): SpFallbackWatchState | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const attempts = typeof row.attempts === "number" && Number.isInteger(row.attempts) && row.attempts >= 0
+    ? row.attempts
+    : 0;
+  const lastAt = typeof row.last_attempt_at === "string" && Number.isFinite(Date.parse(row.last_attempt_at))
+    ? row.last_attempt_at
+    : null;
+  return {
+    attempts,
+    last_attempt_at: lastAt,
+    stopped: row.stopped === true || attempts >= SP_FALLBACK_MAX_ATTEMPTS,
+  };
+}
+
+/** SP 兜底门控：未达 2 次上限且距上次尝试满 3 分钟（或从未尝试）才允许发请求。 */
+export function canAttemptSpFallback(
+  match: Match,
+  watch: SpFallbackWatchState | null,
+  serverNow: Date,
+): boolean {
+  if (!isMatchAfFallbackEligible(match)) return false;
+  if (watch !== null) {
+    if (watch.stopped || watch.attempts >= SP_FALLBACK_MAX_ATTEMPTS) return false;
+    if (watch.last_attempt_at !== null) {
+      const lastMs = Date.parse(watch.last_attempt_at);
+      if (Number.isFinite(lastMs) && serverNow.getTime() - lastMs < SP_FALLBACK_RETRY_INTERVAL_MS) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export async function readSpFallbackWatch(
+  repo: Pick<AfWatchRepoPort, "anomalies">,
+  matchId: string,
+): Promise<SpFallbackWatchState | null> {
+  if (repo.anomalies === undefined) return null;
+  const anomaly = await repo.anomalies.findByKey(`${matchId}:${AnomalyType.ProviderResultPending}`);
+  if (anomaly === null) return null;
+  return parseSpFallbackWatchState(anomaly.details?.sp_fallback);
+}
+
+export async function writeSpFallbackWatch(
+  repo: AfWatchRepoPort,
+  matchId: string,
+  watch: SpFallbackWatchState,
+  serverNow: Date,
+  extraDetails: Record<string, unknown> = {},
+): Promise<void> {
+  if (repo.anomalies === undefined && repo.withTransaction === undefined) return;
+  const write = async (anomalies: NonNullable<AppRepository["anomalies"]>) => {
+    const key = `${matchId}:${AnomalyType.ProviderResultPending}`;
+    const existing = await anomalies.findByKey(key);
+    if (existing === null && watch.attempts === 0 && !watch.stopped) return;
+    const mergedDetails: Record<string, unknown> = {
+      ...(existing?.details ?? {}),
+      ...extraDetails,
+      sp_fallback: watch,
+    };
+    if (existing !== null && existing.status === AnomalyStatus.Resolved && watch.attempts === 0 && !watch.stopped) {
+      await anomalies.update({
+        ...existing,
+        details: mergedDetails,
+      });
+      return;
+    }
+    await persistAnomalyInTransaction(
+      { anomalies },
+      matchId,
+      AnomalyType.ProviderResultPending,
+      { open: existing?.status === AnomalyStatus.Open || watch.attempts > 0 || watch.stopped, blocking: false },
+      mergedDetails,
+      serverNow,
+    );
+  };
+  if (repo.withTransaction !== undefined) {
+    await repo.withTransaction(async (tx) => {
+      if (tx.anomalies !== undefined) await write(tx.anomalies);
+    });
+    return;
+  }
+  if (repo.anomalies !== undefined) {
+    await write(repo.anomalies);
+  }
+}
+
+export async function recordSpFallbackAttempt(
+  repo: AfWatchRepoPort,
+  match: Match,
+  serverNow: Date,
+): Promise<SpFallbackWatchState> {
+  const existing = await readSpFallbackWatch(repo, match.match_id);
+  const base = existing ?? defaultSpFallbackWatchState();
+  const nextAttempts = base.attempts + 1;
+  const next: SpFallbackWatchState = {
+    attempts: nextAttempts,
+    last_attempt_at: serverNow.toISOString(),
+    stopped: nextAttempts >= SP_FALLBACK_MAX_ATTEMPTS,
+  };
+  await writeSpFallbackWatch(repo, match.match_id, next, serverNow);
+  return next;
+}
+
+export async function clearSpFallbackWatch(
+  repo: AfWatchRepoPort,
+  matchId: string,
+  serverNow: Date,
+): Promise<void> {
+  const existing = await readSpFallbackWatch(repo, matchId);
+  if (existing === null || (existing.attempts === 0 && existing.last_attempt_at === null && !existing.stopped)) {
+    return;
+  }
+  await writeSpFallbackWatch(repo, matchId, defaultSpFallbackWatchState(), serverNow);
+}
 
 export interface AfFallbackWatchState {
   /** 是否具备 3 天内搭便车资格；首次进入 af 兜底置 true，结算或超 3 天窗口置 false */

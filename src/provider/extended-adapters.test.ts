@@ -350,8 +350,14 @@ describe("SportApiAdapter", () => {
       },
     };
     const adapter = new SportApiAdapter(client);
-    const first = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12");
-    const second = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12");
+    const first = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: NOW,
+    });
+    const second = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: new Date(NOW.getTime() + 5 * 60_000 + 1),
+    });
 
     expect(calls).toHaveLength(2);
     expect(calls[0]?.path).toBe("fixtures/date/2026-10-12");
@@ -360,6 +366,56 @@ describe("SportApiAdapter", () => {
     expect(first).toHaveLength(1);
     expect(second).toEqual(first);
     expect(second[0]).toMatchObject({ provider: "sportapi", fixture: { id: 51, status: { short: "FT" } }, league: { id: "85" } });
+  });
+
+  it("5 分钟内存 TTL 内同日只发 1 次 HTTP，超过 5 分钟后携带 ETag 刷新", async () => {
+    const calls: Array<{ path: string; headers?: Record<string, string> }> = [];
+    let request = 0;
+    const client: ProviderHttpClient = {
+      getJson: async () => { throw new Error("getJsonResponse should be used"); },
+      getJsonResponse: async (path, _query, headers) => {
+        calls.push({ path, ...(headers ? { headers } : {}) });
+        request += 1;
+        return request === 1
+          ? {
+              status: 200,
+              headers: new Headers({ ETag: '"ttl-v1"' }),
+              data: { data: [
+                { id: 61, league_id: 85, league_name: "CSL", kickoff_utc: "2026-10-12T12:00:00Z", status: "FT", home_id: 10, away_id: 11, home_team: "Home", away_team: "Away", home_score: 1, away_score: 0 },
+              ] },
+            }
+          : { status: 304, headers: new Headers({ ETag: '"ttl-v1"' }), data: null };
+      },
+    };
+    const adapter = new SportApiAdapter(client);
+    const first = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: NOW,
+    });
+    // 4 分钟后命中内存 TTL 缓存，不发 HTTP
+    const cached = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: new Date(NOW.getTime() + 4 * 60_000),
+    });
+    expect(calls).toHaveLength(1);
+    expect(cached).toEqual(first);
+
+    // 5 分钟后过期，携带 ETag 刷新
+    const refreshedAt = new Date(NOW.getTime() + 5 * 60_000);
+    const refreshed = await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: refreshedAt,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.headers?.["If-None-Match"]).toBe('"ttl-v1"');
+    expect(refreshed).toEqual(first);
+
+    // 304 后再次进入 5 分钟缓存期
+    await adapter.fetchFixturesByDateRange(CSL, "2026-10-12", "2026-10-12", {
+      jobType: "post_finish_verify",
+      serverNow: new Date(refreshedAt.getTime() + 60_000),
+    });
+    expect(calls).toHaveLength(2);
   });
 
   it("maps PENS penalty score string, away winner, and round name", async () => {

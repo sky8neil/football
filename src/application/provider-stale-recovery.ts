@@ -1,5 +1,5 @@
 import { findSupportedLeagueById, type ProviderLeagueRefs } from "../domain/config.js";
-import { AnomalyStatus, AnomalyType, MatchStatus, SyncJobType } from "../domain/enums.js";
+import { AnomalyStatus, AnomalyType, MatchStatus, Provider, SyncJobType } from "../domain/enums.js";
 import type { Match } from "../domain/types.js";
 import type { ActiveWindowCursor, ActiveWindowQuery } from "../infrastructure/active-window-query.js";
 import {
@@ -10,16 +10,21 @@ import {
 import type { AppRepository } from "../infrastructure/repositories.js";
 import { resolveMatchDisplayLabel, type MatchAlertNotifier } from "../infrastructure/telegram-alert.js";
 import { isWithinApiFootballFreeWindow } from "../provider/api-football-adapter.js";
+import { normalizeFixture } from "../provider/fixture-mapper.js";
 import { ProviderBudgetDeniedError } from "../provider/budget.js";
 import { ProviderQuotaExceededError } from "../provider/http.js";
 import { mapProviderStatus } from "../provider/status.js";
 import type { ApiFootballFixture } from "../provider/types.js";
 import {
   canActivelyTriggerAf,
+  canAttemptSpFallback,
   readAfFallbackWatch,
+  readSpFallbackWatch,
+  recordSpFallbackAttempt,
   runAfPiggybackSweep,
 } from "./af-piggyback-sweep.js";
 import { persistAnomalyInTransaction } from "./anomaly-persistence.js";
+import { findFixtureForMatch, type MatchFixtureObserverRepo } from "./provider-cross-source.js";
 import { ProviderFixtureSyncService, type AfFallbackPolicyOptions } from "./provider-fixture-sync.js";
 import {
   ProviderFixtureSyncJobService,
@@ -420,38 +425,92 @@ export async function* loadStaleRecoveryBatches(
         const getFromSourceLocal = client.getFixturesFromSource.bind(client);
 
         if (hasSp) {
-          const spTargetIds = new Set(afterOfRemaining.map((match) => match.match_id));
-          const spDates = candidateDates(afterOfRemaining);
-          try {
-            const spFixtures = await fetchCachedDateFixtures(
-              spDates,
-              group.leagueId,
-              group.seasonId,
-              spCache,
-              (date) => getFromSourceLocal("sp", {
-                dateFrom: date,
-                dateTo: date,
-                leagueId: league.api_football_league_id,
-                leagueKey: league.league_id,
-                season,
-                seasonId: group.seasonId,
-                jobType: SyncJobType.StaleRecovery,
-                serverNow,
-              }),
-            );
-            const spItems = await fixturesToItems(
-              repo,
-              spFixtures,
-              spTargetIds,
-              serverNow,
-              providerLeagueRefs,
-              group.seasonId,
-            );
-            if (spItems.length > 0) {
-              yield spItems;
+          const spEligible: Match[] = [];
+          for (const match of afterOfRemaining) {
+            const spWatch = await readSpFallbackWatch(repo, match.match_id);
+            if (canAttemptSpFallback(match, spWatch, serverNow)) {
+              spEligible.push(match);
             }
-          } catch (spError) {
-            client.recordComparisonSkipped?.("sp", group.leagueId, spError);
+          }
+          if (spEligible.length > 0) {
+            const spTargetIds = new Set(spEligible.map((match) => match.match_id));
+            const spDates = candidateDates(spEligible);
+            let spFixtures: ApiFootballFixture[] = [];
+            let spFailed = false;
+            try {
+              spFixtures = await fetchCachedDateFixtures(
+                spDates,
+                group.leagueId,
+                group.seasonId,
+                spCache,
+                (date) => getFromSourceLocal("sp", {
+                  dateFrom: date,
+                  dateTo: date,
+                  leagueId: league.api_football_league_id,
+                  leagueKey: league.league_id,
+                  season,
+                  seasonId: group.seasonId,
+                  jobType: SyncJobType.StaleRecovery,
+                  serverNow,
+                }),
+              );
+              const spItems = await fixturesToItems(
+                repo,
+                spFixtures,
+                spTargetIds,
+                serverNow,
+                providerLeagueRefs,
+                group.seasonId,
+              );
+              if (spItems.length > 0) {
+                yield spItems;
+              }
+            } catch (spError) {
+              spFailed = true;
+              client.recordComparisonSkipped?.("sp", group.leagueId, spError);
+            }
+
+            const afterSpAttemptRemaining = spFailed
+              ? spEligible
+              : (await repo.matches.findActiveWindow(query)).filter((match) =>
+                  spTargetIds.has(match.match_id),
+                );
+            const spMatchedValidIds = new Set<string>();
+            if (
+              !spFailed &&
+              spFixtures.length > 0 &&
+              repo.matchProviderMappings !== undefined &&
+              typeof repo.matchProviderMappings.findByMatchId === "function"
+            ) {
+              const observerRepo: MatchFixtureObserverRepo = {
+                ...repo,
+                matchProviderMappings: repo.matchProviderMappings,
+              };
+              for (const match of afterSpAttemptRemaining) {
+                const raw = await findFixtureForMatch({
+                  repo: observerRepo,
+                  match,
+                  fixtures: spFixtures,
+                  serverNow,
+                  expectedProvider: Provider.SportApi,
+                  ...(providerLeagueRefs === undefined ? {} : { providerLeagueRefs }),
+                });
+                if (raw === undefined) continue;
+                const normalized = normalizeFixture(raw, providerLeagueRefs, serverNow, match.season_id);
+                if (
+                  !normalized.entityFailed &&
+                  normalized.fixture.status.kind === MatchStatus.Finished &&
+                  normalized.fixture.fulltime !== null
+                ) {
+                  spMatchedValidIds.add(match.match_id);
+                }
+              }
+            }
+            for (const match of afterSpAttemptRemaining) {
+              if (!spMatchedValidIds.has(match.match_id)) {
+                await recordSpFallbackAttempt(repo, match, serverNow);
+              }
+            }
           }
         }
 
