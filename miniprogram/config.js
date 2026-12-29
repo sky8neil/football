@@ -2,7 +2,7 @@ module.exports = {
   // 自建 VPS 网关（PostgreSQL 持久化）。小程序端经 HTTPS 域名直连网关。
   // 切回 CloudBase 时把 transport 改为 "cloud"，其余键保持不变。
   transport: "http",
-  gatewayOrigin: "https://football.803866.xyz",
+  gatewayOrigin: "https://football.xkailab.cn",
   cloudEnvId: "footballfree-d2gzh9xzve789c41a",
   cloudFunctionName: "api",
   rankingThinBoardThreshold: 20,
